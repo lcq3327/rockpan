@@ -9,7 +9,7 @@
 ## 当前状态
 
 - 阶段：切片 1（Windows + 百度/谷歌/天翼/联通/移动五盘 + 挂载 + 极简桌面壳，已拆卡 S1-01～S1-12）
-- 已完成卡片：4（M0-01, M0-02, M0-03, S1-01） + 切片 1 架构拆卡（S1-00）
+- 已完成卡片：5（M0-01, M0-02, M0-03, S1-01, S1-04） + 切片 1 架构拆卡（S1-00）
 - 进行中：无
 - 阻塞：无
 
@@ -50,3 +50,8 @@
 - 已完成：用 `E:\Dev\go\bin\go.exe`（`go1.27.4`）跑通上游 17 个目标驱动包 `-mod=readonly` 编译验证；新建主仓 `go.mod` 与纯标准库 `tools/verify`（含 6 项门禁及单测），更新 `.agents/skills/verify/SKILL.md`
 - 未完成：本机尚未安装 MinGW `gcc`（当前 `tools/verify` 自动降级无 `-race` 跑单测，建议后续装 `gcc` 或把 `E:\Dev\go` 加入沙盒允许路径；fork 改造由 `S1-02` 承接）
 - 坑：① 凭据扫描正则若写 `\btoken` 会漏掉 camelCase 变量名（如 `apiToken`、`refreshToken`），须匹配标识符后缀；② `git status --porcelain` 首行未暂存状态以空格开头（`" M "`），命令包装不可调 `strings.TrimSpace` 否则会吞掉路径首字符；③ 子进程 `PATH` 未刷新时通过 `runtime.GOROOT()` 兜底定位 `go.exe` 可保证子命令稳定执行
+
+## S1-04 统一错误模型 core/errs 与脱敏日志 core/logx ✅ 2026-12-06
+- 已完成：实现 `core/errs`（双层错误哨兵、`RockError`、`CountsForBreaker` 排除 404、`HTTPStatus`）与 `core/logx`（`slog` JSON 固定六字段、`SafePath` 层级深度脱敏、`LogrusBridgeWriter` 拦截上游明文 token），单测全绿
+- 未完成：与 `rockpanfacade` 的 `logrus` 绑定将在 `S1-07` 接入
+- 坑：Windows 传入反斜杠路径时 `path.Clean` 不会自动归一 `\`，必须在 `SafePath` 入口先统一替换为 `/` 再计算目录深度与 basename
