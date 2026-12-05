@@ -1,0 +1,127 @@
+# RockPan — Agent 工作约定
+
+> 这是本项目**唯一的常驻上下文**。每个 agent 每一轮都会读到这里。
+> 只放长期有效的约定。路径相关的细节放 `.agents/rules/`，多步流程放 `.agents/skills/`。
+> 本文件**无 frontmatter、始终生效**；与 `GEMINI.md` 冲突时以本文件为准。
+
+---
+
+## 0. 项目一句话
+
+把 9 个国内网盘统一挂成本地文件系统（Windows 盘符 / Linux FUSE / Android SAF）。
+内核是 Go 单进程，界面是 Vue3 内嵌 WebView，视觉遵循 Apple HIG。
+
+设计依据：`docs/网盘统一客户端设计方案.md`（v0.7）。执行计划：`docs/开发执行规划.md`。
+**二者与 `DECISIONS.md` 冲突时，以 `DECISIONS.md` 为准**（D-008～D-011 已覆盖文档中的部分旧结论）。
+
+## 1. 技术栈（不得擅自更换）
+
+| 层 | 选型 | 约束 |
+|---|---|---|
+| 核心 | Go 1.23+ | 单一静态二进制；Windows/Linux 启用 cgo（WebView 需要） |
+| 前端 | Vue 3 + TypeScript + Vite | Composition API + `<script setup>`，禁止 Options API |
+| 样式 | 自研 tokens + 少量 Tailwind 工具类 | 见 `.agents/rules/ui-tokens.md` |
+| 桌面壳 | `github.com/webview/webview_go` | Windows 走 WebView2，Linux 走 WebKitGTK |
+| 安卓壳 | Kotlin + JNI（`-buildmode=c-shared`） | 核心编译为 `.so`，不重写业务逻辑 |
+| 存储 | SQLite（`modernc.org/sqlite`，纯 Go） | 禁止 cgo 版 sqlite3 |
+| 加密 | `golang.org/x/crypto`（Argon2id/BLAKE2b）+ stdlib AES-GCM | 禁止自造密码学 |
+| 日志 | `log/slog` + JSON handler | 结构化，字段名统一见 §7 |
+
+## 2. 铁律（违反即回滚该次提交）
+
+1. **`third_party/openlist/` 在主仓内只读。** 它是 OpenList fork（见 D-011）的 submodule。需要改上游时，到 fork 仓库的 `rockpan` 分支单独提交，且只允许 hook / facade 两类增量改动，**不得修改驱动实现本身**；主仓再更新 submodule 指针。禁止把上游文件复制进主仓。
+2. **每次交付前必须 `go build ./... && go vet ./...` 通过。** 编译不过的代码不算完成。
+3. **只改任务卡白名单内的文件。** 白名单外哪怕只差一行标注，也先说明再动。
+4. **所有网络请求必须带 `context.Context` 与显式超时。** 禁止裸 `http.Get`、禁止 `context.Background()` 直接发起外部请求（用 `core/guard` 提供的 ctx）。
+5. **所有驱动调用必须经 `core/guard` 包装**（超时、熔断、panic recover、限速）。
+6. **凭据禁止明文落盘、禁止进日志、禁止进 commit。** 只允许存在于 vault 加密块与内存中。
+7. **UI 禁止字面颜色值与字面字号**，一律用 tokens 变量（`var(--color-bg)`、`var(--text-body)`）。
+8. **新增第三方依赖必须写明理由与许可证**，且不得引入与 AGPL-3.0 不兼容的库（GPLv2-only、许可不明、专有）。GPLv3 / LGPLv3 / MIT / BSD / Apache-2.0 / ISC / MPL-2.0 可用（见 D-009）。
+9. **不得粘贴从网上或别的项目找来的代码片段。** 需要参考时，注释注明来源 URL，并确认许可兼容。
+10. **不得自行升级 Go 版本、不得跨大版本升级依赖。**
+11. **标识符用英文，注释与 UI 文案用中文。** 注释解释"为什么"，不解释"是什么"。
+12. **提交信息用 Conventional Commits**，且必须带卡号。
+
+## 3. 目录职责
+
+```
+cmd/            入口：rockpan（桌面）、rockpan-cli（调试）、rockpan-core（无头）
+core/driver/    驱动适配层：经 fork 的 facade 包接入上游驱动，做错误归类与 hook 注入（不放驱动实现）
+core/guard/     超时、熔断、panic 隔离、错误归类
+core/vfs/       挂载表、路径解析、Crypt 加密视图
+core/gw/        WebDAV 服务端、302 签发、中继代理
+core/xfer/      分片传输、断点续传、连接预算、落盘策略
+core/vault/     主密码、DEK、凭据加解密
+core/store/     SQLite schema 与仓储层
+core/platform/  三端适配（windows / linux / android）
+core/share/     分享链接解析、免转存
+ui/             tokens、组件、视图
+android/        Kotlin 壳、JNI 桥、DocumentsProvider
+third_party/    OpenList fork 的 submodule，主仓内只读
+patches/        fork 相对上游的改动摘要（由脚本从 fork 分支 diff 生成，用于 NOTICE/Release 说明）
+docs/           设计文档、卡片、运维手册
+```
+
+**三个禁区**：
+- `third_party/**` — 只读，改了就是事故
+- `ui/dist/**`、`build/**`、`*.pb.go` — 生成物，手改会被下次构建覆盖
+- `vendor/**` — 由 `go mod vendor` 管理
+
+## 4. 错误模型（全项目统一）
+
+任何驱动错误最终必须归到这四类之一，不允许裸抛 HTTP 错误或第三方 SDK 错误：
+
+| 错误 | 含义 | 用户可见行为 |
+|---|---|---|
+| `ErrTokenExpired` | token 过期，可静默刷新 | 后台刷新后重试一次 |
+| `ErrRateLimited` | 被限流 | 指数退避 + 显示"稍后重试" |
+| `ErrNotSupported` | 该盘不支持此操作（如 4GB 以上 PUT） | 降级或明确提示不支持 |
+| `ErrNeedRelogin` | 凭据彻底失效（被踢、Cookie 失效） | 弹出重新登录，暂停该账号的所有任务 |
+
+新增驱动时必须提供这四类的映射函数：`toRockErr(err error) error`。
+
+## 5. 提交与交付
+
+**提交信息格式**
+```
+feat(core): M1-04 WebDAV PROPFIND 支持 Depth:1
+fix(ui): M0.5-03 Switch 暗色态对比度不足
+chore: 更新 go.sum
+docs: 补充 M2 卡片清单
+```
+
+**一次交付 = 一个 commit + 一段 walkthrough**，walkthrough 用这个格式：
+
+```markdown
+### 卡 M0-05 完成
+**改了什么**：core/driver/yun139/list.go 新增 List；cmd/rockpan-cli 增加 list 子命令
+**为什么这样做**：上游 List 直接透传 page_size，实测 >100 静默截断，故在驱动层夹紧到 100
+**验收输出**：（贴真实命令输出，不许口述"已通过"）
+**遗留**：>100 条分页未验证，已开卡 M2-03
+**风险**：暂无
+```
+
+## 6. 每次开工的固定动作
+
+1. 读 `PROGRESS.md` 的**最后一节**（这是上下文被压缩后唯一的记忆锚点）
+2. 读 `DECISIONS.md` 里与本卡相关的条目
+3. 读任务卡 `docs/cards/<卡号>.md`，复述三件事：目标、白名单、验收命令
+4. 声明"我将只改动以下文件：……"，然后才动第一行代码
+5. 收尾：跑验收命令 → 写 walkthrough → 更新 `PROGRESS.md` → 一个 commit
+
+## 7. 日志与脱敏
+
+- 字段名固定：`account_id`、`driver`、`op`、`path`、`dur_ms`、`err_class`
+- 路径只记 basename + 层级深度，不记完整路径（保护隐私）
+- 任何 token/cookie/password 字段**必须**经过 `vault.Redact()` 再入日志
+- 日志级别：`Info` 只记状态变化，`Debug` 记请求细节，`Error` 记需要人介入的
+
+## 8. 绝对不要做的事
+
+- 在驱动里 `recover()`（交给 guard）
+- 在 UI 里 `fetch('http://...')` 直连外部网盘（必须走核心）
+- 把 `context.Background()` 传给驱动
+- 用 `panic` 做错误处理
+- 顺手重构与本卡无关的代码（哪怕你觉得难看不改就难受）
+- 声称"已测试通过"但没有贴出真实输出
+- 修改 `third_party/` 下任何文件
