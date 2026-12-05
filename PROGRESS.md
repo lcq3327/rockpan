@@ -9,7 +9,7 @@
 ## 当前状态
 
 - 阶段：切片 1（Windows + 百度/谷歌/天翼/联通/移动五盘 + 挂载 + 极简桌面壳，已拆卡 S1-01～S1-12）
-- 已完成卡片：3（M0-01, M0-02, M0-03） + 切片 1 架构拆卡（S1-00）
+- 已完成卡片：4（M0-01, M0-02, M0-03, S1-01） + 切片 1 架构拆卡（S1-00）
 - 进行中：无
 - 阻塞：无
 
@@ -45,3 +45,8 @@
 - 已完成：更新 `AGENTS.md`（Go 1.26.4+、元数据/数据流超时分层）与 `DECISIONS.md`（锁定 D-010，新增 D-012 五盘范围+账号独立代理、D-013 双层错误与本机鉴权）；新建 `docs/slice-1-plan.md` 与 `docs/cards/S1-01.md`～`S1-12.md` 共 12 张正交任务卡
 - 未完成：Windows 系统 `PATH` 中暂未读到 `go.exe`（跑 `S1-01` 前需确认 Go `bin` 目录在 `PATH` 中并重启 IDE）
 - 坑：`GoogleDrive` 内部的 `refreshToken()` 不接收 `ctx` 直接调全局 `base.RestyClient`，因此必须在 `rockpanfacade` 底层 `RoundTripper` 做“优先读 `ctx` 代理、同时为 Google 域名设兜底代理”双层路由，才能做到 Google 走代理且国内四盘直连
+
+## S1-01 Go 模块初始化与跨平台门禁 tools/verify ✅ 2026-12-06
+- 已完成：用 `E:\Dev\go\bin\go.exe`（`go1.27.4`）跑通上游 17 个目标驱动包 `-mod=readonly` 编译验证；新建主仓 `go.mod` 与纯标准库 `tools/verify`（含 6 项门禁及单测），更新 `.agents/skills/verify/SKILL.md`
+- 未完成：本机尚未安装 MinGW `gcc`（当前 `tools/verify` 自动降级无 `-race` 跑单测，建议后续装 `gcc` 或把 `E:\Dev\go` 加入沙盒允许路径；fork 改造由 `S1-02` 承接）
+- 坑：① 凭据扫描正则若写 `\btoken` 会漏掉 camelCase 变量名（如 `apiToken`、`refreshToken`），须匹配标识符后缀；② `git status --porcelain` 首行未暂存状态以空格开头（`" M "`），命令包装不可调 `strings.TrimSpace` 否则会吞掉路径首字符；③ 子进程 `PATH` 未刷新时通过 `runtime.GOROOT()` 兜底定位 `go.exe` 可保证子命令稳定执行
