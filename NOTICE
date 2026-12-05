@@ -1,0 +1,21 @@
+RockPan
+Copyright (C) 2026 Peng (lcq3327)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, version 3 of the License (AGPL-3.0).
+
+---
+
+Upstream Attribution (AGPL-3.0 §5 / §7)
+
+This project incorporates and adapts driver components from OpenList:
+- Upstream Repository: https://github.com/OpenListTeam/OpenList
+- Fork Repository:     https://github.com/lcq3327/OpenList (branch: rockpan)
+- Locked Release Tag:  v4.2.10 (published 2026-11-19)
+- Locked Commit Hash:  7c26f1012c2951441233dce4ef309753fc76165d
+- Original License:    GNU Affero General Public License v3.0 (AGPL-3.0)
+- Original Copyright:  Copyright (C) OpenListTeam and AlistGo contributors
+
+All modifications made on the fork's `rockpan` branch relative to upstream are
+summarized in `patches/` and marked in the modified source files per AGPL-3.0 §5(a).
