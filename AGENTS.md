@@ -12,13 +12,13 @@
 内核是 Go 单进程，界面是 Vue3 内嵌 WebView，视觉遵循 Apple HIG。
 
 设计依据：`docs/网盘统一客户端设计方案.md`（v0.7）。执行计划：`docs/开发执行规划.md`。
-**二者与 `DECISIONS.md` 冲突时，以 `DECISIONS.md` 为准**（D-008～D-011 已覆盖文档中的部分旧结论）。
+**二者与 `DECISIONS.md` 冲突时，以 `DECISIONS.md` 为准**（D-008～D-013 已覆盖文档中的部分旧结论）。
 
 ## 1. 技术栈（不得擅自更换）
 
 | 层 | 选型 | 约束 |
 |---|---|---|
-| 核心 | Go 1.23+ | 单一静态二进制；Windows/Linux 启用 cgo（WebView 需要） |
+| 核心 | Go 1.26.4+ | 单一静态二进制；对齐上游 `OpenList/v4` `go.mod` 基线；Windows/Linux 启用 cgo（WebView 需要） |
 | 前端 | Vue 3 + TypeScript + Vite | Composition API + `<script setup>`，禁止 Options API |
 | 样式 | 自研 tokens + 少量 Tailwind 工具类 | 见 `.agents/rules/ui-tokens.md` |
 | 桌面壳 | `github.com/webview/webview_go` | Windows 走 WebView2，Linux 走 WebKitGTK |
@@ -32,7 +32,7 @@
 1. **`third_party/openlist/` 在主仓内只读。** 它是 OpenList fork（见 D-011）的 submodule。需要改上游时，到 fork 仓库的 `rockpan` 分支单独提交，且只允许 hook / facade 两类增量改动，**不得修改驱动实现本身**；主仓再更新 submodule 指针。禁止把上游文件复制进主仓。
 2. **每次交付前必须 `go build ./... && go vet ./...` 通过。** 编译不过的代码不算完成。
 3. **只改任务卡白名单内的文件。** 白名单外哪怕只差一行标注，也先说明再动。
-4. **所有网络请求必须带 `context.Context` 与显式超时。** 禁止裸 `http.Get`、禁止 `context.Background()` 直接发起外部请求（用 `core/guard` 提供的 ctx）。
+4. **所有网络请求必须带 `context.Context` 与超时控制（区分元数据与数据流，见 D-013）。** 元数据操作用显式总超时（默认 30s，列表 60s）；大文件上传/下载数据流用空闲超时（Idle Timeout 30s，无字节读写才断），严禁用短总超时掐断正常大文件传输。禁止裸 `http.Get`、禁止 `context.Background()` 直接发起外部请求。
 5. **所有驱动调用必须经 `core/guard` 包装**（超时、熔断、panic recover、限速）。
 6. **凭据禁止明文落盘、禁止进日志、禁止进 commit。** 只允许存在于 vault 加密块与内存中。
 7. **UI 禁止字面颜色值与字面字号**，一律用 tokens 变量（`var(--color-bg)`、`var(--text-body)`）。

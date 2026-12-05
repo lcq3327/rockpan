@@ -63,16 +63,17 @@
 - 许可：铁律第 8 条由“禁止 GPL”改为“禁止与 AGPL-3.0 不兼容的许可（如 GPLv2-only、许可不明、专有）”。GPLv3 / LGPLv3 与 AGPLv3 兼容，可用。
 - 待核实：WinFsp 当前许可条款（GPLv3 + FLOSS 例外）与 cgofuse 许可，在探针 2 报告中写明。
 
-### D-010 （提议，待确认）OpenList 在线 Token 接口：默认禁用，按账号显式授权
-- 日期：2026-12-06
-- 状态：proposed —— 需在 M0-03 核实上游实际行为后转为 locked
+### D-010 OpenList 在线 Token 接口：默认禁用，传输层硬拦截
+- 日期：2026-12-06（经 M0-03 源码核实后锁定）
+- 状态：locked
 - 决定：
-  1. 全局默认**不使用**任何第三方托管的 token 刷新服务（含 OpenList 在线 API）。shim 中该地址默认为空。
-  2. 能自建应用的盘自建：Google 用自己的 OAuth client；百度申请自己的开放平台应用。
-  3. 阿里云盘（无资质期间）允许**按账号 opt-in**：首次启用弹确认页，写明“refresh_token 将发送至 <域名>，该服务由第三方运营，可能随时停止”，UI 标“实验性”。opt-in 优先于 Cookie 方案（更稳定）。
-  4. `core/guard` 维护出站域名白名单；未授权账号访问该域名直接拒绝，并记录 `err_class`。
-- 理由：refresh_token 经第三方服务器，与 vault“凭据不出本机”承诺冲突，且是不可控的外部可用性依赖；但对阿里云盘而言它是比 Cookie 更可靠的过渡方案。
-- 影响：D-002 的“Cookie 占位”变为“opt-in 在线 API 优先，Cookie 兜底”。
+  1. 全局默认**禁用**一切第三方托管的 token 刷新服务：适配层强制设 `use_online_api = false`、`api_url_address = ""`。
+  2. 能自建应用的盘一律自建：`GoogleDrive` 使用用户自建 Google Cloud OAuth 客户端；`BaiduNetdisk` 优先使用自建百度开放平台应用（仅在用户显式弹窗确认风险后允许按账号 opt-in）。同时 `BaiduNetdisk` 强制锁死 `DownloadAPI = "official"`（严守不做破解红线）。
+  3. 阿里云盘（`AliyundriveOpen`，切片 2 接入）无资质期间允许**按账号 opt-in**，首次启用弹确认页写明 `refresh_token` 将发往 `api.oplist.org`，UI 标“实验性”。
+  4. **默认禁用** `QuarkTV` / `UCTV`（M0-03 查明其硬编码走无 TLS 明文 `http://api.extscreen.com` 传输 `refresh_token` 且不支持上传），默认隐藏无本地刷新实现的 `QuarkOpen`；后续接入夸克/UC 统一走 `drivers/quark_uc`。
+  5. 在 `rockpanfacade` 底层 `http.RoundTripper` 挂载出站域名守卫：未显式 opt-in 的账号一旦向 `api.oplist.org` / `api.extscreen.com` 发起请求，直接在传输层阻断。
+- 理由：M0-03 已查明全部 6 个涉及第三方令牌服务的驱动及明文 HTTP 风险；传输层拦截比单纯靠配置字段更防回归。
+- 影响：D-002 修正为“opt-in 在线 API 优先，Cookie 兜底”；`rockpanfacade.InitRuntime` 必须接管 `logrus` 输出并经 `vault.Redact()` 脱敏（拦截 `aliyundrive_open` 与 `quark_open` 的明文 token 日志）。
 
 ### D-011 上游同步：维护 OpenList fork 分支，驱动代码不改
 - 日期：2026-12-06
@@ -84,7 +85,25 @@
 - RockPan 主仓通过 `go.mod` 依赖 fork（本地开发用 `replace` 指向 `third_party/openlist`）。
 - 理由：Go 禁止跨模块 import `internal/` 包，复制驱动文件到主仓必须改写 import，导致上游修复无法直接打回。fork + facade 让驱动代码保持原样，cherry-pick / merge 几乎无冲突。
 - 可见性：已确认采用公开 fork `https://github.com/lcq3327/OpenList`（`rockpan` 分支基于 `v4.2.10` 创建），满足 AGPL-3.0 源码可得义务且同步上游最简。
-- 风险：facade 方案是否可行由 M0-03 验证；若 hook 点过多（>10 处）需回到本条重议。
+- 风险：M0-03 已验证可行，仅需 2 处 hook（`internal/op/storage.go` 与 `internal/op/setting.go`）+ 1 个 `rockpanfacade` 导出包。
+
+### D-012 切片 1 目标网盘调整为五盘，并内置账号级独立代理
+- 日期：2026-12-06
+- supersedes: D-008（仅替换切片 1 的网盘列表，纵向切片节奏与推迟 Linux 桌面版不变）
+- 决定：
+  1. 切片 1 优先贯通 **5 个网盘**：**百度网盘（`BaiduNetdisk`）、谷歌云盘（`GoogleDrive`）、天翼云盘（`189CloudPC` 主 + `189Cloud` 备）、联通云盘（`WoPan`）、移动云盘（`139Yun`）**。夸克、UC、阿里云盘、迅雷放到切片 2。
+  2. 切片 1 必须在 `rockpanfacade` / `core/driver` 传输层支持**账号级独立代理（HTTP / SOCKS5）**：`GoogleDrive`（含其内部无 `ctx` 的 `refreshToken` 请求）按账号配置的代理出站，而国内四盘保持直连，严禁全局代理互相拖累。
+- 理由：这五盘均无需手工抓浏览器 Cookie，且一次性覆盖“直链 302（139/联通）、特定 UA 中继（百度）、Bearer 头纯中继+跨境代理（Google）、设备指纹+双驱动降级（天翼）”四种核心技术形态，验证价值最高。
+- 影响：切片 1 任务卡按 `S1-01`～`S1-12` 编排（见 `docs/slice-1-plan.md`）。
+
+### D-013 错误模型双层映射与流式空闲超时
+- 日期：2026-12-06
+- 决定：
+  1. **错误双层结构**：`AGENTS.md` §4 的四类错误（`ErrTokenExpired`、`ErrRateLimited`、`ErrNotSupported`、`ErrNeedRelogin`）作为面向用户与账号状态机的顶层归宿；同时 `core/errs` 提供面向 WebDAV / WinFsp / FUSE 的精确协议态错误码（`ErrNotFound`、`ErrAlreadyExists`、`ErrConflict`、`ErrQuotaExceeded`、`ErrNetwork`、`ErrCircuitOpen`、`ErrCanceled`）。**熔断器只统计 `ErrNetwork`、`ErrRateLimited` 与驱动 panic**，`ErrNotFound`（404）等正常文件系统探针结果绝不计入失败次数。
+  2. **超时分层**：元数据接口（`List`/`Get`/`Link`/`Mkdir`/`Move`/`Rename`/`Remove`）使用显式总超时（30s，列表 60s）；数据流传输（中继下载、分片上传）使用 **Idle Timeout（默认 30s 无字节进展才中断）**，防止大文件传输被固定总超时误杀。
+  3. **本机服务鉴权**：`127.0.0.1:8730`（WebDAV）与本机 UI 桥接接口均必须启用启动时随机生成的凭据/Token 鉴权并校验 `Host`/`Origin`，防本机进程越权与浏览器 DNS rebinding / CSRF。
+- 理由：解决评审报告 §1.5～§1.7 指出的正常 404 误触发熔断、大文件 30s 断流及本机回环裸奔三项阻塞问题。
+- 影响：`core/errs`、`core/guard`、`core/gw` 按本条实现。
 
 ---
 

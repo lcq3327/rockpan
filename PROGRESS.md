@@ -8,8 +8,8 @@
 
 ## 当前状态
 
-- 阶段：M0 地基（按 D-008 纵向切片重排中）
-- 已完成卡片：3（M0-01, M0-02, M0-03）
+- 阶段：切片 1（Windows + 百度/谷歌/天翼/联通/移动五盘 + 挂载 + 极简桌面壳，已拆卡 S1-01～S1-12）
+- 已完成卡片：3（M0-01, M0-02, M0-03） + 切片 1 架构拆卡（S1-00）
 - 进行中：无
 - 阻塞：无
 
@@ -40,3 +40,8 @@
 - 已完成：核查 9 盘对应的 16 个上游驱动包 + `drivers/base` 的传递依赖闭包、凭据持久化与在线 Token 端点，产出 `docs/dependency-report.md` 与 `scripts/analyze-deps.ps1`
 - 未完成：本机尚未安装 Go 1.26.4+，未跑真实 `go build`（待安装工具链后在 M0-04 首步补跑 `-TryGoBuild`）；D-010 与 `AGENTS.md` Go 版本待确认更新
 - 坑：仅需 2 处 hook（`saveDriverStorage` 与 `GetSettingItemByKey`），但最大隐患有三处：① 上游 `go.mod` 要求 `go 1.26.4`；② `aliyundrive_open` 与 `quark_open` 用 `logrus.Infof` 明文打印 `RefreshToken`（必须重定向脱敏）；③ `QuarkTV`/`UCTV` 硬编码走明文 `http://api.extscreen.com` 换 token 且 `QuarkOpen` 无本地刷新实现
+
+## S1-00 锁定规约基线并拆出切片 1 五盘任务卡 ✅ 2026-12-06
+- 已完成：更新 `AGENTS.md`（Go 1.26.4+、元数据/数据流超时分层）与 `DECISIONS.md`（锁定 D-010，新增 D-012 五盘范围+账号独立代理、D-013 双层错误与本机鉴权）；新建 `docs/slice-1-plan.md` 与 `docs/cards/S1-01.md`～`S1-12.md` 共 12 张正交任务卡
+- 未完成：Windows 系统 `PATH` 中暂未读到 `go.exe`（跑 `S1-01` 前需确认 Go `bin` 目录在 `PATH` 中并重启 IDE）
+- 坑：`GoogleDrive` 内部的 `refreshToken()` 不接收 `ctx` 直接调全局 `base.RestyClient`，因此必须在 `rockpanfacade` 底层 `RoundTripper` 做“优先读 `ctx` 代理、同时为 Google 域名设兜底代理”双层路由，才能做到 Google 走代理且国内四盘直连
