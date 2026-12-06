@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/lcq3327/rockpan/core/driver"
@@ -89,5 +92,35 @@ func TestBaiduToRockErrMapping(t *testing.T) {
 		if !errors.Is(got, tc.want) {
 			t.Fatalf("toRockErr(%v) = %v, want %v", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestBaiduDeviceQRFlow(t *testing.T) {
+	var polls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/device/code":
+			_, _ = w.Write([]byte(`{"device_code":"dc-123","user_code":"abcd1234","verification_url":"https://openapi.baidu.com/device","interval":2}`))
+		case "/token":
+			if polls.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"error":"authorization_pending"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"access_token":"bd-at","refresh_token":"bd-rt"}`))
+		}
+	}))
+	defer srv.Close()
+
+	sess, err := StartDeviceQR(context.Background(), "cid", "csec", srv.URL+"/device/code", srv.URL+"/token")
+	if err != nil || !strings.HasPrefix(sess.QRDataURL, "data:image/png;base64,") {
+		t.Fatalf("StartDeviceQR 失败: sess=%+v err=%v", sess, err)
+	}
+	r1, err := sess.Poll(context.Background())
+	if err != nil || r1.State != "waiting" {
+		t.Fatalf("首次轮询期望 waiting: %+v err=%v", r1, err)
+	}
+	r2, err := sess.Poll(context.Background())
+	if err != nil || r2.State != "confirmed" || r2.Addition["download_api"] != "official" {
+		t.Fatalf("二次轮询期望 confirmed 且锁死 official: %+v err=%v", r2, err)
 	}
 }

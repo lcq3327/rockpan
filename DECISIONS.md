@@ -113,6 +113,16 @@
   2. 为规避 `golang.org/x/net/webdav` 在 `PROPFIND Depth:1` 时的 N+1 嗅探陷阱，`core/gw` 的 `FileInfo` 必须实现 `ETager` 与 `ContentTyper`，且只读 `OpenFile` 延迟到首次 `Read` 才调用底层网盘 `ResolveLink`。
   3. 针对 Windows `WebClient` 4GB 协议死限，网关额外提供带 HMAC 临时签名的本机直连流 URL（供 PotPlayer/VLC 直接播放 >4GB 视频），并在 `core/platform/windows` 保持挂载后端接口化，供切片 2 接入可选 WinFsp（GPLv3+FLOSS Exception / `cgofuse` MIT，已核实与 AGPL-3.0 完全兼容）。
 
+### D-015 五盘主推扫码/内嵌一键登录，手动填 Token 降为备选折叠项
+- 日期：2026-12-06
+- 决定：
+  1. 借鉴 `GeZi-downloader`（鸽子下载）的低门槛登录交互：所有网盘主入口统一为**扫码登录 / 内嵌窗口一键授权**，并在登录成功后默认自动分配空闲盘符完成挂载，消除手工 F12 抓包与二次表单配置；手动输入 Token / 密钥折叠在面板底部作为备选方案。
+  2. 各盘扫码通道：
+     - **天翼云盘（`189CloudPC`）**：页内直接渲染客户端协议二维码并轮询换取持久会话与设备指纹；
+     - **移动云盘（`139Yun`）与联通云盘（`WoPan`）**：弹出独立 WebView2 内嵌扫码小窗加载官方登录页（`yun.139.com` / `pan.wo.cn`），扫码成功后自动捕获会话令牌入库并自动关窗；
+     - **百度网盘（`BaiduNetdisk`）与谷歌云盘（`GoogleDrive`）**：在保持全局默认禁用第三方在线 API（D-010）的前提下，允许用户在向导中显式勾选知情同意后按账号启用 OpenList 官方公共授权通道（`api.oplist.org`）完成免开发者账号扫码/网页授权并自动捕获 `refresh_token`（百度仍强制锁死 `DownloadAPI = "official"`）；同时对自建应用支持百度原生 `device/code` 页内二维码与本机回环 OAuth。
+- 理由：手工抓 Token 与注册开放平台应用对日常自用门槛过高；内嵌官方扫码页与页内原生二维码兼顾了零手工粘贴体验、官方风控兼容性与本机 `vault` 加密闭环。
+
 ---
 
 ## 新增格式

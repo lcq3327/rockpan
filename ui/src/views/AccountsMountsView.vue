@@ -1,7 +1,16 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
-import { FolderOpen, KeyRound, Plus, Wifi } from 'lucide-vue-next'
-import { api, type AccountItem, type MountItem } from '../api/client'
+import { computed, onUnmounted, reactive, ref } from 'vue'
+import {
+  ChevronDown,
+  ChevronRight,
+  FolderOpen,
+  KeyRound,
+  Plus,
+  QrCode,
+  RefreshCw,
+  Wifi
+} from 'lucide-vue-next'
+import { api, type AccountItem, type MountItem, type ScanLoginStatus } from '../api/client'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpRow from '../components/RpRow.vue'
 import RpSheet from '../components/RpSheet.vue'
@@ -19,12 +28,50 @@ const emit = defineEmits<{
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
 }>()
 
-const driverOptions = [
-  { value: '139Yun', name: '中国移动云盘 (139Yun)', desc: '直链 302 高速流播，支持个人云与家庭云' },
-  { value: 'WoPan', name: '中国联通云盘 (WoPan)', desc: '官方客户端协议接入（注意网页端同登会互踢）' },
-  { value: '189CloudPC', name: '天翼云盘 (189CloudPC 主 + 189Cloud 备)', desc: '设备指纹持久化，支持主崩备自动无缝降级' },
-  { value: 'BaiduNetdisk', name: '百度网盘 (BaiduNetdisk)', desc: '硬锁官方开放平台接口，本机自动注入 UA 中继' },
-  { value: 'GoogleDrive', name: '谷歌云盘 (GoogleDrive)', desc: '自建 OAuth2 PKCE + 账号级独立代理（不影响国内盘直连）' }
+interface DriveCardSpec {
+  driver: string
+  shortName: string
+  scanModeLabel: string
+  desc: string
+  scanTip: string
+}
+
+const driveCards: DriveCardSpec[] = [
+  {
+    driver: '189CloudPC',
+    shortName: '天翼云盘',
+    scanModeLabel: '页内直接扫码',
+    desc: '免输密码 · 自动保存设备指纹与备驱动降级',
+    scanTip: '打开手机「天翼云盘 App」右上角扫一扫即可完成绑定并挂载盘符'
+  },
+  {
+    driver: '139Yun',
+    shortName: '中国移动云盘',
+    scanModeLabel: '弹窗扫码登录',
+    desc: '官方网页扫码 · 302 直链流播',
+    scanTip: '点击下方按钮弹出官方扫码窗口，手机「中国移动云盘 App」扫完即自动关窗挂盘'
+  },
+  {
+    driver: 'WoPan',
+    shortName: '中国联通云盘',
+    scanModeLabel: '弹窗扫码登录',
+    desc: '官方网页扫码 · 自动提取令牌续期',
+    scanTip: '点击下方按钮弹出官方扫码窗口，手机「联通云盘 / 中国联通 App」扫完自动关窗挂盘'
+  },
+  {
+    driver: 'BaiduNetdisk',
+    shortName: '百度网盘',
+    scanModeLabel: '扫码一键授权',
+    desc: '硬锁官方下载接口 · 本机自动补齐 UA',
+    scanTip: '在授权窗口中选择百度云盘并用手机「百度网盘 App」扫码，完成后自动导入令牌并挂盘'
+  },
+  {
+    driver: 'GoogleDrive',
+    shortName: '谷歌云盘',
+    scanModeLabel: '代理一键授权',
+    desc: '账号级独立代理 · 不干扰国内网盘直连',
+    scanTip: '填入本机代理后一键打开授权窗口，登录授权完成后自动提取令牌并挂盘'
+  }
 ]
 
 const profileOptions = [
@@ -34,27 +81,35 @@ const profileOptions = [
   { value: 'backup', name: '资料备份 (backup · 10min 缓存)' }
 ]
 
-const showAccountSheet = ref(false)
+const showLoginSheet = ref(false)
 const showSmsSheet = ref(false)
 const showMountSheet = ref(false)
+const showManualFallback = ref(false)
 const busy = ref(false)
 const proxyProbeText = ref('')
+
+const scanState = ref<ScanLoginStatus | null>(null)
+let pollTimer: number | null = null
+
 const smsTargetAccount = ref<AccountItem | null>(null)
 const smsCodeInput = ref('')
 
-const accountForm = reactive({
-  driver: '139Yun',
+const loginForm = reactive({
+  driver: '189CloudPC',
   label: '',
-  proxy: '',
+  proxy: localStorage.getItem('rockpan_last_proxy') || 'http://127.0.0.1:7890',
+  agreePublicChannel: true,
   enable189Backup: true,
-  yun139Token: '',
+  autoMount: true,
+  letter: '',
+  profile: 'stream',
   yun139Type: 'personal',
+  // 以下为折叠备选（手动填写 Token / 自建应用密钥）字段
+  yun139Token: '',
   wopanAccess: '',
   wopanRefresh: '',
-  c189LoginType: 'qrcode',
   c189User: '',
   c189Pass: '',
-  c189BackupCookie: '',
   oauthClientId: '',
   oauthClientSec: '',
   oauthRefresh: ''
@@ -73,9 +128,180 @@ const selectableLetters = computed(() => {
   return ['Z:', 'Y:', 'X:', 'W:', 'V:', 'U:', 'T:']
 })
 
-function openAddAccount() {
+const currentCardSpec = computed(
+  () => driveCards.find((c) => c.driver === loginForm.driver) ?? driveCards[0]
+)
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+onUnmounted(() => stopPolling())
+
+function closeLoginSheet() {
+  stopPolling()
+  showLoginSheet.value = false
+}
+
+async function openQuickScan(driverName: string) {
+  stopPolling()
+  loginForm.driver = driverName
+  loginForm.label = ''
+  loginForm.letter = selectableLetters.value[0] || 'Z:'
+  loginForm.profile = 'stream'
+  loginForm.autoMount = true
+  showManualFallback.value = false
   proxyProbeText.value = ''
-  showAccountSheet.value = true
+  scanState.value = null
+  showLoginSheet.value = true
+
+  // 天翼云盘具备纯后端客户端扫码接口，打开面板立即自动生成二维码图片，无需二次点击
+  if (driverName === '189CloudPC') {
+    await triggerScanFlow('native_qr')
+  }
+}
+
+async function triggerScanFlow(customMode?: 'native_qr' | 'webview_scan' | 'device_qr') {
+  if (loginForm.driver === 'GoogleDrive') {
+    if (!loginForm.proxy.trim()) {
+      emit('notify', 'warn', '请先填写 Google Drive 使用的本机 HTTP/SOCKS5 代理地址')
+      return
+    }
+    localStorage.setItem('rockpan_last_proxy', loginForm.proxy.trim())
+  }
+  stopPolling()
+  busy.value = true
+  try {
+    const mode =
+      customMode || (loginForm.driver === '189CloudPC' ? 'native_qr' : 'webview_scan')
+    const st = await api.startScanLogin({
+      driver: loginForm.driver,
+      mode,
+      label: loginForm.label.trim(),
+      proxy: loginForm.driver === 'GoogleDrive' ? loginForm.proxy.trim() : '',
+      use_online_api:
+        (loginForm.driver === 'BaiduNetdisk' || loginForm.driver === 'GoogleDrive') &&
+        mode === 'webview_scan'
+          ? loginForm.agreePublicChannel
+          : false,
+      enable_backup: loginForm.enable189Backup,
+      auto_mount: loginForm.autoMount,
+      letter: loginForm.letter,
+      profile: loginForm.profile,
+      yun139_type: loginForm.yun139Type,
+      client_id: loginForm.oauthClientId.trim(),
+      client_secret: loginForm.oauthClientSec.trim()
+    })
+    scanState.value = st
+    startStatusPolling(st.session_id)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '发起扫码登录失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+function startStatusPolling(sessionId: string) {
+  stopPolling()
+  pollTimer = window.setInterval(async () => {
+    try {
+      const latest = await api.pollScanLogin(sessionId)
+      scanState.value = latest
+      if (latest.state === 'confirmed') {
+        stopPolling()
+        showLoginSheet.value = false
+        emit('notify', 'success', latest.message || '扫码登录成功！')
+        emit('reload')
+      } else if (latest.state === 'expired' || latest.state === 'error') {
+        stopPolling()
+      }
+    } catch {
+      stopPolling()
+    }
+  }, 2000)
+}
+
+async function handleProbeProxy() {
+  if (!loginForm.proxy.trim()) {
+    emit('notify', 'warn', '请先填写代理地址，例如 http://127.0.0.1:7890')
+    return
+  }
+  localStorage.setItem('rockpan_last_proxy', loginForm.proxy.trim())
+  busy.value = true
+  proxyProbeText.value = '正在测试代理连通性...'
+  try {
+    const res = await api.checkProxy(loginForm.proxy.trim())
+    proxyProbeText.value = `代理连通成功 · 状态码 ${res.status_code} · 延迟 ${res.latency_ms} ms`
+  } catch (err) {
+    proxyProbeText.value = ''
+    emit('notify', 'error', err instanceof Error ? err.message : '代理连通性测试失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleManualFallbackSave() {
+  busy.value = true
+  try {
+    const addition: Record<string, unknown> = {}
+    let backupDriver = ''
+    let useOnline = false
+
+    switch (loginForm.driver) {
+      case '139Yun':
+        addition.authorization = loginForm.yun139Token.trim()
+        addition.type = loginForm.yun139Type
+        break
+      case 'WoPan':
+        addition.access_token = loginForm.wopanAccess.trim()
+        addition.refresh_token = loginForm.wopanRefresh.trim()
+        break
+      case '189CloudPC':
+        addition.login_type = 'password'
+        addition.username = loginForm.c189User.trim()
+        addition.password = loginForm.c189Pass
+        if (loginForm.enable189Backup) backupDriver = '189Cloud'
+        break
+      case 'BaiduNetdisk':
+      case 'GoogleDrive':
+        addition.refresh_token = loginForm.oauthRefresh.trim()
+        if (loginForm.oauthClientId.trim() && loginForm.oauthClientSec.trim()) {
+          addition.client_id = loginForm.oauthClientId.trim()
+          addition.client_secret = loginForm.oauthClientSec.trim()
+        } else {
+          useOnline = loginForm.agreePublicChannel
+        }
+        break
+    }
+
+    const res = await api.createAccount({
+      driver: loginForm.driver,
+      label: loginForm.label.trim(),
+      proxy: loginForm.driver === 'GoogleDrive' ? loginForm.proxy.trim() : '',
+      use_online_api: useOnline,
+      backup_driver: backupDriver,
+      auto_mount: loginForm.autoMount,
+      letter: loginForm.letter,
+      profile: loginForm.profile,
+      addition
+    })
+    closeLoginSheet()
+    emit(
+      'notify',
+      'success',
+      res.mounted_letter
+        ? `凭据已加密入库并自动挂载至 ${res.mounted_letter}`
+        : '凭据已通过 AES-256-GCM(AAD) 加密入库'
+    )
+    emit('reload')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '保存备选凭据失败')
+  } finally {
+    busy.value = false
+  }
 }
 
 function openCreateMount(defaultAccId?: string) {
@@ -100,103 +326,6 @@ function statusDotForAccount(status: string): 'ok' | 'degraded' | 'error' | 'idl
   return 'idle'
 }
 
-async function handleProbeProxy() {
-  if (!accountForm.proxy.trim()) {
-    emit('notify', 'warn', '请先输入 HTTP 或 SOCKS5 代理地址（例如 http://127.0.0.1:7890）')
-    return
-  }
-  busy.value = true
-  proxyProbeText.value = '正在通过代理探测 Google 连通性...'
-  try {
-    const res = await api.checkProxy(accountForm.proxy.trim())
-    proxyProbeText.value = `代理连通成功 · 状态码 ${res.status_code} · 延迟 ${res.latency_ms} ms`
-  } catch (err) {
-    proxyProbeText.value = ''
-    emit('notify', 'error', err instanceof Error ? err.message : '代理连通性测试失败')
-  } finally {
-    busy.value = false
-  }
-}
-
-async function handleBrowserOAuth() {
-  const provider = accountForm.driver === 'BaiduNetdisk' ? 'baidu' : 'gdrive'
-  if (!accountForm.oauthClientId.trim() || !accountForm.oauthClientSec.trim()) {
-    emit('notify', 'warn', '请先填写自建开放平台应用的 Client ID 与应用密钥')
-    return
-  }
-  if (provider === 'gdrive' && !accountForm.proxy.trim()) {
-    emit('notify', 'warn', 'Google Drive 需填写账号独立代理后再发起本地浏览器授权')
-    return
-  }
-  busy.value = true
-  emit('notify', 'info', '已在系统浏览器打开授权页面，请在浏览器确认登录（3 分钟内有效）...')
-  try {
-    await api.startLocalOAuth({
-      provider,
-      label: accountForm.label.trim(),
-      proxy: accountForm.proxy.trim(),
-      client_id: accountForm.oauthClientId.trim(),
-      client_secret: accountForm.oauthClientSec.trim()
-    })
-    showAccountSheet.value = false
-    emit('notify', 'success', '本地回环 OAuth 授权完成，凭据已直接加密存入保险箱')
-    emit('reload')
-  } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : 'OAuth 授权未完成')
-  } finally {
-    busy.value = false
-  }
-}
-
-async function handleSaveAccount() {
-  busy.value = true
-  try {
-    const addition: Record<string, unknown> = {}
-    let backupDriver = ''
-    switch (accountForm.driver) {
-      case '139Yun':
-        addition.authorization = accountForm.yun139Token.trim()
-        addition.type = accountForm.yun139Type
-        break
-      case 'WoPan':
-        addition.access_token = accountForm.wopanAccess.trim()
-        addition.refresh_token = accountForm.wopanRefresh.trim()
-        break
-      case '189CloudPC':
-        addition.login_type = accountForm.c189LoginType
-        addition.username = accountForm.c189User.trim()
-        addition.password = accountForm.c189Pass
-        if (accountForm.enable189Backup) {
-          backupDriver = '189Cloud'
-          if (accountForm.c189BackupCookie.trim()) {
-            addition.cookie = accountForm.c189BackupCookie.trim()
-          }
-        }
-        break
-      case 'BaiduNetdisk':
-      case 'GoogleDrive':
-        addition.client_id = accountForm.oauthClientId.trim()
-        addition.client_secret = accountForm.oauthClientSec.trim()
-        addition.refresh_token = accountForm.oauthRefresh.trim()
-        break
-    }
-    await api.createAccount({
-      driver: accountForm.driver,
-      label: accountForm.label.trim(),
-      proxy: accountForm.driver === 'GoogleDrive' ? accountForm.proxy.trim() : '',
-      backup_driver: backupDriver,
-      addition
-    })
-    showAccountSheet.value = false
-    emit('notify', 'success', '账号凭据已通过 AES-256-GCM(AAD) + DPAPI 加密入库')
-    emit('reload')
-  } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '保存账号失败')
-  } finally {
-    busy.value = false
-  }
-}
-
 async function handleSubmitSmsPatch() {
   if (!smsTargetAccount.value || !smsCodeInput.value.trim()) return
   busy.value = true
@@ -205,7 +334,7 @@ async function handleSubmitSmsPatch() {
       sms_code: smsCodeInput.value.trim()
     })
     showSmsSheet.value = false
-    emit('notify', 'success', '二次验证码已合并重加密，可重新开启盘符挂载')
+    emit('notify', 'success', '二次验证码已合并重加密，可开启挂载')
     emit('reload')
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '更新验证码失败')
@@ -218,7 +347,7 @@ async function handleRemoveAccount(acc: AccountItem) {
   busy.value = true
   try {
     await api.deleteAccount(acc.id)
-    emit('notify', 'info', `已删除账号 ${acc.label} 及其加密凭据块`)
+    emit('notify', 'info', `已移除账号 ${acc.label}`)
     emit('reload')
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '删除账号失败')
@@ -228,10 +357,7 @@ async function handleRemoveAccount(acc: AccountItem) {
 }
 
 async function handleCreateMount() {
-  if (!mountForm.accountId) {
-    emit('notify', 'warn', '请先选择要挂载的网盘账号')
-    return
-  }
+  if (!mountForm.accountId) return
   busy.value = true
   try {
     const res = await api.saveMount({
@@ -244,11 +370,7 @@ async function handleCreateMount() {
       mount_now: true
     })
     showMountSheet.value = false
-    emit(
-      'notify',
-      res.active ? 'success' : 'info',
-      res.active ? `盘符 ${mountForm.letter} 已挂载就绪` : '挂载配置已保存'
-    )
+    emit('notify', 'success', res.active ? `盘符 ${mountForm.letter} 已挂载` : '挂载已保存')
     emit('reload')
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '创建挂载失败')
@@ -261,10 +383,10 @@ async function handleToggleMount(m: MountItem, enable: boolean) {
   busy.value = true
   try {
     await api.toggleMount(m.id, enable)
-    emit('notify', 'success', enable ? `盘符 ${m.letter} 已挂载` : `盘符 ${m.letter} 已干净卸载`)
+    emit('notify', 'success', enable ? `盘符 ${m.letter} 已挂载` : `盘符 ${m.letter} 已卸载`)
     emit('reload')
   } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '切换盘符挂载失败')
+    emit('notify', 'error', err instanceof Error ? err.message : '切换挂载失败')
     emit('reload')
   } finally {
     busy.value = false
@@ -283,10 +405,10 @@ async function handleDeleteMount(m: MountItem) {
   busy.value = true
   try {
     await api.deleteMount(m.id)
-    emit('notify', 'info', `已移除挂载项 ${m.letter}`)
+    emit('notify', 'info', `已删除挂载项 ${m.letter}`)
     emit('reload')
   } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '移除挂载失败')
+    emit('notify', 'error', err instanceof Error ? err.message : '删除挂载失败')
   } finally {
     busy.value = false
   }
@@ -297,85 +419,50 @@ async function handleDeleteMount(m: MountItem) {
   <div class="rp-view">
     <header class="rp-view__header">
       <div>
-        <h1 class="rp-view__title">网盘账号与本地盘符</h1>
+        <h1 class="rp-view__title">一键扫码登录与盘符挂载</h1>
         <p class="rp-view__subtitle">
-          支持移动、联通、天翼（主备降级）、百度（锁官方接口）与谷歌（账号级独立代理）五盘统一挂载
+          点击任意网盘卡片即可手机扫码登录并自动挂载为 Windows 本地盘符，无需手工抓包填 Token
         </p>
       </div>
-      <div class="rp-view__actions">
+      <div v-if="accounts.length > 0" class="rp-view__actions">
         <button type="button" class="rp-btn rp-btn--secondary" @click="openCreateMount()">
           <Plus :size="16" :stroke-width="1.5" />
-          <span>新建盘符挂载</span>
-        </button>
-        <button type="button" class="rp-btn rp-btn--primary" @click="openAddAccount">
-          <Plus :size="16" :stroke-width="1.5" />
-          <span>添加网盘账号</span>
+          <span>新增盘符映射</span>
         </button>
       </div>
     </header>
 
-    <RpInsetList
-      title="已加密托管的网盘账号"
-      footer="凭据经 Argon2id + Windows DPAPI + AES-256-GCM(AAD=account_id) 三层加密存储，界面与日志绝不回传明文。"
-      :loading="loading && accounts.length === 0"
-      :empty="accounts.length === 0"
-      empty-text="尚未添加网盘账号，点击右上角“添加网盘账号”开始配置"
-    >
-      <template #emptyAction>
-        <button type="button" class="rp-btn rp-btn--primary" @click="openAddAccount">
-          <Plus :size="16" :stroke-width="1.5" />
-          <span>添加第一个网盘账号</span>
+    <!-- 鸽子式五盘快捷扫码卡片网格 -->
+    <section class="rp-drive-grid" aria-label="快速扫码添加网盘">
+      <div v-for="card in driveCards" :key="card.driver" class="rp-drive-card">
+        <div class="rp-drive-card__top">
+          <span class="rp-drive-card__name">{{ card.shortName }}</span>
+          <span class="rp-badge rp-badge--neutral">{{ card.scanModeLabel }}</span>
+        </div>
+        <p class="rp-drive-card__desc">{{ card.desc }}</p>
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary rp-drive-card__btn"
+          @click="openQuickScan(card.driver)"
+        >
+          <QrCode :size="16" :stroke-width="1.5" />
+          <span>扫码登录并挂盘</span>
         </button>
-      </template>
+      </div>
+    </section>
 
-      <RpRow
-        v-for="acc in accounts"
-        :key="acc.id"
-        :title="acc.label"
-        :subtitle="`${acc.primary_driver}${acc.backup_driver ? ' → 备 ' + acc.backup_driver : ''}${acc.proxy ? ' · 独立代理 ' + acc.proxy : ' · 本机直连'}${acc.status_msg ? ' · ' + acc.status_msg : ''}`"
-        :status-dot="statusDotForAccount(acc.status)"
-      >
-        <template #trailing>
-          <button
-            v-if="acc.driver === '189CloudPC' || acc.driver === '139Yun'"
-            type="button"
-            class="rp-btn rp-btn--ghost"
-            :aria-label="`为 ${acc.label} 填入短信二次验证码`"
-            @click="openSmsPatch(acc)"
-          >
-            <KeyRound :size="15" :stroke-width="1.5" />
-            <span>二次验证</span>
-          </button>
-          <button
-            type="button"
-            class="rp-btn rp-btn--secondary"
-            @click="openCreateMount(acc.id)"
-          >
-            <span>挂为盘符</span>
-          </button>
-          <button
-            type="button"
-            class="rp-btn rp-btn--danger-text"
-            :aria-label="`删除账号 ${acc.label}`"
-            @click="handleRemoveAccount(acc)"
-          >
-            <span>移除</span>
-          </button>
-        </template>
-      </RpRow>
-    </RpInsetList>
-
+    <!-- 本地盘符挂载管理 -->
     <RpInsetList
       title="Windows 本地盘符挂载"
       :loading="loading && mounts.length === 0"
       :empty="mounts.length === 0"
-      empty-text="暂无挂载配置，添加账号后可将网盘直接映射为本地 Z:～D: 盘符"
+      empty-text="尚未挂载盘符 — 点击上方任一网盘卡片扫码即可自动挂载到 Z: 等空闲盘符"
     >
       <RpRow
         v-for="m in mounts"
         :key="m.id"
         :title="`${m.letter}  ${m.account_label || m.driver}`"
-        :subtitle="`VFS 路径 ${m.vfs_path} · 场景档 ${m.profile}${m.read_only ? ' · 只读保护' : ''}${m.active ? ' · 已映射至资源管理器' : ' · 未挂载'}`"
+        :subtitle="`场景档 ${m.profile} · VFS ${m.vfs_path}${m.read_only ? ' · 只读保护' : ''}${m.active ? ' · 已映射至资源管理器' : ' · 未挂载'}`"
         :status-dot="m.active ? 'ok' : 'idle'"
       >
         <template #trailing>
@@ -407,189 +494,299 @@ async function handleDeleteMount(m: MountItem) {
       </RpRow>
     </RpInsetList>
 
-    <!-- 添加五盘账号向导 Sheet -->
-    <RpSheet :open="showAccountSheet" title="添加网盘账号" @close="showAccountSheet = false">
-      <div>
-        <label class="rp-label" for="drv-select">选择网盘类型</label>
-        <select id="drv-select" v-model="accountForm.driver" class="rp-select">
-          <option v-for="opt in driverOptions" :key="opt.value" :value="opt.value">
-            {{ opt.name }}
-          </option>
-        </select>
-        <p class="rp-hint">
-          {{ driverOptions.find((d) => d.value === accountForm.driver)?.desc }}
-        </p>
-      </div>
-
-      <div>
-        <label class="rp-label" for="acc-label">显示名称（可选）</label>
-        <input
-          id="acc-label"
-          v-model="accountForm.label"
-          class="rp-input"
-          placeholder="例如：我的主力影视盘"
-        />
-      </div>
-
-      <!-- 1. 移动云盘 -->
-      <template v-if="accountForm.driver === '139Yun'">
-        <div>
-          <label class="rp-label" for="y139-type">云盘空间类型</label>
-          <select id="y139-type" v-model="accountForm.yun139Type" class="rp-select">
-            <option value="personal">个人云（新引擎 personal_new）</option>
-            <option value="family">家庭云（family）</option>
-          </select>
-        </div>
-        <div>
-          <label class="rp-label" for="y139-auth">Authorization 授权令牌</label>
-          <input
-            id="y139-auth"
-            v-model="accountForm.yun139Token"
-            type="password"
-            class="rp-input"
-            placeholder="粘贴移动云盘客户端或网页端 Authorization 字段"
-          />
-        </div>
-      </template>
-
-      <!-- 2. 联通云盘 -->
-      <template v-else-if="accountForm.driver === 'WoPan'">
-        <div>
-          <label class="rp-label" for="wo-at">Access Token（不少于 16 位）</label>
-          <input
-            id="wo-at"
-            v-model="accountForm.wopanAccess"
-            type="password"
-            class="rp-input"
-            placeholder="输入联通云盘 Access Token"
-          />
-        </div>
-        <div>
-          <label class="rp-label" for="wo-rt">Refresh Token</label>
-          <input
-            id="wo-rt"
-            v-model="accountForm.wopanRefresh"
-            type="password"
-            class="rp-input"
-            placeholder="输入联通云盘 Refresh Token（用于后台静默续期）"
-          />
-        </div>
-      </template>
-
-      <!-- 3. 天翼云盘主备双驱 -->
-      <template v-else-if="accountForm.driver === '189CloudPC'">
-        <div>
-          <label class="rp-label" for="c189-mode">登录方式</label>
-          <select id="c189-mode" v-model="accountForm.c189LoginType" class="rp-select">
-            <option value="qrcode">天翼 App 扫码登录（推荐，免图形验证码）</option>
-            <option value="password">账号密码登录（首次新设备可能触发短信二次验证）</option>
-          </select>
-        </div>
-        <template v-if="accountForm.c189LoginType === 'password'">
-          <div>
-            <label class="rp-label" for="c189-user">手机号 / 天翼账号</label>
-            <input id="c189-user" v-model="accountForm.c189User" class="rp-input" />
-          </div>
-          <div>
-            <label class="rp-label" for="c189-pass">登录密码</label>
-            <input id="c189-pass" v-model="accountForm.c189Pass" type="password" class="rp-input" />
-          </div>
+    <!-- 已加密托管的网盘账号 -->
+    <RpInsetList
+      v-if="accounts.length > 0"
+      title="已登录的网盘账号"
+      footer="所有登录令牌均经 Windows DPAPI + AES-256-GCM(AAD) 加密保存在本机保险箱，不落明文。"
+    >
+      <RpRow
+        v-for="acc in accounts"
+        :key="acc.id"
+        :title="acc.label"
+        :subtitle="`${acc.primary_driver}${acc.backup_driver ? ' → 备 ' + acc.backup_driver : ''}${acc.proxy ? ' · 独立代理 ' + acc.proxy : ' · 本机直连'}${acc.status_msg ? ' · ' + acc.status_msg : ''}`"
+        :status-dot="statusDotForAccount(acc.status)"
+      >
+        <template #trailing>
+          <button
+            v-if="acc.driver === '189CloudPC' || acc.driver === '139Yun'"
+            type="button"
+            class="rp-btn rp-btn--ghost"
+            :aria-label="`为 ${acc.label} 补填短信验证码`"
+            @click="openSmsPatch(acc)"
+          >
+            <KeyRound :size="15" :stroke-width="1.5" />
+            <span>短信验证</span>
+          </button>
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            @click="openQuickScan(acc.driver)"
+          >
+            <span>重新扫码</span>
+          </button>
+          <button
+            type="button"
+            class="rp-btn rp-btn--danger-text"
+            :aria-label="`移除账号 ${acc.label}`"
+            @click="handleRemoveAccount(acc)"
+          >
+            <span>移除</span>
+          </button>
         </template>
+      </RpRow>
+    </RpInsetList>
+
+    <!-- 核心扫码登录向导 Sheet（主推扫码，底部折叠手动备选） -->
+    <RpSheet
+      :open="showLoginSheet"
+      :title="`扫码登录 — ${currentCardSpec.shortName}`"
+      @close="closeLoginSheet"
+    >
+      <!-- Google 独立代理前置行（自动记忆上次端口） -->
+      <div v-if="loginForm.driver === 'GoogleDrive'">
+        <label class="rp-label" for="scan-gd-proxy">
+          Google 账号独立代理（国内四盘保持本机直连不受影响）
+        </label>
+        <div class="rp-input-row">
+          <input
+            id="scan-gd-proxy"
+            v-model="loginForm.proxy"
+            class="rp-input"
+            placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+          />
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="busy"
+            @click="handleProbeProxy"
+          >
+            <Wifi :size="16" :stroke-width="1.5" />
+            <span>测试连通</span>
+          </button>
+        </div>
+        <p v-if="proxyProbeText" class="rp-hint">{{ proxyProbeText }}</p>
+      </div>
+
+      <!-- 百度/谷歌免注册开发者账号知情开关 -->
+      <div
+        v-if="loginForm.driver === 'BaiduNetdisk' || loginForm.driver === 'GoogleDrive'"
+        class="rp-consent-box"
+      >
         <div class="rp-inline-toggle">
           <div>
-            <div class="rp-label">启用 189Cloud Web 备用驱动自动降级</div>
-            <div class="rp-hint">当客户端协议接口异常熔断时自动切至备驱动保障读取不断流</div>
+            <div class="rp-label">使用 OpenList 官方公共授权通道（免申请开发者密钥）</div>
+            <div class="rp-hint">
+              开启后无需注册开放平台应用即可直接扫码/授权，后续令牌续期将经 api.oplist.org 完成
+            </div>
           </div>
           <RpSwitch
-            v-model="accountForm.enable189Backup"
-            label="启用天翼备用驱动自动降级"
+            v-model="loginForm.agreePublicChannel"
+            label="同意使用 OpenList 官方公共授权通道"
           />
         </div>
-      </template>
+      </div>
 
-      <!-- 4 & 5. 百度网盘 / 谷歌云盘（自建 OAuth2 + Google 独立代理） -->
-      <template v-else>
-        <div v-if="accountForm.driver === 'GoogleDrive'">
-          <label class="rp-label" for="gd-proxy">账号独立代理（仅作用于此 Google 账号，国内盘保持直连）</label>
-          <div class="rp-input-row">
+      <!-- 主扫码交互区 -->
+      <div class="rp-qr-stage">
+        <template v-if="scanState?.qr_data_url">
+          <img
+            :src="scanState.qr_data_url"
+            alt="手机 App 登录二维码"
+            class="rp-qr-stage__img"
+          />
+          <p class="rp-qr-stage__msg">{{ scanState.message }}</p>
+          <button
+            v-if="scanState.state === 'expired' || scanState.state === 'error'"
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="busy"
+            @click="triggerScanFlow('native_qr')"
+          >
+            <RefreshCw :size="16" :stroke-width="1.5" />
+            <span>刷新二维码</span>
+          </button>
+        </template>
+
+        <template v-else>
+          <p class="rp-qr-stage__tip">{{ currentCardSpec.scanTip }}</p>
+          <button
+            type="button"
+            class="rp-btn rp-btn--primary rp-qr-stage__launch"
+            :disabled="busy"
+            @click="triggerScanFlow()"
+          >
+            <QrCode :size="18" :stroke-width="1.5" />
+            <span>
+              {{
+                scanState?.state === 'waiting'
+                  ? '扫码窗口已打开，等待手机扫码确认...'
+                  : `打开「${currentCardSpec.shortName}」扫码窗口`
+              }}
+            </span>
+          </button>
+          <p v-if="scanState?.message" class="rp-hint">{{ scanState.message }}</p>
+        </template>
+      </div>
+
+      <!-- 扫码成功后一步到位自动挂载设置 -->
+      <div class="rp-automount-bar">
+        <div class="rp-inline-toggle">
+          <div>
+            <div class="rp-label">扫码成功后立即自动挂载为本地盘符</div>
+            <div class="rp-hint">省去二次创建挂载步骤，扫完即可在资源管理器打开</div>
+          </div>
+          <RpSwitch v-model="loginForm.autoMount" label="扫码成功后自动挂载盘符" />
+        </div>
+
+        <div v-if="loginForm.autoMount" class="rp-automount-bar__row">
+          <div class="rp-automount-bar__col">
+            <label class="rp-label" for="quick-letter">目标盘符</label>
+            <select id="quick-letter" v-model="loginForm.letter" class="rp-select">
+              <option v-for="l in selectableLetters" :key="l" :value="l">{{ l }}</option>
+            </select>
+          </div>
+          <div class="rp-automount-bar__col rp-automount-bar__col--wide">
+            <label class="rp-label" for="quick-prof">场景模式</label>
+            <select id="quick-prof" v-model="loginForm.profile" class="rp-select">
+              <option v-for="p in profileOptions" :key="p.value" :value="p.value">
+                {{ p.name }}
+              </option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- 折叠备选方案：手动填写 Token / 自建应用密钥 -->
+      <div class="rp-fallback">
+        <button
+          type="button"
+          class="rp-fallback__toggle"
+          :aria-expanded="showManualFallback"
+          @click="showManualFallback = !showManualFallback"
+        >
+          <ChevronDown v-if="showManualFallback" :size="16" :stroke-width="1.5" />
+          <ChevronRight v-else :size="16" :stroke-width="1.5" />
+          <span>手动填写 Token / 自建开发者密钥（备选方案）</span>
+        </button>
+
+        <div v-if="showManualFallback" class="rp-fallback__body">
+          <div>
+            <label class="rp-label" for="fb-label">自定义备注名称（可选）</label>
             <input
-              id="gd-proxy"
-              v-model="accountForm.proxy"
+              id="fb-label"
+              v-model="loginForm.label"
               class="rp-input"
-              placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+              placeholder="留空则自动按网盘名称生成"
             />
+          </div>
+
+          <template v-if="loginForm.driver === '139Yun'">
+            <div>
+              <label class="rp-label" for="fb-139-auth">Authorization 字段</label>
+              <input
+                id="fb-139-auth"
+                v-model="loginForm.yun139Token"
+                type="password"
+                class="rp-input"
+                placeholder="粘贴移动云盘 Authorization 字符串"
+              />
+            </div>
+          </template>
+
+          <template v-else-if="loginForm.driver === 'WoPan'">
+            <div>
+              <label class="rp-label" for="fb-wo-at">Access Token（≥16 位）</label>
+              <input
+                id="fb-wo-at"
+                v-model="loginForm.wopanAccess"
+                type="password"
+                class="rp-input"
+              />
+            </div>
+            <div>
+              <label class="rp-label" for="fb-wo-rt">Refresh Token</label>
+              <input
+                id="fb-wo-rt"
+                v-model="loginForm.wopanRefresh"
+                type="password"
+                class="rp-input"
+              />
+            </div>
+          </template>
+
+          <template v-else-if="loginForm.driver === '189CloudPC'">
+            <div>
+              <label class="rp-label" for="fb-189-u">天翼手机号 / 账号</label>
+              <input id="fb-189-u" v-model="loginForm.c189User" class="rp-input" />
+            </div>
+            <div>
+              <label class="rp-label" for="fb-189-p">登录密码</label>
+              <input
+                id="fb-189-p"
+                v-model="loginForm.c189Pass"
+                type="password"
+                class="rp-input"
+              />
+            </div>
+          </template>
+
+          <template v-else>
+            <div>
+              <label class="rp-label" for="fb-oa-rt">手动粘贴 Refresh Token</label>
+              <input
+                id="fb-oa-rt"
+                v-model="loginForm.oauthRefresh"
+                type="password"
+                class="rp-input"
+                placeholder="直接粘贴已获取的 refresh_token"
+              />
+            </div>
+            <div>
+              <label class="rp-label" for="fb-oa-cid">自建应用 Client ID（可选）</label>
+              <input id="fb-oa-cid" v-model="loginForm.oauthClientId" class="rp-input" />
+            </div>
+            <div>
+              <label class="rp-label" for="fb-oa-sec">自建应用 Client Secret（可选）</label>
+              <input
+                id="fb-oa-sec"
+                v-model="loginForm.oauthClientSec"
+                type="password"
+                class="rp-input"
+              />
+            </div>
             <button
+              v-if="
+                loginForm.driver === 'BaiduNetdisk' &&
+                loginForm.oauthClientId &&
+                loginForm.oauthClientSec
+              "
               type="button"
               class="rp-btn rp-btn--secondary"
               :disabled="busy"
-              @click="handleProbeProxy"
+              @click="triggerScanFlow('device_qr')"
             >
-              <Wifi :size="16" :stroke-width="1.5" />
-              <span>测试连通</span>
+              <QrCode :size="16" :stroke-width="1.5" />
+              <span>使用自建应用生成页内设备二维码</span>
             </button>
-          </div>
-          <p v-if="proxyProbeText" class="rp-hint">{{ proxyProbeText }}</p>
-        </div>
+          </template>
 
-        <div>
-          <label class="rp-label" for="oa-cid">自建开放平台 Client ID</label>
-          <input
-            id="oa-cid"
-            v-model="accountForm.oauthClientId"
-            class="rp-input"
-            placeholder="填入您自己创建的 OAuth2 应用 Client ID（默认禁用第三方令牌中转）"
-          />
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="busy"
+            @click="handleManualFallbackSave"
+          >
+            保存手动填写的凭据
+          </button>
         </div>
-        <div>
-          <label class="rp-label" for="oa-csec">自建开放平台 Client Secret</label>
-          <input
-            id="oa-csec"
-            v-model="accountForm.oauthClientSec"
-            type="password"
-            class="rp-input"
-            placeholder="填入应用密钥（仅加密保存在本机 vault）"
-          />
-        </div>
-        <div>
-          <label class="rp-label" for="oa-rt">Refresh Token（或直接点击下方“浏览器一键本地授权”）</label>
-          <input
-            id="oa-rt"
-            v-model="accountForm.oauthRefresh"
-            type="password"
-            class="rp-input"
-            placeholder="已有 Refresh Token 可直接粘贴；留空可走浏览器授权"
-          />
-        </div>
-      </template>
-
-      <template #footer>
-        <button type="button" class="rp-btn rp-btn--ghost" @click="showAccountSheet = false">
-          取消
-        </button>
-        <button
-          v-if="accountForm.driver === 'BaiduNetdisk' || accountForm.driver === 'GoogleDrive'"
-          type="button"
-          class="rp-btn rp-btn--secondary"
-          :disabled="busy"
-          @click="handleBrowserOAuth"
-        >
-          浏览器一键本地授权
-        </button>
-        <button
-          type="button"
-          class="rp-btn rp-btn--primary"
-          :disabled="busy"
-          @click="handleSaveAccount"
-        >
-          加密保存账号
-        </button>
-      </template>
+      </div>
     </RpSheet>
 
-    <!-- 二次设备短信码补填 Sheet -->
+    <!-- 短信二次验证码补填 Sheet -->
     <RpSheet
       :open="showSmsSheet"
-      :title="`填入二次验证码 — ${smsTargetAccount?.label ?? ''}`"
+      :title="`填入短信二次验证码 — ${smsTargetAccount?.label ?? ''}`"
       @close="showSmsSheet = false"
     >
       <div>
@@ -598,21 +795,28 @@ async function handleDeleteMount(m: MountItem) {
           id="sms-code-in"
           v-model="smsCodeInput"
           class="rp-input"
-          placeholder="输入收到的 6 位短信验证码，将在保留原设备指纹的前提下合并加密"
+          placeholder="输入收到的短信验证码"
         />
       </div>
       <template #footer>
-        <button type="button" class="rp-btn rp-btn--ghost" @click="showSmsSheet = false">取消</button>
-        <button type="button" class="rp-btn rp-btn--primary" :disabled="busy" @click="handleSubmitSmsPatch">
+        <button type="button" class="rp-btn rp-btn--ghost" @click="showSmsSheet = false">
+          取消
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary"
+          :disabled="busy"
+          @click="handleSubmitSmsPatch"
+        >
           合并并重加密
         </button>
       </template>
     </RpSheet>
 
-    <!-- 新建盘符挂载 Sheet -->
-    <RpSheet :open="showMountSheet" title="新建本地盘符挂载" @close="showMountSheet = false">
+    <!-- 独立新增盘符映射 Sheet -->
+    <RpSheet :open="showMountSheet" title="新增盘符映射" @close="showMountSheet = false">
       <div>
-        <label class="rp-label" for="mnt-acc">目标网盘账号</label>
+        <label class="rp-label" for="mnt-acc">选择已登录账号</label>
         <select id="mnt-acc" v-model="mountForm.accountId" class="rp-select">
           <option v-for="acc in accounts" :key="acc.id" :value="acc.id">
             {{ acc.label }} ({{ acc.driver }})
@@ -624,33 +828,24 @@ async function handleDeleteMount(m: MountItem) {
         <select id="mnt-letter" v-model="mountForm.letter" class="rp-select">
           <option v-for="l in selectableLetters" :key="l" :value="l">{{ l }}</option>
         </select>
-        <p class="rp-hint">已自动排除系统盘与已记忆的网络驱动器盘符</p>
       </div>
       <div>
-        <label class="rp-label" for="mnt-prof">使用场景配置档</label>
+        <label class="rp-label" for="mnt-prof">使用场景档</label>
         <select id="mnt-prof" v-model="mountForm.profile" class="rp-select">
           <option v-for="p in profileOptions" :key="p.value" :value="p.value">{{ p.name }}</option>
         </select>
       </div>
-      <div class="rp-inline-toggle">
-        <div>
-          <div class="rp-label">只读保护挂载</div>
-          <div class="rp-hint">开启后拦截一切新建、覆盖与删除请求，防止误删云端资料</div>
-        </div>
-        <RpSwitch v-model="mountForm.readOnly" label="切换只读挂载模式" />
-      </div>
-      <div class="rp-inline-toggle">
-        <div>
-          <div class="rp-label">启动 RockPan 时自动挂载</div>
-          <div class="rp-hint">程序退出时会自动干净卸载全部盘符，不留失效残留</div>
-        </div>
-        <RpSwitch v-model="mountForm.autoMount" label="切换启动自动挂载" />
-      </div>
-
       <template #footer>
-        <button type="button" class="rp-btn rp-btn--ghost" @click="showMountSheet = false">取消</button>
-        <button type="button" class="rp-btn rp-btn--primary" :disabled="busy" @click="handleCreateMount">
-          保存并立即挂载
+        <button type="button" class="rp-btn rp-btn--ghost" @click="showMountSheet = false">
+          取消
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary"
+          :disabled="busy"
+          @click="handleCreateMount"
+        >
+          立即挂载
         </button>
       </template>
     </RpSheet>
@@ -682,6 +877,142 @@ async function handleDeleteMount(m: MountItem) {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+}
+
+.rp-drive-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(14.5rem, 1fr));
+  gap: var(--space-3);
+  margin-bottom: var(--space-6);
+}
+
+.rp-drive-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+  background-color: var(--color-bg-tertiary);
+  box-shadow: var(--shadow-card);
+}
+
+.rp-drive-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rp-drive-card__name {
+  font-size: var(--text-title-3);
+  font-weight: 700;
+  color: var(--color-label-primary);
+}
+
+.rp-drive-card__desc {
+  margin: 0;
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+  min-height: 2.2rem;
+}
+
+.rp-drive-card__btn {
+  width: 100%;
+}
+
+.rp-consent-box {
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-qr-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+  background-color: var(--color-bg-tertiary);
+  border: 1px solid var(--color-separator);
+  text-align: center;
+}
+
+.rp-qr-stage__img {
+  width: 12.5rem;
+  height: 12.5rem;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-switch-knob);
+  padding: var(--space-2);
+}
+
+.rp-qr-stage__msg {
+  margin: 0;
+  font-size: var(--text-headline);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-qr-stage__tip {
+  margin: 0;
+  font-size: var(--text-body);
+  color: var(--color-label-secondary);
+}
+
+.rp-qr-stage__launch {
+  width: 100%;
+  max-width: 22rem;
+}
+
+.rp-automount-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-automount-bar__row {
+  display: flex;
+  gap: var(--space-3);
+}
+
+.rp-automount-bar__col {
+  width: 7.5rem;
+}
+
+.rp-automount-bar__col--wide {
+  flex: 1;
+}
+
+.rp-fallback {
+  border-top: 1px solid var(--color-separator);
+  padding-top: var(--space-2);
+}
+
+.rp-fallback__toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0 var(--space-1);
+  border: none;
+  background: transparent;
+  color: var(--color-label-secondary);
+  font-size: var(--text-subheadline);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rp-fallback__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-2);
 }
 
 .rp-input-row {

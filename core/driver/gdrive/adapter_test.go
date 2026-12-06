@@ -19,20 +19,35 @@ import (
 )
 
 func TestGoogleDriveSanitizeAndDocsNotSupported(t *testing.T) {
-	cleaned, err := SanitizeAddition(`{
+	// 1. 默认 allowOnlineAPI=false 时强制关闭在线 API。
+	cleanedOff, err := SanitizeAddition(`{
 		"use_online_api": true,
 		"api_url_address": "https://api.oplist.org/googleui/renewapi",
 		"client_id": "gid",
 		"client_secret": "gsec",
 		"refresh_token": "grt"
+	}`, false)
+	if err != nil {
+		t.Fatalf("SanitizeAddition(false) 失败: %v", err)
+	}
+	var mOff map[string]any
+	_ = json.Unmarshal([]byte(cleanedOff), &mOff)
+	if mOff["use_online_api"] != false || mOff["api_url_address"] != "" {
+		t.Fatalf("未 opt-in 时 GoogleDrive 应强制关闭在线 API，实际: %v", mOff)
+	}
+
+	// 2. 用户显式勾选确认（allowOnlineAPI=true）时允许免 client_id 使用官方续期端点（D-015）。
+	cleanedOn, err := SanitizeAddition(`{
+		"use_online_api": true,
+		"refresh_token": "grt-public"
 	}`, true)
 	if err != nil {
-		t.Fatalf("SanitizeAddition 失败: %v", err)
+		t.Fatalf("SanitizeAddition(true) 失败: %v", err)
 	}
-	var m map[string]any
-	_ = json.Unmarshal([]byte(cleaned), &m)
-	if m["use_online_api"] != false || m["api_url_address"] != "" {
-		t.Fatalf("GoogleDrive 应强制关闭在线 API，实际: %v", m)
+	var mOn map[string]any
+	_ = json.Unmarshal([]byte(cleanedOn), &mOn)
+	if mOn["use_online_api"] != true || mOn["api_url_address"] != defaultGoogleOnlineAPI {
+		t.Fatalf("显式 opt-in 时应填充默认续期地址，实际: %v", mOn)
 	}
 
 	docsErr := toRockErr("link", errors.New("Only files with binary content can be downloaded. Use Export with Docs Editors files.: [{google global fileNotDownloadable}]"))

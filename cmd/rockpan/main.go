@@ -50,14 +50,24 @@ func main() {
 	}
 
 	var (
-		dataDir   string
-		gwAddr    string
-		smokeTest bool
+		dataDir     string
+		gwAddr      string
+		smokeTest   bool
+		loginHelper bool
 	)
 	flag.StringVar(&dataDir, "data-dir", defaultData, "本地加密数据库与暂存目录")
 	flag.StringVar(&gwAddr, "gw-addr", gw.DefaultListenAddr, "本机 WebDAV 网关监听地址")
 	flag.BoolVar(&smokeTest, "smoke-test", false, "无窗口自检全栈启动、内嵌 UI 与鉴权 API 后立即退出")
+	flag.BoolVar(&loginHelper, "login-helper", false, "内部子进程模式：运行独立隔离的官方扫码登录 WebView2 窗口")
 	flag.Parse()
+
+	if loginHelper {
+		if err := runLoginHelperWindow(); err != nil {
+			fmt.Fprintf(os.Stderr, "扫码窗口退出: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if err := runApp(dataDir, gwAddr, smokeTest); err != nil {
 		fmt.Fprintf(os.Stderr, "RockPan 启动失败: %v\n", err)

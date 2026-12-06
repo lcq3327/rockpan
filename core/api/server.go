@@ -43,18 +43,21 @@ type Config struct {
 	VFS        *vfs.VFS
 	Gateway    *gw.Server
 	Platform   platform.Platform
-	StaticFS   fs.FS
-	OpenURLFn  func(url string) error
+	StaticFS        fs.FS
+	OpenURLFn       func(url string) error
+	SpawnHelperFn   func(spec LoginHelperSpec) error
+	C189QREndpoints *cloud189.QREndpoints
 }
 
 // Server 提供受随机会话保护的本机 UI 桥接服务。
 type Server struct {
-	cfg         Config
-	launchCode  string
-	authKey     string
-	statusNotes sync.Map
-	httpSrv     *http.Server
-	ln          net.Listener
+	cfg          Config
+	launchCode   string
+	authKey      string
+	statusNotes  sync.Map
+	scanSessions sync.Map
+	httpSrv      *http.Server
+	ln           net.Listener
 }
 
 // NewServer 初始化本机回环 API 与静态页面服务。
@@ -164,6 +167,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 1b. 内嵌扫码子窗口本机一次性密钥回传端点。
+	if strings.HasPrefix(r.URL.Path, "/__scan_ipc/") {
+		sid := strings.TrimPrefix(r.URL.Path, "/__scan_ipc/")
+		s.handleScanIPCDeliver(w, r, sid)
+		return
+	}
+
 	// 2. 受保护的 /api/* JSON 接口。
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		if !s.checkAPIAuth(r) {
@@ -239,6 +249,11 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleProxyCheck(w, r)
 	case path == "/api/oauth/start" && r.Method == http.MethodPost:
 		s.handleOAuthStart(w, r)
+	case path == "/api/scan-login/start" && r.Method == http.MethodPost:
+		s.handleScanLoginStart(w, r)
+	case strings.HasPrefix(path, "/api/scan-login/") && strings.HasSuffix(path, "/status") && r.Method == http.MethodGet:
+		sid := strings.TrimSuffix(strings.TrimPrefix(path, "/api/scan-login/"), "/status")
+		s.handleScanLoginStatus(w, r, sid)
 	case path == "/api/mounts" && r.Method == http.MethodGet:
 		s.handleListMounts(w, r)
 	case path == "/api/mounts" && r.Method == http.MethodPost:
@@ -371,12 +386,22 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		Driver       string         `json:"driver"`
 		Label        string         `json:"label"`
 		Proxy        string         `json:"proxy"`
+		UseOnlineAPI bool           `json:"use_online_api"`
 		BackupDriver string         `json:"backup_driver"`
+		AutoMount    bool           `json:"auto_mount"`
+		Letter       string         `json:"letter"`
+		Profile      string         `json:"profile"`
 		Addition     map[string]any `json:"addition"`
 	}
 	if err := json.Unmarshal(bodyBytes, &req); err != nil || strings.TrimSpace(req.Driver) == "" {
 		writeJSONError(w, http.StatusBadRequest, "请求参数格式非法")
 		return
+	}
+	if req.Addition == nil {
+		req.Addition = make(map[string]any)
+	}
+	if req.UseOnlineAPI {
+		req.Addition["use_online_api"] = true
 	}
 
 	rawAdd, err := json.Marshal(req.Addition)
@@ -388,7 +413,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 
 	cleanJSON := string(rawAdd)
 	if spec, ok := driver.LookupAdapter(req.Driver); ok && spec.SanitizeAddition != nil {
-		cleanJSON, err = spec.SanitizeAddition(cleanJSON, false)
+		cleanJSON, err = spec.SanitizeAddition(cleanJSON, req.UseOnlineAPI)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -399,7 +424,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	accID := "acc-" + idSuffix
 	lbl := strings.TrimSpace(req.Label)
 	if lbl == "" {
-		lbl = req.Driver + "-" + idSuffix[:4]
+		lbl = friendlyDriverTitle(req.Driver) + "-" + idSuffix[:4]
 	}
 
 	cleanBytes := []byte(cleanJSON)
@@ -415,6 +440,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		Driver:        req.Driver,
 		Label:         lbl,
 		Proxy:         strings.TrimSpace(req.Proxy),
+		UseOnlineAPI:  req.UseOnlineAPI,
 		PrimaryDriver: req.Driver,
 		BackupDriver:  strings.TrimSpace(req.BackupDriver),
 		Status:        "ok",
@@ -427,7 +453,32 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": accID})
+
+	var mountedLetter string
+	if req.AutoMount && strings.TrimSpace(req.Letter) != "" {
+		if normL, lErr := platform.NormalizeDriveLetter(req.Letter); lErr == nil {
+			prof := req.Profile
+			if prof == "" {
+				prof = "stream"
+			}
+			mSuf, _ := randomHex(4)
+			mnt := store.Mount{
+				ID:        "mnt-" + mSuf,
+				AccountID: accID,
+				VFSPath:   "/" + strings.ToLower(strings.TrimSuffix(normL, ":")) + "-" + mSuf[:4],
+				Letter:    normL,
+				Profile:   prof,
+				AutoMount: true,
+				LinkMode:  "auto",
+			}
+			if s.cfg.Store.SaveMount(ctx, mnt) == nil {
+				if s.ActivateMount(ctx, mnt) == nil {
+					mountedLetter = normL
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": accID, "mounted_letter": mountedLetter})
 }
 
 func (s *Server) handlePatchAccount(w http.ResponseWriter, r *http.Request, accID string) {

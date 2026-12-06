@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -94,5 +97,58 @@ func TestFallbackDriverSwitchesToBackupAndRecovers(t *testing.T) {
 	}
 	if len(stateChanges) != 2 || stateChanges[0] != true || stateChanges[1] != false {
 		t.Fatalf("降级状态回调序列不符合预期: %v", stateChanges)
+	}
+}
+
+func TestCloud189QRLoginLifecycle(t *testing.T) {
+	var polls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/portal/unifyLoginForPC.action"):
+			http.Redirect(w, r, "/logbox?lt=lt-demo&reqId=req-demo", http.StatusFound)
+		case r.URL.Path == "/logbox":
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/api/logbox/oauth2/appConf.do":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"result":0,"data":{"paramId":"pid-demo"}}`))
+		case r.URL.Path == "/api/logbox/oauth2/getUUID.do":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"uuid":"https://cloud.189.cn/qr/demo-123","encryuuid":"enc-123"}`))
+		case r.URL.Path == "/api/logbox/oauth2/qrcodeLoginState.do":
+			n := polls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = w.Write([]byte(`{"status":-106}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":0,"redirectUrl":"https://cloud.189.cn/cb?ticket=ok"}`))
+		case r.URL.Path == "/getSessionForPC.action":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"res_code":0,"loginName":"189****8888","accessToken":"at-189-val","refreshToken":"rt-189-val"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sess, err := StartQRLogin(context.Background(), &QREndpoints{
+		WebBaseURL:  srv.URL,
+		AuthBaseURL: srv.URL,
+		APIBaseURL:  srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("StartQRLogin 失败: %v", err)
+	}
+	if !strings.HasPrefix(sess.QRDataURL, "data:image/png;base64,") {
+		t.Fatalf("未生成合法 PNG DataURL 二维码: %s", sess.QRDataURL)
+	}
+
+	p1, err := sess.Poll(context.Background())
+	if err != nil || p1.State != "waiting" {
+		t.Fatalf("第 1 次轮询期望 waiting，实际=%+v err=%v", p1, err)
+	}
+	p2, err := sess.Poll(context.Background())
+	if err != nil || p2.State != "confirmed" || p2.Addition["access_token"] != "at-189-val" {
+		t.Fatalf("第 2 次轮询期望 confirmed 并返回令牌，实际=%+v err=%v", p2, err)
 	}
 }

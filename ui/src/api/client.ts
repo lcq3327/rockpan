@@ -55,6 +55,16 @@ export interface ProxyProbeResponse {
   status_code: number
 }
 
+export interface ScanLoginStatus {
+  session_id: string
+  mode: 'native_qr' | 'webview_scan'
+  qr_data_url?: string
+  state: 'waiting' | 'scanned' | 'confirmed' | 'expired' | 'error'
+  message: string
+  account_id?: string
+  mounted_letter?: string
+}
+
 async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers)
   headers.set('X-RockPan-Client', 'webview')
@@ -85,13 +95,39 @@ export const api = {
     driver: string
     label: string
     proxy: string
+    use_online_api?: boolean
     backup_driver: string
+    auto_mount?: boolean
+    letter?: string
+    profile?: string
     addition: Record<string, unknown>
-  }): Promise<{ id: string }> {
+  }): Promise<{ id: string; mounted_letter?: string }> {
     return requestJSON('/api/accounts', {
       method: 'POST',
       body: JSON.stringify(body)
     })
+  },
+  startScanLogin(body: {
+    driver: string
+    mode?: 'native_qr' | 'webview_scan' | 'device_qr'
+    label: string
+    proxy: string
+    use_online_api: boolean
+    enable_backup: boolean
+    auto_mount: boolean
+    letter: string
+    profile: string
+    yun139_type?: string
+    client_id?: string
+    client_secret?: string
+  }): Promise<ScanLoginStatus> {
+    return requestJSON('/api/scan-login/start', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  pollScanLogin(sessionId: string): Promise<ScanLoginStatus> {
+    return requestJSON(`/api/scan-login/${encodeURIComponent(sessionId)}/status`)
   },
   patchAccount(id: string, patch: Record<string, unknown>): Promise<{ ok: boolean }> {
     return requestJSON(`/api/accounts/${encodeURIComponent(id)}/patch`, {

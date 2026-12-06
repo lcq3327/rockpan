@@ -23,6 +23,7 @@ const DriverName = "GoogleDrive"
 const (
 	googleAuthorizeEndpoint     = "https://accounts.google.com/o/oauth2/v2/auth"
 	googleOAuthExchangeEndpoint = "https://oauth2.googleapis.com/token"
+	defaultGoogleOnlineAPI      = "https://api.oplist.org/googleui/renewapi"
 )
 
 // Register 向 core/driver 注册谷歌云盘适配规范。
@@ -44,8 +45,8 @@ func Spec() driver.AdapterSpec {
 	}
 }
 
-// SanitizeAddition 强制关闭在线 Token API 并校验自建 Google Cloud OAuth2 三要素。
-func SanitizeAddition(rawJSON string, _ bool) (string, error) {
+// SanitizeAddition 默认关闭第三方在线刷新服务（D-010），仅当用户显式勾选确认（allowOnlineAPI=true，D-015）时放行 OpenList 官方续期接口。
+func SanitizeAddition(rawJSON string, allowOnlineAPI bool) (string, error) {
 	m := make(map[string]any)
 	if strings.TrimSpace(rawJSON) != "" {
 		if err := json.Unmarshal([]byte(rawJSON), &m); err != nil {
@@ -53,9 +54,19 @@ func SanitizeAddition(rawJSON string, _ bool) (string, error) {
 		}
 	}
 
-	// Google Drive 强制使用用户自建 OAuth2 客户端，不走第三方中转刷新。
-	m["use_online_api"] = false
-	m["api_url_address"] = ""
+	if !allowOnlineAPI {
+		m["use_online_api"] = false
+		m["api_url_address"] = ""
+	} else {
+		if useOnline, ok := m["use_online_api"].(bool); ok && useOnline {
+			if addr, _ := m["api_url_address"].(string); strings.TrimSpace(addr) == "" {
+				m["api_url_address"] = defaultGoogleOnlineAPI
+			}
+		} else {
+			m["use_online_api"] = false
+			m["api_url_address"] = ""
+		}
+	}
 
 	if rootID, _ := m["root_folder_id"].(string); strings.TrimSpace(rootID) == "" {
 		m["root_folder_id"] = "root"
@@ -64,18 +75,32 @@ func SanitizeAddition(rawJSON string, _ bool) (string, error) {
 		m["chunk_size"] = 5
 	}
 
-	cid, _ := m["client_id"].(string)
-	csec, _ := m["client_secret"].(string)
 	rt, _ := m["refresh_token"].(string)
-	if strings.TrimSpace(cid) == "" || strings.TrimSpace(csec) == "" || strings.TrimSpace(rt) == "" {
+	if strings.TrimSpace(rt) == "" {
 		return "", errs.WrapWithDetail(
 			errs.ErrNeedRelogin,
 			DriverName,
 			"sanitize",
-			"missing_oauth_credentials",
-			"请填写 Google Cloud 自建 OAuth2 的 client_id、client_secret 与 refresh_token",
+			"missing_refresh_token",
+			"缺少 Google Drive refresh_token，请完成一键授权或粘贴令牌",
 			nil,
 		)
+	}
+
+	useOnlineNow, _ := m["use_online_api"].(bool)
+	if !useOnlineNow {
+		cid, _ := m["client_id"].(string)
+		csec, _ := m["client_secret"].(string)
+		if strings.TrimSpace(cid) == "" || strings.TrimSpace(csec) == "" {
+			return "", errs.WrapWithDetail(
+				errs.ErrNeedRelogin,
+				DriverName,
+				"sanitize",
+				"missing_oauth_credentials",
+				"未启用公共授权通道时，请填写自建 Google Cloud OAuth2 的 client_id 与 client_secret",
+				nil,
+			)
+		}
 	}
 
 	out, err := json.Marshal(m)

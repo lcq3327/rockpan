@@ -170,3 +170,119 @@ func TestAPISecurityAndZeroPlaintextCredentialLeak(t *testing.T) {
 		t.Fatalf("严重违规：SQLite credential 表中出现了未加密明文！")
 	}
 }
+
+func TestScanLoginEmbeddedHelperIPCSealing(t *testing.T) {
+	yun139.Register()
+	wopan.Register()
+	cloud189.Register()
+	baidu.Register()
+	gdrive.Register()
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	v := vault.New(nil)
+	env, _ := v.InitNew("")
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	var capturedSpec LoginHelperSpec
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      v,
+		SpawnHelperFn: func(spec LoginHelperSpec) error {
+			capturedSpec = spec
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+	startReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/scan-login/start", strings.NewReader(`{
+		"driver": "WoPan",
+		"auto_mount": false
+	}`))
+	startReq.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+	startReq.Header.Set("X-RockPan-Client", "webview")
+	startReq.Header.Set("Origin", srv.BaseURL())
+	startResp, err := cli.Do(startReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var startData struct {
+		SessionID string `json:"session_id"`
+		Mode      string `json:"mode"`
+	}
+	_ = json.NewDecoder(startResp.Body).Decode(&startData)
+	_ = startResp.Body.Close()
+
+	if startData.SessionID == "" || startData.Mode != "webview_scan" || capturedSpec.IPCKey == "" {
+		t.Fatalf("启动内嵌扫码会话异常: start=%+v spec=%+v", startData, capturedSpec)
+	}
+
+	// 伪造错误 IPC 密钥必须被 403 拒绝。
+	badIPC, _ := http.NewRequest(http.MethodPost, capturedSpec.DeliverURL, strings.NewReader(`{"access_token":"1234567890123456","refresh_token":"rt"}`))
+	badIPC.Header.Set("X-RockPan-IPC", "wrong-key")
+	badResp, err := cli.Do(badIPC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("错误 IPC 密钥期望 403，实际=%d", badResp.StatusCode)
+	}
+
+	// 模拟内嵌 WebView2 扫码成功后自动回传真实长度的联通令牌。
+	goodIPC, _ := http.NewRequest(http.MethodPost, capturedSpec.DeliverURL, strings.NewReader(`{
+		"access_token": "wopan_valid_16byte_key_abc",
+		"refresh_token": "wopan_refresh_xyz"
+	}`))
+	goodIPC.Header.Set("X-RockPan-IPC", capturedSpec.IPCKey)
+	goodResp, err := cli.Do(goodIPC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = goodResp.Body.Close()
+	if goodResp.StatusCode != http.StatusOK {
+		t.Fatalf("合法 IPC 回传期望 200，实际=%d", goodResp.StatusCode)
+	}
+
+	// 轮询状态接口确认已成为 confirmed 且凭据已密文入库。
+	stReq, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/api/scan-login/"+startData.SessionID+"/status", nil)
+	stReq.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+	stReq.Header.Set("X-RockPan-Client", "webview")
+	stResp, err := cli.Do(stReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stData struct {
+		State     string `json:"state"`
+		AccountID string `json:"account_id"`
+	}
+	_ = json.NewDecoder(stResp.Body).Decode(&stData)
+	_ = stResp.Body.Close()
+	if stData.State != "confirmed" || stData.AccountID == "" {
+		t.Fatalf("扫码完成状态异常: %+v", stData)
+	}
+
+	cred, err := st.GetCredential(ctx, stData.AccountID)
+	if err != nil || bytes.Contains(cred.Cipher, []byte("wopan_valid_16byte_key_abc")) {
+		t.Fatalf("扫码回传凭据未正确加密落盘: err=%v", err)
+	}
+}
