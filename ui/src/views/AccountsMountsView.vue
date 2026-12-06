@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref } from 'vue'
 import {
+  Check,
   Copy,
+  Download,
   ExternalLink,
   FolderOpen,
   KeyRound,
@@ -10,6 +12,7 @@ import {
   Plus,
   QrCode,
   RefreshCw,
+  SlidersHorizontal,
   Smartphone,
   Wifi
 } from 'lucide-vue-next'
@@ -145,18 +148,58 @@ const driveCards: DriveCardSpec[] = [
   }
 ]
 
-const profileOptions = [
-  { value: 'stream', name: '影视流播 (stream · 60s 缓存)' },
-  { value: 'docs', name: '办公文档 (docs · 10min 强一致)' },
-  { value: 'obsidian', name: '笔记同步 (obsidian · ETag 校验)' },
-  { value: 'backup', name: '资料备份 (backup · 10min 缓存)' }
+interface ProfileOptionSpec {
+  value: 'stream' | 'docs' | 'obsidian' | 'backup' | 'transfer'
+  title: string
+  shortLabel: string
+  description: string
+}
+
+const profileOptions: ProfileOptionSpec[] = [
+  {
+    value: 'stream',
+    title: '影视音乐流播',
+    shortLabel: '影视音乐流播 (stream)',
+    description: '优先签发 302 直链与大块流式缓冲，看片拖动零等待（60 秒目录缓存）'
+  },
+  {
+    value: 'docs',
+    title: '办公文档直开',
+    shortLabel: '办公文档直开 (docs)',
+    description: '10 分钟目录缓存配合写后立即失效，WPS / Office / IDE 打开更快'
+  },
+  {
+    value: 'obsidian',
+    title: 'Obsidian 笔记同步',
+    shortLabel: 'Obsidian 笔记同步 (obsidian)',
+    description: '强制本机中继确保稳定携带 ETag 与 If-Match 冲突保护，专供 Remotely Save'
+  },
+  {
+    value: 'backup',
+    title: '照片与资料备份',
+    shortLabel: '照片与资料备份 (backup)',
+    description: '8 路小文件并发队列与失败自动重试，适合手机相册和工程目录增量备份'
+  },
+  {
+    value: 'transfer',
+    title: '搬运分享资源',
+    shortLabel: '搬运分享资源 (transfer)',
+    description: '关闭目录缓存、16MB 大分片直连吞吐，适合免转存下载与大体积归档搬运'
+  }
 ]
+
+function profileTitleFor(val: string): string {
+  return profileOptions.find((p) => p.value === val)?.title || val
+}
 
 const showLoginSheet = ref(false)
 const showSmsSheet = ref(false)
 const showMountSheet = ref(false)
+const showProfileSheet = ref(false)
+const profileTargetMount = ref<MountItem | null>(null)
 const activeTab = ref<LoginTab>('scan')
 const busy = ref(false)
+const exportingDiag = ref(false)
 const proxyProbeText = ref('')
 
 const scanState = ref<ScanLoginStatus | null>(null)
@@ -735,6 +778,51 @@ async function handleDeleteMount(m: MountItem) {
     busy.value = false
   }
 }
+
+function openProfileSwitcher(m: MountItem) {
+  profileTargetMount.value = m
+  showProfileSheet.value = true
+}
+
+async function handleSwitchMountProfile(nextProfile: ProfileOptionSpec) {
+  const target = profileTargetMount.value
+  if (!target) return
+  if (target.profile === nextProfile.value) {
+    showProfileSheet.value = false
+    return
+  }
+  busy.value = true
+  try {
+    const res = await api.updateMountProfile(target.id, {
+      profile: nextProfile.value
+    })
+    showProfileSheet.value = false
+    emit(
+      'notify',
+      'success',
+      res.hot_applied
+        ? `盘符 ${target.letter} 已免重挂切换至「${nextProfile.title}」，立即生效`
+        : `盘符 ${target.letter} 已更新为「${nextProfile.title}」，下次挂载生效`
+    )
+    emit('reload')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '切换场景档失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleExportDiagnostics() {
+  exportingDiag.value = true
+  try {
+    const res = await api.exportDiagnosticsZip()
+    emit('notify', 'success', `已导出零明文凭据脱敏诊断包：${res.filename}`)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '导出脱敏诊断包失败')
+  } finally {
+    exportingDiag.value = false
+  }
+}
 </script>
 
 <template>
@@ -746,8 +834,23 @@ async function handleDeleteMount(m: MountItem) {
           全面覆盖国内八大主流网盘与 Google Drive，支持页内二维码、弹窗扫码、短信验证码、复制认证链接与手动凭据
         </p>
       </div>
-      <div v-if="accounts.length > 0" class="rp-view__actions">
-        <button type="button" class="rp-btn rp-btn--secondary" @click="openCreateMount()">
+      <div class="rp-view__actions">
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost"
+          :disabled="exportingDiag"
+          aria-label="一键导出零明文凭据脱敏诊断包"
+          @click="handleExportDiagnostics"
+        >
+          <Download :size="16" :stroke-width="1.5" />
+          <span>{{ exportingDiag ? '正在打包...' : '导出脱敏诊断包' }}</span>
+        </button>
+        <button
+          v-if="accounts.length > 0"
+          type="button"
+          class="rp-btn rp-btn--secondary"
+          @click="openCreateMount()"
+        >
           <Plus :size="16" :stroke-width="1.5" />
           <span>新增盘符映射</span>
         </button>
@@ -824,10 +927,20 @@ async function handleDeleteMount(m: MountItem) {
         v-for="m in mounts"
         :key="m.id"
         :title="`${m.letter}  ${m.account_label || m.driver}`"
-        :subtitle="`场景档 ${m.profile} · VFS ${m.vfs_path}${m.crypt_enabled ? ' · 端到端加密' : ''}${m.read_only ? ' · 只读保护' : ''}${m.active ? ' · 已映射至资源管理器' : ' · 未挂载'}`"
+        :subtitle="`${profileTitleFor(m.profile)}${m.effective_link_mode === 'proxy' ? ' · 本机中继保 ETag' : ' · 智能直链'} · VFS ${m.vfs_path}${m.crypt_enabled ? ' · 端到端加密' : ''}${m.read_only ? ' · 只读保护' : ''}${m.active ? ' · 已映射至资源管理器' : ' · 未挂载'}`"
         :status-dot="m.active ? 'ok' : 'idle'"
       >
         <template #trailing>
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="busy"
+            :aria-label="`切换盘符 ${m.letter} 的使用场景档`"
+            @click="openProfileSwitcher(m)"
+          >
+            <SlidersHorizontal :size="15" :stroke-width="1.5" />
+            <span>场景档</span>
+          </button>
           <button
             v-if="m.active"
             type="button"
@@ -1402,7 +1515,7 @@ async function handleDeleteMount(m: MountItem) {
             <label class="rp-label" for="quick-prof">场景模式</label>
             <select id="quick-prof" v-model="loginForm.profile" class="rp-select">
               <option v-for="p in profileOptions" :key="p.value" :value="p.value">
-                {{ p.name }}
+                {{ p.shortLabel }}
               </option>
             </select>
           </div>
@@ -1456,12 +1569,31 @@ async function handleDeleteMount(m: MountItem) {
           <option v-for="l in selectableLetters" :key="l" :value="l">{{ l }}</option>
         </select>
       </div>
-      <div>
-        <label class="rp-label" for="mnt-prof">使用场景档</label>
-        <select id="mnt-prof" v-model="mountForm.profile" class="rp-select">
-          <option v-for="p in profileOptions" :key="p.value" :value="p.value">{{ p.name }}</option>
-        </select>
-      </div>
+      <RpInsetList
+        title="这个盘拿来干什么"
+        footer="创建后随时可在挂载列表点「场景档」免重挂即时切换。"
+      >
+        <RpRow
+          v-for="p in profileOptions"
+          :key="p.value"
+          :title="p.title"
+          :subtitle="p.description"
+          :status-dot="mountForm.profile === p.value ? 'ok' : 'idle'"
+        >
+          <template #trailing>
+            <button
+              type="button"
+              class="rp-btn"
+              :class="mountForm.profile === p.value ? 'rp-btn--primary' : 'rp-btn--secondary'"
+              :aria-label="`选择场景档 ${p.title}`"
+              @click="mountForm.profile = p.value"
+            >
+              <Check v-if="mountForm.profile === p.value" :size="15" :stroke-width="1.8" />
+              <span>{{ mountForm.profile === p.value ? '已选' : '选择' }}</span>
+            </button>
+          </template>
+        </RpRow>
+      </RpInsetList>
       <template #footer>
         <button type="button" class="rp-btn rp-btn--ghost" @click="showMountSheet = false">
           取消
@@ -1475,6 +1607,46 @@ async function handleDeleteMount(m: MountItem) {
           立即挂载
         </button>
       </template>
+    </RpSheet>
+
+    <!-- 免重挂场景配置档即时热切换 Sheet（Apple HIG Inset Grouped） -->
+    <RpSheet
+      :open="showProfileSheet"
+      :title="`切换使用场景档 — ${profileTargetMount?.letter ?? ''} ${profileTargetMount?.account_label || profileTargetMount?.driver || ''}`"
+      @close="showProfileSheet = false"
+    >
+      <RpInsetList
+        title="选择最贴合当前用途的场景档"
+        footer="切换后立即在内核更新目录缓存策略、直链/中继模式与并发预算，无需断开或重新挂载盘符。"
+      >
+        <RpRow
+          v-for="p in profileOptions"
+          :key="p.value"
+          :title="p.title"
+          :subtitle="p.description"
+          :status-dot="profileTargetMount?.profile === p.value ? 'ok' : 'idle'"
+        >
+          <template #trailing>
+            <button
+              type="button"
+              class="rp-btn"
+              :class="
+                profileTargetMount?.profile === p.value ? 'rp-btn--ghost' : 'rp-btn--primary'
+              "
+              :disabled="busy"
+              :aria-label="`切换至 ${p.title}`"
+              @click="handleSwitchMountProfile(p)"
+            >
+              <Check
+                v-if="profileTargetMount?.profile === p.value"
+                :size="15"
+                :stroke-width="1.8"
+              />
+              <span>{{ profileTargetMount?.profile === p.value ? '当前生效' : '立即切换' }}</span>
+            </button>
+          </template>
+        </RpRow>
+      </RpInsetList>
     </RpSheet>
   </div>
 </template>

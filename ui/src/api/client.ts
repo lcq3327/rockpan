@@ -34,6 +34,20 @@ export interface AccountItem {
   updated_at: number
 }
 
+export interface ProfileSpecItem {
+  name: string
+  title: string
+  description: string
+  dir_cache_ttl_sec: number
+  default_link_mode: string
+  force_proxy: boolean
+  max_connections: number
+  chunk_bytes: number
+  skip_post_verify: boolean
+  verify_each_file: boolean
+  max_retries: number
+}
+
 export interface MountItem {
   id: string
   account_id: string
@@ -43,6 +57,7 @@ export interface MountItem {
   letter: string
   profile: string
   link_mode: string
+  effective_link_mode?: string
   read_only: boolean
   auto_mount: boolean
   active: boolean
@@ -336,8 +351,59 @@ export const api = {
       body: JSON.stringify(body)
     })
   },
-  listMounts(): Promise<{ mounts: MountItem[]; free_letters: string[] }> {
+  listMounts(): Promise<{
+    mounts: MountItem[]
+    free_letters: string[]
+    profiles?: ProfileSpecItem[]
+  }> {
     return requestJSON('/api/mounts')
+  },
+  updateMountProfile(
+    id: string,
+    body: { profile: string; link_mode?: string }
+  ): Promise<{
+    id: string
+    profile: string
+    link_mode: string
+    effective_link_mode: string
+    hot_applied: boolean
+  }> {
+    return requestJSON(`/api/mounts/${encodeURIComponent(id)}/profile`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  async exportDiagnosticsZip(): Promise<{ filename: string; size_bytes: number }> {
+    const resp = await fetch('/api/diagnostics/export', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {
+        'X-RockPan-Client': 'webview'
+      }
+    })
+    if (!resp.ok) {
+      const errBody = await resp.json().catch(() => ({}))
+      const msg =
+        typeof errBody?.error === 'string' ? errBody.error : `导出诊断包失败 (${resp.status})`
+      throw new Error(msg)
+    }
+    const blob = await resp.blob()
+    const disp = resp.headers.get('Content-Disposition') || ''
+    const match = /filename="?([^";]+)"?/i.exec(disp)
+    const filename = match?.[1] || `rockpan-diagnostics-${Date.now()}.zip`
+    const objURL = URL.createObjectURL(blob)
+    try {
+      const a = document.createElement('a')
+      a.href = objURL
+      a.download = filename
+      a.style.display = 'none'
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(objURL), 3000)
+    }
+    return { filename, size_bytes: blob.size }
   },
   saveMount(body: {
     id?: string

@@ -132,3 +132,106 @@ func TestVFSCacheInvalidationAndZeroByteStagingFallback(t *testing.T) {
 		t.Fatalf("写入后应失效缓存并重新拉取 1 次 List（累计 2 次），实际=%d", listCalls.Load())
 	}
 }
+
+func TestFiveScenarioProfilesAndHotSwitchWithoutRemount(t *testing.T) {
+	// 1. 精确对齐设计方案 §23.2 五档 TTL、连接数、分片与直链策略。
+	cases := []struct {
+		profile   string
+		wantTTL   time.Duration
+		wantConn  int
+		wantChunk int64
+		wantMode  string
+	}{
+		{ProfileStream, 60 * time.Second, 16, 4 * 1024 * 1024, "redirect"},
+		{ProfileBackup, 5 * time.Minute, 8, 1 * 1024 * 1024, "auto"},
+		{ProfileTransfer, 0, 32, 16 * 1024 * 1024, "redirect"},
+		{ProfileDocs, 10 * time.Minute, 4, 64 * 1024, "redirect"},
+		{ProfileObsidian, 2 * time.Minute, 4, 64 * 1024, "proxy"},
+	}
+	for _, tc := range cases {
+		if got := ProfileTTL(tc.profile); got != tc.wantTTL {
+			t.Fatalf("ProfileTTL(%q) = %v, want %v", tc.profile, got, tc.wantTTL)
+		}
+		spec := LookupProfile(tc.profile)
+		if spec.MaxConnections != tc.wantConn || spec.ChunkBytes != tc.wantChunk {
+			t.Fatalf("LookupProfile(%q) 预算不符: got conn=%d chunk=%d", tc.profile, spec.MaxConnections, spec.ChunkBytes)
+		}
+		if eff := EffectiveLinkMode(tc.profile, "auto"); eff != tc.wantMode {
+			t.Fatalf("EffectiveLinkMode(%q, auto) = %q, want %q", tc.profile, eff, tc.wantMode)
+		}
+	}
+	// obsidian 即使配置了 redirect 也必须强制走 proxy 保 ETag。
+	if eff := EffectiveLinkMode(ProfileObsidian, "redirect"); eff != "proxy" {
+		t.Fatalf("obsidian 必须强制 proxy，实际=%q", eff)
+	}
+
+	// 2. 验证运行期免重挂热切换：docs(10m 缓存) -> transfer(0 缓存) -> obsidian(强制 proxy + 2m 缓存)。
+	ctx := context.Background()
+	now := time.Now()
+	v := New(Config{
+		StagingDir: t.TempDir(),
+		Now:        func() time.Time { return now },
+	})
+	var listCalls atomic.Int32
+	fake := fakedriver.New("acc-hot", "139Yun", nil)
+	_ = fake.Put(ctx, "/", "readme.md", bytes.NewReader([]byte("# RockPan")), 9, now)
+	fake.SetFaultHook(func(op, _ string) error {
+		if op == "list" {
+			listCalls.Add(1)
+		}
+		return nil
+	})
+
+	if err := v.Mount(store.Mount{
+		ID:        "m-hot",
+		AccountID: "acc-hot",
+		VFSPath:   "/notes",
+		Profile:   ProfileDocs,
+	}, fake); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _ = v.List(ctx, "/notes")
+	_, _ = v.List(ctx, "/notes")
+	if listCalls.Load() != 1 {
+		t.Fatalf("docs 档期望命中缓存仅触发 1 次 List，实际=%d", listCalls.Load())
+	}
+
+	// 热切换为 transfer（0 缓存）：旧缓存立即失效，连续两次 List 均穿透到底层驱动。
+	updTransfer, err := v.UpdateMountProfile("/notes", ProfileTransfer, "")
+	if err != nil {
+		t.Fatalf("热切换至 transfer 失败: %v", err)
+	}
+	if updTransfer.Profile != ProfileTransfer || updTransfer.LinkMode != "auto" {
+		t.Fatalf("transfer 挂载状态异常: %+v", updTransfer)
+	}
+	_, _ = v.List(ctx, "/notes")
+	_, _ = v.List(ctx, "/notes")
+	if listCalls.Load() != 3 {
+		t.Fatalf("transfer 档不缓存，连续两次 List 应各触发 1 次底层请求（累计 3 次），实际=%d", listCalls.Load())
+	}
+
+	// 热切换为 obsidian：自动锁定 LinkMode=proxy，2min 缓存重新生效。
+	updObs, err := v.UpdateMountProfile("/notes", ProfileObsidian, "redirect")
+	if err != nil {
+		t.Fatalf("热切换至 obsidian 失败: %v", err)
+	}
+	if updObs.Profile != ProfileObsidian || updObs.LinkMode != "proxy" {
+		t.Fatalf("obsidian 应强制锁定 LinkMode=proxy，实际=%+v", updObs)
+	}
+	_, _ = v.List(ctx, "/notes")
+	_, _ = v.List(ctx, "/notes")
+	if listCalls.Load() != 4 {
+		t.Fatalf("obsidian 档 2min 缓存生效后应仅新增 1 次 List（累计 4 次），实际=%d", listCalls.Load())
+	}
+	now = now.Add(3 * time.Minute)
+	_, _ = v.List(ctx, "/notes")
+	if listCalls.Load() != 5 {
+		t.Fatalf("超过 obsidian 2min TTL 后应重新拉取（累计 5 次），实际=%d", listCalls.Load())
+	}
+
+	// 非法档位必须被拒绝且不破坏原挂载绑定。
+	if _, badErr := v.UpdateMountProfile("/notes", "unknown-mode", ""); badErr == nil {
+		t.Fatalf("非法 profile 期望返回错误")
+	}
+}

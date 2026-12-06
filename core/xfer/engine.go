@@ -23,9 +23,9 @@ import (
 )
 
 const (
-	defaultConcurrency = 3
+	defaultWorkerPool  = 8
 	defaultIdleTimeout = 30 * time.Second
-	defaultChunkSize   = 8 * 1024 * 1024 // 8 MiB 逻辑分片粒度
+	defaultChunkSize   = 8 * 1024 * 1024 // 8 MiB 兜底逻辑分片粒度（未绑定挂载点时使用）
 )
 
 var errTaskPaused = errors.New("xfer: task paused by user")
@@ -40,17 +40,20 @@ type Config struct {
 }
 
 type runningEntry struct {
-	cancel context.CancelFunc
-	paused bool
+	cancel      context.CancelFunc
+	paused      bool
+	mountPrefix string
 }
 
 // Engine 调度上传与断点下载工作协程池。
 type Engine struct {
-	st          *store.Store
-	vfs         *vfs.VFS
-	maxConc     int
-	idleTimeout time.Duration
-	chunkSize   int64
+	st             *store.Store
+	vfs            *vfs.VFS
+	maxConc        int
+	fixedMaxConc   bool
+	idleTimeout    time.Duration
+	chunkSize      int64
+	fixedChunkSize bool
 
 	wakeCh chan struct{}
 	stopCh chan struct{}
@@ -63,28 +66,56 @@ type Engine struct {
 
 // NewEngine 创建并初始化断点传输调度引擎。
 func NewEngine(cfg Config) *Engine {
+	fixedConc := cfg.MaxConcurrent > 0
 	conc := cfg.MaxConcurrent
 	if conc <= 0 {
-		conc = defaultConcurrency
+		conc = defaultWorkerPool
 	}
 	idle := cfg.IdleTimeout
 	if idle <= 0 {
 		idle = defaultIdleTimeout
 	}
+	fixedChunk := cfg.ChunkSize > 0
 	cSize := cfg.ChunkSize
 	if cSize <= 0 {
 		cSize = defaultChunkSize
 	}
 	return &Engine{
-		st:          cfg.Store,
-		vfs:         cfg.VFS,
-		maxConc:     conc,
-		idleTimeout: idle,
-		chunkSize:   cSize,
-		wakeCh:      make(chan struct{}, 1),
-		stopCh:      make(chan struct{}),
-		running:     make(map[string]*runningEntry),
+		st:             cfg.Store,
+		vfs:            cfg.VFS,
+		maxConc:        conc,
+		fixedMaxConc:   fixedConc,
+		idleTimeout:    idle,
+		chunkSize:      cSize,
+		fixedChunkSize: fixedChunk,
+		wakeCh:         make(chan struct{}, 1),
+		stopCh:         make(chan struct{}),
+		running:        make(map[string]*runningEntry),
 	}
+}
+
+// ResolveTaskBudget 按目标虚拟路径所属挂载点的场景配置档（§23.2）动态计算并发预算、分片粒度与重试次数。
+func (e *Engine) ResolveTaskBudget(vfsPath string) (maxConn int, chunkBytes int64, maxRetries int, mountPrefix string) {
+	maxConn = e.maxConc
+	chunkBytes = e.chunkSize
+	maxRetries = 1
+
+	if e.vfs != nil && vfsPath != "" {
+		if binding, _, err := e.vfs.Resolve(vfsPath); err == nil {
+			mountPrefix = binding.Mount.VFSPath
+			spec := vfs.LookupProfile(binding.Mount.Profile)
+			if !e.fixedMaxConc && spec.MaxConnections > 0 {
+				maxConn = spec.MaxConnections
+			}
+			if !e.fixedChunkSize && spec.ChunkBytes > 0 {
+				chunkBytes = spec.ChunkBytes
+			}
+			if spec.MaxRetries > 1 {
+				maxRetries = spec.MaxRetries
+			}
+		}
+	}
+	return maxConn, chunkBytes, maxRetries, mountPrefix
 }
 
 // Start 重置上次未退出的中断任务并启动后台受预算限制的工作协程组。
@@ -171,9 +202,13 @@ func (e *Engine) Enqueue(ctx context.Context, accountID, direction, localPath, v
 	}
 
 	if total > 0 {
+		_, effChunk, _, _ := e.ResolveTaskBudget(vfsPath)
+		if effChunk <= 0 {
+			effChunk = e.chunkSize
+		}
 		var chunks []store.XferChunk
-		for idx, off := 0, int64(0); off < total; idx, off = idx+1, off+e.chunkSize {
-			ln := e.chunkSize
+		for idx, off := 0, int64(0); off < total; idx, off = idx+1, off+effChunk {
+			ln := effChunk
 			if off+ln > total {
 				ln = total - off
 			}
@@ -271,10 +306,18 @@ func (e *Engine) pickAndExecuteOne() bool {
 	}
 
 	var picked *store.XferTask
+	var pickedMountPrefix string
+	var pickedMaxRetries int
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
 		return false
+	}
+	mountActive := make(map[string]int, len(e.running))
+	for _, r := range e.running {
+		if r.mountPrefix != "" {
+			mountActive[r.mountPrefix]++
+		}
 	}
 	for i := range tasks {
 		t := &tasks[i]
@@ -284,7 +327,13 @@ func (e *Engine) pickAndExecuteOne() bool {
 		if _, busy := e.running[t.ID]; busy {
 			continue
 		}
+		mntConc, _, retries, mntPrefix := e.ResolveTaskBudget(t.VFSPath)
+		if mntPrefix != "" && mntConc > 0 && mountActive[mntPrefix] >= mntConc {
+			continue
+		}
 		picked = t
+		pickedMountPrefix = mntPrefix
+		pickedMaxRetries = retries
 		break
 	}
 	if picked == nil {
@@ -293,7 +342,7 @@ func (e *Engine) pickAndExecuteOne() bool {
 	}
 
 	taskCtx, taskCancel := context.WithCancel(context.Background())
-	entry := &runningEntry{cancel: taskCancel}
+	entry := &runningEntry{cancel: taskCancel, mountPrefix: pickedMountPrefix}
 	e.running[picked.ID] = entry
 	e.mu.Unlock()
 
@@ -301,11 +350,26 @@ func (e *Engine) pickAndExecuteOne() bool {
 	_ = e.st.UpdateXferStatus(updCtx, picked.ID, "running", "")
 	updCancel()
 
+	if pickedMaxRetries < 1 {
+		pickedMaxRetries = 1
+	}
 	var runErr error
-	if picked.Direction == "download" {
-		runErr = e.executeDownload(taskCtx, *picked, entry)
-	} else {
-		runErr = e.executeUpload(taskCtx, *picked, entry)
+	for attempt := 1; attempt <= pickedMaxRetries; attempt++ {
+		if picked.Direction == "download" {
+			runErr = e.executeDownload(taskCtx, *picked, entry)
+		} else {
+			runErr = e.executeUpload(taskCtx, *picked, entry)
+		}
+		if runErr == nil || errors.Is(runErr, errTaskPaused) || taskCtx.Err() != nil {
+			break
+		}
+		if attempt < pickedMaxRetries {
+			select {
+			case <-taskCtx.Done():
+			case <-e.stopCh:
+			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+			}
+		}
 	}
 
 	e.mu.Lock()

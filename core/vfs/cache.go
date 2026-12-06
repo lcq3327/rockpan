@@ -8,18 +8,9 @@ import (
 	"github.com/lcq3327/rockpan/core/driver"
 )
 
-// ProfileTTL 按挂载预设返回目录元数据缓存有效期（对齐设计方案 §10.2）。
+// ProfileTTL 按挂载预设返回目录元数据缓存有效期（对齐设计方案 §23.2：transfer 为 0 不缓存，backup 为 5min，docs 为 10min）。
 func ProfileTTL(profile string) time.Duration {
-	switch strings.ToLower(strings.TrimSpace(profile)) {
-	case "docs", "backup":
-		return 10 * time.Minute
-	case "obsidian":
-		return 2 * time.Minute
-	case "stream":
-		return 60 * time.Second
-	default:
-		return 60 * time.Second
-	}
+	return LookupProfile(profile).DirCacheTTL
 }
 
 type dirCacheEntry struct {

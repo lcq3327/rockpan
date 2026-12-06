@@ -1,6 +1,7 @@
 package api
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -997,5 +998,218 @@ func TestCryptMountSealingAndShareAPIEndpoints(t *testing.T) {
 	code, _ = doJSONReq(http.MethodDelete, "/api/share/temp-mounts/"+tempMeta.ID, nil)
 	if code != http.StatusOK {
 		t.Fatalf("卸载临时分享挂载失败: %d", code)
+	}
+}
+
+func TestMountProfileHotSwitchAndDiagnosticsZipZeroCredentialLeak(t *testing.T) {
+	baidu.Register()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "diag_test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	v := vault.New(nil)
+	env, err := v.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	mgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: tmp,
+		TempDir: tmp,
+		Store:   st,
+		Vault:   v,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vfsInst := vfs.New(vfs.Config{StagingDir: tmp})
+	gwSrv, err := gw.NewServer(gw.Config{
+		ListenAddr: "127.0.0.1:0",
+		BasicUser:  "rp-diag-user",
+		BasicKey:   "SUPER_SECRET_GW_KEY_DO_NOT_EXPORT_123",
+		VFS:        vfsInst,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = gwSrv.Start()
+	defer gwSrv.Close(ctx)
+
+	credSecret := "SENSITIVE_REFRESH_TOKEN_NEVER_IN_ZIP_888999"
+	proxySecret := "PROXY_PASSWORD_NEVER_IN_ZIP_777"
+	logSecret := "UPSTREAM_RAW_BEARER_TOKEN_666555"
+	privateDirName := "MyTopSecretFolderPath2026"
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      v,
+		DriverMgr:  mgr,
+		VFS:        vfsInst,
+		Gateway:    gwSrv,
+		ExtraDiagLogsFn: func() []string {
+			return []string{
+				`[aliyundrive_open] token exchange: old_secret_tok_111111 -> ` + logSecret,
+				`Authorization: Bearer ` + logSecret,
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+	doReq := func(method, path string, body any) (*http.Response, []byte) {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	// 1. 创建加密账号（同时在代理地址中故意混入敏感密码，验证导出时仅保留协议名）。
+	accResp, accRaw := doReq(http.MethodPost, "/api/accounts", map[string]any{
+		"driver": "BaiduNetdisk",
+		"label":  "诊断测试盘",
+		"proxy":  "socks5://myuser:" + proxySecret + "@127.0.0.1:1080",
+		"addition": map[string]any{
+			"client_id":     "cid-diag",
+			"client_secret": "CSEC_NEVER_EXPORT_444",
+			"refresh_token": credSecret,
+		},
+	})
+	if accResp.StatusCode != http.StatusOK {
+		t.Fatalf("创建测试账号失败: %d %s", accResp.StatusCode, string(accRaw))
+	}
+	var createdAcc struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(accRaw, &createdAcc)
+
+	// 写入探针记录与含深层目录的挂载配置，并在内存中挂入 VFS。
+	_ = st.AppendProbeLog(ctx, store.ProbeLog{
+		AccountID: createdAcc.ID,
+		OK:        true,
+		LatencyMs: 42,
+	})
+	mnt := store.Mount{
+		ID:        "mnt-diag",
+		AccountID: createdAcc.ID,
+		VFSPath:   "/z-diag",
+		RootID:    "/" + privateDirName + "/Notes",
+		Letter:    "Z:",
+		Profile:   vfs.ProfileDocs,
+		LinkMode:  "auto",
+	}
+	if err := st.SaveMount(ctx, mnt); err != nil {
+		t.Fatal(err)
+	}
+	fake := fakedriver.New(createdAcc.ID, "BaiduNetdisk", nil)
+	if err := vfsInst.Mount(mnt, fake); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 运行期调用 /api/mounts/{id}/profile 热切换为 obsidian，验证 hot_applied=true 且强制 proxy。
+	profResp, profRaw := doReq(http.MethodPost, "/api/mounts/mnt-diag/profile", map[string]any{
+		"profile": "obsidian",
+	})
+	if profResp.StatusCode != http.StatusOK {
+		t.Fatalf("热切换场景档失败: %d %s", profResp.StatusCode, string(profRaw))
+	}
+	var profData struct {
+		Profile           string `json:"profile"`
+		LinkMode          string `json:"link_mode"`
+		EffectiveLinkMode string `json:"effective_link_mode"`
+		HotApplied        bool   `json:"hot_applied"`
+	}
+	_ = json.Unmarshal(profRaw, &profData)
+	if !profData.HotApplied || profData.Profile != "obsidian" || profData.EffectiveLinkMode != "proxy" {
+		t.Fatalf("热切换返回状态不符预期: %+v", profData)
+	}
+	resolvedBind, _, err := vfsInst.Resolve("/z-diag/test.md")
+	if err != nil || resolvedBind.Mount.Profile != "obsidian" || resolvedBind.Mount.LinkMode != "proxy" {
+		t.Fatalf("VFS 内存挂载未实时热更新: %+v err=%v", resolvedBind.Mount, err)
+	}
+
+	// 3. 导出脱敏诊断包 ZIP，逐个解压文件断言零凭据泄漏与必要诊断文件齐全。
+	zipResp, zipBytes := doReq(http.MethodGet, "/api/diagnostics/export", nil)
+	if zipResp.StatusCode != http.StatusOK {
+		t.Fatalf("导出诊断包失败: %d %s", zipResp.StatusCode, string(zipBytes))
+	}
+	if ct := zipResp.Header.Get("Content-Type"); ct != "application/zip" {
+		t.Fatalf("期望 Content-Type=application/zip，实际=%q", ct)
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("解析返回的诊断包 ZIP 失败: %v", err)
+	}
+
+	foundFiles := make(map[string]string, len(zr.File))
+	forbiddenSubstrings := []string{
+		credSecret,
+		"CSEC_NEVER_EXPORT_444",
+		proxySecret,
+		logSecret,
+		"old_secret_tok_111111",
+		"SUPER_SECRET_GW_KEY_DO_NOT_EXPORT_123",
+		privateDirName,
+		string(env.WrappedDEK),
+	}
+	for _, f := range zr.File {
+		rc, openErr := f.Open()
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		content, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		text := string(content)
+		foundFiles[f.Name] = text
+
+		for _, secret := range forbiddenSubstrings {
+			if secret != "" && strings.Contains(text, secret) {
+				t.Fatalf("严重安全违规：诊断包文件 %s 泄漏了敏感字段 %q！内容:\n%s", f.Name, secret, text)
+			}
+		}
+	}
+
+	for _, must := range []string{"manifest.json", "preflight.json", "mounts.json", "drivers_health.json", "xfer_summary.json", "recent_logs.jsonl"} {
+		if _, ok := foundFiles[must]; !ok {
+			t.Fatalf("诊断包缺少必需文件 %s", must)
+		}
+	}
+	if !strings.Contains(foundFiles["mounts.json"], `"profile": "obsidian"`) {
+		t.Fatalf("mounts.json 未反映热切换后的 obsidian 场景档: %s", foundFiles["mounts.json"])
+	}
+	if !strings.Contains(foundFiles["mounts.json"], `"d=2:Notes"`) {
+		t.Fatalf("mounts.json 未按 SafePath 脱敏深层挂载子路径: %s", foundFiles["mounts.json"])
+	}
+	if !strings.Contains(foundFiles["recent_logs.jsonl"], "update_mount_profile") {
+		t.Fatalf("recent_logs.jsonl 未记录热切换结构化日志: %s", foundFiles["recent_logs.jsonl"])
 	}
 }

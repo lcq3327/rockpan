@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -36,6 +37,32 @@ var relayBufPool = sync.Pool{
 		b := make([]byte, relayBufSize)
 		return &b
 	},
+}
+
+func init() {
+	// 预注册 Obsidian 笔记库与常见文档/媒体扩展名到内存 MIME 表，
+	// 避免 Windows 下 mime.TypeByExtension 对大量 .md/.canvas 文件逐个发起 HKCR 注册表系统调用。
+	presetMIMEs := map[string]string{
+		".md":       "text/markdown; charset=utf-8",
+		".markdown": "text/markdown; charset=utf-8",
+		".canvas":   "application/json",
+		".yaml":     "application/yaml",
+		".yml":      "application/yaml",
+		".toml":     "application/toml",
+		".txt":      "text/plain; charset=utf-8",
+		".csv":      "text/csv; charset=utf-8",
+		".mp4":      "video/mp4",
+		".mkv":      "video/x-matroska",
+		".mp3":      "audio/mpeg",
+		".flac":     "audio/flac",
+		".zip":      "application/zip",
+		".docx":     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		".xlsx":     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		".pptx":     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	}
+	for ext, typ := range presetMIMEs {
+		_ = mime.AddExtensionType(ext, typ)
+	}
 }
 
 // Config 定义 WebDAV 与流中继网关参数。
@@ -200,18 +227,48 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 4. PUT 的 If-Match ETag 条件并发保护（兼容 Obsidian Remotely Save 防覆盖冲突）。
+	// 4. PROPPATCH 优雅返回 501 Not Implemented（设计方案 §23.3：避免探测自定义属性的客户端把 403/500 当成致命故障）。
+	if r.Method == "PROPPATCH" {
+		http.Error(w, "Not Implemented", http.StatusNotImplemented)
+		return
+	}
+
+	// 5. PUT 的 If-Match / If-None-Match ETag 条件并发保护（兼容 Obsidian Remotely Save 冲突检测与防覆盖新建）。
 	if r.Method == http.MethodPut {
-		if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" && ifMatch != "*" {
+		ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
+		ifNoneMatch := strings.TrimSpace(r.Header.Get("If-None-Match"))
+		if ifMatch != "" || ifNoneMatch != "" {
 			ent, statErr := s.cfg.VFS.Stat(r.Context(), r.URL.Path)
-			if statErr != nil || computeETag(ent.ModTime, ent.Size) != ifMatch {
-				http.Error(w, "Precondition Failed", http.StatusPreconditionFailed)
+			if statErr != nil && !errors.Is(statErr, errs.ErrNotFound) {
+				http.Error(w, statErr.Error(), errs.HTTPStatus(statErr))
 				return
+			}
+			exists := statErr == nil
+			curETag := ""
+			if exists && !ent.IsDir {
+				curETag = computeETag(ent.ModTime, ent.Size)
+			}
+			if ifMatch != "" {
+				if !exists || ent.IsDir || !etagMatchesHeader(ifMatch, curETag, false) {
+					http.Error(w, "Precondition Failed", http.StatusPreconditionFailed)
+					return
+				}
+			}
+			if ifNoneMatch != "" {
+				if ifNoneMatch == "*" {
+					if exists {
+						http.Error(w, "Precondition Failed", http.StatusPreconditionFailed)
+						return
+					}
+				} else if exists && !ent.IsDir && etagMatchesHeader(ifNoneMatch, curETag, true) {
+					http.Error(w, "Precondition Failed", http.StatusPreconditionFailed)
+					return
+				}
 			}
 		}
 	}
 
-	// 5. 文件 GET / HEAD 走智能 302 或流式 1MiB 缓冲 Range 中继；目录与其他 WebDAV 方法交由 DAV Class 2 处理器。
+	// 6. 文件 GET / HEAD 走条件缓存校验、智能 302 或流式 1MiB 缓冲 Range 中继；目录与其他 WebDAV 方法交由 DAV Class 2 处理器。
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		ent, err := s.cfg.VFS.Stat(r.Context(), r.URL.Path)
 		if err != nil {
@@ -260,6 +317,22 @@ func (s *Server) handleSignedStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveFileContent(w http.ResponseWriter, r *http.Request, vfsPath string, ent driver.Entry) {
+	preETag := computeETag(ent.ModTime, ent.Size)
+	if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" {
+		if !etagMatchesHeader(ifMatch, preETag, false) {
+			http.Error(w, "Precondition Failed", http.StatusPreconditionFailed)
+			return
+		}
+	}
+	if ifNoneMatch := strings.TrimSpace(r.Header.Get("If-None-Match")); ifNoneMatch != "" {
+		if etagMatchesHeader(ifNoneMatch, preETag, true) {
+			w.Header().Set("ETag", preETag)
+			w.Header().Set("Last-Modified", ent.ModTime.UTC().Format(http.TimeFormat))
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+
 	lk, binding, err := s.cfg.VFS.ResolveLink(r.Context(), vfsPath, r.Header)
 	if err != nil {
 		http.Error(w, err.Error(), errs.HTTPStatus(err))
@@ -271,8 +344,8 @@ func (s *Server) serveFileContent(w http.ResponseWriter, r *http.Request, vfsPat
 		totalSize = lk.ContentLength
 	}
 
-	// 判断是否可直接签发 302（条件：挂载点未强制 proxy、驱动非 MustProxy/PreferProxy、无需附加鉴权/UA Header、且通过 SSRF 校验）。
-	linkMode := strings.ToLower(strings.TrimSpace(binding.Mount.LinkMode))
+	// 按挂载点生效的场景配置档决定分流策略（obsidian 强制 proxy 保 ETag；stream/docs/transfer 默认优先 302）。
+	linkMode := vfs.EffectiveLinkMode(binding.Mount.Profile, binding.Mount.LinkMode)
 	canRedirect := linkMode != "proxy" &&
 		lk.URL != "" &&
 		len(lk.Header) == 0 &&
@@ -423,4 +496,34 @@ func isAllowedRequestHost(hostPort string) bool {
 		h = strings.Trim(h, "[]")
 	}
 	return isLoopbackHost(h)
+}
+
+// etagMatchesHeader 按 RFC 7232 匹配 If-Match（强比较）或 If-None-Match（允许 W/ 弱比较）条件列表。
+func etagMatchesHeader(headerVal, currentETag string, allowWeak bool) bool {
+	raw := strings.TrimSpace(headerVal)
+	if raw == "" || currentETag == "" {
+		return false
+	}
+	if raw == "*" {
+		return true
+	}
+	for _, part := range strings.Split(raw, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "" {
+			continue
+		}
+		if strings.HasPrefix(cand, "W/") || strings.HasPrefix(cand, "w/") {
+			if !allowWeak {
+				continue
+			}
+			cand = strings.TrimSpace(cand[2:])
+		}
+		if cand == currentETag {
+			return true
+		}
+		if !strings.Contains(cand, `"`) && `"`+cand+`"` == currentETag {
+			return true
+		}
+	}
+	return false
 }

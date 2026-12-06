@@ -78,12 +78,17 @@ func (v *VFS) Mount(m store.Mount, drv driver.FSDriver) error {
 		return errs.WrapWithDetail(errs.ErrNotSupported, "vfs", "mount", "nil_driver", "挂载驱动实例不能为空", nil)
 	}
 	m.VFSPath = mp
-	if m.Profile == "" {
-		m.Profile = "stream"
+	normProf, ok := NormalizeProfile(m.Profile)
+	if !ok {
+		// 兼容历史库表或旧配置中的非标档位名（如 "media"），自动归一到默认 stream 档而不阻断挂载。
+		normProf = ProfileStream
 	}
-	if m.LinkMode == "" {
-		m.LinkMode = "auto"
+	m.Profile = normProf
+	normLM, lmErr := NormalizeLinkModeForProfile(m.Profile, m.LinkMode)
+	if lmErr != nil {
+		return lmErr
 	}
+	m.LinkMode = normLM
 	if m.CreatedAt == 0 {
 		m.CreatedAt = v.nowFn().Unix()
 	}
@@ -93,6 +98,36 @@ func (v *VFS) Mount(m store.Mount, drv driver.FSDriver) error {
 	v.mu.Unlock()
 	v.cache.invalidateMount(mp)
 	return nil
+}
+
+// UpdateMountProfile 在不卸载驱动、不断开本地盘符的前提下热更新挂载点的场景配置档与分流模式，并立即清空旧缓存。
+func (v *VFS) UpdateMountProfile(vfsPath, profile, linkMode string) (store.Mount, error) {
+	if strings.TrimSpace(profile) == "" {
+		return store.Mount{}, errs.WrapWithDetail(errs.ErrNotSupported, "vfs", "update_profile", "empty_profile", "场景配置档不能为空", nil)
+	}
+	normProf, ok := NormalizeProfile(profile)
+	if !ok {
+		return store.Mount{}, errs.WrapWithDetail(errs.ErrNotSupported, "vfs", "update_profile", "invalid_profile", "不支持的场景配置档: "+profile, nil)
+	}
+	normLM, err := NormalizeLinkModeForProfile(normProf, linkMode)
+	if err != nil {
+		return store.Mount{}, err
+	}
+
+	mp := cleanVFSPath(vfsPath)
+	v.mu.Lock()
+	binding, exists := v.mounts[mp]
+	if !exists {
+		v.mu.Unlock()
+		return store.Mount{}, errs.Wrap(errs.ErrNotFound, "vfs", "update_profile", nil)
+	}
+	binding.Mount.Profile = normProf
+	binding.Mount.LinkMode = normLM
+	v.mounts[mp] = binding
+	v.mu.Unlock()
+
+	v.cache.invalidateMount(mp)
+	return binding.Mount, nil
 }
 
 // Unmount 卸载指定 VFS 挂载点并清空对应缓存。
@@ -209,8 +244,10 @@ func (v *VFS) Stat(ctx context.Context, vfsPath string) (driver.Entry, error) {
 
 	parentCloudDir := stdpath.Dir(cloudPath)
 	cloudBase := stdpath.Base(cloudPath)
-	if cached, ok := v.cache.lookupChild(mp, parentCloudDir, cloudBase); ok {
-		return toVFSEntry(cleanP, cached), nil
+	if ProfileTTL(binding.Mount.Profile) > 0 {
+		if cached, ok := v.cache.lookupChild(mp, parentCloudDir, cloudBase); ok {
+			return toVFSEntry(cleanP, cached), nil
+		}
 	}
 
 	ent, err := binding.Driver.Stat(ctx, cloudPath)
@@ -250,7 +287,11 @@ func (v *VFS) List(ctx context.Context, vfsPath string) ([]driver.Entry, error) 
 	mp := binding.Mount.VFSPath
 	ttl := ProfileTTL(binding.Mount.Profile)
 
-	rawEntries, hit := v.cache.get(mp, cloudDir)
+	var rawEntries []driver.Entry
+	var hit bool
+	if ttl > 0 {
+		rawEntries, hit = v.cache.get(mp, cloudDir)
+	}
 	if !hit {
 		rawEntries, err = binding.Driver.List(ctx, cloudDir)
 		if err != nil {

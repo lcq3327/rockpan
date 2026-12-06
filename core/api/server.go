@@ -56,6 +56,7 @@ type Config struct {
 	CryptKDF           *vfs.CryptKDFParams
 	WoPanRoundTripper  http.RoundTripper
 	OAuthHTTPClient    *http.Client
+	ExtraDiagLogsFn    func() []string
 }
 
 // Server 提供受随机会话保护的本机 UI 桥接服务。
@@ -63,6 +64,7 @@ type Server struct {
 	cfg           Config
 	launchCode    string
 	authKey       string
+	diagLogs      *diagLogRing
 	statusNotes   sync.Map
 	scanSessions  sync.Map
 	smsSessions   sync.Map
@@ -103,6 +105,7 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg:        cfg,
 		launchCode: lc,
 		authKey:    ak,
+		diagLogs:   newDiagLogRing(diagLogRingCapacity),
 	}
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
@@ -283,6 +286,11 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleListMounts(w, r)
 	case path == "/api/mounts" && r.Method == http.MethodPost:
 		s.handleSaveMount(w, r)
+	case path == "/api/profiles" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"profiles": vfs.AllProfiles()})
+	case strings.HasPrefix(path, "/api/mounts/") && strings.HasSuffix(path, "/profile") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/mounts/"), "/profile")
+		s.handleUpdateMountProfile(w, r, id)
 	case strings.HasPrefix(path, "/api/mounts/") && strings.HasSuffix(path, "/toggle") && r.Method == http.MethodPost:
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/mounts/"), "/toggle")
 		s.handleToggleMount(w, r, id)
@@ -292,6 +300,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/mounts/") && r.Method == http.MethodDelete:
 		id := strings.TrimPrefix(path, "/api/mounts/")
 		s.handleDeleteMount(w, r, id)
+	case path == "/api/diagnostics/export" && r.Method == http.MethodGet:
+		s.handleExportDiagnostics(w, r)
 	case path == "/api/xfer/tasks" && r.Method == http.MethodGet:
 		s.handleListXferTasks(w, r)
 	case path == "/api/xfer/tasks" && r.Method == http.MethodPost:
@@ -525,10 +535,11 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	var mountedLetter string
 	if req.AutoMount && strings.TrimSpace(req.Letter) != "" {
 		if normL, lErr := platform.NormalizeDriveLetter(req.Letter); lErr == nil {
-			prof := req.Profile
-			if prof == "" {
-				prof = "stream"
+			prof, ok := vfs.NormalizeProfile(req.Profile)
+			if !ok {
+				prof = vfs.ProfileStream
 			}
+			lm, _ := vfs.NormalizeLinkModeForProfile(prof, "")
 			mSuf, _ := randomHex(4)
 			mnt := store.Mount{
 				ID:        "mnt-" + mSuf,
@@ -537,7 +548,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 				Letter:    normL,
 				Profile:   prof,
 				AutoMount: true,
-				LinkMode:  "auto",
+				LinkMode:  lm,
 			}
 			if s.cfg.Store.SaveMount(ctx, mnt) == nil {
 				if s.ActivateMount(ctx, mnt) == nil {
@@ -546,6 +557,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	s.RecordAuditEvent(accID, req.Driver, "create_account", "/", 0, nil, "account sealed in vault")
 	writeJSON(w, http.StatusOK, map[string]any{"id": accID, "mounted_letter": mountedLetter})
 }
 
@@ -872,6 +884,7 @@ func (s *Server) handleListMounts(w http.ResponseWriter, r *http.Request) {
 		a := accMap[m.AccountID]
 		am, isActive := actMap[strings.ToUpper(m.Letter)]
 		cryptEnv, _ := s.loadCryptMountEnvelope(ctx, m.ID)
+		spec := vfs.LookupProfile(m.Profile)
 		out = append(out, map[string]any{
 			"id":                  m.ID,
 			"account_id":          m.AccountID,
@@ -879,8 +892,9 @@ func (s *Server) handleListMounts(w http.ResponseWriter, r *http.Request) {
 			"driver":              a.Driver,
 			"vfs_path":            m.VFSPath,
 			"letter":              m.Letter,
-			"profile":             m.Profile,
+			"profile":             spec.Name,
 			"link_mode":           m.LinkMode,
+			"effective_link_mode": vfs.EffectiveLinkMode(spec.Name, m.LinkMode),
 			"read_only":           m.ReadOnly,
 			"auto_mount":          m.AutoMount,
 			"active":              isActive,
@@ -892,6 +906,7 @@ func (s *Server) handleListMounts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mounts":       out,
 		"free_letters": free,
+		"profiles":     vfs.AllProfiles(),
 	})
 }
 
@@ -923,6 +938,17 @@ func (s *Server) handleSaveMount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	normProf, profOK := vfs.NormalizeProfile(req.Profile)
+	if !profOK {
+		writeJSONError(w, http.StatusBadRequest, "不支持的场景配置档")
+		return
+	}
+	normLM, lmErr := vfs.NormalizeLinkModeForProfile(normProf, req.LinkMode)
+	if lmErr != nil {
+		writeJSONError(w, http.StatusBadRequest, lmErr.Error())
+		return
+	}
+
 	mntID := strings.TrimSpace(req.ID)
 	if mntID == "" {
 		suf, _ := randomHex(4)
@@ -934,10 +960,10 @@ func (s *Server) handleSaveMount(w http.ResponseWriter, r *http.Request) {
 		AccountID: req.AccountID,
 		VFSPath:   vfsSlug,
 		Letter:    letter,
-		Profile:   req.Profile,
+		Profile:   normProf,
 		ReadOnly:  req.ReadOnly,
 		AutoMount: req.AutoMount,
-		LinkMode:  req.LinkMode,
+		LinkMode:  normLM,
 	}
 	if err := s.cfg.Store.SaveMount(ctx, m); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -953,6 +979,67 @@ func (s *Server) handleSaveMount(w http.ResponseWriter, r *http.Request) {
 		active = true
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": mntID, "active": active})
+}
+
+func (s *Server) handleUpdateMountProfile(w http.ResponseWriter, r *http.Request, mntID string) {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	var req struct {
+		Profile  string `json:"profile"`
+		LinkMode string `json:"link_mode"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "请求参数非法")
+		return
+	}
+	if strings.TrimSpace(req.Profile) == "" {
+		writeJSONError(w, http.StatusBadRequest, "场景配置档不能为空")
+		return
+	}
+	normProf, ok := vfs.NormalizeProfile(req.Profile)
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "不支持的场景配置档: "+req.Profile)
+		return
+	}
+	normLM, err := vfs.NormalizeLinkModeForProfile(normProf, req.LinkMode)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	m, err := s.cfg.Store.GetMount(ctx, mntID)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	m.Profile = normProf
+	m.LinkMode = normLM
+	if err := s.cfg.Store.SaveMount(ctx, m); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	hotApplied := false
+	if s.cfg.VFS != nil {
+		if _, vErr := s.cfg.VFS.UpdateMountProfile(m.VFSPath, normProf, normLM); vErr == nil {
+			hotApplied = true
+		} else if !errors.Is(vErr, errs.ErrNotFound) {
+			writeJSONError(w, errs.HTTPStatus(vErr), vErr.Error())
+			return
+		}
+	}
+
+	effLM := vfs.EffectiveLinkMode(normProf, normLM)
+	s.RecordAuditEvent(m.AccountID, "vfs", "update_mount_profile", m.VFSPath, time.Since(start), nil, "profile="+normProf+",effective_link_mode="+effLM)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":                  m.ID,
+		"profile":             normProf,
+		"link_mode":           normLM,
+		"effective_link_mode": effLM,
+		"hot_applied":         hotApplied,
+	})
 }
 
 func (s *Server) handleToggleMount(w http.ResponseWriter, r *http.Request, mntID string) {

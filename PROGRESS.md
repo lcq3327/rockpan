@@ -8,8 +8,8 @@
 
 ## 当前状态
 
-- 阶段：切片 1 已全量交付完成（S1-01～S1-12 全绿，进入 2 周真实自用验证期）
-- 已完成卡片：16（M0-01～03, S1-01～13） + 切片 1 架构拆卡（S1-00）
+- 阶段：切片 3 进行中（切片 1～2 已全量收官，S3-01 已完成）
+- 已完成卡片：24（M0-01～03, S1-00～14, S2-01～06, S3-01）
 - 进行中：无
 - 阻塞：无
 
@@ -145,3 +145,8 @@
 - 已完成：补齐 `core/vault/seal_linux.go`（`0600` 本地密钥文件 + 可选 `/etc/machine-id` 绑定，兼容无状态 Docker/NAS 与主密码双因子），落地 `core/platform/linux`（`/dev/fuse` 与 `fusermount3` 预检、`/proc/mounts` 八进制转义解析与 `ENOTCONN` 崩溃残留清理、64 位 >4GB FUSE 桥及无 cgo 静态回退），交付 `cmd/rockpan-core` 无头守护进程与 `deploy/{Dockerfile,rockpan-core.service}`，通过 `linux/amd64`、`linux/arm64` 纯静态交叉编译与本机冒烟验证
 - 未完成：切片 3（Android `c-shared` JNI 桥、`DocumentsProvider` SAF 接入、五个场景配置档与 AGPL-3.0 三端发布打包）待开卡推进
 - 坑：① Go 构建系统中 `*_linux.go` 文件名后缀自带隐式 `linux` 编译约束，跨平台单测文件不能直接引用 `seal_linux.go` 私有符号，且 Linux 下 `cgofuse` 开启 cgo 时强依赖系统 `<fuse.h>` 头文件，必须以 `linux && cgo && fuse` 与 `!linux || !cgo || !fuse` 双分支隔离才能保证 `CGO_ENABLED=0` 静态交叉编译零报错；② 无状态容器重建会重置 `/root/.config` 与 `/etc/machine-id`，`rockpan-core` 默认须将 `0600` `vault.key` 锚定在持久化 `--data-dir` 卷内并把 `machine-id` 设为显式可选绑定
+
+## S3-01 五档场景配置引擎（§23）免重挂热切换、Obsidian 兼容压测与一键脱敏诊断包 ✅ 2026-12-07
+- 已完成：落地 `core/vfs/profile.go` 五档参数表（`stream`/`backup`/`transfer` 0 缓存/`docs`/`obsidian`）与运行期免重挂热切换 `UpdateMountProfile`，接入 `core/xfer` 动态分片/并发/重试预算；补齐 `core/gw` 的 `obsidian` 强制 `proxy` 保 `ETag`、`If-None-Match`、`PROPPATCH(501)` 与 2,500 小文件无 N+1 压测；实现 `/api/mounts/{id}/profile`、`/api/diagnostics/export` 零明文凭据 `.zip` 导出与桌面 HIG 场景选择器
+- 未完成：Android 核心 JNI 桥 `cmd/rockpan-android`、`core/platform/android` 与 Keystore 封装器待 `S3-02` 推进
+- 坑：① Go 标准库内置 MIME 表不含 `.md`/`.canvas`/`.yaml`，Windows 下 `mime.TypeByExtension` 遇到未注册扩展名会逐次查询 `HKCR` 注册表拖慢大目录 `PROPFIND`，必须在 `core/gw` 启动时预注册常见笔记与文档扩展名（2,500 文件生产态降至 `373ms`）；② 前端接口鉴权强制校验 `X-RockPan-Client: webview`，导出诊断包 `.zip` 不能用裸 `<a href>` 跳转，必须经同源 `fetch` 携带自定义头取 `Blob` 再触发下载
