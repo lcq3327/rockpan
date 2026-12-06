@@ -1,0 +1,87 @@
+package baidu
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"testing"
+
+	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/errs"
+)
+
+func TestSanitizeForcesOfficialDownloadAPIAndDisablesOnlineAPI(t *testing.T) {
+	for _, attempt := range []string{"crack", "crack_video"} {
+		raw := `{
+			"download_api": "` + attempt + `",
+			"use_online_api": true,
+			"api_url_address": "https://api.oplist.org/baiduyun/renewapi",
+			"client_id": "cid-demo",
+			"client_secret": "csec-demo",
+			"refresh_token": "rt-demo-value"
+		}`
+		cleaned, err := SanitizeAddition(raw, false)
+		if err != nil {
+			t.Fatalf("SanitizeAddition(%s) 失败: %v", attempt, err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(cleaned), &got); err != nil {
+			t.Fatalf("解析清洗结果失败: %v", err)
+		}
+		if got["download_api"] != "official" {
+			t.Fatalf("红线校验失败：传入 %q 后 download_api 未被强制洗成 official，实际=%v", attempt, got["download_api"])
+		}
+		if got["use_online_api"] != false || got["api_url_address"] != "" {
+			t.Fatalf("未 opt-in 时应强制关闭 use_online_api 并清空地址，实际=%v", got)
+		}
+	}
+
+	// 未开启 allowOnlineAPI 且缺少 client_id/client_secret 时应拒绝。
+	_, err := SanitizeAddition(`{"refresh_token":"rt-only"}`, false)
+	if !errors.Is(err, errs.ErrNeedRelogin) {
+		t.Fatalf("缺少自建 OAuth client_id/secret 时期望返回 ErrNeedRelogin，实际: %v", err)
+	}
+}
+
+func TestTransportBlocksOnlineTokenAPIWithoutOptIn(t *testing.T) {
+	pt := driver.NewPolicyTransport(http.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("未授权请求不应到达底层网络: %s", req.URL.String())
+		return nil, nil
+	}))
+	ctx := driver.WithAccountRoute(context.Background(), driver.AccountRoute{
+		AccountID:      "acc-baidu",
+		DriverName:     DriverName,
+		AllowOnlineAPI: false,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.oplist.org/baiduyun/renewapi", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pt.RoundTrip(req)
+	if !errors.Is(err, errs.ErrOutboundBlocked) {
+		t.Fatalf("期望拦截 api.oplist.org 并返回 ErrOutboundBlocked，实际: %v", err)
+	}
+}
+
+func TestBaiduToRockErrMapping(t *testing.T) {
+	cases := []struct {
+		in   error
+		want error
+	}{
+		{errors.New("empty files are not allowed by baidu netdisk"), errs.ErrNotSupported},
+		{errors.New("req: [https://pan.baidu.com/rest/2.0/xpan/file] ,errno: 111"), errs.ErrTokenExpired},
+		{errors.New("req: [https://pan.baidu.com/rest/2.0/xpan/nas] ,errno: -6"), errs.ErrNeedRelogin},
+		{errors.New("invalid_grant : refresh token expired"), errs.ErrNeedRelogin},
+		{errors.New("req: [https://pan.baidu.com/rest/2.0/xpan/multimedia] ,errno: 31034"), errs.ErrRateLimited},
+		{errors.New("req: [https://pan.baidu.com/rest/2.0/xpan/file] ,errno: -9"), errs.ErrNotFound},
+		{errors.New("req: [https://pan.baidu.com/rest/2.0/xpan/file] ,errno: -8"), errs.ErrAlreadyExists},
+		{errors.New("req: [https://pan.baidu.com/rest/2.0/xpan/file] ,errno: -10"), errs.ErrQuotaExceeded},
+	}
+	for _, tc := range cases {
+		got := toRockErr("list", tc.in)
+		if !errors.Is(got, tc.want) {
+			t.Fatalf("toRockErr(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
