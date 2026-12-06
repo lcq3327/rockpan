@@ -1,0 +1,323 @@
+// Package main 实现 cmd/rockpan-cli 命令行调试工具：支持加密建号、账号列表、列目录与直链 Header 探针。
+// 凭据一律通过标准输入（--from-json-stdin）传入并立即经 core/vault 加密落盘，禁止出现在命令行参数中。
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/wopan"
+	"github.com/lcq3327/rockpan/core/driver/yun139"
+	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/store"
+	"github.com/lcq3327/rockpan/core/vault"
+)
+
+func registerAdapters() {
+	yun139.Register()
+	wopan.Register()
+	driver.MarkSlice1Initialized()
+}
+
+func openCore(ctx context.Context, dataDir, masterPwd string) (*store.Store, *vault.Vault, *driver.Manager, error) {
+	registerAdapters()
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, nil, nil, err
+	}
+	st, err := store.Open(ctx, filepath.Join(dataDir, "rockpan.db"))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	v := vault.New(nil)
+	vm, err := st.GetVaultMeta(ctx)
+	if errors.Is(err, errs.ErrNotFound) {
+		env, initErr := v.InitNew(masterPwd)
+		if initErr != nil {
+			_ = st.Close()
+			return nil, nil, nil, initErr
+		}
+		if saveErr := st.SaveVaultMeta(ctx, store.VaultMeta{
+			HasMasterPwd: env.HasMasterPwd,
+			WrappedDEK:   env.WrappedDEK,
+			Nonce:        env.Nonce,
+			Salt:         env.Salt,
+		}); saveErr != nil {
+			_ = st.Close()
+			return nil, nil, nil, saveErr
+		}
+	} else if err != nil {
+		_ = st.Close()
+		return nil, nil, nil, err
+	} else {
+		if unlockErr := v.Unlock(vault.Envelope{
+			HasMasterPwd: vm.HasMasterPwd,
+			WrappedDEK:   vm.WrappedDEK,
+			Nonce:        vm.Nonce,
+			Salt:         vm.Salt,
+		}, masterPwd); unlockErr != nil {
+			_ = st.Close()
+			return nil, nil, nil, unlockErr
+		}
+	}
+
+	mgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: dataDir,
+		Store:   st,
+		Vault:   v,
+	})
+	if err != nil {
+		_ = st.Close()
+		return nil, nil, nil, err
+	}
+	return st, v, mgr, nil
+}
+
+func newID(prefix string) string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return prefix + "-" + hex.EncodeToString(b)
+}
+
+func printUsage() {
+	fmt.Print(`RockPan CLI (Slice 1 调试入口)
+
+用法:
+  rockpan-cli [--data-dir <dir>] <command> [args]
+
+命令:
+  account add   --driver <139Yun|WoPan|189CloudPC|BaiduNetdisk|GoogleDrive> --label <名称> [--proxy <url>] --from-json-stdin
+  account list  列出全部已加密保存的账号及状态
+  ls            [--limit 20] <account_id> [path]
+  link-probe    <account_id> <file_path>   探测直链策略、所需 Header 与裸 302 Range 兼容性
+`)
+}
+
+func main() {
+	defaultData := filepath.Join(os.TempDir(), "rockpan-cli-data")
+	if appData := os.Getenv("LOCALAPPDATA"); appData != "" {
+		defaultData = filepath.Join(appData, "RockPan")
+	}
+
+	var dataDir string
+	flag.StringVar(&dataDir, "data-dir", defaultData, "本地加密数据库与运行目录")
+	flag.Usage = printUsage
+	flag.Parse()
+
+	args := flag.Args()
+	if len(args) == 0 {
+		printUsage()
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	masterPwd := os.Getenv("ROCKPAN_MASTER_PASSWORD")
+
+	switch args[0] {
+	case "account":
+		if err := handleAccountCmd(ctx, dataDir, masterPwd, args[1:]); err != nil {
+			fmt.Fprintf(os.Stderr, "错误 [%s]: %v\n", errs.Class(err), err)
+			os.Exit(1)
+		}
+	case "ls", "list":
+		if err := handleListCmd(ctx, dataDir, masterPwd, args[1:]); err != nil {
+			fmt.Fprintf(os.Stderr, "错误 [%s]: %v\n", errs.Class(err), err)
+			os.Exit(1)
+		}
+	case "link-probe":
+		if err := handleLinkProbeCmd(ctx, dataDir, masterPwd, args[1:]); err != nil {
+			fmt.Fprintf(os.Stderr, "错误 [%s]: %v\n", errs.Class(err), err)
+			os.Exit(1)
+		}
+	default:
+		printUsage()
+		os.Exit(2)
+	}
+}
+
+func handleAccountCmd(ctx context.Context, dataDir, masterPwd string, args []string) error {
+	if len(args) == 0 {
+		return errors.New("缺少子命令（add 或 list）")
+	}
+	st, v, _, err := openCore(ctx, dataDir, masterPwd)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	switch args[0] {
+	case "list":
+		accs, err := st.ListAccounts(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%-18s %-14s %-12s %-24s %s\n", "ID", "DRIVER", "STATUS", "PROXY", "LABEL")
+		for _, a := range accs {
+			fmt.Printf("%-18s %-14s %-12s %-24s %s\n", a.ID, a.Driver, a.Status, a.Proxy, a.Label)
+		}
+		return nil
+
+	case "add":
+		fs := flag.NewFlagSet("account add", flag.ContinueOnError)
+		drv := fs.String("driver", "", "驱动注册名")
+		label := fs.String("label", "", "显示名称")
+		id := fs.String("id", "", "可选指定账号 ID")
+		proxyURL := fs.String("proxy", "", "账号独立代理 URL（如 http://127.0.0.1:7890）")
+		backupDrv := fs.String("backup-driver", "", "可选备用驱动名（如 189Cloud）")
+		fromStdin := fs.Bool("from-json-stdin", false, "从标准输入读取凭据 JSON")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *drv == "" || !*fromStdin {
+			return errors.New("必须指定 --driver 并附带 --from-json-stdin 从标准输入传入凭据 JSON")
+		}
+		rawBytes, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		defer vault.WipeBytes(rawBytes)
+
+		cleanJSON := strings.TrimSpace(string(rawBytes))
+		if spec, ok := driver.LookupAdapter(*drv); ok && spec.SanitizeAddition != nil {
+			cleanJSON, err = spec.SanitizeAddition(cleanJSON, false)
+			if err != nil {
+				return err
+			}
+		}
+
+		accID := *id
+		if accID == "" {
+			accID = newID("acc")
+		}
+		lbl := *label
+		if lbl == "" {
+			lbl = *drv + "-" + accID[len(accID)-4:]
+		}
+		cipherBlob, nonce, err := v.SealCredential(accID, []byte(cleanJSON))
+		if err != nil {
+			return err
+		}
+		err = st.SaveAccountWithCredential(ctx, store.Account{
+			ID:            accID,
+			Driver:        *drv,
+			Label:         lbl,
+			Proxy:         strings.TrimSpace(*proxyURL),
+			PrimaryDriver: *drv,
+			BackupDriver:  strings.TrimSpace(*backupDrv),
+			Status:        "ok",
+		}, store.Credential{
+			AccountID: accID,
+			Cipher:    cipherBlob,
+			Nonce:     nonce,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("已加密保存账号: id=%s driver=%s label=%s\n", accID, *drv, lbl)
+		return nil
+	default:
+		return fmt.Errorf("未知 account 子命令: %s", args[0])
+	}
+}
+
+func handleListCmd(ctx context.Context, dataDir, masterPwd string, args []string) error {
+	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
+	limit := fs.Int("limit", 20, "最大打印条数")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rest := fs.Args()
+	if len(rest) < 1 {
+		return errors.New("用法: rockpan-cli ls [--limit 20] <account_id> [path]")
+	}
+	accID := rest[0]
+	dirPath := "/"
+	if len(rest) >= 2 {
+		dirPath = rest[1]
+	}
+
+	st, _, mgr, err := openCore(ctx, dataDir, masterPwd)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	drv, err := mgr.OpenAccount(ctx, accID)
+	if err != nil {
+		return err
+	}
+	defer drv.Close(ctx)
+
+	entries, err := drv.List(ctx, dirPath)
+	if err != nil {
+		return err
+	}
+	maxN := len(entries)
+	if *limit > 0 && maxN > *limit {
+		maxN = *limit
+	}
+	for i := 0; i < maxN; i++ {
+		e := entries[i]
+		kind := "FILE"
+		if e.IsDir {
+			kind = "DIR "
+		}
+		fmt.Printf("%s  %12d  %s  %s\n", kind, e.Size, e.ModTime.Format("2006-01-02 15:04"), e.Name)
+	}
+	fmt.Printf("共 %d 项（显示前 %d 项）\n", len(entries), maxN)
+	return nil
+}
+
+func handleLinkProbeCmd(ctx context.Context, dataDir, masterPwd string, args []string) error {
+	if len(args) < 2 {
+		return errors.New("用法: rockpan-cli link-probe <account_id> <file_path>")
+	}
+	st, _, mgr, err := openCore(ctx, dataDir, masterPwd)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	drv, err := mgr.OpenAccount(ctx, args[0])
+	if err != nil {
+		return err
+	}
+	defer drv.Close(ctx)
+
+	lk, err := drv.ResolveLink(ctx, args[1], nil)
+	if err != nil {
+		return err
+	}
+	headerKeys := make([]string, 0, len(lk.Header))
+	for k := range lk.Header {
+		headerKeys = append(headerKeys, k)
+	}
+	fmt.Printf("Policy=%s ContentLength=%d RequiredHeaders=%v HasURL=%v\n",
+		lk.Policy, lk.ContentLength, headerKeys, lk.URL != "")
+
+	if lk.URL != "" && lk.Policy == driver.LinkAuto {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, lk.URL, nil)
+		if reqErr == nil {
+			req.Header.Set("Range", "bytes=0-15")
+			resp, doErr := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+			if doErr == nil {
+				_ = resp.Body.Close()
+				fmt.Printf("Bare302RangeStatus=%d\n", resp.StatusCode)
+			} else {
+				fmt.Printf("Bare302RangeError=%v\n", doErr)
+			}
+		}
+	}
+	return nil
+}
