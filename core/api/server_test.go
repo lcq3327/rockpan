@@ -18,6 +18,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
+	"github.com/lcq3327/rockpan/core/driver/quarkuc"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/gw"
@@ -485,5 +486,104 @@ func TestMultiChannelSMSAndOAuthLinkExchange(t *testing.T) {
 	_ = json.Unmarshal(b4, &exDone)
 	if exDone.State != "confirmed" || exDone.AccountID == "" {
 		t.Fatalf("粘贴回调换码结果异常: %+v", exDone)
+	}
+}
+
+func TestQuarkNativeQRScanSessionSealing(t *testing.T) {
+	quarkuc.Register()
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	v := vault.New(nil)
+	env, _ := v.InitNew("")
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	qrMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/cas/ajax/getTokenForQrcodeLogin":
+			_, _ = w.Write([]byte(`{"status":2000000,"message":"ok","data":{"members":{"token":"qk_tok_1"}}}`))
+		case "/cas/ajax/getServiceTicketByQrcodeToken":
+			_, _ = w.Write([]byte(`{"status":2000000,"message":"ok","data":{"members":{"service_ticket":"qk_st_1"}}}`))
+		case "/account/info":
+			http.SetCookie(w, &http.Cookie{Name: "__pus", Value: "qk_pus_secret_999", Path: "/", HttpOnly: true})
+			_, _ = w.Write([]byte(`{"status":200,"data":{"nickname":"QuarkUser"}}`))
+		case "/1/clouddrive/config":
+			http.SetCookie(w, &http.Cookie{Name: "__puus", Value: "qk_puus_secret_888", Path: "/", HttpOnly: true})
+			_, _ = w.Write([]byte(`{"status":200,"code":0}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer qrMock.Close()
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      v,
+		QuarkUCQREndpoints: &quarkuc.QREndpoints{
+			AuthBaseURL: qrMock.URL,
+			PanBaseURL:  qrMock.URL,
+			APIBaseURL:  qrMock.URL,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+	startReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/scan-login/start", strings.NewReader(`{"driver":"Quark","auto_mount":false}`))
+	startReq.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+	startReq.Header.Set("X-RockPan-Client", "webview")
+	startReq.Header.Set("Origin", srv.BaseURL())
+	startResp, err := cli.Do(startReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var startPayload struct {
+		SessionID string `json:"session_id"`
+		Mode      string `json:"mode"`
+		QRDataURL string `json:"qr_data_url"`
+	}
+	_ = json.NewDecoder(startResp.Body).Decode(&startPayload)
+	_ = startResp.Body.Close()
+	if startPayload.Mode != "native_qr" || startPayload.QRDataURL == "" {
+		t.Fatalf("夸克页内二维码初始化异常: %+v", startPayload)
+	}
+
+	pollReq, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/api/scan-login/"+startPayload.SessionID+"/status", nil)
+	pollReq.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+	pollReq.Header.Set("X-RockPan-Client", "webview")
+	pollResp, err := cli.Do(pollReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pollPayload struct {
+		State     string `json:"state"`
+		AccountID string `json:"account_id"`
+	}
+	_ = json.NewDecoder(pollResp.Body).Decode(&pollPayload)
+	_ = pollResp.Body.Close()
+	if pollPayload.State != "confirmed" || pollPayload.AccountID == "" {
+		t.Fatalf("夸克扫码确认落库失败: %+v", pollPayload)
+	}
+	cred, err := st.GetCredential(ctx, pollPayload.AccountID)
+	if err != nil || bytes.Contains(cred.Cipher, []byte("qk_puus_secret_888")) {
+		t.Fatalf("夸克凭据未加密落库: err=%v", err)
 	}
 }

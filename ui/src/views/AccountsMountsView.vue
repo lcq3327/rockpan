@@ -100,6 +100,26 @@ const driveCards: DriveCardSpec[] = [
     scanTip: '点击打开挂载独立代理的授权窗完成授权；若 Google 拦截内嵌窗口，请切换到「复制认证链接」在系统浏览器完成',
     smsTip: '',
     linkTip: '强烈推荐：复制下方认证链接或在系统浏览器打开完成 Google 登录，将回调地址或 refresh_token 粘贴到下方即可挂盘'
+  },
+  {
+    driver: 'Quark',
+    shortName: '夸克网盘',
+    scanModeLabel: '页内直接扫码',
+    supportsSms: false,
+    desc: '页内直出客户端二维码 · 自动捕获并续期 __puus · 本机安全中继',
+    scanTip: '打开手机「夸克 App」扫一扫上方二维码，确认后自动保存加密会话并挂载盘符',
+    smsTip: '',
+    linkTip: '可在浏览器打开 pan.quark.cn 登录后，复制包含 __pus 与 __puus 的 Cookie 粘贴挂盘'
+  },
+  {
+    driver: 'UC',
+    shortName: 'UC 网盘',
+    scanModeLabel: '页内直接扫码',
+    supportsSms: false,
+    desc: '页内直出客户端二维码 · 自动刷新会话 · 原画高速中继',
+    scanTip: '打开手机「UC 浏览器 App」扫一扫上方二维码，确认后自动保存加密会话并挂载盘符',
+    smsTip: '',
+    linkTip: '可在浏览器打开 drive.uc.cn 登录后，复制包含 __pus 与 __puus 的 Cookie 粘贴挂盘'
   }
 ]
 
@@ -150,6 +170,7 @@ const loginForm = reactive({
   wopanRefresh: '',
   c189User: '',
   c189Pass: '',
+  quarkCookie: '',
   oauthClientId: '',
   oauthClientSec: '',
   oauthRefresh: ''
@@ -172,11 +193,15 @@ const currentCardSpec = computed(
   () => driveCards.find((c) => c.driver === loginForm.driver) ?? driveCards[0]
 )
 
+function hasNativeInPanelQR(driverName: string): boolean {
+  return driverName === '189CloudPC' || driverName === 'Quark' || driverName === 'UC'
+}
+
 const availableTabs = computed(() => {
   const tabs: Array<{ key: LoginTab; label: string }> = [
     {
       key: 'scan',
-      label: loginForm.driver === '189CloudPC' ? '页内二维码' : '弹窗扫码'
+      label: hasNativeInPanelQR(loginForm.driver) ? '页内二维码' : '弹窗扫码'
     }
   ]
   if (currentCardSpec.value.supportsSms) {
@@ -219,7 +244,7 @@ async function openLoginWithTab(driverName: string, tab: LoginTab = 'scan') {
   activeTab.value = tab
   showLoginSheet.value = true
 
-  if (tab === 'scan' && driverName === '189CloudPC') {
+  if (tab === 'scan' && hasNativeInPanelQR(driverName)) {
     await triggerScanFlow('native_qr')
   } else if (tab === 'link') {
     await prepareOAuthLink(false)
@@ -229,7 +254,7 @@ async function openLoginWithTab(driverName: string, tab: LoginTab = 'scan') {
 async function switchLoginTab(tab: LoginTab) {
   stopPolling()
   activeTab.value = tab
-  if (tab === 'scan' && loginForm.driver === '189CloudPC' && !scanState.value?.qr_data_url) {
+  if (tab === 'scan' && hasNativeInPanelQR(loginForm.driver) && !scanState.value?.qr_data_url) {
     await triggerScanFlow('native_qr')
   } else if (tab === 'link' && !oauthLinkState.value) {
     await prepareOAuthLink(false)
@@ -252,7 +277,7 @@ async function triggerScanFlow(customMode?: 'native_qr' | 'webview_scan' | 'devi
   busy.value = true
   try {
     const mode =
-      customMode || (loginForm.driver === '189CloudPC' ? 'native_qr' : 'webview_scan')
+      customMode || (hasNativeInPanelQR(loginForm.driver) ? 'native_qr' : 'webview_scan')
     const st = await api.startScanLogin({
       driver: loginForm.driver,
       mode,
@@ -514,6 +539,10 @@ async function handleManualFallbackSave() {
         addition.username = loginForm.c189User.trim()
         addition.password = loginForm.c189Pass
         if (loginForm.enable189Backup) backupDriver = '189Cloud'
+        break
+      case 'Quark':
+      case 'UC':
+        addition.cookie = loginForm.quarkCookie.trim()
         break
       case 'BaiduNetdisk':
       case 'GoogleDrive':
@@ -1198,6 +1227,21 @@ async function handleDeleteMount(m: MountItem) {
               v-model="loginForm.c189Pass"
               type="password"
               class="rp-input"
+            />
+          </div>
+        </template>
+
+        <template v-else-if="loginForm.driver === 'Quark' || loginForm.driver === 'UC'">
+          <div>
+            <label class="rp-label" for="fb-qk-ck">
+              网页端会话 Cookie（含 __pus 与 __puus，有无 Cookie: 前缀均可）
+            </label>
+            <input
+              id="fb-qk-ck"
+              v-model="loginForm.quarkCookie"
+              type="password"
+              class="rp-input"
+              placeholder="粘贴 __pus=...; __puus=..."
             />
           </div>
         </template>

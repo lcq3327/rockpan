@@ -19,6 +19,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
+	"github.com/lcq3327/rockpan/core/driver/quarkuc"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/platform"
@@ -60,6 +61,7 @@ type scanSession struct {
 	mountedLetter string
 
 	c189QR  *cloud189.QRSession
+	quarkQR *quarkuc.QRSession
 	baiduQR *baidu.DeviceQRSession
 	helper  *exec.Cmd
 }
@@ -139,6 +141,22 @@ func (s *Server) handleScanLoginStart(w http.ResponseWriter, r *http.Request) {
 		sess.qrDataURL = qrSess.QRDataURL
 		sess.authURL = "https://cloud.189.cn/"
 		sess.message = "请打开手机「天翼云盘 App」扫一扫上方二维码"
+
+	case (drvName == quarkuc.QuarkDriverName || drvName == quarkuc.UCDriverName) && (req.Mode == "" || req.Mode == "native_qr"):
+		sess.mode = "native_qr"
+		qrSess, qrErr := quarkuc.StartQRLogin(ctx, drvName, s.cfg.QuarkUCQREndpoints)
+		if qrErr != nil {
+			writeJSONError(w, http.StatusBadGateway, qrErr.Error())
+			return
+		}
+		sess.quarkQR = qrSess
+		sess.qrDataURL = qrSess.QRDataURL
+		sess.authURL, _ = resolveEmbeddedLoginTarget(drvName)
+		if drvName == quarkuc.UCDriverName {
+			sess.message = "请打开手机「UC 浏览器 App」扫一扫上方二维码"
+		} else {
+			sess.message = "请打开手机「夸克 App」扫一扫上方二维码"
+		}
 
 	case drvName == baidu.DriverName && req.Mode == "device_qr":
 		sess.mode = "native_qr"
@@ -226,6 +244,7 @@ func (s *Server) handleScanLoginStatus(w http.ResponseWriter, r *http.Request, s
 	}
 	curState := sess.state
 	c189QR := sess.c189QR
+	quarkQR := sess.quarkQR
 	baiduQR := sess.baiduQR
 	sess.mu.Unlock()
 
@@ -235,6 +254,20 @@ func (s *Server) handleScanLoginStatus(w http.ResponseWriter, r *http.Request, s
 
 		if c189QR != nil {
 			res, err := c189QR.Poll(ctx)
+			if err == nil {
+				if res.State == "confirmed" {
+					s.finalizeScanSession(ctx, sess, res.Addition, res.LoginName)
+				} else {
+					sess.mu.Lock()
+					if sess.state != "confirmed" {
+						sess.state = res.State
+						sess.message = res.Message
+					}
+					sess.mu.Unlock()
+				}
+			}
+		} else if quarkQR != nil {
+			res, err := quarkQR.Poll(ctx)
 			if err == nil {
 				if res.State == "confirmed" {
 					s.finalizeScanSession(ctx, sess, res.Addition, res.LoginName)
@@ -572,6 +605,10 @@ func resolveEmbeddedLoginTarget(drvName string) (targetURL, title string) {
 		return "https://pan.wo.cn/", "扫码登录 — 中国联通云盘（扫完自动关窗）"
 	case cloud189.PrimaryDriverName:
 		return "https://cloud.189.cn/", "网页登录 — 天翼云盘"
+	case quarkuc.QuarkDriverName:
+		return "https://pan.quark.cn/", "网页登录 — 夸克网盘"
+	case quarkuc.UCDriverName:
+		return "https://drive.uc.cn/", "网页登录 — UC 网盘"
 	case baidu.DriverName:
 		return "https://api.oplist.org/", "扫码授权 — 百度网盘（选择 baiduyun 扫码后自动导入）"
 	case gdrive.DriverName:
@@ -593,6 +630,10 @@ func friendlyDriverTitle(drvName string) string {
 		return "百度网盘"
 	case gdrive.DriverName:
 		return "谷歌云盘"
+	case quarkuc.QuarkDriverName:
+		return "夸克网盘"
+	case quarkuc.UCDriverName:
+		return "UC 网盘"
 	default:
 		return drvName
 	}

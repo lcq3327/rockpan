@@ -24,6 +24,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
+	"github.com/lcq3327/rockpan/core/driver/quarkuc"
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/gw"
 	"github.com/lcq3327/rockpan/core/platform"
@@ -46,9 +47,10 @@ type Config struct {
 	StaticFS          fs.FS
 	OpenURLFn         func(url string) error
 	SpawnHelperFn     func(spec LoginHelperSpec) error
-	C189QREndpoints   *cloud189.QREndpoints
-	WoPanRoundTripper http.RoundTripper
-	OAuthHTTPClient   *http.Client
+	C189QREndpoints    *cloud189.QREndpoints
+	QuarkUCQREndpoints *quarkuc.QREndpoints
+	WoPanRoundTripper  http.RoundTripper
+	OAuthHTTPClient    *http.Client
 }
 
 // Server 提供受随机会话保护的本机 UI 桥接服务。

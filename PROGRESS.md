@@ -115,3 +115,8 @@
 - 已完成：根治 `webview_go` 硬编码 `%APPDATA%\<exe名>` 导致的子窗口 `ERROR_INVALID_STATE` 空指针崩溃与 `-H=windowsgui` 无控制台句柄继承失败；新增联通/移动/天翼手机短信验证码直登、五盘一键复制认证链接/系统浏览器打开/认证链接二维码及手动粘贴回调链接或令牌换码挂盘四通道登录
 - 未完成：切片 1 多通道登录体验已闭环，后续按规划推进切片 2 新驱动与 WinFsp 大文件写支持
 - 坑：`webview_go` 的 `win32_edge_engine::embed` 完全忽略 `WEBVIEW2_USER_DATA_FOLDER` 环境变量而强制拼接 `GetModuleFileNameW` 文件名作为数据目录，子进程若与主进程同名且参数不同必触发 `ERROR_INVALID_STATE`；必须在父进程用同卷零拷贝硬链接 `.rockpan-scan-<随机ID>.exe` 派生并在 `Wait()` 后双清理硬链接与临时目录，同时显式绑定 `Stdout/Stderr = io.Discard`
+
+## S2-01 夸克网盘(Quark)与 UC 网盘(UC)驱动适配及页内原生扫码登录 ✅ 2026-12-06
+- 已完成：制定 `docs/slice-2-plan.md` 与 `docs/DRIVERS.md`；零修改 `third_party` 接入上游 `drivers/quark_uc`（`Quark` 与 `UC`），强制 `LinkMustProxy` 防下载直链泄漏 `Cookie`，实现 `uop.quark.cn` / `api.open.uc.cn` 页内二维码直登并打通桌面七盘一键挂盘
+- 未完成：阿里云盘（`AliyundriveOpen`）与迅雷云盘（`Thunder`）在 `S2-02` 接入以集齐九盘
+- 坑：夸克与 UC 服务端下发的 `__puus` 为 `HttpOnly` Cookie 且每次 API 调用均可能刷新，浏览器端 JS `document.cookie` 无法读取；必须在 Go 侧用原生 `http.CookieJar` 完成 `service_ticket` 交换并访问一次 `/1/clouddrive/config` 触发下发，同时配合 `SaveDriverStorageHook` 把后续旋转的 `__puus` 自动重加密回写 Vault
