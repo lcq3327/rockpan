@@ -1,0 +1,426 @@
+package gw
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	stdpath "path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/vfs"
+	"golang.org/x/net/webdav"
+)
+
+const (
+	// DefaultListenAddr 默认仅绑定本机回环 8730 端口（D-007 / D-013）。
+	DefaultListenAddr = "127.0.0.1:8730"
+	relayBufSize      = 1024 * 1024 // 1 MiB 流式拷贝缓冲池，禁止整文件读入内存
+)
+
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, relayBufSize)
+		return &b
+	},
+}
+
+// Config 定义 WebDAV 与流中继网关参数。
+type Config struct {
+	ListenAddr            string
+	AllowLAN              bool
+	BasicUser             string
+	BasicKey              string
+	VFS                   *vfs.VFS
+	AllowTestRedirectHTTP bool
+}
+
+// Server 承载本机鉴权 WebDAV Class 2 服务、302/Range 智能分流与 HMAC 签名直连流旁路。
+type Server struct {
+	cfg        Config
+	basicUser  string
+	basicKey   string
+	hmacKey    []byte
+	davHandler *webdav.Handler
+	httpSrv    *http.Server
+	ln         net.Listener
+}
+
+// NewServer 校验监听边界并初始化网关实例（未传入凭据时自动生成高熵随机凭据驻留内存）。
+func NewServer(cfg Config) (*Server, error) {
+	if cfg.VFS == nil {
+		return nil, errors.New("gw: Config.VFS 不能为空")
+	}
+	addr := strings.TrimSpace(cfg.ListenAddr)
+	if addr == "" {
+		addr = DefaultListenAddr
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("gw: 非法监听地址 %q: %w", addr, err)
+	}
+	if !cfg.AllowLAN {
+		if !isLoopbackHost(host) {
+			return nil, errs.WrapWithDetail(errs.ErrPermission, "gw", "init", "non_loopback_bind", "默认禁止监听非回环地址，如需局域网访问请显式开启 AllowLAN 并设置强凭据", nil)
+		}
+	} else if len(strings.TrimSpace(cfg.BasicKey)) < 12 {
+		return nil, errs.WrapWithDetail(errs.ErrPermission, "gw", "init", "weak_lan_cred", "开启局域网监听时必须设置至少 12 位强凭据", nil)
+	}
+	cfg.ListenAddr = addr
+
+	user := strings.TrimSpace(cfg.BasicUser)
+	if user == "" {
+		user = "rockpan"
+	}
+	key := strings.TrimSpace(cfg.BasicKey)
+	if key == "" {
+		rnd := make([]byte, 16)
+		if _, err := rand.Read(rnd); err != nil {
+			return nil, err
+		}
+		key = hex.EncodeToString(rnd)
+	}
+
+	hmacKey := make([]byte, 32)
+	if _, err := rand.Read(hmacKey); err != nil {
+		return nil, err
+	}
+
+	s := &Server{
+		cfg:       cfg,
+		basicUser: user,
+		basicKey:  key,
+		hmacKey:   hmacKey,
+		davHandler: &webdav.Handler{
+			FileSystem: newDAVFS(cfg.VFS),
+			LockSystem: webdav.NewMemLS(),
+		},
+	}
+	s.httpSrv = &http.Server{
+		Handler:           http.HandlerFunc(s.serveHTTP),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	return s, nil
+}
+
+// Start 启动监听并在后台运行网关（支持传入 :0 自动分配空闲端口供测试使用）。
+func (s *Server) Start() error {
+	ln, err := net.Listen("tcp", s.cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
+	s.ln = ln
+	go func() {
+		_ = s.httpSrv.Serve(ln)
+	}()
+	return nil
+}
+
+// Close 优雅停止网关监听。
+func (s *Server) Close(ctx context.Context) error {
+	if s.httpSrv == nil {
+		return nil
+	}
+	return s.httpSrv.Shutdown(ctx)
+}
+
+// Addr 返回实际监听的 host:port（如 "127.0.0.1:8730"）。
+func (s *Server) Addr() string {
+	if s.ln != nil {
+		return s.ln.Addr().String()
+	}
+	return s.cfg.ListenAddr
+}
+
+// BaseURL 返回网关基础 HTTP 地址（不含末尾斜杠）。
+func (s *Server) BaseURL() string {
+	return "http://" + s.Addr()
+}
+
+// Credentials 返回当前网关内存中生效的 BasicAuth 用户名与凭据（仅供进程内挂载器使用，严禁写入日志）。
+func (s *Server) Credentials() (user string, key string) {
+	return s.basicUser, s.basicKey
+}
+
+// SignStreamURL 签发带有效期的 HMAC 本机直连流 URL（D-014：供外部播放器绕开 WebClient 4GB 限制直接拖拽 >4GB 视频）。
+func (s *Server) SignStreamURL(vfsPath string, ttl time.Duration) string {
+	if ttl <= 0 {
+		ttl = 6 * time.Hour
+	}
+	cleanP := normalizeReqPath(vfsPath)
+	exp := strconv.FormatInt(time.Now().Add(ttl).Unix(), 10)
+	sig := s.computeHMAC(exp, cleanP)
+
+	segs := strings.Split(strings.TrimPrefix(cleanP, "/"), "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return fmt.Sprintf("%s/s/%s/%s/%s", s.BaseURL(), exp, sig, strings.Join(segs, "/"))
+}
+
+func (s *Server) computeHMAC(expStr, cleanVFSPath string) string {
+	mac := hmac.New(sha256.New, s.hmacKey)
+	_, _ = mac.Write([]byte(expStr + "\n" + cleanVFSPath))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	// 1. Host 头校验（防浏览器 DNS Rebinding 攻击访问 127.0.0.1）。
+	if !s.cfg.AllowLAN && !isAllowedRequestHost(r.Host) {
+		http.Error(w, "Forbidden Host", http.StatusForbidden)
+		return
+	}
+
+	// 2. HMAC 签名直连流旁路：/s/<exp>/<sig>/<vfsPath...>
+	if strings.HasPrefix(r.URL.Path, "/s/") {
+		s.handleSignedStream(w, r)
+		return
+	}
+
+	// 3. BasicAuth 常量时间鉴权。
+	u, k, ok := r.BasicAuth()
+	userOK := subtle.ConstantTimeCompare([]byte(u), []byte(s.basicUser)) == 1
+	keyOK := subtle.ConstantTimeCompare([]byte(k), []byte(s.basicKey)) == 1
+	if !ok || !userOK || !keyOK {
+		w.Header().Set("WWW-Authenticate", `Basic realm="RockPan WebDAV"`)
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	// 4. PUT 的 If-Match ETag 条件并发保护（兼容 Obsidian Remotely Save 防覆盖冲突）。
+	if r.Method == http.MethodPut {
+		if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" && ifMatch != "*" {
+			ent, statErr := s.cfg.VFS.Stat(r.Context(), r.URL.Path)
+			if statErr != nil || computeETag(ent.ModTime, ent.Size) != ifMatch {
+				http.Error(w, "Precondition Failed", http.StatusPreconditionFailed)
+				return
+			}
+		}
+	}
+
+	// 5. 文件 GET / HEAD 走智能 302 或流式 1MiB 缓冲 Range 中继；目录与其他 WebDAV 方法交由 DAV Class 2 处理器。
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		ent, err := s.cfg.VFS.Stat(r.Context(), r.URL.Path)
+		if err != nil {
+			http.Error(w, err.Error(), errs.HTTPStatus(err))
+			return
+		}
+		if !ent.IsDir {
+			s.serveFileContent(w, r, r.URL.Path, ent)
+			return
+		}
+	}
+
+	s.davHandler.ServeHTTP(w, r)
+}
+
+func (s *Server) handleSignedStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	trimmed := strings.TrimPrefix(r.URL.Path, "/s/")
+	parts := strings.SplitN(trimmed, "/", 3)
+	if len(parts) < 3 {
+		http.Error(w, "Bad Stream URL", http.StatusBadRequest)
+		return
+	}
+	expStr, sigHex, rawRest := parts[0], parts[1], parts[2]
+	expUnix, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || time.Now().Unix() > expUnix {
+		http.Error(w, "Stream Link Expired", http.StatusForbidden)
+		return
+	}
+	cleanVFSPath := normalizeReqPath("/" + rawRest)
+	expectedSig := s.computeHMAC(expStr, cleanVFSPath)
+	if subtle.ConstantTimeCompare([]byte(strings.ToLower(sigHex)), []byte(expectedSig)) != 1 {
+		http.Error(w, "Invalid Stream Signature", http.StatusForbidden)
+		return
+	}
+
+	ent, err := s.cfg.VFS.Stat(r.Context(), cleanVFSPath)
+	if err != nil || ent.IsDir {
+		http.Error(w, "Not Found", http.StatusNotFound)
+		return
+	}
+	s.serveFileContent(w, r, cleanVFSPath, ent)
+}
+
+func (s *Server) serveFileContent(w http.ResponseWriter, r *http.Request, vfsPath string, ent driver.Entry) {
+	lk, binding, err := s.cfg.VFS.ResolveLink(r.Context(), vfsPath, r.Header)
+	if err != nil {
+		http.Error(w, err.Error(), errs.HTTPStatus(err))
+		return
+	}
+
+	totalSize := ent.Size
+	if lk.ContentLength > 0 {
+		totalSize = lk.ContentLength
+	}
+
+	// 判断是否可直接签发 302（条件：挂载点未强制 proxy、驱动非 MustProxy/PreferProxy、无需附加鉴权/UA Header、且通过 SSRF 校验）。
+	linkMode := strings.ToLower(strings.TrimSpace(binding.Mount.LinkMode))
+	canRedirect := linkMode != "proxy" &&
+		lk.URL != "" &&
+		len(lk.Header) == 0 &&
+		lk.Policy != driver.LinkMustProxy &&
+		(linkMode == "redirect" || lk.Policy == driver.LinkAuto)
+
+	if canRedirect {
+		if ValidateRedirectURL(lk.URL, s.cfg.AllowTestRedirectHTTP) == nil {
+			http.Redirect(w, r, lk.URL, http.StatusFound)
+			return
+		}
+	}
+
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("ETag", computeETag(ent.ModTime, totalSize))
+	w.Header().Set("Last-Modified", ent.ModTime.UTC().Format(http.TimeFormat))
+	w.Header().Set("Content-Type", detectStaticMIME(ent.Name))
+
+	rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
+	var start, length int64 = 0, totalSize
+	isPartial := false
+
+	if rangeHdr != "" {
+		if totalSize == 0 {
+			w.Header().Set("Content-Range", "bytes */0")
+			http.Error(w, "Range Not Satisfiable", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		rngStart, rngEnd, ok := parseSingleByteRange(rangeHdr, totalSize)
+		if !ok {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+			http.Error(w, "Range Not Satisfiable", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		start = rngStart
+		length = rngEnd - rngStart + 1
+		isPartial = true
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rngStart, rngEnd, totalSize))
+	}
+
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	if r.Method == http.MethodHead {
+		if isPartial {
+			w.WriteHeader(http.StatusPartialContent)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
+		return
+	}
+
+	if length == 0 {
+		if isPartial {
+			w.WriteHeader(http.StatusPartialContent)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
+		return
+	}
+
+	rc, err := lk.OpenRange(r.Context(), start, length)
+	if err != nil {
+		http.Error(w, err.Error(), errs.HTTPStatus(err))
+		return
+	}
+	defer rc.Close()
+
+	if isPartial {
+		w.WriteHeader(http.StatusPartialContent)
+	} else {
+		w.WriteHeader(http.StatusOK)
+	}
+
+	bufPtr := relayBufPool.Get().(*[]byte)
+	defer relayBufPool.Put(bufPtr)
+	_, _ = io.CopyBuffer(w, io.LimitReader(rc, length), *bufPtr)
+}
+
+func parseSingleByteRange(rangeHeader string, size int64) (start int64, end int64, ok bool) {
+	if !strings.HasPrefix(rangeHeader, "bytes=") {
+		return 0, 0, false
+	}
+	spec := strings.TrimSpace(strings.TrimPrefix(rangeHeader, "bytes="))
+	if comma := strings.IndexByte(spec, ','); comma >= 0 {
+		spec = strings.TrimSpace(spec[:comma])
+	}
+	dash := strings.IndexByte(spec, '-')
+	if dash < 0 {
+		return 0, 0, false
+	}
+	startStr := strings.TrimSpace(spec[:dash])
+	endStr := strings.TrimSpace(spec[dash+1:])
+
+	if startStr == "" {
+		// 后缀范围 bytes=-500
+		suffixLen, err := strconv.ParseInt(endStr, 10, 64)
+		if err != nil || suffixLen <= 0 {
+			return 0, 0, false
+		}
+		if suffixLen > size {
+			suffixLen = size
+		}
+		return size - suffixLen, size - 1, true
+	}
+
+	s, err := strconv.ParseInt(startStr, 10, 64)
+	if err != nil || s < 0 || s >= size {
+		return 0, 0, false
+	}
+	if endStr == "" {
+		return s, size - 1, true
+	}
+	e, err := strconv.ParseInt(endStr, 10, 64)
+	if err != nil || e < s {
+		return 0, 0, false
+	}
+	if e >= size {
+		e = size - 1
+	}
+	return s, e, true
+}
+
+func normalizeReqPath(p string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	if s == "" || s == "/" {
+		return "/"
+	}
+	return stdpath.Clean("/" + strings.TrimPrefix(s, "/"))
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isAllowedRequestHost(hostPort string) bool {
+	if hostPort == "" {
+		return false
+	}
+	h := hostPort
+	if splitHost, _, err := net.SplitHostPort(hostPort); err == nil {
+		h = splitHost
+	} else {
+		// 处理 Windows WebClient 可能发送的不带端口的 127.0.0.1 或 [::1]
+		h = strings.Trim(h, "[]")
+	}
+	return isLoopbackHost(h)
+}

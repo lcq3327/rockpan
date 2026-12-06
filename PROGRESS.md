@@ -9,7 +9,7 @@
 ## 当前状态
 
 - 阶段：切片 1（Windows + 百度/谷歌/天翼/联通/移动五盘 + 挂载 + 极简桌面壳，已拆卡 S1-01～S1-12）
-- 已完成卡片：13（M0-01～03, S1-01～10） + 切片 1 架构拆卡（S1-00）
+- 已完成卡片：14（M0-01～03, S1-01～11） + 切片 1 架构拆卡（S1-00）
 - 进行中：无
 - 阻塞：无
 
@@ -95,3 +95,8 @@
 - 已完成：实现 `core/driver/baidu`（硬锁 `download_api="official"`、默认封禁 `api.oplist.org`、`LinkPreferProxy`）与 `core/driver/gdrive`（自建 OAuth2 PKCE、`LinkMustProxy`、5s `CheckProxy`、原生 Google Docs 映射 `ErrNotSupported`），扩展 `rockpan-cli` 的 `oauth` 回环授权与 `proxy-check`
 - 未完成：VFS 目录缓存/写暂存、本机鉴权 WebDAV 网关与 Windows `net use` 盘符挂载由 `S1-11` 承接
 - 坑：上游 `GoogleDrive.Init()` 调用的 `refreshToken()` 不接受 `ctx` 直接走全局 Resty 客户端，必须靠 `AdapterSpec.FallbackDomains`（`googleapis.com`、`google.com`）与 `PolicyTransport` 直连端 `Proxy: nil` 配合，才能在宿主机含系统代理环境变量时做到 Google 100% 走代理且国内盘 0 次误走代理
+
+## S1-11 VFS 缓存/写入暂存、本机鉴权网关 core/gw 与 Windows 盘符挂载闭环 ✅ 2026-12-06
+- 已完成：实现 `core/vfs`（挂载表、按 profile 的目录 TTL 缓存、全角+U+2060 非法字符无损转义、`.part` 暂存与 0B 占位兼容）、`core/gw`（`127.0.0.1:8730` 随机凭据 BasicAuth、防 DNS Rebinding Host 校验、零 N+1 DAV Class 2、1MiB 流式 Range 中继与 HMAC 直连流）与 `core/platform/windows`（只读预检 + `WNetAddConnection2W` 实盘挂载/卸载闭环，`Get-ChildItem W:\` 实测通过）
+- 未完成：HIG 极简 UI 与 Windows WebView2 单文件桌面壳由 `S1-12` 承接
+- 坑：① Windows 下已离线但设了持久化记忆的 SMB/网络盘符在 `GetLogicalDrives()` 位掩码中为 0，直接挂载会报 `ERROR_DEVICE_ALREADY_REMEMBERED(1202)`，空闲盘符枚举必须同时排除 `HKCU\Network\<Letter>`；② Windows 内核 WebDAV 重定向器 `mrxdav.sys` 在根目录枚举时会向 `os.ReadDir` 额外暴露 `.` 与 `..` 条目，上层遍历时需显式过滤
