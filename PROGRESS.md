@@ -9,7 +9,7 @@
 ## 当前状态
 
 - 阶段：切片 1（Windows + 百度/谷歌/天翼/联通/移动五盘 + 挂载 + 极简桌面壳，已拆卡 S1-01～S1-12）
-- 已完成卡片：8（M0-01, M0-02, M0-03, S1-01, S1-02, S1-04, S1-05, S1-06） + 切片 1 架构拆卡（S1-00）
+- 已完成卡片：9（M0-01, M0-02, M0-03, S1-01, S1-02, S1-04, S1-05, S1-06, S1-07） + 切片 1 架构拆卡（S1-00）
 - 进行中：无
 - 阻塞：无
 
@@ -70,3 +70,8 @@
 - 已完成：在 `third_party/openlist` 的 `rockpan` 分支提交 `69fb7723`（仅增改 `internal/op/{storage,setting}.go` 共 22 行 + 新增 `rockpanfacade/*`，0 行删除），导出 `patches/openlist-rockpan.patch` 并接入主仓 `go.mod` `replace`
 - 未完成：远端 `git push origin rockpan` 待用户在终端用 `gh auth login` 鉴权后推送（本地 submodule 与 `go.mod` `replace` 已完整闭环，不阻塞后续全部开发）
 - 坑：① Resty 客户端拥有独立于 `logrus` 的内置 Logger，重试失败请求时默认向 stderr 打印含 query 参数的完整 URL，必须在 `InitRuntime` 中同时调用 `SetLogger` + `SetDisableWarn(true)` 接管；② 修改上游文件必须保持 LF 行尾（`core.autocrlf=false`），否则整文件行尾变化会污染补丁与未来 `git merge`
+
+## S1-07 驱动隔离守护 core/guard 与 core/driver 适配骨架 ✅ 2026-12-06
+- 已完成：实现 `core/guard`（忽略 404 的三态熔断器、数据流 30s `IdleTimeoutReadCloser`、QPS 令牌桶、同协程 `recover()`）与 `core/driver`（`PolicyTransport` 拦截 `api.oplist.org`/`api.extscreen.com`/云元数据并支持账号独立代理、旋转凭据自动经 `vault` 加密落库、`FakeDriver`）
+- 未完成：五盘具体错误码映射与配置清洗在 `S1-08`～`S1-10` 逐盘注册
+- 坑：默认 `http.Transport` 若保留 `http.ProxyFromEnvironment`，宿主机系统代理变量会意外劫持国内四盘流量并触发风控，因此直连传输器必须显式设 `Proxy: nil`，仅对显式配置 `account.proxy` 的账号启用代理传输器
