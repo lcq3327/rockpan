@@ -9,7 +9,7 @@
 ## 当前状态
 
 - 阶段：切片 1（Windows + 百度/谷歌/天翼/联通/移动五盘 + 挂载 + 极简桌面壳，已拆卡 S1-01～S1-12）
-- 已完成卡片：9（M0-01, M0-02, M0-03, S1-01, S1-02, S1-04, S1-05, S1-06, S1-07） + 切片 1 架构拆卡（S1-00）
+- 已完成卡片：10（M0-01, M0-02, M0-03, S1-01, S1-02, S1-03, S1-04, S1-05, S1-06, S1-07） + 切片 1 架构拆卡（S1-00）
 - 进行中：无
 - 阻塞：无
 
@@ -75,3 +75,8 @@
 - 已完成：实现 `core/guard`（忽略 404 的三态熔断器、数据流 30s `IdleTimeoutReadCloser`、QPS 令牌桶、同协程 `recover()`）与 `core/driver`（`PolicyTransport` 拦截 `api.oplist.org`/`api.extscreen.com`/云元数据并支持账号独立代理、旋转凭据自动经 `vault` 加密落库、`FakeDriver`）
 - 未完成：五盘具体错误码映射与配置清洗在 `S1-08`～`S1-10` 逐盘注册
 - 坑：默认 `http.Transport` 若保留 `http.ProxyFromEnvironment`，宿主机系统代理变量会意外劫持国内四盘流量并触发风控，因此直连传输器必须显式设 `Proxy: nil`，仅对显式配置 `account.proxy` 的账号启用代理传输器
+
+## S1-03 Windows 挂载双方案探针实测与选型定稿 ✅ 2026-12-06
+- 已完成：实现 `cmd/probe-mount` 实测宿主机环境与四项硬指标（Office 两段式保存 `1.62ms`、5GiB 末尾 Range `68.75ms`、1 万文件 `PROPFIND` `118.6ms`、视频拖动 `0.30ms`），产出 `docs/mount-probe-report.md` 并在 `DECISIONS.md` 锁定 D-014
+- 未完成：正式网关与 `net use` 盘符生命周期封装在 `S1-11` 落地
+- 坑：`golang.org/x/net/webdav` 在 `PROPFIND Depth:1` 时若子文件扩展名不在系统 MIME 表且未实现 `ContentTyper`/`ETager`，会对每个子文件逐一调 `OpenFile` 读前 512B 嗅探类型（引发灾难性 N+1 下载请求），`S1-11` 必须实现静态 `ContentTyper`/`ETager` + 惰性 `OpenFile`

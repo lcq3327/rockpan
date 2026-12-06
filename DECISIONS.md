@@ -105,6 +105,14 @@
 - 理由：解决评审报告 §1.5～§1.7 指出的正常 404 误触发熔断、大文件 30s 断流及本机回环裸奔三项阻塞问题。
 - 影响：`core/errs`、`core/guard`、`core/gw` 按本条实现。
 
+### D-014 Windows 挂载定稿：切片 1 默认内置 DAV Class 2 (LOCK) + net use，预留 WinFsp 可插拔后端
+- 日期：2026-12-06（经 S1-03 探针实测定稿）
+- supersedes: D-009（终结二选一悬念）
+- 决定：
+  1. 切片 1 默认采用 **内置鉴权 DAV Class 2（含 `LOCK`/`UNLOCK`、`ETag`、惰性流打开）+ Windows `net use`** 映射本地盘符，保证零外部驱动安装、单文件 `RockPan.exe` 开箱即用（实测宿主机未装 WinFsp，但 WebClient 四项注册表已全部就绪；两段式 Office 保存 `1.62ms`、1 万文件 `PROPFIND` `118.6ms`、视频拖动 `0.30ms`）。
+  2. 为规避 `golang.org/x/net/webdav` 在 `PROPFIND Depth:1` 时的 N+1 嗅探陷阱，`core/gw` 的 `FileInfo` 必须实现 `ETager` 与 `ContentTyper`，且只读 `OpenFile` 延迟到首次 `Read` 才调用底层网盘 `ResolveLink`。
+  3. 针对 Windows `WebClient` 4GB 协议死限，网关额外提供带 HMAC 临时签名的本机直连流 URL（供 PotPlayer/VLC 直接播放 >4GB 视频），并在 `core/platform/windows` 保持挂载后端接口化，供切片 2 接入可选 WinFsp（GPLv3+FLOSS Exception / `cgofuse` MIT，已核实与 AGPL-3.0 完全兼容）。
+
 ---
 
 ## 新增格式
