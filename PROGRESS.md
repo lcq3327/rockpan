@@ -9,7 +9,7 @@
 ## 当前状态
 
 - 阶段：切片 1（Windows + 百度/谷歌/天翼/联通/移动五盘 + 挂载 + 极简桌面壳，已拆卡 S1-01～S1-12）
-- 已完成卡片：6（M0-01, M0-02, M0-03, S1-01, S1-04, S1-05） + 切片 1 架构拆卡（S1-00）
+- 已完成卡片：7（M0-01, M0-02, M0-03, S1-01, S1-04, S1-05, S1-06） + 切片 1 架构拆卡（S1-00）
 - 进行中：无
 - 阻塞：无
 
@@ -60,3 +60,8 @@
 - 已完成：实现 `core/vault`（Argon2id `m=64MB,t=3,p=4` + Windows 原生 DPAPI 双因子封装 32B DEK、AES-256-GCM 绑定 `account_id` AAD 凭据块加解密、`O(1)` 改密），四组核心单测（含跨账号密文篡改拒绝与本机 DPAPI 实测）全绿
 - 未完成：与 SQLite `vault_meta`/`credential` 表的连接将在 `S1-06`/`S1-07` 打通
 - 坑：`CryptUnprotectData` 由系统分配的明文缓冲在 `LocalFree` 前应先 `clear` 覆写清零，避免明文 DEK 残留在进程堆页中
+
+## S1-06 SQLite 存储层 core/store ✅ 2026-12-06
+- 已完成：基于纯 Go `modernc.org/sqlite` 实现 `core/store`（含 `001_init.sql` 嵌入幂等迁移、WAL 与外键约束、`vault_meta`/`account`/`credential`/`mount`/`probe_log`/`pref` 原子仓储），通过重复迁移、级联删除与 10 协程并发写测试
+- 未完成：`xfer_task` / `xfer_chunk` 传输断点表留到后续分片传输扩展卡按迁移号 `002_` 追加
+- 坑：`database/sql` 连接池新开连接默认不继承 `PRAGMA foreign_keys = ON`，客户端单进程本地库固定 `SetMaxOpenConns(1)` 既能保证连接级 PRAGMA 恒定生效，也能在根源上消除并发写 `SQLITE_BUSY`
