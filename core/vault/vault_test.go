@@ -3,6 +3,8 @@ package vault
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 )
@@ -102,5 +104,95 @@ func TestPlatformNativeSealerOnWindows(t *testing.T) {
 	plain, err := vReload.OpenCredential("acc-139-01", c, n)
 	if err != nil || !bytes.Equal(plain, secret) {
 		t.Fatalf("DPAPI Vault OpenCredential 失败: %v", err)
+	}
+}
+
+func TestPlatformNativeSealerOnLinuxHeadless(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("仅在 Linux 环境运行 0600 密钥文件与 machine-id 绑定封装器测试")
+	}
+
+	tmpDir := t.TempDir()
+	keyPath := filepath.Join(tmpDir, "vault.key")
+	machPath := filepath.Join(tmpDir, "machine-id")
+	if err := os.WriteFile(machPath, []byte("0123456789abcdef0123456789abcdef\n"), 0o644); err != nil {
+		t.Fatalf("写入测试 machine-id 失败: %v", err)
+	}
+
+	t.Setenv("ROCKPAN_VAULT_KEY_FILE", keyPath)
+	t.Setenv("ROCKPAN_MACHINE_ID_FILE", machPath)
+	t.Setenv("ROCKPAN_BIND_MACHINE_ID", "0")
+
+	// 1. 纯 0600 密钥文件模式（兼容无状态 Docker / NAS）。
+	v1 := New(nil)
+	env1, err := v1.InitNew("")
+	if err != nil {
+		t.Fatalf("Linux 无主密码初始化失败: %v", err)
+	}
+	st, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("期望生成 vault.key: %v", err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("vault.key 权限必须为 0600，实际: %o", st.Mode().Perm())
+	}
+
+	// 人为放宽权限到 0644，验证 Unseal 时会自动收紧回 0600。
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatalf("chmod 0644 失败: %v", err)
+	}
+	v1Reload := New(nil)
+	if err := v1Reload.Unlock(env1, ""); err != nil {
+		t.Fatalf("Linux 密钥文件解封失败: %v", err)
+	}
+	stAfter, _ := os.Stat(keyPath)
+	if stAfter.Mode().Perm() != 0o600 {
+		t.Fatalf("期望自动收紧回 0600，实际: %o", stAfter.Mode().Perm())
+	}
+
+	// 2. 开启 machine-id 绑定 + 主密码双因子模式。
+	t.Setenv("ROCKPAN_BIND_MACHINE_ID", "1")
+	v2 := New(nil)
+	env2, err := v2.InitNew("Headless-NAS-Strong-2026!")
+	if err != nil {
+		t.Fatalf("Linux machine-id 双因子初始化失败: %v", err)
+	}
+	v2Reload := New(nil)
+	if err := v2Reload.Unlock(env2, "Headless-NAS-Strong-2026!"); err != nil {
+		t.Fatalf("Linux machine-id 双因子解锁失败: %v", err)
+	}
+
+	// 更换宿主机 machine-id 后必须拒绝解封。
+	if err := os.WriteFile(machPath, []byte("fedcba9876543210fedcba9876543210\n"), 0o644); err != nil {
+		t.Fatalf("改写 machine-id 失败: %v", err)
+	}
+	v2WrongHost := New(nil)
+	if err := v2WrongHost.Unlock(env2, "Headless-NAS-Strong-2026!"); !errors.Is(err, ErrWrongMasterPassword) {
+		t.Fatalf("machine-id 变更后必须返回 ErrWrongMasterPassword，实际: %v", err)
+	}
+}
+
+func TestVaultEnvelopeTamperAndModeMismatch(t *testing.T) {
+	sealer, err := NewMemorySealer()
+	if err != nil {
+		t.Fatalf("NewMemorySealer 失败: %v", err)
+	}
+
+	// 无主密码信封传入非空密码必须拒绝。
+	vNoPwd := New(sealer)
+	envNoPwd, err := vNoPwd.InitNew("")
+	if err != nil {
+		t.Fatalf("InitNew 空密码失败: %v", err)
+	}
+	if err := New(sealer).Unlock(envNoPwd, "unexpected-password"); !errors.Is(err, ErrWrongMasterPassword) {
+		t.Fatalf("无主密码信封传入非空密码应返回 ErrWrongMasterPassword，实际: %v", err)
+	}
+
+	// 篡改 WrappedDEK 任意字节必须拒绝解封。
+	tampered := envNoPwd
+	tampered.WrappedDEK = append([]byte(nil), envNoPwd.WrappedDEK...)
+	tampered.WrappedDEK[len(tampered.WrappedDEK)-1] ^= 0xff
+	if err := New(sealer).Unlock(tampered, ""); !errors.Is(err, ErrWrongMasterPassword) {
+		t.Fatalf("篡改密文后应返回 ErrWrongMasterPassword，实际: %v", err)
 	}
 }

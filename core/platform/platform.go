@@ -13,6 +13,7 @@ import (
 const (
 	BackendAuto   = "auto"
 	BackendWinFsp = "winfsp"
+	BackendFUSE   = "fuse"
 	BackendWebDAV = "webdav"
 )
 
@@ -43,6 +44,7 @@ type PreflightReport struct {
 	Ready           bool            `json:"ready"`
 	Backend         string          `json:"backend"`
 	WinFspInstalled bool            `json:"winfsp_installed"`
+	FUSEReady       bool            `json:"fuse_ready,omitempty"`
 	IsElevated      bool            `json:"is_elevated"`
 	Items           []PreflightItem `json:"items"`
 }
@@ -51,24 +53,26 @@ type PreflightReport struct {
 type MountRequest struct {
 	MountID          string
 	Letter           string // Windows 盘符（如 "Z:"）
+	MountPoint       string // Linux 挂载目录路径（如 "/mnt/rockpan"）
 	GatewayURL       string // 例如 "http://127.0.0.1:8730"
 	VFSPath          string // 例如 "/baidu" 或 "/"
 	Username         string
 	AuthKey          string
 	ReadOnly         bool
-	PreferredBackend string   // "auto"（默认）| "winfsp" | "webdav"
+	PreferredBackend string   // "auto"（默认）| "winfsp" | "fuse" | "webdav"
 	VolumeName       string   // 可选卷标名
 	VFS              *vfs.VFS // 供 WinFsp / FUSE 原生后端直连调用，绕开 WebDAV 4GB 限制
 }
 
 // ActiveMount 记录已成功挂载到操作系统的活动映射项。
 type ActiveMount struct {
-	MountID   string `json:"mount_id"`
-	Letter    string `json:"letter"`
-	Backend   string `json:"backend,omitempty"`
-	RemoteUNC string `json:"remote_unc"`
-	VFSPath   string `json:"vfs_path"`
-	MountedAt int64  `json:"mounted_at"`
+	MountID    string `json:"mount_id"`
+	Letter     string `json:"letter"`
+	MountPoint string `json:"mount_point,omitempty"`
+	Backend    string `json:"backend,omitempty"`
+	RemoteUNC  string `json:"remote_unc"`
+	VFSPath    string `json:"vfs_path"`
+	MountedAt  int64  `json:"mounted_at"`
 }
 
 // Platform 抽象三端系统层盘符/挂载生命周期管理。

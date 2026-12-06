@@ -1,0 +1,30 @@
+[Unit]
+Description=RockPan Unified Cloud Drive Headless Daemon
+Documentation=https://github.com/lcq3327/OpenList
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+StateDirectory=rockpan
+StateDirectoryMode=0700
+Environment=ROCKPAN_DATA_DIR=/var/lib/rockpan
+ExecStart=/usr/local/bin/rockpan-core \
+    --data-dir /var/lib/rockpan \
+    --gw-addr 127.0.0.1:8730 \
+    --api-addr 127.0.0.1:8731 \
+    --cleanup-stale
+ExecStopPost=-/usr/bin/fusermount3 -uz /mnt/rockpan
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+# 保留调用系统 setuid fusermount3 完成非特权用户态卸载的能力，同时收紧文件系统写边界
+NoNewPrivileges=false
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/lib/rockpan
+
+[Install]
+WantedBy=multi-user.target

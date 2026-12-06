@@ -140,3 +140,8 @@
 - 已完成：零库表变更、零新依赖落地 `core/vfs/crypt.go`（Argon2id + BLAKE2b 域分离密钥派生、确定性合成 IV 文件名加密、64KiB 分块 AES-256-GCM 任意 Range 寻址与防截断校验，口令经 Vault 加密存 `pref`）与 `core/share`（九盘分享文案识别、夸克/UC 口令树解析、转存、默认关闭须显式知情同意的自有账号免转存直链/`curl`/`aria2c`/断点队列投递及 7 天只读临时挂载），并接入桌面 HIG 管理视图
 - 未完成：Linux 无头核心 `cmd/rockpan-core` 与 `core/platform/linux` 原生 FUSE 挂载由 `S2-06` 承接
 - 坑：① 中文分享文案常把全角逗号紧贴在 URL 末尾（如 `https://pan.quark.cn/s/xxx，提取码：k9p2`），URL 提取正则必须严格限定 RFC3986 ASCII 字符集防止吃进中文后缀；② 分块流式加密若不在 AAD 绑定尾块标志 `isFinal`，攻击者沿 64KiB 帧边界截断文件尾部将无法被单块 GCM 标签察觉，采用 1 字节前瞻缓冲即可在常数内存下兼顾流式 `Put` 与防截断认证
+
+## S2-06 Linux 无头核心 cmd/rockpan-core 与 core/platform/linux 原生 FUSE 挂载（切片 2 收官） ✅ 2026-12-07
+- 已完成：补齐 `core/vault/seal_linux.go`（`0600` 本地密钥文件 + 可选 `/etc/machine-id` 绑定，兼容无状态 Docker/NAS 与主密码双因子），落地 `core/platform/linux`（`/dev/fuse` 与 `fusermount3` 预检、`/proc/mounts` 八进制转义解析与 `ENOTCONN` 崩溃残留清理、64 位 >4GB FUSE 桥及无 cgo 静态回退），交付 `cmd/rockpan-core` 无头守护进程与 `deploy/{Dockerfile,rockpan-core.service}`，通过 `linux/amd64`、`linux/arm64` 纯静态交叉编译与本机冒烟验证
+- 未完成：切片 3（Android `c-shared` JNI 桥、`DocumentsProvider` SAF 接入、五个场景配置档与 AGPL-3.0 三端发布打包）待开卡推进
+- 坑：① Go 构建系统中 `*_linux.go` 文件名后缀自带隐式 `linux` 编译约束，跨平台单测文件不能直接引用 `seal_linux.go` 私有符号，且 Linux 下 `cgofuse` 开启 cgo 时强依赖系统 `<fuse.h>` 头文件，必须以 `linux && cgo && fuse` 与 `!linux || !cgo || !fuse` 双分支隔离才能保证 `CGO_ENABLED=0` 静态交叉编译零报错；② 无状态容器重建会重置 `/root/.config` 与 `/etc/machine-id`，`rockpan-core` 默认须将 `0600` `vault.key` 锚定在持久化 `--data-dir` 卷内并把 `machine-id` 设为显式可选绑定
