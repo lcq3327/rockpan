@@ -28,6 +28,7 @@ import (
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/gw"
 	"github.com/lcq3327/rockpan/core/platform"
+	"github.com/lcq3327/rockpan/core/share"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
 	"github.com/lcq3327/rockpan/core/vfs"
@@ -51,6 +52,8 @@ type Config struct {
 	SpawnHelperFn     func(spec LoginHelperSpec) error
 	C189QREndpoints    *cloud189.QREndpoints
 	QuarkUCQREndpoints *quarkuc.QREndpoints
+	ShareEndpoints     *share.Endpoints
+	CryptKDF           *vfs.CryptKDFParams
 	WoPanRoundTripper  http.RoundTripper
 	OAuthHTTPClient    *http.Client
 }
@@ -64,6 +67,7 @@ type Server struct {
 	scanSessions  sync.Map
 	smsSessions   sync.Map
 	oauthSessions sync.Map
+	shareSessions sync.Map
 	httpSrv       *http.Server
 	ln            net.Listener
 }
@@ -313,6 +317,24 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/backups/") && r.Method == http.MethodDelete:
 		id := strings.TrimPrefix(path, "/api/backups/")
 		s.handleDeleteBackupJob(w, r, id)
+	case strings.HasPrefix(path, "/api/crypt/mounts/") && r.Method == http.MethodPost:
+		id := strings.TrimPrefix(path, "/api/crypt/mounts/")
+		s.handleConfigureMountCrypt(w, r, id)
+	case path == "/api/share/settings" && r.Method == http.MethodGet:
+		s.handleGetShareSettings(w, r)
+	case path == "/api/share/settings" && r.Method == http.MethodPost:
+		s.handleSaveShareSettings(w, r)
+	case path == "/api/share/parse" && r.Method == http.MethodPost:
+		s.handleParseShare(w, r)
+	case path == "/api/share/save" && r.Method == http.MethodPost:
+		s.handleSaveShareToCloud(w, r)
+	case path == "/api/share/direct-link" && r.Method == http.MethodPost:
+		s.handleShareDirectLink(w, r)
+	case path == "/api/share/temp-mounts" && r.Method == http.MethodPost:
+		s.handleCreateTempShareMount(w, r)
+	case strings.HasPrefix(path, "/api/share/temp-mounts/") && r.Method == http.MethodDelete:
+		id := strings.TrimPrefix(path, "/api/share/temp-mounts/")
+		s.handleDeleteTempShareMount(w, r, id)
 	default:
 		writeJSONError(w, http.StatusNotFound, "未知接口路径")
 	}
@@ -849,19 +871,22 @@ func (s *Server) handleListMounts(w http.ResponseWriter, r *http.Request) {
 	for _, m := range mounts {
 		a := accMap[m.AccountID]
 		am, isActive := actMap[strings.ToUpper(m.Letter)]
+		cryptEnv, _ := s.loadCryptMountEnvelope(ctx, m.ID)
 		out = append(out, map[string]any{
-			"id":            m.ID,
-			"account_id":    m.AccountID,
-			"account_label": a.Label,
-			"driver":        a.Driver,
-			"vfs_path":      m.VFSPath,
-			"letter":        m.Letter,
-			"profile":       m.Profile,
-			"link_mode":     m.LinkMode,
-			"read_only":     m.ReadOnly,
-			"auto_mount":    m.AutoMount,
-			"active":        isActive,
-			"remote_unc":    am.RemoteUNC,
+			"id":                  m.ID,
+			"account_id":          m.AccountID,
+			"account_label":       a.Label,
+			"driver":              a.Driver,
+			"vfs_path":            m.VFSPath,
+			"letter":              m.Letter,
+			"profile":             m.Profile,
+			"link_mode":           m.LinkMode,
+			"read_only":           m.ReadOnly,
+			"auto_mount":          m.AutoMount,
+			"active":              isActive,
+			"remote_unc":          am.RemoteUNC,
+			"crypt_enabled":       cryptEnv.Enabled,
+			"crypt_encrypt_names": cryptEnv.EncryptNames,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -984,6 +1009,11 @@ func (s *Server) ActivateMount(ctx context.Context, m store.Mount) error {
 	s.statusNotes.Delete(acc.ID)
 	_ = s.cfg.Store.UpdateAccountStatus(ctx, acc.ID, "ok")
 
+	drv, err = s.maybeWrapCryptDriver(ctx, m.ID, drv)
+	if err != nil {
+		return err
+	}
+
 	if err := s.cfg.VFS.Mount(m, drv); err != nil {
 		return err
 	}
@@ -1090,6 +1120,7 @@ func (s *Server) handleDeleteMount(w http.ResponseWriter, r *http.Request, mntID
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
+	_ = s.cfg.Store.SetPref(ctx, prefCryptMountPrefix+mntID, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

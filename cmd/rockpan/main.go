@@ -218,6 +218,7 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 					_ = apiSrv.ActivateMount(autoCtx, m)
 				}
 			}
+			apiSrv.RestoreTempShareMounts(autoCtx)
 		}()
 	}
 

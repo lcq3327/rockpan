@@ -824,7 +824,7 @@ async function handleDeleteMount(m: MountItem) {
         v-for="m in mounts"
         :key="m.id"
         :title="`${m.letter}  ${m.account_label || m.driver}`"
-        :subtitle="`场景档 ${m.profile} · VFS ${m.vfs_path}${m.read_only ? ' · 只读保护' : ''}${m.active ? ' · 已映射至资源管理器' : ' · 未挂载'}`"
+        :subtitle="`场景档 ${m.profile} · VFS ${m.vfs_path}${m.crypt_enabled ? ' · 端到端加密' : ''}${m.read_only ? ' · 只读保护' : ''}${m.active ? ' · 已映射至资源管理器' : ' · 未挂载'}`"
         :status-dot="m.active ? 'ok' : 'idle'"
       >
         <template #trailing>

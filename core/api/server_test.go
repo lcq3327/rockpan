@@ -25,6 +25,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/gw"
+	"github.com/lcq3327/rockpan/core/share"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
 	"github.com/lcq3327/rockpan/core/vfs"
@@ -761,5 +762,240 @@ func TestXferAndBackupAPIEndpoints(t *testing.T) {
 	_ = tasksResp.Body.Close()
 	if len(taskList.Tasks) != 1 {
 		t.Fatalf("期望生成 1 条上传备份任务，实际: %+v", taskList.Tasks)
+	}
+}
+
+func TestCryptMountSealingAndShareAPIEndpoints(t *testing.T) {
+	quarkuc.Register()
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "rockpan.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	memSealer, _ := vault.NewMemorySealer()
+	vl := vault.New(memSealer)
+	env, err := vl.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	mgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: tmp,
+		TempDir: tmp,
+		Store:   st,
+		Vault:   vl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	accID := "acc-quark-s205"
+	credPlain := []byte(`{"cookie":"__puus=own_quark_session_123"}`)
+	cBlob, cNonce, err := vl.SealCredential(accID, credPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            accID,
+		Driver:        "Quark",
+		Label:         "我的夸克",
+		PrimaryDriver: "Quark",
+	}, store.Credential{
+		AccountID: accID,
+		Cipher:    cBlob,
+		Nonce:     cNonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeCloud := fakedriver.New(accID, "Quark", nil)
+	mgr.RegisterCustomDriver(accID, fakeCloud)
+
+	mnt := store.Mount{
+		ID:        "mnt-crypt-1",
+		AccountID: accID,
+		VFSPath:   "/qvault",
+		Profile:   "docs",
+	}
+	if err := st.SaveMount(ctx, mnt); err != nil {
+		t.Fatal(err)
+	}
+
+	v := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "stage")})
+	_ = v.Mount(mnt, fakeCloud)
+
+	var shareUpstream *httptest.Server
+	shareUpstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/share/sharepage/token":
+			_, _ = w.Write([]byte(`{"status":200,"code":0,"data":{"stoken":"st_api_1","title":"API分享测试","author":{"nick_name":"Tester"}}}`))
+		case "/share/sharepage/detail":
+			_, _ = w.Write([]byte(`{"status":200,"code":0,"data":{"list":[{"fid":"f1","file_name":"notes.txt","size":12,"file":true,"updated_at":1733500000000,"share_fid_token":"tk1"}]},"metadata":{"_total":1}}`))
+		case "/file/download":
+			_, _ = w.Write([]byte(`{"status":200,"code":0,"data":[{"fid":"f1","download_url":"` + shareUpstream.URL + `/dl/notes.txt","size":12}]}`))
+		case "/dl/notes.txt":
+			_, _ = w.Write([]byte("HELLO-SHARE!"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer shareUpstream.Close()
+
+	fastKDF := vfs.CryptKDFParams{Time: 1, MemoryKiB: 8 * 1024, Threads: 1}
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vl,
+		DriverMgr:  mgr,
+		VFS:        v,
+		ShareEndpoints: &share.Endpoints{
+			QuarkAPIBase: shareUpstream.URL,
+			HTTPClient:   shareUpstream.Client(),
+		},
+		CryptKDF: &fastKDF,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = srv.Start()
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+	doJSONReq := func(method, path string, payload any) (int, []byte) {
+		var rdr io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// 1. 开启挂载点客户端透明加密并验证 SQLite 零明文口令残留 + VFS 热重载透明加解密。
+	secretPass := "ULTRA_SECRET_MOUNT_PASSPHRASE_2026"
+	code, raw := doJSONReq(http.MethodPost, "/api/crypt/mounts/mnt-crypt-1", map[string]any{
+		"enabled":       true,
+		"passphrase":    secretPass,
+		"encrypt_names": true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("启用 Crypt 挂载失败: %d %s", code, string(raw))
+	}
+
+	dbBytes, _ := os.ReadFile(dbPath)
+	if bytes.Contains(dbBytes, []byte(secretPass)) {
+		t.Fatal("严重安全事故：SQLite 数据库文件中检出明文加密挂载口令！")
+	}
+
+	wh, err := v.OpenWrite(ctx, "/qvault/日记.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = wh.Write([]byte("PLAIN_DIARY_BODY_777"))
+	if err := wh.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cloudItems, _ := fakeCloud.List(ctx, "/")
+	if len(cloudItems) != 1 || strings.Contains(cloudItems[0].Name, "日记") {
+		t.Fatalf("底层云盘未生效文件名加密: %+v", cloudItems)
+	}
+	stEnt, err := v.Stat(ctx, "/qvault/日记.md")
+	if err != nil || stEnt.Size != 20 {
+		t.Fatalf("VFS 透明解密 Stat 失败: %+v err=%v", stEnt, err)
+	}
+
+	// 2. 解析夸克分享链接，验证免转存默认关闭拦截 -> 知情同意开启后放行 -> 7 天临时只读挂载。
+	code, raw = doJSONReq(http.MethodPost, "/api/share/parse", map[string]any{
+		"raw_text":   "https://pan.quark.cn/s/sh9988 提取码：1234",
+		"account_id": accID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("解析分享失败: %d %s", code, string(raw))
+	}
+	var parseRes struct {
+		SessionID string `json:"session_id"`
+		Supported bool   `json:"supported"`
+	}
+	_ = json.Unmarshal(raw, &parseRes)
+	if !parseRes.Supported || parseRes.SessionID == "" {
+		t.Fatalf("期望分享支持解析并返回 session_id: %s", string(raw))
+	}
+
+	// 默认未开启免转存时必须返回 403。
+	code, _ = doJSONReq(http.MethodPost, "/api/share/direct-link", map[string]any{
+		"session_id": parseRes.SessionID,
+		"account_id": accID,
+		"fid":        "f1",
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("未开启免转存知情同意期望 403，实际=%d", code)
+	}
+
+	// 未勾选 confirm_tos_risk 不允许开启。
+	code, _ = doJSONReq(http.MethodPost, "/api/share/settings", map[string]any{
+		"direct_link_opt_in": true,
+		"confirm_tos_risk":   false,
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("未确认风险提示期望 400，实际=%d", code)
+	}
+
+	// 显式确认风险后开启免转存并提取 curl / aria2c。
+	code, _ = doJSONReq(http.MethodPost, "/api/share/settings", map[string]any{
+		"direct_link_opt_in": true,
+		"confirm_tos_risk":   true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("保存免转存设置失败: %d", code)
+	}
+
+	code, raw = doJSONReq(http.MethodPost, "/api/share/direct-link", map[string]any{
+		"session_id": parseRes.SessionID,
+		"account_id": accID,
+		"fid":        "f1",
+	})
+	if code != http.StatusOK || !strings.Contains(string(raw), "aria2c") {
+		t.Fatalf("提取免转存导出命令失败: %d %s", code, string(raw))
+	}
+
+	// 创建 7 天临时只读挂载并验证可经 VFS 读取。
+	code, raw = doJSONReq(http.MethodPost, "/api/share/temp-mounts", map[string]any{
+		"session_id": parseRes.SessionID,
+		"account_id": accID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("创建临时分享挂载失败: %d %s", code, string(raw))
+	}
+	var tempMeta share.TempShareMountMeta
+	_ = json.Unmarshal(raw, &tempMeta)
+	shStat, err := v.Stat(ctx, tempMeta.VFSPath+"/notes.txt")
+	if err != nil || shStat.Size != 12 {
+		t.Fatalf("临时分享挂载 VFS Stat 失败: %+v err=%v", shStat, err)
+	}
+
+	code, _ = doJSONReq(http.MethodDelete, "/api/share/temp-mounts/"+tempMeta.ID, nil)
+	if code != http.StatusOK {
+		t.Fatalf("卸载临时分享挂载失败: %d", code)
 	}
 }

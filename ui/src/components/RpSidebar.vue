@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ArrowUpDown, HardDrive, Settings, ShieldCheck } from 'lucide-vue-next'
+import { ArrowUpDown, HardDrive, Lock, Settings, ShieldCheck } from 'lucide-vue-next'
 
-export type NavKey = 'preflight' | 'mounts' | 'transfers' | 'settings'
+export type NavKey = 'preflight' | 'mounts' | 'transfers' | 'cryptshare' | 'settings'
 
 defineProps<{
   active: NavKey
@@ -18,6 +18,7 @@ const navItems: Array<{ key: NavKey; label: string }> = [
   { key: 'preflight', label: '概览与环境体检' },
   { key: 'mounts', label: '网盘账号与挂载' },
   { key: 'transfers', label: '断点传输与备份' },
+  { key: 'cryptshare', label: '加密视图与分享' },
   { key: 'settings', label: '偏好设置与安全' }
 ]
 </script>
@@ -42,6 +43,7 @@ const navItems: Array<{ key: NavKey; label: string }> = [
         <ShieldCheck v-if="item.key === 'preflight'" :size="18" :stroke-width="1.5" />
         <HardDrive v-else-if="item.key === 'mounts'" :size="18" :stroke-width="1.5" />
         <ArrowUpDown v-else-if="item.key === 'transfers'" :size="18" :stroke-width="1.5" />
+        <Lock v-else-if="item.key === 'cryptshare'" :size="18" :stroke-width="1.5" />
         <Settings v-else :size="18" :stroke-width="1.5" />
         <span class="rp-sidebar__item-text">{{ item.label }}</span>
         <span

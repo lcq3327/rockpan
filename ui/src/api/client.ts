@@ -47,6 +47,8 @@ export interface MountItem {
   auto_mount: boolean
   active: boolean
   remote_unc?: string
+  crypt_enabled?: boolean
+  crypt_encrypt_names?: boolean
 }
 
 export interface ProxyProbeResponse {
@@ -119,6 +121,61 @@ export interface BackupSummary {
   skipped_count: number
   created_dirs: number
   message: string
+}
+
+export interface DetectedShare {
+  provider: string
+  driver_name: string
+  display_name: string
+  share_id: string
+  clean_url: string
+  passcode: string
+  supports_parse: boolean
+  supports_direct_link: boolean
+  supports_temp_mount: boolean
+  supports_save_to_cloud: boolean
+  notice: string
+}
+
+export interface ShareNodeItem {
+  fid: string
+  share_fid_token: string
+  name: string
+  size: number
+  is_dir: boolean
+  mod_time: string
+}
+
+export interface ShareParseResponse {
+  detected?: DetectedShare
+  supported: boolean
+  session_id?: string
+  title?: string
+  author?: string
+  entries: ShareNodeItem[]
+}
+
+export interface ExportBundle {
+  url: string
+  file_name: string
+  curl_command: string
+  aria2c_command: string
+  contains_auth_header: boolean
+}
+
+export interface TempShareMountItem {
+  id: string
+  account_id: string
+  provider: string
+  share_id: string
+  clean_url: string
+  passcode: string
+  title: string
+  vfs_path: string
+  letter: string
+  created_at: number
+  expires_at: number
+  active?: boolean
 }
 
 async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
@@ -371,6 +428,86 @@ export const api = {
   },
   deleteBackupJob(id: string): Promise<{ ok: boolean }> {
     return requestJSON(`/api/backups/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    })
+  },
+  configureMountCrypt(
+    mountId: string,
+    body: {
+      enabled: boolean
+      passphrase?: string
+      encrypt_names: boolean
+    }
+  ): Promise<{ ok: boolean; crypt_enabled: boolean; crypt_encrypt_names: boolean }> {
+    return requestJSON(`/api/crypt/mounts/${encodeURIComponent(mountId)}`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  getShareSettings(): Promise<{
+    direct_link_opt_in: boolean
+    temp_mounts: TempShareMountItem[]
+  }> {
+    return requestJSON('/api/share/settings')
+  },
+  saveShareSettings(body: {
+    direct_link_opt_in: boolean
+    confirm_tos_risk: boolean
+  }): Promise<{ direct_link_opt_in: boolean }> {
+    return requestJSON('/api/share/settings', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  parseShare(body: {
+    session_id?: string
+    raw_text?: string
+    passcode?: string
+    account_id?: string
+    parent_fid?: string
+    parent_dir?: string
+  }): Promise<ShareParseResponse> {
+    return requestJSON('/api/share/parse', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  saveShareToCloud(body: {
+    session_id: string
+    account_id: string
+    to_pdir_fid?: string
+    fids: string[]
+  }): Promise<{ ok: boolean; task_id: string }> {
+    return requestJSON('/api/share/save', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  resolveShareDirectLink(body: {
+    session_id: string
+    account_id: string
+    fid: string
+    enqueue_local_path?: string
+  }): Promise<{ export: ExportBundle; xfer_task?: XferTaskItem }> {
+    return requestJSON('/api/share/direct-link', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  createTempShareMount(body: {
+    session_id?: string
+    raw_text?: string
+    passcode?: string
+    account_id: string
+    letter?: string
+  }): Promise<TempShareMountItem> {
+    return requestJSON('/api/share/temp-mounts', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  deleteTempShareMount(id: string): Promise<{ ok: boolean }> {
+    return requestJSON(`/api/share/temp-mounts/${encodeURIComponent(id)}`, {
       method: 'DELETE'
     })
   }

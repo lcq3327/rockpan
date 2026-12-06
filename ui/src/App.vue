@@ -4,6 +4,7 @@ import { api, type AccountItem, type MountItem, type PreflightResponse } from '.
 import RpBanner from './components/RpBanner.vue'
 import RpSidebar, { type NavKey } from './components/RpSidebar.vue'
 import AccountsMountsView from './views/AccountsMountsView.vue'
+import CryptShareView from './views/CryptShareView.vue'
 import PreflightView from './views/PreflightView.vue'
 import SettingsView, { type ThemeMode } from './views/SettingsView.vue'
 import TransfersBackupView from './views/TransfersBackupView.vue'
@@ -107,6 +108,14 @@ onMounted(() => {
           :mounts="mounts"
           @notify="showBanner"
           @active-count="(n) => (activeTransfersCount = n)"
+        />
+        <CryptShareView
+          v-else-if="activeNav === 'cryptshare'"
+          :accounts="accounts"
+          :mounts="mounts"
+          :free-letters="freeLetters"
+          @reload="loadAll"
+          @notify="showBanner"
         />
         <SettingsView
           v-else

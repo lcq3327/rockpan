@@ -135,3 +135,8 @@
 - 已完成：经用户确认新增 `002_xfer.sql`（`xfer_task`、`xfer_chunk`、`backup_job` 级联迁移），落地 `core/xfer` 并发预算池、`.part` Range 断点续传下载、30s 空闲超时流式传输（D-013）与本地目录→VFS 单向增量备份（D-003），并在桌面端新增“断点传输与备份”HIG 视图
 - 未完成：VFS Crypt 客户端文件名/内容透明加密视图与分享链接免转存 `core/share` 由 `S2-05` 承接
 - 坑：应用异常退出后数据库可能残留 `status='running'` 的传输记录，必须在引擎启动时执行 `ResetInterruptedXferTasks` 统一拨回 `queued` 重新入队，并结合本地 `.part` 已落盘字节发起 HTTP `Range: bytes=<offset>-` 续传；若服务端回退 `200 OK` 则必须截断 `.part` 从 0 重写防止文件错位损坏
+
+## S2-05 VFS Crypt 客户端透明加密视图与分享链接免转存 core/share ✅ 2026-12-06
+- 已完成：零库表变更、零新依赖落地 `core/vfs/crypt.go`（Argon2id + BLAKE2b 域分离密钥派生、确定性合成 IV 文件名加密、64KiB 分块 AES-256-GCM 任意 Range 寻址与防截断校验，口令经 Vault 加密存 `pref`）与 `core/share`（九盘分享文案识别、夸克/UC 口令树解析、转存、默认关闭须显式知情同意的自有账号免转存直链/`curl`/`aria2c`/断点队列投递及 7 天只读临时挂载），并接入桌面 HIG 管理视图
+- 未完成：Linux 无头核心 `cmd/rockpan-core` 与 `core/platform/linux` 原生 FUSE 挂载由 `S2-06` 承接
+- 坑：① 中文分享文案常把全角逗号紧贴在 URL 末尾（如 `https://pan.quark.cn/s/xxx，提取码：k9p2`），URL 提取正则必须严格限定 RFC3986 ASCII 字符集防止吃进中文后缀；② 分块流式加密若不在 AAD 绑定尾块标志 `isFinal`，攻击者沿 64KiB 帧边界截断文件尾部将无法被单块 GCM 标签察觉，采用 1 字节前瞻缓冲即可在常数内存下兼顾流式 `Put` 与防截断认证
