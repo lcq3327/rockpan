@@ -44,8 +44,14 @@ func TestSanitizeForcesOfficialDownloadAPIAndDisablesOnlineAPI(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
 func TestTransportBlocksOnlineTokenAPIWithoutOptIn(t *testing.T) {
-	pt := driver.NewPolicyTransport(http.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+	pt := driver.NewPolicyTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		t.Fatalf("未授权请求不应到达底层网络: %s", req.URL.String())
 		return nil, nil
 	}))

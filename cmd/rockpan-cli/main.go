@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,7 +19,9 @@ import (
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
+	"github.com/lcq3327/rockpan/core/driver/gdrive"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/errs"
@@ -30,6 +33,8 @@ func registerAdapters() {
 	yun139.Register()
 	wopan.Register()
 	cloud189.Register()
+	baidu.Register()
+	gdrive.Register()
 	driver.MarkSlice1Initialized()
 }
 
@@ -102,8 +107,10 @@ func printUsage() {
   account add     --driver <139Yun|WoPan|189CloudPC|BaiduNetdisk|GoogleDrive> --label <名称> [--backup-driver 189Cloud] [--proxy <url>] --from-json-stdin
   account update  <account_id> --merge-json-stdin   增量合并二次短信码(sms_code)/验证码并重加密保存
   account list    列出全部已加密保存的账号、主备驱动及降级状态
+  oauth           <baidu|gdrive> [--label <名称>] [--proxy <url>] [--port 0] --from-json-stdin   本机 127.0.0.1 回环 OAuth 授权并直接加密入库
+  proxy-check     <proxy_url>                       探测账号代理连通性与往返延迟（5s 超时）
   ls              [--limit 20] <account_id> [path]
-  link-probe      <account_id> <file_path>   探测直链策略、所需 Header 与裸 302 Range 兼容性
+  link-probe      <account_id> <file_path>          探测直链策略、所需 Header 与裸 302 Range 兼容性
 `)
 }
 
@@ -141,6 +148,18 @@ func main() {
 		}
 	case "link-probe":
 		if err := handleLinkProbeCmd(ctx, dataDir, masterPwd, args[1:]); err != nil {
+			fmt.Fprintf(os.Stderr, "错误 [%s]: %v\n", errs.Class(err), err)
+			os.Exit(1)
+		}
+	case "proxy-check":
+		if err := handleProxyCheckCmd(ctx, args[1:]); err != nil {
+			fmt.Fprintf(os.Stderr, "错误 [%s]: %v\n", errs.Class(err), err)
+			os.Exit(1)
+		}
+	case "oauth":
+		oauthCtx, oauthCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer oauthCancel()
+		if err := handleOAuthCmd(oauthCtx, dataDir, masterPwd, args[1:]); err != nil {
 			fmt.Fprintf(os.Stderr, "错误 [%s]: %v\n", errs.Class(err), err)
 			os.Exit(1)
 		}
@@ -402,5 +421,204 @@ func handleLinkProbeCmd(ctx context.Context, dataDir, masterPwd string, args []s
 			}
 		}
 	}
+	return nil
+}
+
+func handleProxyCheckCmd(ctx context.Context, args []string) error {
+	if len(args) < 1 {
+		return errors.New("用法: rockpan-cli proxy-check <proxy_url>")
+	}
+	res, err := gdrive.CheckProxy(ctx, args[0])
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Reachable=%v StatusCode=%d LatencyMs=%d\n", res.Reachable, res.StatusCode, res.LatencyMs)
+	return nil
+}
+
+func handleOAuthCmd(ctx context.Context, dataDir, masterPwd string, args []string) error {
+	if len(args) < 1 {
+		return errors.New("用法: rockpan-cli oauth <baidu|gdrive> [--label <名称>] [--proxy <url>] [--port 0] --from-json-stdin")
+	}
+	provider := strings.ToLower(strings.TrimSpace(args[0]))
+	if provider != "baidu" && provider != "gdrive" {
+		return fmt.Errorf("不支持的 OAuth 平台: %s（仅支持 baidu 或 gdrive）", provider)
+	}
+
+	fs := flag.NewFlagSet("oauth", flag.ContinueOnError)
+	label := fs.String("label", "", "账号显示名称")
+	proxyURL := fs.String("proxy", "", "账号独立代理 URL（Google 必填）")
+	port := fs.Int("port", 0, "本机 127.0.0.1 回调端口（默认 0 随机空闲端口）")
+	fromStdin := fs.Bool("from-json-stdin", false, "从标准输入读取包含 client_id 与应用密钥的 JSON")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if !*fromStdin {
+		return errors.New("必须附带 --from-json-stdin 从标准输入传入自建应用的客户端凭据 JSON")
+	}
+
+	inBytes, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+	defer vault.WipeBytes(inBytes)
+
+	var appCfg map[string]string
+	if err := json.Unmarshal(inBytes, &appCfg); err != nil {
+		return err
+	}
+	clientID := strings.TrimSpace(appCfg["client_id"])
+	clientSec := strings.TrimSpace(appCfg["client_secret"])
+	if clientID == "" || clientSec == "" {
+		return errors.New("输入 JSON 必须包含非空的 client_id 与应用密钥字段")
+	}
+
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+
+	tcpAddr := ln.Addr().(*net.TCPAddr)
+	redirectURI := fmt.Sprintf("http://127.0.0.1:%d/callback", tcpAddr.Port)
+	state := newID("st")
+
+	var verifier, challenge string
+	if provider == "gdrive" {
+		verifier, challenge, err = gdrive.GeneratePKCE()
+		if err != nil {
+			return err
+		}
+	}
+
+	var authURL, drvName string
+	if provider == "baidu" {
+		drvName = baidu.DriverName
+		authURL = baidu.BuildAuthorizeURL(clientID, redirectURI, state)
+	} else {
+		drvName = gdrive.DriverName
+		authURL = gdrive.BuildAuthorizeURL(clientID, redirectURI, state, challenge)
+	}
+
+	codeCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("state") != state {
+			http.Error(w, "state mismatch", http.StatusBadRequest)
+			select {
+			case errCh <- errors.New("OAuth state 校验不匹配"):
+			default:
+			}
+			return
+		}
+		code := strings.TrimSpace(r.URL.Query().Get("code"))
+		if code == "" {
+			http.Error(w, "missing code", http.StatusBadRequest)
+			select {
+			case errCh <- errors.New("未收到授权码 code"):
+			default:
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("RockPan 本地授权已完成，可关闭此页面返回终端。"))
+		select {
+		case codeCh <- code:
+		default:
+		}
+	})
+
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	fmt.Printf("请在浏览器中打开以下地址完成登录授权（回调监听 %s）：\n%s\n", redirectURI, authURL)
+
+	var authCode string
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case cbErr := <-errCh:
+		return cbErr
+	case authCode = <-codeCh:
+	}
+
+	st, v, _, err := openCore(ctx, dataDir, masterPwd)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	additionMap := map[string]any{
+		"client_id":     clientID,
+		"client_secret": clientSec,
+	}
+	if provider == "baidu" {
+		res, exErr := baidu.ExchangeAuthCode(ctx, nil, clientID, clientSec, authCode, redirectURI)
+		if exErr != nil {
+			return exErr
+		}
+		additionMap["access_token"] = res.AccessToken
+		additionMap["refresh_token"] = res.RefreshToken
+	} else {
+		res, exErr := gdrive.ExchangeAuthCode(ctx, *proxyURL, clientID, clientSec, authCode, redirectURI, verifier)
+		if exErr != nil {
+			return exErr
+		}
+		additionMap["access_token"] = res.AccessToken
+		additionMap["refresh_token"] = res.RefreshToken
+	}
+
+	rawJSONBytes, err := json.Marshal(additionMap)
+	if err != nil {
+		return err
+	}
+	defer vault.WipeBytes(rawJSONBytes)
+
+	cleanJSON := string(rawJSONBytes)
+	if spec, ok := driver.LookupAdapter(drvName); ok && spec.SanitizeAddition != nil {
+		cleanJSON, err = spec.SanitizeAddition(cleanJSON, false)
+		if err != nil {
+			return err
+		}
+	}
+
+	accID := newID("acc")
+	lbl := strings.TrimSpace(*label)
+	if lbl == "" {
+		lbl = drvName + "-" + accID[len(accID)-4:]
+	}
+	cleanBytes := []byte(cleanJSON)
+	defer vault.WipeBytes(cleanBytes)
+
+	cipherBlob, nonce, err := v.SealCredential(accID, cleanBytes)
+	if err != nil {
+		return err
+	}
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            accID,
+		Driver:        drvName,
+		Label:         lbl,
+		Proxy:         strings.TrimSpace(*proxyURL),
+		PrimaryDriver: drvName,
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: accID,
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	}); err != nil {
+		return err
+	}
+	fmt.Printf("已完成本地 OAuth 授权并加密入库: id=%s driver=%s label=%s\n", accID, drvName, lbl)
 	return nil
 }

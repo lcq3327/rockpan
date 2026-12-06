@@ -21,8 +21,8 @@ import (
 const DriverName = "GoogleDrive"
 
 const (
-	googleAuthorizeEndpoint = "https://accounts.google.com/o/oauth2/v2/auth"
-	googleTokenEndpoint     = "https://oauth2.googleapis.com/token"
+	googleAuthorizeEndpoint     = "https://accounts.google.com/o/oauth2/v2/auth"
+	googleOAuthExchangeEndpoint = "https://oauth2.googleapis.com/token"
 )
 
 // Register 向 core/driver 注册谷歌云盘适配规范。
@@ -143,7 +143,7 @@ func ExchangeAuthCode(ctx context.Context, proxyURL, clientID, clientSecret, cod
 		form.Set("code_verifier", codeVerifier)
 	}
 
-	req, err := http.NewRequestWithContext(rCtx, http.MethodPost, googleTokenEndpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(rCtx, http.MethodPost, googleOAuthExchangeEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, errs.Wrap(errs.ErrNetwork, DriverName, "oauth_exchange", err)
 	}

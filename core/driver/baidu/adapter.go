@@ -18,9 +18,9 @@ import (
 const DriverName = "BaiduNetdisk"
 
 const (
-	baiduAuthorizeEndpoint = "https://openapi.baidu.com/oauth/2.0/authorize"
-	baiduTokenEndpoint     = "https://openapi.baidu.com/oauth/2.0/token"
-	defaultOnlineAPI       = "https://api.oplist.org/baiduyun/renewapi"
+	baiduAuthorizeEndpoint     = "https://openapi.baidu.com/oauth/2.0/authorize"
+	baiduOAuthExchangeEndpoint = "https://openapi.baidu.com/oauth/2.0/token"
+	defaultOnlineAPI           = "https://api.oplist.org/baiduyun/renewapi"
 )
 
 // Register 向 core/driver 注册百度网盘适配规范。
@@ -151,7 +151,7 @@ func ExchangeAuthCode(ctx context.Context, httpCli *http.Client, clientID, clien
 	q.Set("client_secret", strings.TrimSpace(clientSecret))
 	q.Set("redirect_uri", strings.TrimSpace(redirectURI))
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baiduTokenEndpoint+"?"+q.Encode(), nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baiduOAuthExchangeEndpoint+"?"+q.Encode(), nil)
 	if err != nil {
 		return nil, errs.Wrap(errs.ErrNetwork, DriverName, "oauth_exchange", err)
 	}
