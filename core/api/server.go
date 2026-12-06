@@ -1,0 +1,1040 @@
+// Package api 实现面向桌面 WebView 的受保护本机回环桥接服务（127.0.0.1 动态端口 + Host/Origin/CSRF 校验 + 随机会话鉴权），
+// 承载环境体检、五盘加密建号、本地回环 OAuth、代理预检与盘符挂载管理，绝不向前端回传任何明文凭据。
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/baidu"
+	"github.com/lcq3327/rockpan/core/driver/cloud189"
+	"github.com/lcq3327/rockpan/core/driver/gdrive"
+	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/gw"
+	"github.com/lcq3327/rockpan/core/platform"
+	"github.com/lcq3327/rockpan/core/store"
+	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/vfs"
+)
+
+const sidCookieKey = "rp_sid"
+
+// Config 配置本机 UI 桥接与静态资源服务。
+type Config struct {
+	ListenAddr string // 默认 "127.0.0.1:0"
+	Store      *store.Store
+	Vault      *vault.Vault
+	DriverMgr  *driver.Manager
+	VFS        *vfs.VFS
+	Gateway    *gw.Server
+	Platform   platform.Platform
+	StaticFS   fs.FS
+	OpenURLFn  func(url string) error
+}
+
+// Server 提供受随机会话保护的本机 UI 桥接服务。
+type Server struct {
+	cfg         Config
+	launchCode  string
+	authKey     string
+	statusNotes sync.Map
+	httpSrv     *http.Server
+	ln          net.Listener
+}
+
+// NewServer 初始化本机回环 API 与静态页面服务。
+func NewServer(cfg Config) (*Server, error) {
+	addr := strings.TrimSpace(cfg.ListenAddr)
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if ip := net.ParseIP(host); (ip == nil || !ip.IsLoopback()) && strings.ToLower(host) != "localhost" {
+		return nil, errs.WrapWithDetail(errs.ErrPermission, "api", "init", "loopback_only", "UI 桥接服务仅允许绑定 127.0.0.1 回环地址", nil)
+	}
+	cfg.ListenAddr = addr
+	if cfg.OpenURLFn == nil {
+		cfg.OpenURLFn = defaultOpenBrowser
+	}
+
+	lc, err := randomHex(16)
+	if err != nil {
+		return nil, err
+	}
+	ak, err := randomHex(24)
+	if err != nil {
+		return nil, err
+	}
+
+	s := &Server{
+		cfg:        cfg,
+		launchCode: lc,
+		authKey:    ak,
+	}
+	s.httpSrv = &http.Server{
+		Handler:           http.HandlerFunc(s.serveHTTP),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	return s, nil
+}
+
+// Start 启动本机回环监听。
+func (s *Server) Start() error {
+	ln, err := net.Listen("tcp", s.cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
+	s.ln = ln
+	go func() {
+		_ = s.httpSrv.Serve(ln)
+	}()
+	return nil
+}
+
+// Close 优雅停止服务。
+func (s *Server) Close(ctx context.Context) error {
+	if s.httpSrv == nil {
+		return nil
+	}
+	return s.httpSrv.Shutdown(ctx)
+}
+
+// Addr 返回实际监听地址（如 "127.0.0.1:52190"）。
+func (s *Server) Addr() string {
+	if s.ln != nil {
+		return s.ln.Addr().String()
+	}
+	return s.cfg.ListenAddr
+}
+
+// BaseURL 返回基础回环地址。
+func (s *Server) BaseURL() string {
+	return "http://" + s.Addr()
+}
+
+// LaunchURL 返回供桌面壳 WebView2 首次导航的安全启动入口（种下 HttpOnly Strict 会话后跳转首页）。
+func (s *Server) LaunchURL() string {
+	return s.BaseURL() + "/__launch/" + s.launchCode
+}
+
+// AuthKey 返回进程内测试或 IPC 调用所需的 Bearer 鉴权串（严禁打印日志）。
+func (s *Server) AuthKey() string {
+	return s.authKey
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackHostPort(r.Host) {
+		http.Error(w, "Forbidden Host", http.StatusForbidden)
+		return
+	}
+
+	// 1. WebView 启动引导端点：校验一次性/进程内随机码并种下 HttpOnly + SameSite=Strict 会话。
+	if strings.HasPrefix(r.URL.Path, "/__launch/") {
+		code := strings.TrimPrefix(r.URL.Path, "/__launch/")
+		if subtle.ConstantTimeCompare([]byte(code), []byte(s.launchCode)) != 1 {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     sidCookieKey,
+			Value:    s.authKey,
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+		})
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+
+	// 2. 受保护的 /api/* JSON 接口。
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		if !s.checkAPIAuth(r) {
+			writeJSONError(w, http.StatusUnauthorized, "未授权的本机接口访问")
+			return
+		}
+		s.routeAPI(w, r)
+		return
+	}
+
+	// 3. 静态前端资源同样要求已通过本进程 __launch 种下同源会话，阻断外部网页 iframe/探测。
+	if !s.hasValidSession(r) {
+		http.Error(w, "Unauthorized UI Session", http.StatusUnauthorized)
+		return
+	}
+	if s.cfg.StaticFS == nil {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("RockPan UI not embedded"))
+		return
+	}
+	http.FileServer(http.FS(s.cfg.StaticFS)).ServeHTTP(w, r)
+}
+
+func (s *Server) hasValidSession(r *http.Request) bool {
+	if c, err := r.Cookie(sidCookieKey); err == nil {
+		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.authKey)) == 1 {
+			return true
+		}
+	}
+	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(authHdr, "Bearer ") {
+		b := strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+		if subtle.ConstantTimeCompare([]byte(b), []byte(s.authKey)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) checkAPIAuth(r *http.Request) bool {
+	if !s.hasValidSession(r) {
+		return false
+	}
+	if r.Header.Get("X-RockPan-Client") != "webview" {
+		return false
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if origin != s.BaseURL() {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	switch {
+	case path == "/api/preflight" && r.Method == http.MethodGet:
+		s.handlePreflight(w, r)
+	case path == "/api/accounts" && r.Method == http.MethodGet:
+		s.handleListAccounts(w, r)
+	case path == "/api/accounts" && r.Method == http.MethodPost:
+		s.handleCreateAccount(w, r)
+	case strings.HasPrefix(path, "/api/accounts/") && strings.HasSuffix(path, "/patch") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/accounts/"), "/patch")
+		s.handlePatchAccount(w, r, id)
+	case strings.HasPrefix(path, "/api/accounts/") && r.Method == http.MethodDelete:
+		id := strings.TrimPrefix(path, "/api/accounts/")
+		s.handleDeleteAccount(w, r, id)
+	case path == "/api/proxy-check" && r.Method == http.MethodPost:
+		s.handleProxyCheck(w, r)
+	case path == "/api/oauth/start" && r.Method == http.MethodPost:
+		s.handleOAuthStart(w, r)
+	case path == "/api/mounts" && r.Method == http.MethodGet:
+		s.handleListMounts(w, r)
+	case path == "/api/mounts" && r.Method == http.MethodPost:
+		s.handleSaveMount(w, r)
+	case strings.HasPrefix(path, "/api/mounts/") && strings.HasSuffix(path, "/toggle") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/mounts/"), "/toggle")
+		s.handleToggleMount(w, r, id)
+	case strings.HasPrefix(path, "/api/mounts/") && strings.HasSuffix(path, "/reveal") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/mounts/"), "/reveal")
+		s.handleRevealMount(w, r, id)
+	case strings.HasPrefix(path, "/api/mounts/") && r.Method == http.MethodDelete:
+		id := strings.TrimPrefix(path, "/api/mounts/")
+		s.handleDeleteMount(w, r, id)
+	default:
+		writeJSONError(w, http.StatusNotFound, "未知接口路径")
+	}
+}
+
+// AccountDTO 为脱敏后的前端展示模型，严禁包含任何凭据字段。
+type AccountDTO struct {
+	ID            string `json:"id"`
+	Driver        string `json:"driver"`
+	Label         string `json:"label"`
+	Proxy         string `json:"proxy"`
+	PrimaryDriver string `json:"primary_driver"`
+	BackupDriver  string `json:"backup_driver"`
+	Status        string `json:"status"`
+	StatusMsg     string `json:"status_msg"`
+	UpdatedAt     int64  `json:"updated_at"`
+}
+
+func (s *Server) toAccountDTO(a store.Account) AccountDTO {
+	primary := a.PrimaryDriver
+	if primary == "" {
+		primary = a.Driver
+	}
+	var note string
+	if v, ok := s.statusNotes.Load(a.ID); ok {
+		note, _ = v.(string)
+	}
+	return AccountDTO{
+		ID:            a.ID,
+		Driver:        a.Driver,
+		Label:         a.Label,
+		Proxy:         a.Proxy,
+		PrimaryDriver: primary,
+		BackupDriver:  a.BackupDriver,
+		Status:        a.Status,
+		StatusMsg:     note,
+		UpdatedAt:     a.UpdatedAt,
+	}
+}
+
+func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	var rep platform.PreflightReport
+	if s.cfg.Platform != nil {
+		var err error
+		rep, err = s.cfg.Platform.PreflightCheck(ctx)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	accCount := 0
+	if s.cfg.Store != nil {
+		if accs, err := s.cfg.Store.ListAccounts(ctx); err == nil {
+			accCount = len(accs)
+		}
+	}
+	actCount := 0
+	if s.cfg.Platform != nil {
+		actCount = len(s.cfg.Platform.ListActiveMounts())
+	}
+	gwAddr := gw.DefaultListenAddr
+	if s.cfg.Gateway != nil {
+		gwAddr = s.cfg.Gateway.Addr()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"os":                  rep.OS,
+		"ready":               rep.Ready,
+		"backend":             rep.Backend,
+		"winfsp_installed":    rep.WinFspInstalled,
+		"is_elevated":         rep.IsElevated,
+		"items":               rep.Items,
+		"gateway_addr":        gwAddr,
+		"accounts_count":      accCount,
+		"active_mounts_count": actCount,
+	})
+}
+
+func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	accs, err := s.cfg.Store.ListAccounts(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	dtos := make([]AccountDTO, len(accs))
+	for i, a := range accs {
+		dtos[i] = s.toAccountDTO(a)
+	}
+	var free []string
+	if s.cfg.Platform != nil {
+		free, _ = s.cfg.Platform.AvailableDriveLetters()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"accounts":     dtos,
+		"free_letters": free,
+	})
+}
+
+func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "读取请求失败")
+		return
+	}
+	defer vault.WipeBytes(bodyBytes)
+
+	var req struct {
+		Driver       string         `json:"driver"`
+		Label        string         `json:"label"`
+		Proxy        string         `json:"proxy"`
+		BackupDriver string         `json:"backup_driver"`
+		Addition     map[string]any `json:"addition"`
+	}
+	if err := json.Unmarshal(bodyBytes, &req); err != nil || strings.TrimSpace(req.Driver) == "" {
+		writeJSONError(w, http.StatusBadRequest, "请求参数格式非法")
+		return
+	}
+
+	rawAdd, err := json.Marshal(req.Addition)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "序列化配置失败")
+		return
+	}
+	defer vault.WipeBytes(rawAdd)
+
+	cleanJSON := string(rawAdd)
+	if spec, ok := driver.LookupAdapter(req.Driver); ok && spec.SanitizeAddition != nil {
+		cleanJSON, err = spec.SanitizeAddition(cleanJSON, false)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	idSuffix, _ := randomHex(6)
+	accID := "acc-" + idSuffix
+	lbl := strings.TrimSpace(req.Label)
+	if lbl == "" {
+		lbl = req.Driver + "-" + idSuffix[:4]
+	}
+
+	cleanBytes := []byte(cleanJSON)
+	defer vault.WipeBytes(cleanBytes)
+	cipherBlob, nonce, err := s.cfg.Vault.SealCredential(accID, cleanBytes)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "凭据保险箱加密失败")
+		return
+	}
+
+	err = s.cfg.Store.SaveAccountWithCredential(ctx, store.Account{
+		ID:            accID,
+		Driver:        req.Driver,
+		Label:         lbl,
+		Proxy:         strings.TrimSpace(req.Proxy),
+		PrimaryDriver: req.Driver,
+		BackupDriver:  strings.TrimSpace(req.BackupDriver),
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: accID,
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": accID})
+}
+
+func (s *Server) handlePatchAccount(w http.ResponseWriter, r *http.Request, accID string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	patchBytes, err := io.ReadAll(io.LimitReader(r.Body, 32*1024))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "读取请求失败")
+		return
+	}
+	defer vault.WipeBytes(patchBytes)
+
+	var patch map[string]any
+	if err := json.Unmarshal(patchBytes, &patch); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "增量 JSON 非法")
+		return
+	}
+
+	acc, err := s.cfg.Store.GetAccount(ctx, accID)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	cred, err := s.cfg.Store.GetCredential(ctx, accID)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	plain, err := s.cfg.Vault.OpenCredential(accID, cred.Cipher, cred.Nonce)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "解密原凭据失败")
+		return
+	}
+	defer vault.WipeBytes(plain)
+
+	merged := make(map[string]any)
+	_ = json.Unmarshal(plain, &merged)
+	for k, v := range patch {
+		merged[k] = v
+	}
+	mergedBytes, err := json.Marshal(merged)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer vault.WipeBytes(mergedBytes)
+
+	cleanJSON := string(mergedBytes)
+	if spec, ok := driver.LookupAdapter(acc.Driver); ok && spec.SanitizeAddition != nil {
+		cleanJSON, err = spec.SanitizeAddition(cleanJSON, acc.UseOnlineAPI)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	cleanBytes := []byte(cleanJSON)
+	defer vault.WipeBytes(cleanBytes)
+
+	cipherBlob, nonce, err := s.cfg.Vault.SealCredential(accID, cleanBytes)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	acc.Status = "ok"
+	s.statusNotes.Delete(accID)
+	if err := s.cfg.Store.SaveAccountWithCredential(ctx, acc, store.Credential{
+		AccountID: accID,
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	}); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.cfg.DriverMgr != nil {
+		_ = s.cfg.DriverMgr.CloseAccount(ctx, accID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request, accID string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	if mounts, err := s.cfg.Store.ListMounts(ctx); err == nil {
+		for _, m := range mounts {
+			if m.AccountID == accID {
+				if s.cfg.Platform != nil && m.Letter != "" {
+					_ = s.cfg.Platform.Unmount(ctx, m.Letter)
+				}
+				if s.cfg.VFS != nil {
+					s.cfg.VFS.Unmount(m.VFSPath)
+				}
+			}
+		}
+	}
+	if s.cfg.DriverMgr != nil {
+		_ = s.cfg.DriverMgr.CloseAccount(ctx, accID)
+	}
+	if err := s.cfg.Store.DeleteAccount(ctx, accID); err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleProxyCheck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProxyURL string `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "请求格式非法")
+		return
+	}
+	res, err := gdrive.CheckProxy(r.Context(), req.ProxyURL)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reachable":   res.Reachable,
+		"latency_ms":  res.LatencyMs,
+		"status_code": res.StatusCode,
+	})
+}
+
+func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
+	oauthCtx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+
+	inBytes, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "读取请求失败")
+		return
+	}
+	defer vault.WipeBytes(inBytes)
+
+	var req struct {
+		Provider  string `json:"provider"`
+		Label     string `json:"label"`
+		Proxy     string `json:"proxy"`
+		ClientID  string `json:"client_id"`
+		ClientSec string `json:"client_secret"`
+	}
+	if err := json.Unmarshal(inBytes, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "JSON 解析失败")
+		return
+	}
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	if (provider != "baidu" && provider != "gdrive") || strings.TrimSpace(req.ClientID) == "" || strings.TrimSpace(req.ClientSec) == "" {
+		writeJSONError(w, http.StatusBadRequest, "请填写完整的自建 OAuth Client ID 与密钥")
+		return
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer ln.Close()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	redirectURI := fmt.Sprintf("http://127.0.0.1:%d/callback", port)
+	state, _ := randomHex(12)
+
+	var verifier, challenge, authURL, drvName string
+	if provider == "baidu" {
+		drvName = baidu.DriverName
+		authURL = baidu.BuildAuthorizeURL(req.ClientID, redirectURI, state)
+	} else {
+		drvName = gdrive.DriverName
+		verifier, challenge, err = gdrive.GeneratePKCE()
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		authURL = gdrive.BuildAuthorizeURL(req.ClientID, redirectURI, state, challenge)
+	}
+
+	codeCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	cbMux := http.NewServeMux()
+	cbMux.HandleFunc("/callback", func(cw http.ResponseWriter, cr *http.Request) {
+		if cr.URL.Query().Get("state") != state {
+			http.Error(cw, "State mismatch", http.StatusBadRequest)
+			select {
+			case errCh <- errors.New("OAuth state 校验不匹配"):
+			default:
+			}
+			return
+		}
+		code := strings.TrimSpace(cr.URL.Query().Get("code"))
+		if code == "" {
+			http.Error(cw, "Missing authorization code", http.StatusBadRequest)
+			select {
+			case errCh <- errors.New("未收到浏览器授权码"):
+			default:
+			}
+			return
+		}
+		cw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = cw.Write([]byte("RockPan 本地授权已完成，可关闭此标签页返回桌面客户端。"))
+		select {
+		case codeCh <- code:
+		default:
+		}
+	})
+	cbSrv := &http.Server{Handler: cbMux, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = cbSrv.Serve(ln) }()
+	defer func() {
+		sc, scCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer scCancel()
+		_ = cbSrv.Shutdown(sc)
+	}()
+
+	if err := s.cfg.OpenURLFn(authURL); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "打开系统浏览器失败: "+err.Error())
+		return
+	}
+
+	var code string
+	select {
+	case <-oauthCtx.Done():
+		writeJSONError(w, http.StatusGatewayTimeout, "等待浏览器授权超时")
+		return
+	case cbErr := <-errCh:
+		writeJSONError(w, http.StatusBadRequest, cbErr.Error())
+		return
+	case code = <-codeCh:
+	}
+
+	addMap := map[string]any{
+		"client_id":     strings.TrimSpace(req.ClientID),
+		"client_secret": strings.TrimSpace(req.ClientSec),
+	}
+	if provider == "baidu" {
+		res, exErr := baidu.ExchangeAuthCode(oauthCtx, nil, req.ClientID, req.ClientSec, code, redirectURI)
+		if exErr != nil {
+			writeJSONError(w, http.StatusBadGateway, exErr.Error())
+			return
+		}
+		addMap["access_token"] = res.AccessToken
+		addMap["refresh_token"] = res.RefreshToken
+	} else {
+		res, exErr := gdrive.ExchangeAuthCode(oauthCtx, req.Proxy, req.ClientID, req.ClientSec, code, redirectURI, verifier)
+		if exErr != nil {
+			writeJSONError(w, http.StatusBadGateway, exErr.Error())
+			return
+		}
+		addMap["access_token"] = res.AccessToken
+		addMap["refresh_token"] = res.RefreshToken
+	}
+
+	rawBytes, _ := json.Marshal(addMap)
+	defer vault.WipeBytes(rawBytes)
+
+	cleanJSON := string(rawBytes)
+	if spec, ok := driver.LookupAdapter(drvName); ok && spec.SanitizeAddition != nil {
+		cleanJSON, err = spec.SanitizeAddition(cleanJSON, false)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	cleanBytes := []byte(cleanJSON)
+	defer vault.WipeBytes(cleanBytes)
+
+	idSuffix, _ := randomHex(6)
+	accID := "acc-" + idSuffix
+	lbl := strings.TrimSpace(req.Label)
+	if lbl == "" {
+		lbl = drvName + "-" + idSuffix[:4]
+	}
+	cipherBlob, nonce, err := s.cfg.Vault.SealCredential(accID, cleanBytes)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.cfg.Store.SaveAccountWithCredential(oauthCtx, store.Account{
+		ID:            accID,
+		Driver:        drvName,
+		Label:         lbl,
+		Proxy:         strings.TrimSpace(req.Proxy),
+		PrimaryDriver: drvName,
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: accID,
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	}); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": accID, "label": lbl})
+}
+
+func (s *Server) handleListMounts(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	mounts, err := s.cfg.Store.ListMounts(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	accs, _ := s.cfg.Store.ListAccounts(ctx)
+	accMap := make(map[string]store.Account, len(accs))
+	for _, a := range accs {
+		accMap[a.ID] = a
+	}
+
+	actMap := make(map[string]platform.ActiveMount)
+	var free []string
+	if s.cfg.Platform != nil {
+		for _, am := range s.cfg.Platform.ListActiveMounts() {
+			actMap[strings.ToUpper(am.Letter)] = am
+		}
+		free, _ = s.cfg.Platform.AvailableDriveLetters()
+	}
+
+	out := make([]map[string]any, 0, len(mounts))
+	for _, m := range mounts {
+		a := accMap[m.AccountID]
+		am, isActive := actMap[strings.ToUpper(m.Letter)]
+		out = append(out, map[string]any{
+			"id":            m.ID,
+			"account_id":    m.AccountID,
+			"account_label": a.Label,
+			"driver":        a.Driver,
+			"vfs_path":      m.VFSPath,
+			"letter":        m.Letter,
+			"profile":       m.Profile,
+			"link_mode":     m.LinkMode,
+			"read_only":     m.ReadOnly,
+			"auto_mount":    m.AutoMount,
+			"active":        isActive,
+			"remote_unc":    am.RemoteUNC,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"mounts":       out,
+		"free_letters": free,
+	})
+}
+
+func (s *Server) handleSaveMount(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	var req struct {
+		ID        string `json:"id"`
+		AccountID string `json:"account_id"`
+		Letter    string `json:"letter"`
+		Profile   string `json:"profile"`
+		LinkMode  string `json:"link_mode"`
+		ReadOnly  bool   `json:"read_only"`
+		AutoMount bool   `json:"auto_mount"`
+		MountNow  bool   `json:"mount_now"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "挂载配置参数非法")
+		return
+	}
+	letter, err := platform.NormalizeDriveLetter(req.Letter)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, err := s.cfg.Store.GetAccount(ctx, req.AccountID); err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), "目标网盘账号不存在")
+		return
+	}
+
+	mntID := strings.TrimSpace(req.ID)
+	if mntID == "" {
+		suf, _ := randomHex(4)
+		mntID = "mnt-" + suf
+	}
+	vfsSlug := "/" + strings.ToLower(strings.TrimSuffix(letter, ":")) + "-" + mntID[len(mntID)-4:]
+	m := store.Mount{
+		ID:        mntID,
+		AccountID: req.AccountID,
+		VFSPath:   vfsSlug,
+		Letter:    letter,
+		Profile:   req.Profile,
+		ReadOnly:  req.ReadOnly,
+		AutoMount: req.AutoMount,
+		LinkMode:  req.LinkMode,
+	}
+	if err := s.cfg.Store.SaveMount(ctx, m); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	active := false
+	if req.MountNow {
+		if err := s.ActivateMount(ctx, m); err != nil {
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		active = true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": mntID, "active": active})
+}
+
+func (s *Server) handleToggleMount(w http.ResponseWriter, r *http.Request, mntID string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	var req struct {
+		Enable bool `json:"enable"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	m, err := s.cfg.Store.GetMount(ctx, mntID)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+
+	if req.Enable {
+		if err := s.ActivateMount(ctx, m); err != nil {
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"active": true, "letter": m.Letter})
+		return
+	}
+
+	if s.cfg.Platform != nil && m.Letter != "" {
+		_ = s.cfg.Platform.Unmount(ctx, m.Letter)
+	}
+	if s.cfg.VFS != nil {
+		s.cfg.VFS.Unmount(m.VFSPath)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"active": false, "letter": m.Letter})
+}
+
+// ActivateMount 打开受保护的网盘驱动（含天翼主备自动降级包装），挂入 VFS 并映射系统盘符。
+func (s *Server) ActivateMount(ctx context.Context, m store.Mount) error {
+	acc, err := s.cfg.Store.GetAccount(ctx, m.AccountID)
+	if err != nil {
+		return err
+	}
+	drv, err := s.openAccountWithFallback(ctx, acc)
+	if err != nil {
+		status := "error"
+		if errors.Is(err, errs.ErrNeedRelogin) {
+			status = "need_relogin"
+		}
+		s.statusNotes.Store(acc.ID, err.Error())
+		_ = s.cfg.Store.UpdateAccountStatus(ctx, acc.ID, status)
+		return err
+	}
+	s.statusNotes.Delete(acc.ID)
+	_ = s.cfg.Store.UpdateAccountStatus(ctx, acc.ID, "ok")
+
+	if err := s.cfg.VFS.Mount(m, drv); err != nil {
+		return err
+	}
+	if s.cfg.Platform == nil || s.cfg.Gateway == nil || m.Letter == "" {
+		return nil
+	}
+	user, key := s.cfg.Gateway.Credentials()
+	_, err = s.cfg.Platform.Mount(ctx, platform.MountRequest{
+		MountID:    m.ID,
+		Letter:     m.Letter,
+		GatewayURL: s.cfg.Gateway.BaseURL(),
+		VFSPath:    m.VFSPath,
+		Username:   user,
+		AuthKey:    key,
+		ReadOnly:   m.ReadOnly,
+	})
+	if err != nil {
+		s.cfg.VFS.Unmount(m.VFSPath)
+		return err
+	}
+	return nil
+}
+
+func (s *Server) openAccountWithFallback(ctx context.Context, acc store.Account) (driver.FSDriver, error) {
+	primary, err := s.cfg.DriverMgr.OpenAccount(ctx, acc.ID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(acc.BackupDriver) == "" {
+		return primary, nil
+	}
+	cred, err := s.cfg.Store.GetCredential(ctx, acc.ID)
+	if err != nil {
+		return primary, nil
+	}
+	plain, err := s.cfg.Vault.OpenCredential(acc.ID, cred.Cipher, cred.Nonce)
+	if err != nil {
+		return primary, nil
+	}
+	defer vault.WipeBytes(plain)
+
+	backupAcc := acc
+	backupAcc.ID = acc.ID + "#backup"
+	backupAcc.Driver = acc.BackupDriver
+	backupAcc.PrimaryDriver = acc.BackupDriver
+	backupDrv, bErr := s.cfg.DriverMgr.InstantiateRaw(ctx, backupAcc, string(plain))
+	if bErr != nil {
+		return primary, nil
+	}
+	fb := cloud189.NewFallbackDriver(primary, backupDrv, func(deg bool) {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if deg {
+			s.statusNotes.Store(acc.ID, "主驱动异常，已自动降级至备用驱动")
+			_ = s.cfg.Store.UpdateAccountStatus(bgCtx, acc.ID, "degraded")
+		} else {
+			s.statusNotes.Delete(acc.ID)
+			_ = s.cfg.Store.UpdateAccountStatus(bgCtx, acc.ID, "ok")
+		}
+	})
+	s.cfg.DriverMgr.RegisterCustomDriver(acc.ID, fb)
+	return fb, nil
+}
+
+func (s *Server) handleRevealMount(w http.ResponseWriter, r *http.Request, mntID string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	m, err := s.cfg.Store.GetMount(ctx, mntID)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	letter, err := platform.NormalizeDriveLetter(m.Letter)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if runtime.GOOS == "windows" {
+		_ = exec.Command("explorer.exe", letter+`\`).Start()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeleteMount(w http.ResponseWriter, r *http.Request, mntID string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	m, err := s.cfg.Store.GetMount(ctx, mntID)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if s.cfg.Platform != nil && m.Letter != "" {
+		_ = s.cfg.Platform.Unmount(ctx, m.Letter)
+	}
+	if s.cfg.VFS != nil {
+		s.cfg.VFS.Unmount(m.VFSPath)
+	}
+	if err := s.cfg.Store.DeleteMount(ctx, mntID); err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func randomHex(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func isLoopbackHostPort(hostPort string) bool {
+	if hostPort == "" {
+		return false
+	}
+	h := hostPort
+	if sh, _, err := net.SplitHostPort(hostPort); err == nil {
+		h = sh
+	} else {
+		h = strings.Trim(h, "[]")
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func defaultOpenBrowser(targetURL string) error {
+	switch runtime.GOOS {
+	case "windows":
+		return exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
+	case "linux":
+		return exec.Command("xdg-open", targetURL).Start()
+	default:
+		return errors.New("unsupported platform browser launcher")
+	}
+}

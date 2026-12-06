@@ -1,0 +1,21 @@
+{
+  "name": "rockpan-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "gen:tokens": "node ./scripts/gen-tokens.mjs",
+    "dev": "node ./scripts/gen-tokens.mjs && vite",
+    "build": "node ./scripts/gen-tokens.mjs && vue-tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "lucide-vue-next": "^0.475.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vue-tsc": "^2.2.2"
+  }
+}

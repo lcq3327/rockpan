@@ -8,8 +8,8 @@
 
 ## 当前状态
 
-- 阶段：切片 1（Windows + 百度/谷歌/天翼/联通/移动五盘 + 挂载 + 极简桌面壳，已拆卡 S1-01～S1-12）
-- 已完成卡片：14（M0-01～03, S1-01～11） + 切片 1 架构拆卡（S1-00）
+- 阶段：切片 1 已全量交付完成（S1-01～S1-12 全绿，进入 2 周真实自用验证期）
+- 已完成卡片：15（M0-01～03, S1-01～12） + 切片 1 架构拆卡（S1-00）
 - 进行中：无
 - 阻塞：无
 
@@ -100,3 +100,8 @@
 - 已完成：实现 `core/vfs`（挂载表、按 profile 的目录 TTL 缓存、全角+U+2060 非法字符无损转义、`.part` 暂存与 0B 占位兼容）、`core/gw`（`127.0.0.1:8730` 随机凭据 BasicAuth、防 DNS Rebinding Host 校验、零 N+1 DAV Class 2、1MiB 流式 Range 中继与 HMAC 直连流）与 `core/platform/windows`（只读预检 + `WNetAddConnection2W` 实盘挂载/卸载闭环，`Get-ChildItem W:\` 实测通过）
 - 未完成：HIG 极简 UI 与 Windows WebView2 单文件桌面壳由 `S1-12` 承接
 - 坑：① Windows 下已离线但设了持久化记忆的 SMB/网络盘符在 `GetLogicalDrives()` 位掩码中为 0，直接挂载会报 `ERROR_DEVICE_ALREADY_REMEMBERED(1202)`，空闲盘符枚举必须同时排除 `HKCU\Network\<Letter>`；② Windows 内核 WebDAV 重定向器 `mrxdav.sys` 在根目录枚举时会向 `os.ReadDir` 额外暴露 `.` 与 `..` 条目，上层遍历时需显式过滤
+
+## S1-12 HIG 令牌最小集 + Windows WebView2 极简桌面壳 cmd/rockpan 端到端闭环 ✅ 2026-12-06
+- 已完成：落地 `ui/`（`tokens.json` 自动生成浅/暗双态 `tokens.css`、0 字面色值/字号、4 个 HIG 组件与体检/五盘向导/挂载管理/设置视图）、`core/api`（`127.0.0.1` 随机启动码 + `HttpOnly SameSite=Strict` 会话 + `Host`/`Origin` 防护桥接）与单文件桌面程序 `build/RockPan.exe`（`webview_go` WebView2 内嵌）
+- 未完成：切片 1 全部卡片已闭环；夸克/UC/阿里云盘/迅雷四盘、WinFsp >4GB 原生盘符后端与 Linux 无头 FUSE 留到切片 2 推进
+- 坑：① pnpm v12 已废弃 `package.json` 内的 `pnpm.onlyBuiltDependencies` 字段，必须在 `pnpm-workspace.yaml` 用 `allowBuilds: { esbuild: true }` 放行构建脚本；② Go `//go:embed` 不允许跨 `..` 上级目录引用，在 `ui/embed.go` 导出 `DistFS()` 再由 `cmd/rockpan` 引入可避免复制构建产物

@@ -1,0 +1,159 @@
+// 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
+
+export interface PreflightItem {
+  key: string
+  title: string
+  status: 'ok' | 'warn' | 'error' | 'info'
+  current: string
+  recommended: string
+  message: string
+  fix_powershell?: string
+}
+
+export interface PreflightResponse {
+  os: string
+  ready: boolean
+  backend: string
+  winfsp_installed: boolean
+  is_elevated: boolean
+  items: PreflightItem[]
+  gateway_addr: string
+  accounts_count: number
+  active_mounts_count: number
+}
+
+export interface AccountItem {
+  id: string
+  driver: string
+  label: string
+  proxy: string
+  primary_driver: string
+  backup_driver: string
+  status: string
+  status_msg: string
+  updated_at: number
+}
+
+export interface MountItem {
+  id: string
+  account_id: string
+  account_label: string
+  driver: string
+  vfs_path: string
+  letter: string
+  profile: string
+  link_mode: string
+  read_only: boolean
+  auto_mount: boolean
+  active: boolean
+  remote_unc?: string
+}
+
+export interface ProxyProbeResponse {
+  reachable: boolean
+  latency_ms: number
+  status_code: number
+}
+
+async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers)
+  headers.set('X-RockPan-Client', 'webview')
+  if (init?.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  const resp = await fetch(path, {
+    ...init,
+    credentials: 'same-origin',
+    headers
+  })
+  const payload = await resp.json().catch(() => ({}))
+  if (!resp.ok) {
+    const msg = typeof payload?.error === 'string' ? payload.error : `请求失败 (${resp.status})`
+    throw new Error(msg)
+  }
+  return payload as T
+}
+
+export const api = {
+  getPreflight(): Promise<PreflightResponse> {
+    return requestJSON<PreflightResponse>('/api/preflight')
+  },
+  listAccounts(): Promise<{ accounts: AccountItem[]; free_letters: string[] }> {
+    return requestJSON('/api/accounts')
+  },
+  createAccount(body: {
+    driver: string
+    label: string
+    proxy: string
+    backup_driver: string
+    addition: Record<string, unknown>
+  }): Promise<{ id: string }> {
+    return requestJSON('/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  patchAccount(id: string, patch: Record<string, unknown>): Promise<{ ok: boolean }> {
+    return requestJSON(`/api/accounts/${encodeURIComponent(id)}/patch`, {
+      method: 'POST',
+      body: JSON.stringify(patch)
+    })
+  },
+  deleteAccount(id: string): Promise<{ ok: boolean }> {
+    return requestJSON(`/api/accounts/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    })
+  },
+  checkProxy(proxyURL: string): Promise<ProxyProbeResponse> {
+    return requestJSON('/api/proxy-check', {
+      method: 'POST',
+      body: JSON.stringify({ proxy_url: proxyURL })
+    })
+  },
+  startLocalOAuth(body: {
+    provider: 'baidu' | 'gdrive'
+    label: string
+    proxy: string
+    client_id: string
+    client_secret: string
+  }): Promise<{ id: string; label: string }> {
+    return requestJSON('/api/oauth/start', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  listMounts(): Promise<{ mounts: MountItem[]; free_letters: string[] }> {
+    return requestJSON('/api/mounts')
+  },
+  saveMount(body: {
+    id?: string
+    account_id: string
+    letter: string
+    profile: string
+    link_mode: string
+    read_only: boolean
+    auto_mount: boolean
+    mount_now: boolean
+  }): Promise<{ id: string; active: boolean }> {
+    return requestJSON('/api/mounts', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  toggleMount(id: string, enable: boolean): Promise<{ active: boolean; letter: string }> {
+    return requestJSON(`/api/mounts/${encodeURIComponent(id)}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ enable })
+    })
+  },
+  deleteMount(id: string): Promise<{ ok: boolean }> {
+    return requestJSON(`/api/mounts/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    })
+  },
+  revealMount(id: string): Promise<{ ok: boolean }> {
+    return requestJSON(`/api/mounts/${encodeURIComponent(id)}/reveal`, {
+      method: 'POST'
+    })
+  }
+}
