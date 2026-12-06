@@ -26,3 +26,6 @@ summarized in `patches/` and marked in the modified source files per AGPL-3.0 §
 
 Design References:
 - Portions of transfer budget, slow-connection watchdog, header handling, and scan/embedded-webview login interaction draw design inspiration from GeZi-downloader (AGPL-3.0, https://github.com/huaotem-bot/GeZi-downloader).
+
+Third-Party User-Mode File System Binding:
+- github.com/winfsp/cgofuse — Copyright (c) 2017-2022 Bill Zissimopoulos, licensed under the MIT License (compatible with AGPL-3.0).

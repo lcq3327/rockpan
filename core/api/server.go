@@ -965,13 +965,16 @@ func (s *Server) ActivateMount(ctx context.Context, m store.Mount) error {
 	}
 	user, key := s.cfg.Gateway.Credentials()
 	_, err = s.cfg.Platform.Mount(ctx, platform.MountRequest{
-		MountID:    m.ID,
-		Letter:     m.Letter,
-		GatewayURL: s.cfg.Gateway.BaseURL(),
-		VFSPath:    m.VFSPath,
-		Username:   user,
-		AuthKey:    key,
-		ReadOnly:   m.ReadOnly,
+		MountID:          m.ID,
+		Letter:           m.Letter,
+		GatewayURL:       s.cfg.Gateway.BaseURL(),
+		VFSPath:          m.VFSPath,
+		Username:         user,
+		AuthKey:          key,
+		ReadOnly:         m.ReadOnly,
+		PreferredBackend: platform.BackendAuto,
+		VolumeName:       "RockPan-" + acc.Label,
+		VFS:              s.cfg.VFS,
 	})
 	if err != nil {
 		s.cfg.VFS.Unmount(m.VFSPath)

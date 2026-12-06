@@ -7,6 +7,13 @@ import (
 	"sync"
 
 	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/vfs"
+)
+
+const (
+	BackendAuto   = "auto"
+	BackendWinFsp = "winfsp"
+	BackendWebDAV = "webdav"
 )
 
 // CheckStatus 表示单项环境预检结果等级。
@@ -42,22 +49,26 @@ type PreflightReport struct {
 
 // MountRequest 描述将网关上的某个 VFS 路径映射为系统本地盘符或目录的请求参数。
 type MountRequest struct {
-	MountID    string
-	Letter     string // Windows 盘符（如 "Z:"）
-	GatewayURL string // 例如 "http://127.0.0.1:8730"
-	VFSPath    string // 例如 "/baidu" 或 "/"
-	Username   string
-	AuthKey    string
-	ReadOnly   bool
+	MountID          string
+	Letter           string // Windows 盘符（如 "Z:"）
+	GatewayURL       string // 例如 "http://127.0.0.1:8730"
+	VFSPath          string // 例如 "/baidu" 或 "/"
+	Username         string
+	AuthKey          string
+	ReadOnly         bool
+	PreferredBackend string   // "auto"（默认）| "winfsp" | "webdav"
+	VolumeName       string   // 可选卷标名
+	VFS              *vfs.VFS // 供 WinFsp / FUSE 原生后端直连调用，绕开 WebDAV 4GB 限制
 }
 
 // ActiveMount 记录已成功挂载到操作系统的活动映射项。
 type ActiveMount struct {
-	MountID    string `json:"mount_id"`
-	Letter     string `json:"letter"`
-	RemoteUNC  string `json:"remote_unc"`
-	VFSPath    string `json:"vfs_path"`
-	MountedAt  int64  `json:"mounted_at"`
+	MountID   string `json:"mount_id"`
+	Letter    string `json:"letter"`
+	Backend   string `json:"backend,omitempty"`
+	RemoteUNC string `json:"remote_unc"`
+	VFSPath   string `json:"vfs_path"`
+	MountedAt int64  `json:"mounted_at"`
 }
 
 // Platform 抽象三端系统层盘符/挂载生命周期管理。

@@ -55,16 +55,18 @@ type netResourceW struct {
 	Provider    *uint16
 }
 
-// Manager 管理当前进程生命周期内挂载的所有 Windows 盘符，支持一键干净卸载。
+// Manager 管理当前进程生命周期内挂载的所有 Windows 盘符，支持 WinFsp 原生后端优先与 WebDAV 自动回退及一键干净卸载。
 type Manager struct {
-	mu     sync.RWMutex
-	active map[string]platform.ActiveMount
+	mu         sync.RWMutex
+	active     map[string]platform.ActiveMount
+	unmountFns map[string]func() error
 }
 
 // New 创建 Windows 平台挂载管理器。
 func New() *Manager {
 	return &Manager{
-		active: make(map[string]platform.ActiveMount),
+		active:     make(map[string]platform.ActiveMount),
+		unmountFns: make(map[string]func() error),
 	}
 }
 
@@ -230,47 +232,84 @@ func (m *Manager) PreflightCheck(_ context.Context) (platform.PreflightReport, e
 	})
 
 	// 6. 可选 WinFsp 检测（切片 2 >4GB 原生盘符增强后端）。
-	wfCur := "未安装（切片 1 默认免装运行）"
+	wfCur := "未安装（当前自动使用内置 WebDAV 后端）"
+	wfMsg := "未安装 WinFsp 时内置 WebDAV 零外部依赖即用；安装 WinFsp 后可突破 4GB 单文件上传限制"
+	activeBackend := "webdav-wnet"
 	if winfspOK {
-		wfCur = "已安装 (" + winfspPath + ")"
+		wfCur = "已就绪 (" + winfspPath + ")"
+		wfMsg = "已检测到 WinFsp，支持 64 位 >4GB 原生盘符读写"
+		activeBackend = "winfsp+webdav"
 	}
 	items = append(items, platform.PreflightItem{
 		Key:         "winfsp_optional",
-		Title:       "WinFsp 用户态文件系统驱动（可选）",
+		Title:       "WinFsp 用户态文件系统驱动（>4GB 增强后端）",
 		Status:      platform.StatusInfo,
 		Current:     wfCur,
-		Recommended: "可选安装（切片 1 内置 WebDAV 零外部依赖即用）",
-		Message:     "未安装 WinFsp 不影响切片 1 盘符挂载",
+		Recommended: "可选安装（需要直传 >4GB 单文件时推荐安装）",
+		Message:     wfMsg,
 	})
 
 	return platform.PreflightReport{
 		OS:              "windows",
-		Ready:           ready,
-		Backend:         "webdav-wnet",
+		Ready:           ready || winfspOK,
+		Backend:         activeBackend,
 		WinFspInstalled: winfspOK,
 		IsElevated:      elevated,
 		Items:           items,
 	}, nil
 }
 
-// Mount 调用 Win32 WNetAddConnection2W 将本机网关路径映射为盘符（凭据全程在进程内存传递，不经子进程命令行）。
-func (m *Manager) Mount(_ context.Context, req platform.MountRequest) (platform.ActiveMount, error) {
+// Mount 优先按策略尝试可插拔 WinFsp 64 位原生盘符后端（突破 WebClient 4GB 写入死限）；
+// 当宿主机未安装 WinFsp 或处于 auto 模式回退时，无缝调用 Win32 WNetAddConnection2W 映射本机鉴权 WebDAV 网关。
+func (m *Manager) Mount(ctx context.Context, req platform.MountRequest) (platform.ActiveMount, error) {
 	letter, err := platform.NormalizeDriveLetter(req.Letter)
 	if err != nil {
 		return platform.ActiveMount{}, err
 	}
+
+	pref := strings.ToLower(strings.TrimSpace(req.PreferredBackend))
+	if pref == "" {
+		pref = platform.BackendAuto
+	}
+
+	// 1. 尝试 WinFsp 原生后端（显式要求 winfsp，或 auto 且本机已检测到 WinFsp 且提供了 VFS 实例）。
+	if pref == platform.BackendWinFsp || (pref == platform.BackendAuto && req.VFS != nil) {
+		winfspOK, _ := detectWinFsp()
+		if pref == platform.BackendWinFsp || winfspOK {
+			unmountFn, wfErr := startWinFspMount(ctx, letter, req)
+			if wfErr == nil {
+				act := platform.ActiveMount{
+					MountID:   req.MountID,
+					Letter:    letter,
+					Backend:   platform.BackendWinFsp,
+					RemoteUNC: "winfsp://" + strings.TrimPrefix(req.VFSPath, "/"),
+					VFSPath:   req.VFSPath,
+					MountedAt: time.Now().Unix(),
+				}
+				m.mu.Lock()
+				m.active[letter] = act
+				m.unmountFns[letter] = unmountFn
+				m.mu.Unlock()
+				return act, nil
+			}
+			// 若调用方强制指定仅使用 WinFsp，则直接返回明确原因；auto 模式继续无缝回退 WebDAV。
+			if pref == platform.BackendWinFsp {
+				return platform.ActiveMount{}, wfErr
+			}
+		}
+	}
+
+	// 2. 默认/回退路径：内置鉴权 DAV Class 2 + Win32 WNetAddConnection2W。
 	uncTarget, httpTarget, err := buildWebDAVTargets(req.GatewayURL, req.VFSPath)
 	if err != nil {
 		return platform.ActiveMount{}, err
 	}
 
-	// 若该盘符由本进程前次残留占用，先静默尝试解除旧连接。
 	_ = wnetDisconnect(letter)
 
 	err = wnetConnect(letter, httpTarget, req.Username, req.AuthKey)
 	usedRemote := httpTarget
 	if err != nil {
-		// 回退尝试原生 WebDAV Mini-Redirector UNC 语法 \\127.0.0.1@8730\DavWWWRoot\...
 		if uncErr := wnetConnect(letter, uncTarget, req.Username, req.AuthKey); uncErr == nil {
 			err = nil
 			usedRemote = uncTarget
@@ -283,27 +322,34 @@ func (m *Manager) Mount(_ context.Context, req platform.MountRequest) (platform.
 	act := platform.ActiveMount{
 		MountID:   req.MountID,
 		Letter:    letter,
+		Backend:   platform.BackendWebDAV,
 		RemoteUNC: usedRemote,
 		VFSPath:   req.VFSPath,
 		MountedAt: time.Now().Unix(),
 	}
 	m.mu.Lock()
 	m.active[letter] = act
+	delete(m.unmountFns, letter)
 	m.mu.Unlock()
 	return act, nil
 }
 
-// Unmount 卸载指定盘符。
+// Unmount 卸载指定盘符（自动区分 WinFsp 宿主卸载与 WNet 断开）。
 func (m *Manager) Unmount(_ context.Context, rawLetter string) error {
 	letter, err := platform.NormalizeDriveLetter(rawLetter)
 	if err != nil {
 		return err
 	}
-	err = wnetDisconnect(letter)
 	m.mu.Lock()
+	unmountFn := m.unmountFns[letter]
+	delete(m.unmountFns, letter)
 	delete(m.active, letter)
 	m.mu.Unlock()
-	return err
+
+	if unmountFn != nil {
+		return unmountFn()
+	}
+	return wnetDisconnect(letter)
 }
 
 // UnmountAll 在应用退出时自动卸载本进程已挂载的全部盘符，不留僵尸盘符。

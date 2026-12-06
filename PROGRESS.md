@@ -125,3 +125,8 @@
 - 已完成：零修改 `third_party` 接入阿里云盘（`AliyundriveOpen`，UI 标“实验性”，执行 D-010 默认封禁在线接口 + 显式知情同意放行、`LinkMustProxy` 并发受控流播、单测验证 0 字节 JWT 日志泄漏）与迅雷云盘（`Thunder` 账密 + `ThunderExpert` 扫码捕获自动升级 + `wdi10.` 32 位设备 ID 归一），桌面端九大网盘多通道挂盘全集齐
 - 未完成：Windows 可选 WinFsp 原生盘符后端（突破 `WebClient` 4GB 单文件上传限制）由 `S2-03` 承接
 - 坑：上游 `drivers/thunder` 内部调用 `base.NewRestyClient()` 会新建独立的 `*http.Transport` 实例而非共享 `base.RestyClient`，且 `pan.xunlei.com` 网页端 `localStorage.deviceid` 带 `wdi10.` 前缀与冗余后缀，适配层必须提取中间标准 32 位十六进制串才能通过上游签名校验
+
+## S2-03 Windows WinFsp 可插拔原生盘符后端（突破 WebClient 4GB 写入限制） ✅ 2026-12-06
+- 已完成：引入 MIT 许可的 `cgofuse`（对齐 `rclone` 锁版本 `v1.6.1-0.20260126...` 避免传递降级），落地 `VFSFileSystem` 64 位原生文件系统桥（5GiB >4GB 寻址拖动、顺序流零额外拷贝与乱序稀疏写缓冲），实现已装 WinFsp 优先挂载、未装时零报错回退 `WNetAddConnection2W` WebDAV
+- 未完成：分片断点传输与本地→网盘单向备份队列 `core/xfer`（含 `002_xfer.sql` 数据库迁移）由 `S2-04` 承接
+- 坑：① `cgofuse` 在缺少 `winfsp-x64.dll` 时若直接调 `FileSystemHost.Mount` 会执行 `ExitProcess` 终止整个进程，且 Windows `cgo` 模式无 `WinFsp\inc\fuse` 头文件会阻断编译，必须前置 `detectWinFsp()` 守卫并用 `!cgo || winfsp` 条件分流；② `VFS.OpenWrite` 的上传回调在 `Release()->Close()` 才真正执行，传入的 `ctx` 生命周期必须延续至句柄关闭而不能在 `Create()` 返回时提前 `cancel`
