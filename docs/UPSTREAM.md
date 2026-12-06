@@ -9,7 +9,8 @@
 | Fork 分支 | `rockpan` |
 | Submodule 路径 | `third_party/openlist`（主仓内**只读**） |
 | 锁定 Release Tag | `v4.2.10`（发布于 `2026-11-19T03:27:44Z`） |
-| 锁定 Commit Hash | `7c26f1012c2951441233dce4ef309753fc76165d` |
+| 上游基准 Commit | `7c26f1012c2951441233dce4ef309753fc76165d` |
+| 当前 Fork Commit（`rockpan` 分支） | `69fb77238273e2104fd9453ab5c31a124f50f5fc`（+2 处 Hook + `rockpanfacade`，见 `patches/openlist-rockpan.patch`） |
 | 许可证 | `AGPL-3.0` |
 
 ## 选版时近期 Release 对照（2026-12-06 查询）

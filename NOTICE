@@ -18,4 +18,11 @@ This project incorporates and adapts driver components from OpenList:
 - Original Copyright:  Copyright (C) OpenListTeam and AlistGo contributors
 
 All modifications made on the fork's `rockpan` branch relative to upstream are
-summarized in `patches/` and marked in the modified source files per AGPL-3.0 §5(a).
+summarized in `patches/` and marked in the modified source files per AGPL-3.0 §5(a):
+
+- Modified: internal/op/storage.go (2026-12-06, patch: patches/openlist-rockpan.patch) — add SaveDriverStorageHook to route rotating credentials to RockPan vault.
+- Modified: internal/op/setting.go (2026-12-06, patch: patches/openlist-rockpan.patch) — add SettingGetterHook and nil-db guard for headless driver runtime.
+- Added:    rockpanfacade/*        (2026-12-06, patch: patches/openlist-rockpan.patch) — export type aliases, headless runtime bootstrap, and Slice-1 driver registrations.
+
+Design References:
+- Portions of transfer budget, slow-connection watchdog, and header handling draw design inspiration from GeZi-downloader (AGPL-3.0, https://github.com/huaotem-bot/GeZi-downloader).
