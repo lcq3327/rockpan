@@ -130,3 +130,8 @@
 - 已完成：引入 MIT 许可的 `cgofuse`（对齐 `rclone` 锁版本 `v1.6.1-0.20260126...` 避免传递降级），落地 `VFSFileSystem` 64 位原生文件系统桥（5GiB >4GB 寻址拖动、顺序流零额外拷贝与乱序稀疏写缓冲），实现已装 WinFsp 优先挂载、未装时零报错回退 `WNetAddConnection2W` WebDAV
 - 未完成：分片断点传输与本地→网盘单向备份队列 `core/xfer`（含 `002_xfer.sql` 数据库迁移）由 `S2-04` 承接
 - 坑：① `cgofuse` 在缺少 `winfsp-x64.dll` 时若直接调 `FileSystemHost.Mount` 会执行 `ExitProcess` 终止整个进程，且 Windows `cgo` 模式无 `WinFsp\inc\fuse` 头文件会阻断编译，必须前置 `detectWinFsp()` 守卫并用 `!cgo || winfsp` 条件分流；② `VFS.OpenWrite` 的上传回调在 `Release()->Close()` 才真正执行，传入的 `ctx` 生命周期必须延续至句柄关闭而不能在 `Create()` 返回时提前 `cancel`
+
+## S2-04 分片断点传输与本地→网盘单向备份队列 core/xfer ✅ 2026-12-06
+- 已完成：经用户确认新增 `002_xfer.sql`（`xfer_task`、`xfer_chunk`、`backup_job` 级联迁移），落地 `core/xfer` 并发预算池、`.part` Range 断点续传下载、30s 空闲超时流式传输（D-013）与本地目录→VFS 单向增量备份（D-003），并在桌面端新增“断点传输与备份”HIG 视图
+- 未完成：VFS Crypt 客户端文件名/内容透明加密视图与分享链接免转存 `core/share` 由 `S2-05` 承接
+- 坑：应用异常退出后数据库可能残留 `status='running'` 的传输记录，必须在引擎启动时执行 `ResetInterruptedXferTasks` 统一拨回 `queued` 重新入队，并结合本地 `.part` 已落盘字节发起 HTTP `Range: bytes=<offset>-` 续传；若服务端回退 `200 OK` 则必须截断 `.part` 从 0 重写防止文件错位损坏

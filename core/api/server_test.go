@@ -18,6 +18,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
+	"github.com/lcq3327/rockpan/core/driver/fakedriver"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
 	"github.com/lcq3327/rockpan/core/driver/thunder"
@@ -27,6 +28,7 @@ import (
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
 	"github.com/lcq3327/rockpan/core/vfs"
+	"github.com/lcq3327/rockpan/core/xfer"
 )
 
 func TestAPISecurityAndZeroPlaintextCredentialLeak(t *testing.T) {
@@ -674,5 +676,90 @@ func TestAliyunOptInAndThunderScanUpgrade(t *testing.T) {
 	accs, err := st.ListAccounts(ctx)
 	if err != nil || len(accs) != 1 || accs[0].Driver != thunder.ExpertDriverName {
 		t.Fatalf("迅雷扫码账号应自动升级为 ThunderExpert，实际: %+v err=%v", accs, err)
+	}
+}
+
+func TestXferAndBackupAPIEndpoints(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	accID := "acc-bk-1"
+	_ = st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            accID,
+		Driver:        "Quark",
+		Label:         "夸克备份",
+		PrimaryDriver: "Quark",
+	}, store.Credential{
+		AccountID: accID,
+		Cipher:    []byte{1},
+		Nonce:     []byte("123456789012"),
+	})
+
+	v := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "stage")})
+	fake := fakedriver.New(accID, "Quark", nil)
+	_ = v.Mount(store.Mount{ID: "mnt-q", AccountID: accID, VFSPath: "/quark"}, fake)
+
+	eng := xfer.NewEngine(xfer.Config{Store: st, VFS: v, MaxConcurrent: 2})
+	_ = eng.Start(ctx)
+	defer eng.Close()
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		VFS:        v,
+		Xfer:       eng,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = srv.Start()
+	defer srv.Close(ctx)
+
+	srcDir := filepath.Join(tmp, "local_docs")
+	_ = os.MkdirAll(srcDir, 0o700)
+	_ = os.WriteFile(filepath.Join(srcDir, "readme.txt"), []byte("backup-payload"), 0o600)
+
+	cli := &http.Client{}
+	bodyJSON, _ := json.Marshal(map[string]any{
+		"account_id":     accID,
+		"label":          "文档备份规则",
+		"local_dir":      srcDir,
+		"remote_vfs_dir": "/quark/DocsBackup",
+		"enabled":        true,
+		"run_now":        true,
+	})
+	req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/backups", bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+	req.Header.Set("X-RockPan-Client", "webview")
+	req.Header.Set("Origin", srv.BaseURL())
+	resp, err := cli.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawResp, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("创建并运行备份规则失败: %d %s", resp.StatusCode, string(rawResp))
+	}
+
+	tasksReq, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/api/xfer/tasks", nil)
+	tasksReq.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+	tasksReq.Header.Set("X-RockPan-Client", "webview")
+	tasksResp, err := cli.Do(tasksReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var taskList struct {
+		Tasks []store.XferTask `json:"tasks"`
+	}
+	_ = json.NewDecoder(tasksResp.Body).Decode(&taskList)
+	_ = tasksResp.Body.Close()
+	if len(taskList.Tasks) != 1 {
+		t.Fatalf("期望生成 1 条上传备份任务，实际: %+v", taskList.Tasks)
 	}
 }

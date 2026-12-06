@@ -81,6 +81,74 @@ func TestIdempotentMigrationAndCascadeDelete(t *testing.T) {
 	}
 }
 
+func TestMigrationV2XferAndBackupCascade(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "xfer.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	acc := Account{ID: "acc-xf-1", Driver: "Quark", Label: "夸克备份盘", PrimaryDriver: "Quark"}
+	if err := st.SaveAccountWithCredential(ctx, acc, Credential{
+		AccountID: acc.ID,
+		Cipher:    []byte{1, 2, 3},
+		Nonce:     []byte("123456789012"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	task := XferTask{
+		ID:         "xf-001",
+		AccountID:  acc.ID,
+		Direction:  "download",
+		LocalPath:  `D:\Downloads\video.mp4`,
+		VFSPath:    "/quark/video.mp4",
+		TotalBytes: 16 * 1024 * 1024,
+		Status:     "queued",
+	}
+	if err := st.SaveXferTask(ctx, task); err != nil {
+		t.Fatalf("SaveXferTask 失败: %v", err)
+	}
+	if err := st.SaveXferChunks(ctx, []XferChunk{
+		{TaskID: task.ID, ChunkIdx: 0, OffsetBytes: 0, LengthBytes: 8 * 1024 * 1024},
+		{TaskID: task.ID, ChunkIdx: 1, OffsetBytes: 8 * 1024 * 1024, LengthBytes: 8 * 1024 * 1024},
+	}); err != nil {
+		t.Fatalf("SaveXferChunks 失败: %v", err)
+	}
+	if err := st.MarkXferChunkDone(ctx, task.ID, 8*1024*1024); err != nil {
+		t.Fatal(err)
+	}
+
+	job := BackupJob{
+		ID:           "bk-001",
+		AccountID:    acc.ID,
+		Label:        "桌面文档备份",
+		LocalDir:     `D:\Docs`,
+		RemoteVFSDir: "/quark/Backup",
+		Enabled:      true,
+	}
+	if err := st.SaveBackupJob(ctx, job); err != nil {
+		t.Fatalf("SaveBackupJob 失败: %v", err)
+	}
+
+	// 验证账号删除后级联清理 xfer_task、xfer_chunk 与 backup_job
+	if err := st.DeleteAccount(ctx, acc.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetXferTask(ctx, task.ID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("级联删除后 xfer_task 应不存在: %v", err)
+	}
+	chunks, _ := st.ListXferChunks(ctx, task.ID)
+	if len(chunks) != 0 {
+		t.Fatalf("级联删除后 xfer_chunk 应为空: %+v", chunks)
+	}
+	jobs, _ := st.ListBackupJobs(ctx)
+	if len(jobs) != 0 {
+		t.Fatalf("级联删除后 backup_job 应为空: %+v", jobs)
+	}
+}
+
 func TestConcurrentCredentialUpdatesNoBusy(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "concurrent.db")

@@ -86,6 +86,41 @@ export interface OAuthLinkSession {
   mounted_letter?: string
 }
 
+export interface XferTaskItem {
+  id: string
+  account_id: string
+  direction: 'upload' | 'download'
+  local_path: string
+  vfs_path: string
+  total_bytes: number
+  done_bytes: number
+  status: 'queued' | 'running' | 'paused' | 'done' | 'failed'
+  err_msg: string
+  created_at: number
+  updated_at: number
+}
+
+export interface BackupJobItem {
+  id: string
+  account_id: string
+  label: string
+  local_dir: string
+  remote_vfs_dir: string
+  enabled: boolean
+  last_run_at: number
+  last_status: string
+  created_at: number
+}
+
+export interface BackupSummary {
+  job_id: string
+  scanned_files: number
+  enqueued_count: number
+  skipped_count: number
+  created_dirs: number
+  message: string
+}
+
 async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers)
   headers.set('X-RockPan-Client', 'webview')
@@ -276,6 +311,67 @@ export const api = {
   revealMount(id: string): Promise<{ ok: boolean }> {
     return requestJSON(`/api/mounts/${encodeURIComponent(id)}/reveal`, {
       method: 'POST'
+    })
+  },
+  listXferTasks(): Promise<{ tasks: XferTaskItem[] }> {
+    return requestJSON('/api/xfer/tasks')
+  },
+  createXferTask(body: {
+    account_id: string
+    direction: 'upload' | 'download'
+    local_path: string
+    vfs_path: string
+  }): Promise<XferTaskItem> {
+    return requestJSON('/api/xfer/tasks', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  pauseXferTask(id: string): Promise<{ ok: boolean }> {
+    return requestJSON(`/api/xfer/tasks/${encodeURIComponent(id)}/pause`, {
+      method: 'POST'
+    })
+  },
+  resumeXferTask(id: string): Promise<{ ok: boolean }> {
+    return requestJSON(`/api/xfer/tasks/${encodeURIComponent(id)}/resume`, {
+      method: 'POST'
+    })
+  },
+  deleteXferTask(id: string): Promise<{ ok: boolean }> {
+    return requestJSON(`/api/xfer/tasks/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    })
+  },
+  clearDoneXferTasks(): Promise<{ ok: boolean }> {
+    return requestJSON('/api/xfer/clear-done', {
+      method: 'POST'
+    })
+  },
+  listBackupJobs(): Promise<{ jobs: BackupJobItem[] }> {
+    return requestJSON('/api/backups')
+  },
+  saveBackupJob(body: {
+    id?: string
+    account_id: string
+    label: string
+    local_dir: string
+    remote_vfs_dir: string
+    enabled: boolean
+    run_now: boolean
+  }): Promise<{ id: string; summary?: BackupSummary }> {
+    return requestJSON('/api/backups', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  runBackupJob(id: string): Promise<BackupSummary> {
+    return requestJSON(`/api/backups/${encodeURIComponent(id)}/run`, {
+      method: 'POST'
+    })
+  },
+  deleteBackupJob(id: string): Promise<{ ok: boolean }> {
+    return requestJSON(`/api/backups/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
     })
   }
 }

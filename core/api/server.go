@@ -31,6 +31,7 @@ import (
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
 	"github.com/lcq3327/rockpan/core/vfs"
+	"github.com/lcq3327/rockpan/core/xfer"
 )
 
 const sidCookieKey = "rp_sid"
@@ -41,8 +42,9 @@ type Config struct {
 	Store      *store.Store
 	Vault      *vault.Vault
 	DriverMgr  *driver.Manager
-	VFS        *vfs.VFS
-	Gateway    *gw.Server
+	VFS                *vfs.VFS
+	Xfer               *xfer.Engine
+	Gateway            *gw.Server
 	Platform   platform.Platform
 	StaticFS          fs.FS
 	OpenURLFn         func(url string) error
@@ -286,6 +288,31 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/mounts/") && r.Method == http.MethodDelete:
 		id := strings.TrimPrefix(path, "/api/mounts/")
 		s.handleDeleteMount(w, r, id)
+	case path == "/api/xfer/tasks" && r.Method == http.MethodGet:
+		s.handleListXferTasks(w, r)
+	case path == "/api/xfer/tasks" && r.Method == http.MethodPost:
+		s.handleCreateXferTask(w, r)
+	case strings.HasPrefix(path, "/api/xfer/tasks/") && strings.HasSuffix(path, "/pause") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/xfer/tasks/"), "/pause")
+		s.handlePauseXferTask(w, r, id)
+	case strings.HasPrefix(path, "/api/xfer/tasks/") && strings.HasSuffix(path, "/resume") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/xfer/tasks/"), "/resume")
+		s.handleResumeXferTask(w, r, id)
+	case strings.HasPrefix(path, "/api/xfer/tasks/") && r.Method == http.MethodDelete:
+		id := strings.TrimPrefix(path, "/api/xfer/tasks/")
+		s.handleDeleteXferTask(w, r, id)
+	case path == "/api/xfer/clear-done" && r.Method == http.MethodPost:
+		s.handleClearDoneXferTasks(w, r)
+	case path == "/api/backups" && r.Method == http.MethodGet:
+		s.handleListBackupJobs(w, r)
+	case path == "/api/backups" && r.Method == http.MethodPost:
+		s.handleSaveBackupJob(w, r)
+	case strings.HasPrefix(path, "/api/backups/") && strings.HasSuffix(path, "/run") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/backups/"), "/run")
+		s.handleRunBackupJob(w, r, id)
+	case strings.HasPrefix(path, "/api/backups/") && r.Method == http.MethodDelete:
+		id := strings.TrimPrefix(path, "/api/backups/")
+		s.handleDeleteBackupJob(w, r, id)
 	default:
 		writeJSONError(w, http.StatusNotFound, "未知接口路径")
 	}

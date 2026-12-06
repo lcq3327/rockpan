@@ -34,6 +34,7 @@ import (
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
 	"github.com/lcq3327/rockpan/core/vfs"
+	"github.com/lcq3327/rockpan/core/xfer"
 	uiassets "github.com/lcq3327/rockpan/ui"
 )
 
@@ -142,6 +143,11 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 	}
 
 	vfsInst := vfs.New(vfs.Config{StagingDir: stageDir})
+	xferEng := xfer.NewEngine(xfer.Config{
+		Store: st,
+		VFS:   vfsInst,
+	})
+	_ = xferEng.Start(bootCtx)
 	gwSrv, err := gw.NewServer(gw.Config{
 		ListenAddr: gwAddr,
 		VFS:        vfsInst,
@@ -175,6 +181,7 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 		Vault:      v,
 		DriverMgr:  drvMgr,
 		VFS:        vfsInst,
+		Xfer:       xferEng,
 		Gateway:    gwSrv,
 		Platform:   plat,
 		StaticFS:   distFS,
@@ -189,6 +196,7 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 	defer func() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
+		xferEng.Close()
 		if plat != nil {
 			_ = plat.UnmountAll(shutCtx)
 		}

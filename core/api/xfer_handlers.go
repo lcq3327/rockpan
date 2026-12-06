@@ -1,0 +1,218 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/store"
+)
+
+func (s *Server) handleListXferTasks(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	tasks, err := s.cfg.Store.ListXferTasks(ctx, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if tasks == nil {
+		tasks = []store.XferTask{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+}
+
+func (s *Server) handleCreateXferTask(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Xfer == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "传输引擎未启用")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+
+	var req struct {
+		AccountID string `json:"account_id"`
+		Direction string `json:"direction"`
+		LocalPath string `json:"local_path"`
+		VFSPath   string `json:"vfs_path"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "参数格式非法")
+		return
+	}
+
+	task, err := s.cfg.Xfer.Enqueue(
+		ctx,
+		strings.TrimSpace(req.AccountID),
+		strings.TrimSpace(req.Direction),
+		strings.TrimSpace(req.LocalPath),
+		strings.TrimSpace(req.VFSPath),
+	)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+func (s *Server) handlePauseXferTask(w http.ResponseWriter, r *http.Request, taskID string) {
+	if s.cfg.Xfer == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "传输引擎未启用")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	if err := s.cfg.Xfer.Pause(ctx, taskID); err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleResumeXferTask(w http.ResponseWriter, r *http.Request, taskID string) {
+	if s.cfg.Xfer == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "传输引擎未启用")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	if err := s.cfg.Xfer.Resume(ctx, taskID); err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeleteXferTask(w http.ResponseWriter, r *http.Request, taskID string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	var err error
+	if s.cfg.Xfer != nil {
+		err = s.cfg.Xfer.Delete(ctx, taskID)
+	} else {
+		err = s.cfg.Store.DeleteXferTask(ctx, taskID)
+	}
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleClearDoneXferTasks(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	if err := s.cfg.Store.ClearFinishedXferTasks(ctx); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListBackupJobs(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	jobs, err := s.cfg.Store.ListBackupJobs(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if jobs == nil {
+		jobs = []store.BackupJob{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+}
+
+func (s *Server) handleSaveBackupJob(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+
+	var req struct {
+		ID           string `json:"id"`
+		AccountID    string `json:"account_id"`
+		Label        string `json:"label"`
+		LocalDir     string `json:"local_dir"`
+		RemoteVFSDir string `json:"remote_vfs_dir"`
+		Enabled      bool   `json:"enabled"`
+		RunNow       bool   `json:"run_now"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "参数格式非法")
+		return
+	}
+	if strings.TrimSpace(req.AccountID) == "" || strings.TrimSpace(req.LocalDir) == "" || strings.TrimSpace(req.RemoteVFSDir) == "" {
+		writeJSONError(w, http.StatusBadRequest, "请选择目标网盘账号，并填写本地源文件夹与网盘挂载目录")
+		return
+	}
+
+	jobID := strings.TrimSpace(req.ID)
+	if jobID == "" {
+		suf, _ := randomHex(5)
+		jobID = "bk-" + suf
+	}
+	lbl := strings.TrimSpace(req.Label)
+	if lbl == "" {
+		lbl = "本地单向备份-" + jobID[len(jobID)-4:]
+	}
+
+	job := store.BackupJob{
+		ID:           jobID,
+		AccountID:    strings.TrimSpace(req.AccountID),
+		Label:        lbl,
+		LocalDir:     strings.TrimSpace(req.LocalDir),
+		RemoteVFSDir: strings.TrimSpace(req.RemoteVFSDir),
+		Enabled:      req.Enabled,
+	}
+	if err := s.cfg.Store.SaveBackupJob(ctx, job); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	resp := map[string]any{"id": jobID}
+	if req.RunNow && s.cfg.Xfer != nil {
+		sum, runErr := s.cfg.Xfer.RunBackupJob(ctx, jobID)
+		if runErr != nil {
+			writeJSONError(w, errs.HTTPStatus(runErr), runErr.Error())
+			return
+		}
+		resp["summary"] = sum
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleRunBackupJob(w http.ResponseWriter, r *http.Request, jobID string) {
+	if s.cfg.Xfer == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "传输引擎未启用")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+
+	sum, err := s.cfg.Xfer.RunBackupJob(ctx, jobID)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (s *Server) handleDeleteBackupJob(w http.ResponseWriter, r *http.Request, jobID string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	if err := s.cfg.Store.DeleteBackupJob(ctx, jobID); err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}

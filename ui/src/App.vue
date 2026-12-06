@@ -6,6 +6,7 @@ import RpSidebar, { type NavKey } from './components/RpSidebar.vue'
 import AccountsMountsView from './views/AccountsMountsView.vue'
 import PreflightView from './views/PreflightView.vue'
 import SettingsView, { type ThemeMode } from './views/SettingsView.vue'
+import TransfersBackupView from './views/TransfersBackupView.vue'
 
 const activeNav = ref<NavKey>('mounts')
 const loading = ref(false)
@@ -15,6 +16,7 @@ const preflight = ref<PreflightResponse | null>(null)
 const accounts = ref<AccountItem[]>([])
 const mounts = ref<MountItem[]>([])
 const freeLetters = ref<string[]>([])
+const activeTransfersCount = ref(0)
 
 const banner = reactive<{
   tone: 'info' | 'success' | 'warn' | 'error'
@@ -72,6 +74,7 @@ onMounted(() => {
     <RpSidebar
       :active="activeNav"
       :active-mounts-count="activeMountsCount"
+      :active-transfers-count="activeTransfersCount"
       :ready="preflight?.ready ?? true"
       @select="(k) => (activeNav = k)"
     />
@@ -97,6 +100,13 @@ onMounted(() => {
           :loading="loading"
           @reload="loadAll"
           @notify="showBanner"
+        />
+        <TransfersBackupView
+          v-else-if="activeNav === 'transfers'"
+          :accounts="accounts"
+          :mounts="mounts"
+          @notify="showBanner"
+          @active-count="(n) => (activeTransfersCount = n)"
         />
         <SettingsView
           v-else

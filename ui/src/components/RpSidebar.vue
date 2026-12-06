@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { HardDrive, Settings, ShieldCheck } from 'lucide-vue-next'
+import { ArrowUpDown, HardDrive, Settings, ShieldCheck } from 'lucide-vue-next'
 
-export type NavKey = 'preflight' | 'mounts' | 'settings'
+export type NavKey = 'preflight' | 'mounts' | 'transfers' | 'settings'
 
 defineProps<{
   active: NavKey
   activeMountsCount: number
+  activeTransfersCount?: number
   ready: boolean
 }>()
 
@@ -16,6 +17,7 @@ const emit = defineEmits<{
 const navItems: Array<{ key: NavKey; label: string }> = [
   { key: 'preflight', label: '概览与环境体检' },
   { key: 'mounts', label: '网盘账号与挂载' },
+  { key: 'transfers', label: '断点传输与备份' },
   { key: 'settings', label: '偏好设置与安全' }
 ]
 </script>
@@ -39,6 +41,7 @@ const navItems: Array<{ key: NavKey; label: string }> = [
       >
         <ShieldCheck v-if="item.key === 'preflight'" :size="18" :stroke-width="1.5" />
         <HardDrive v-else-if="item.key === 'mounts'" :size="18" :stroke-width="1.5" />
+        <ArrowUpDown v-else-if="item.key === 'transfers'" :size="18" :stroke-width="1.5" />
         <Settings v-else :size="18" :stroke-width="1.5" />
         <span class="rp-sidebar__item-text">{{ item.label }}</span>
         <span
@@ -46,6 +49,12 @@ const navItems: Array<{ key: NavKey; label: string }> = [
           class="rp-sidebar__counter"
         >
           {{ activeMountsCount }}
+        </span>
+        <span
+          v-if="item.key === 'transfers' && (activeTransfersCount ?? 0) > 0"
+          class="rp-sidebar__counter"
+        >
+          {{ activeTransfersCount }}
         </span>
       </button>
     </nav>
