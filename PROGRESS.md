@@ -9,7 +9,7 @@
 ## 当前状态
 
 - 阶段：切片 1（Windows + 百度/谷歌/天翼/联通/移动五盘 + 挂载 + 极简桌面壳，已拆卡 S1-01～S1-12）
-- 已完成卡片：5（M0-01, M0-02, M0-03, S1-01, S1-04） + 切片 1 架构拆卡（S1-00）
+- 已完成卡片：6（M0-01, M0-02, M0-03, S1-01, S1-04, S1-05） + 切片 1 架构拆卡（S1-00）
 - 进行中：无
 - 阻塞：无
 
@@ -55,3 +55,8 @@
 - 已完成：实现 `core/errs`（双层错误哨兵、`RockError`、`CountsForBreaker` 排除 404、`HTTPStatus`）与 `core/logx`（`slog` JSON 固定六字段、`SafePath` 层级深度脱敏、`LogrusBridgeWriter` 拦截上游明文 token），单测全绿
 - 未完成：与 `rockpanfacade` 的 `logrus` 绑定将在 `S1-07` 接入
 - 坑：Windows 传入反斜杠路径时 `path.Clean` 不会自动归一 `\`，必须在 `SafePath` 入口先统一替换为 `/` 再计算目录深度与 basename
+
+## S1-05 凭据保险箱 core/vault ✅ 2026-12-06
+- 已完成：实现 `core/vault`（Argon2id `m=64MB,t=3,p=4` + Windows 原生 DPAPI 双因子封装 32B DEK、AES-256-GCM 绑定 `account_id` AAD 凭据块加解密、`O(1)` 改密），四组核心单测（含跨账号密文篡改拒绝与本机 DPAPI 实测）全绿
+- 未完成：与 SQLite `vault_meta`/`credential` 表的连接将在 `S1-06`/`S1-07` 打通
+- 坑：`CryptUnprotectData` 由系统分配的明文缓冲在 `LocalFree` 前应先 `clear` 覆写清零，避免明文 DEK 残留在进程堆页中
