@@ -43,6 +43,7 @@ interface DriveCardSpec {
   driver: string
   shortName: string
   scanModeLabel: string
+  experimental?: boolean
   supportsSms: boolean
   desc: string
   scanTip: string
@@ -120,6 +121,27 @@ const driveCards: DriveCardSpec[] = [
     scanTip: '打开手机「UC 浏览器 App」扫一扫上方二维码，确认后自动保存加密会话并挂载盘符',
     smsTip: '',
     linkTip: '可在浏览器打开 drive.uc.cn 登录后，复制包含 __pus 与 __puus 的 Cookie 粘贴挂盘'
+  },
+  {
+    driver: 'AliyundriveOpen',
+    shortName: '阿里云盘',
+    scanModeLabel: '实验性 · 扫码授权',
+    experimental: true,
+    supportsSms: false,
+    desc: '实验性开放接口 · 按账号显式同意在线续期 · 并发受控流播',
+    scanTip: '点击打开授权窗选择 Aliyundrive 用手机「阿里云盘 App」扫码，出结果后自动导入令牌并挂盘',
+    smsTip: '',
+    linkTip: '复制下方链接到系统浏览器完成阿里云盘扫码授权，将生成的 refresh_token 粘贴到下方即可挂盘'
+  },
+  {
+    driver: 'Thunder',
+    shortName: '迅雷云盘',
+    scanModeLabel: '弹窗扫码 + 账密',
+    supportsSms: false,
+    desc: '独立官方网页扫码自动捕获 · 同时支持账号密码与令牌模式',
+    scanTip: '点击弹出官方扫码窗（pan.xunlei.com），手机「迅雷 App」扫完自动提取令牌关窗并挂盘',
+    smsTip: '',
+    linkTip: '可在浏览器登录 pan.xunlei.com，或切换到「手动填凭据」输入迅雷账号密码 / Refresh Token'
   }
 ]
 
@@ -171,6 +193,9 @@ const loginForm = reactive({
   c189User: '',
   c189Pass: '',
   quarkCookie: '',
+  thunderUser: '',
+  thunderPass: '',
+  thunderRefresh: '',
   oauthClientId: '',
   oauthClientSec: '',
   oauthRefresh: ''
@@ -192,6 +217,14 @@ const selectableLetters = computed(() => {
 const currentCardSpec = computed(
   () => driveCards.find((c) => c.driver === loginForm.driver) ?? driveCards[0]
 )
+
+function isPublicChannelDriver(driverName: string): boolean {
+  return (
+    driverName === 'BaiduNetdisk' ||
+    driverName === 'GoogleDrive' ||
+    driverName === 'AliyundriveOpen'
+  )
+}
 
 function hasNativeInPanelQR(driverName: string): boolean {
   return driverName === '189CloudPC' || driverName === 'Quark' || driverName === 'UC'
@@ -284,8 +317,7 @@ async function triggerScanFlow(customMode?: 'native_qr' | 'webview_scan' | 'devi
       label: loginForm.label.trim(),
       proxy: loginForm.driver === 'GoogleDrive' ? loginForm.proxy.trim() : '',
       use_online_api:
-        (loginForm.driver === 'BaiduNetdisk' || loginForm.driver === 'GoogleDrive') &&
-        mode === 'webview_scan'
+        isPublicChannelDriver(loginForm.driver) && mode === 'webview_scan'
           ? loginForm.agreePublicChannel
           : false,
       enable_backup: loginForm.enable189Backup,
@@ -394,8 +426,7 @@ async function prepareOAuthLink(openInBrowser: boolean) {
       label: loginForm.label.trim(),
       proxy: loginForm.driver === 'GoogleDrive' ? loginForm.proxy.trim() : '',
       use_online_api:
-        (loginForm.driver === 'BaiduNetdisk' || loginForm.driver === 'GoogleDrive') &&
-        !hasCustomApp
+        isPublicChannelDriver(loginForm.driver) && !hasCustomApp
           ? loginForm.agreePublicChannel
           : false,
       enable_backup: loginForm.enable189Backup,
@@ -522,6 +553,7 @@ async function handleManualFallbackSave() {
   busy.value = true
   try {
     const addition: Record<string, unknown> = {}
+    let targetDriver = loginForm.driver
     let backupDriver = ''
     let useOnline = false
 
@@ -544,8 +576,19 @@ async function handleManualFallbackSave() {
       case 'UC':
         addition.cookie = loginForm.quarkCookie.trim()
         break
+      case 'Thunder':
+        if (loginForm.thunderRefresh.trim()) {
+          targetDriver = 'ThunderExpert'
+          addition.login_type = 'refresh_token'
+          addition.refresh_token = loginForm.thunderRefresh.trim()
+        } else {
+          addition.username = loginForm.thunderUser.trim()
+          addition.password = loginForm.thunderPass
+        }
+        break
       case 'BaiduNetdisk':
       case 'GoogleDrive':
+      case 'AliyundriveOpen':
         addition.refresh_token = loginForm.oauthRefresh.trim()
         if (loginForm.oauthClientId.trim() && loginForm.oauthClientSec.trim()) {
           addition.client_id = loginForm.oauthClientId.trim()
@@ -557,7 +600,7 @@ async function handleManualFallbackSave() {
     }
 
     const res = await api.createAccount({
-      driver: loginForm.driver,
+      driver: targetDriver,
       label: loginForm.label.trim(),
       proxy: loginForm.driver === 'GoogleDrive' ? loginForm.proxy.trim() : '',
       use_online_api: useOnline,
@@ -698,9 +741,9 @@ async function handleDeleteMount(m: MountItem) {
   <div class="rp-view">
     <header class="rp-view__header">
       <div>
-        <h1 class="rp-view__title">多通道网盘登录与本地盘符挂载</h1>
+        <h1 class="rp-view__title">九大网盘多通道登录与本地盘符挂载</h1>
         <p class="rp-view__subtitle">
-          全面支持扫码弹窗、手机短信验证码、复制认证链接（系统浏览器授权）与手动填凭据四种登录通道
+          全面覆盖国内八大主流网盘与 Google Drive，支持页内二维码、弹窗扫码、短信验证码、复制认证链接与手动凭据
         </p>
       </div>
       <div v-if="accounts.length > 0" class="rp-view__actions">
@@ -716,7 +759,12 @@ async function handleDeleteMount(m: MountItem) {
       <div v-for="card in driveCards" :key="card.driver" class="rp-drive-card">
         <div class="rp-drive-card__top">
           <span class="rp-drive-card__name">{{ card.shortName }}</span>
-          <span class="rp-badge rp-badge--neutral">{{ card.scanModeLabel }}</span>
+          <span
+            class="rp-badge"
+            :class="card.experimental ? 'rp-badge--exp' : 'rp-badge--neutral'"
+          >
+            {{ card.scanModeLabel }}
+          </span>
         </div>
         <p class="rp-drive-card__desc">{{ card.desc }}</p>
         <div class="rp-drive-card__actions">
@@ -898,9 +946,9 @@ async function handleDeleteMount(m: MountItem) {
         <p v-if="proxyProbeText" class="rp-hint">{{ proxyProbeText }}</p>
       </div>
 
-      <!-- 百度/谷歌免注册开发者账号知情开关 -->
+      <!-- 百度/谷歌/阿里云盘免注册开发者账号知情开关 -->
       <div
-        v-if="loginForm.driver === 'BaiduNetdisk' || loginForm.driver === 'GoogleDrive'"
+        v-if="isPublicChannelDriver(loginForm.driver)"
         class="rp-consent-box"
       >
         <div class="rp-inline-toggle">
@@ -1246,6 +1294,36 @@ async function handleDeleteMount(m: MountItem) {
           </div>
         </template>
 
+        <template v-else-if="loginForm.driver === 'Thunder'">
+          <div class="rp-two-col">
+            <div>
+              <label class="rp-label" for="fb-xl-u">迅雷手机号 / 账号</label>
+              <input id="fb-xl-u" v-model="loginForm.thunderUser" class="rp-input" />
+            </div>
+            <div>
+              <label class="rp-label" for="fb-xl-p">登录密码</label>
+              <input
+                id="fb-xl-p"
+                v-model="loginForm.thunderPass"
+                type="password"
+                class="rp-input"
+              />
+            </div>
+          </div>
+          <div>
+            <label class="rp-label" for="fb-xl-rt">
+              或直接填写迅雷 Refresh Token（填写后优先使用令牌模式）
+            </label>
+            <input
+              id="fb-xl-rt"
+              v-model="loginForm.thunderRefresh"
+              type="password"
+              class="rp-input"
+              placeholder="可选：粘贴已获取的 refresh_token"
+            />
+          </div>
+        </template>
+
         <template v-else>
           <div>
             <label class="rp-label" for="fb-oa-rt">Refresh Token</label>
@@ -1502,6 +1580,11 @@ async function handleDeleteMount(m: MountItem) {
 .rp-chip-btn:hover {
   color: var(--color-accent);
   background-color: var(--color-accent-tint);
+}
+
+.rp-badge--exp {
+  color: var(--color-orange);
+  background-color: var(--color-orange-tint);
 }
 
 .rp-segmented {

@@ -18,10 +18,12 @@ import (
 
 	"github.com/lcq3327/rockpan/core/api"
 	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
+	"github.com/lcq3327/rockpan/core/driver/thunder"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/errs"
@@ -42,6 +44,8 @@ func registerSlice1Adapters() {
 	baidu.Register()
 	gdrive.Register()
 	quarkuc.Register()
+	aliyundrive.Register()
+	thunder.Register()
 	driver.MarkSlice1Initialized()
 }
 

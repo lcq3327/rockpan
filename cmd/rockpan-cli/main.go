@@ -19,10 +19,12 @@ import (
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
+	"github.com/lcq3327/rockpan/core/driver/thunder"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/errs"
@@ -37,6 +39,8 @@ func registerAdapters() {
 	baidu.Register()
 	gdrive.Register()
 	quarkuc.Register()
+	aliyundrive.Register()
+	thunder.Register()
 	driver.MarkSlice1Initialized()
 }
 
@@ -106,7 +110,7 @@ func printUsage() {
   rockpan-cli [--data-dir <dir>] <command> [args]
 
 命令:
-  account add     --driver <139Yun|WoPan|189CloudPC|BaiduNetdisk|GoogleDrive|Quark|UC> --label <名称> [--backup-driver 189Cloud] [--proxy <url>] --from-json-stdin
+  account add     --driver <139Yun|WoPan|189CloudPC|BaiduNetdisk|GoogleDrive|Quark|UC|AliyundriveOpen|Thunder|ThunderExpert> --label <名称> [--backup-driver 189Cloud] [--proxy <url>] --from-json-stdin
   account update  <account_id> --merge-json-stdin   增量合并二次短信码(sms_code)/验证码并重加密保存
   account list    列出全部已加密保存的账号、主备驱动及降级状态
   oauth           <baidu|gdrive> [--label <名称>] [--proxy <url>] [--port 0] --from-json-stdin   本机 127.0.0.1 回环 OAuth 授权并直接加密入库

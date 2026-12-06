@@ -120,3 +120,8 @@
 - 已完成：制定 `docs/slice-2-plan.md` 与 `docs/DRIVERS.md`；零修改 `third_party` 接入上游 `drivers/quark_uc`（`Quark` 与 `UC`），强制 `LinkMustProxy` 防下载直链泄漏 `Cookie`，实现 `uop.quark.cn` / `api.open.uc.cn` 页内二维码直登并打通桌面七盘一键挂盘
 - 未完成：阿里云盘（`AliyundriveOpen`）与迅雷云盘（`Thunder`）在 `S2-02` 接入以集齐九盘
 - 坑：夸克与 UC 服务端下发的 `__puus` 为 `HttpOnly` Cookie 且每次 API 调用均可能刷新，浏览器端 JS `document.cookie` 无法读取；必须在 Go 侧用原生 `http.CookieJar` 完成 `service_ticket` 交换并访问一次 `/1/clouddrive/config` 触发下发，同时配合 `SaveDriverStorageHook` 把后续旋转的 `__puus` 自动重加密回写 Vault
+
+## S2-02 阿里云盘与迅雷云盘适配及多通道登录（集齐九大网盘） ✅ 2026-12-06
+- 已完成：零修改 `third_party` 接入阿里云盘（`AliyundriveOpen`，UI 标“实验性”，执行 D-010 默认封禁在线接口 + 显式知情同意放行、`LinkMustProxy` 并发受控流播、单测验证 0 字节 JWT 日志泄漏）与迅雷云盘（`Thunder` 账密 + `ThunderExpert` 扫码捕获自动升级 + `wdi10.` 32 位设备 ID 归一），桌面端九大网盘多通道挂盘全集齐
+- 未完成：Windows 可选 WinFsp 原生盘符后端（突破 `WebClient` 4GB 单文件上传限制）由 `S2-03` 承接
+- 坑：上游 `drivers/thunder` 内部调用 `base.NewRestyClient()` 会新建独立的 `*http.Transport` 实例而非共享 `base.RestyClient`，且 `pan.xunlei.com` 网页端 `localStorage.deviceid` 带 `wdi10.` 前缀与冗余后缀，适配层必须提取中间标准 32 位十六进制串才能通过上游签名校验

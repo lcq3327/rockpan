@@ -15,10 +15,12 @@ import (
 	"testing/fstest"
 
 	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
+	"github.com/lcq3327/rockpan/core/driver/thunder"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/gw"
@@ -585,5 +587,92 @@ func TestQuarkNativeQRScanSessionSealing(t *testing.T) {
 	cred, err := st.GetCredential(ctx, pollPayload.AccountID)
 	if err != nil || bytes.Contains(cred.Cipher, []byte("qk_puus_secret_888")) {
 		t.Fatalf("夸克凭据未加密落库: err=%v", err)
+	}
+}
+
+func TestAliyunOptInAndThunderScanUpgrade(t *testing.T) {
+	aliyundrive.Register()
+	thunder.Register()
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	v := vault.New(nil)
+	env, _ := v.InitNew("")
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	var lastSpec LoginHelperSpec
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      v,
+		SpawnHelperFn: func(spec LoginHelperSpec) error {
+			lastSpec = spec
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+	post := func(path, body string) (*http.Response, []byte) {
+		req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, b
+	}
+
+	// 1. D-010：阿里云盘未显式勾选 use_online_api 时一键扫码必须被 400 阻断
+	rDeny, _ := post("/api/scan-login/start", `{"driver":"AliyundriveOpen","use_online_api":false,"auto_mount":false}`)
+	if rDeny.StatusCode != http.StatusBadRequest {
+		t.Fatalf("未同意公共通道的阿里云盘扫码应返回 400，实际=%d", rDeny.StatusCode)
+	}
+
+	// 2. 迅雷扫码回传 refresh_token 自动升级为 ThunderExpert 并密文入库
+	rXL, bXL := post("/api/scan-login/start", `{"driver":"Thunder","auto_mount":false}`)
+	if rXL.StatusCode != http.StatusOK {
+		t.Fatalf("启动迅雷扫码失败: %d %s", rXL.StatusCode, string(bXL))
+	}
+	ipcReq, _ := http.NewRequest(http.MethodPost, lastSpec.DeliverURL, strings.NewReader(`{
+		"login_type":"refresh_token",
+		"refresh_token":"xl_captured_refresh_value_777",
+		"client_id":"Xqp0kJBXWhwaTpB6",
+		"device_id":"wdi10.0123456789abcdef0123456789abcdef"
+	}`))
+	ipcReq.Header.Set("X-RockPan-IPC", lastSpec.IPCKey)
+	ipcResp, err := cli.Do(ipcReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ipcResp.Body.Close()
+	if ipcResp.StatusCode != http.StatusOK {
+		t.Fatalf("迅雷 IPC 回传期望 200，实际=%d", ipcResp.StatusCode)
+	}
+
+	accs, err := st.ListAccounts(ctx)
+	if err != nil || len(accs) != 1 || accs[0].Driver != thunder.ExpertDriverName {
+		t.Fatalf("迅雷扫码账号应自动升级为 ThunderExpert，实际: %+v err=%v", accs, err)
 	}
 }

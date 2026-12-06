@@ -16,10 +16,12 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/rockpanfacade"
 	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
+	"github.com/lcq3327/rockpan/core/driver/thunder"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/vault"
@@ -550,7 +552,7 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 		go func() { _ = cbSrv.Serve(ln) }()
 		time.AfterFunc(8*time.Minute, sess.closeCallbackServer)
 
-	case drvName == baidu.DriverName || drvName == gdrive.DriverName:
+	case drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == aliyundrive.DriverName:
 		if !req.UseOnlineAPI {
 			writeJSONError(w, http.StatusBadRequest, "请先勾选同意使用 OpenList 官方公共授权通道，或填入自建应用的 Client ID 与 Client Secret")
 			return
@@ -671,14 +673,20 @@ func (s *Server) handleOAuthLinkExchange(w http.ResponseWriter, r *http.Request)
 	}
 
 	// 情况 2：粘贴了 refresh_token、Authorization 或整段 JSON 凭据
-	addition, parseErr := parsePastedCredentialForDriver(sess.driverName, pasted, sess.yun139Type, sess.useOnlineAPI)
+	targetDrv := sess.driverName
+	addition, parseErr := parsePastedCredentialForDriver(targetDrv, pasted, sess.yun139Type, sess.useOnlineAPI)
 	if parseErr != nil {
 		writeJSONError(w, http.StatusBadRequest, parseErr.Error())
 		return
 	}
+	if targetDrv == thunder.DriverName {
+		if rt, _ := addition["refresh_token"].(string); strings.TrimSpace(rt) != "" {
+			targetDrv = thunder.ExpertDriverName
+		}
+	}
 
 	accID, mounted, msg, sealErr := s.sealAndMountAccount(ctx, sealAccountParams{
-		DriverName:   sess.driverName,
+		DriverName:   targetDrv,
 		Label:        sess.label,
 		ProxyURL:     sess.proxyURL,
 		UseOnlineAPI: sess.useOnlineAPI,
@@ -822,7 +830,10 @@ func parsePastedCredentialForDriver(drvName, pasted, yun139Type string, useOnlin
 		}
 	} else {
 		switch drvName {
-		case baidu.DriverName, gdrive.DriverName:
+		case baidu.DriverName, gdrive.DriverName, aliyundrive.DriverName:
+			out["refresh_token"] = pasted
+		case thunder.DriverName, thunder.ExpertDriverName:
+			out["login_type"] = "refresh_token"
 			out["refresh_token"] = pasted
 		case yun139.DriverName:
 			out["authorization"] = pasted
@@ -846,7 +857,7 @@ func parsePastedCredentialForDriver(drvName, pasted, yun139Type string, useOnlin
 		if _, ok := out["type"]; !ok {
 			out["type"] = yun139Type
 		}
-	case baidu.DriverName, gdrive.DriverName:
+	case baidu.DriverName, gdrive.DriverName, aliyundrive.DriverName:
 		if useOnlineAPI {
 			out["use_online_api"] = true
 		}

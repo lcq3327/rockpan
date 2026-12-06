@@ -16,10 +16,12 @@ import (
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
+	"github.com/lcq3327/rockpan/core/driver/thunder"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/platform"
@@ -169,9 +171,9 @@ func (s *Server) handleScanLoginStart(w http.ResponseWriter, r *http.Request) {
 		sess.qrDataURL = devSess.QRDataURL
 		sess.message = "请打开手机「百度网盘 App」扫描上方设备授权码"
 
-	case drvName == yun139.DriverName || drvName == wopan.DriverName || drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == cloud189.PrimaryDriverName:
-		if (drvName == baidu.DriverName || drvName == gdrive.DriverName) && !req.UseOnlineAPI {
-			writeJSONError(w, http.StatusBadRequest, "免填密钥一键扫码需勾选同意使用 OpenList 官方公共授权通道，或切换到「复制认证链接」填入自建应用密钥")
+	case drvName == yun139.DriverName || drvName == wopan.DriverName || drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == cloud189.PrimaryDriverName || drvName == aliyundrive.DriverName || drvName == thunder.DriverName || drvName == thunder.ExpertDriverName || drvName == quarkuc.QuarkDriverName || drvName == quarkuc.UCDriverName:
+		if (drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == aliyundrive.DriverName) && !req.UseOnlineAPI {
+			writeJSONError(w, http.StatusBadRequest, "免填密钥一键扫码需勾选同意使用 OpenList 官方公共授权通道，或切换到「复制认证链接 / 手动填凭据」填入自建应用密钥")
 			return
 		}
 		if drvName == gdrive.DriverName && sess.proxyURL == "" {
@@ -347,9 +349,15 @@ func (s *Server) handleScanIPCDeliver(w http.ResponseWriter, r *http.Request, se
 	switch sess.driverName {
 	case yun139.DriverName:
 		captured["type"] = sess.yun139Type
-	case baidu.DriverName, gdrive.DriverName:
+	case baidu.DriverName, gdrive.DriverName, aliyundrive.DriverName:
 		if sess.useOnlineAPI {
 			captured["use_online_api"] = true
+		}
+	case thunder.DriverName, thunder.ExpertDriverName:
+		if rt, _ := captured["refresh_token"].(string); strings.TrimSpace(rt) != "" {
+			sess.mu.Lock()
+			sess.driverName = thunder.ExpertDriverName
+			sess.mu.Unlock()
 		}
 	}
 
@@ -613,6 +621,10 @@ func resolveEmbeddedLoginTarget(drvName string) (targetURL, title string) {
 		return "https://api.oplist.org/", "扫码授权 — 百度网盘（选择 baiduyun 扫码后自动导入）"
 	case gdrive.DriverName:
 		return "https://api.oplist.org/", "一键授权 — 谷歌云盘（选择 google 授权后自动导入）"
+	case aliyundrive.DriverName:
+		return "https://api.oplist.org/", "扫码授权 — 阿里云盘（选择 aliyundrive 扫码后自动导入）"
+	case thunder.DriverName, thunder.ExpertDriverName:
+		return "https://pan.xunlei.com/", "扫码登录 — 迅雷云盘（手机迅雷扫完自动关窗）"
 	default:
 		return "https://api.oplist.org/", "RockPan 扫码授权"
 	}
@@ -634,6 +646,10 @@ func friendlyDriverTitle(drvName string) string {
 		return "夸克网盘"
 	case quarkuc.UCDriverName:
 		return "UC 网盘"
+	case aliyundrive.DriverName:
+		return "阿里云盘"
+	case thunder.DriverName, thunder.ExpertDriverName:
+		return "迅雷云盘"
 	default:
 		return drvName
 	}

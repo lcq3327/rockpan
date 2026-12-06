@@ -139,12 +139,19 @@ func buildCaptureScript(provider string) string {
     } catch (_) {}
   }
 
-  // 3. 百度网盘 / 谷歌云盘 (OpenList 公共授权页回调提取 refresh_token，并渲染一键回传辅助条)
+  // 3. 百度网盘 / 谷歌云盘 / 阿里云盘 (OpenList 公共授权页回调提取 refresh_token，并渲染一键回传辅助条)
+  function isOplistProvider() {
+    return PROVIDER === 'BaiduNetdisk' || PROVIDER === 'GoogleDrive' || PROVIDER === 'AliyundriveOpen';
+  }
+
   function isLikelyRefresh(val) {
     if (typeof val !== 'string') return false;
     const s = val.trim();
     if (PROVIDER === 'GoogleDrive') {
       return s.startsWith('1//') && s.length >= 24;
+    }
+    if (PROVIDER === 'AliyundriveOpen') {
+      return (s.startsWith('eyJ') && s.length >= 40) || (s.length >= 32 && !s.includes(' ') && !s.includes('http'));
     }
     if (PROVIDER === 'BaiduNetdisk') {
       return /^\d{2}\.[0-9a-fA-F]{16,}\.\d+\.\d+/.test(s) || (s.length >= 36 && !s.includes(' ') && !s.includes('http'));
@@ -181,7 +188,7 @@ func buildCaptureScript(provider string) string {
   }
 
   function mountOplistHelperBar() {
-    if (PROVIDER !== 'BaiduNetdisk' && PROVIDER !== 'GoogleDrive') return;
+    if (!isOplistProvider()) return;
     if (!document.body || document.getElementById('__rp_helper_bar')) return;
     const host = (location.hostname || '').toLowerCase();
     if (!host.includes('oplist.org')) return;
@@ -192,7 +199,9 @@ func buildCaptureScript(provider string) string {
     const label = document.createElement('span');
     label.textContent = PROVIDER === 'BaiduNetdisk'
       ? 'RockPan 提示：请选择 BaiduNetdisk 扫码授权，出结果后自动导入'
-      : 'RockPan 提示：请选择 GoogleDrive 授权，出结果后自动导入';
+      : (PROVIDER === 'AliyundriveOpen'
+          ? 'RockPan 提示：请选择 Aliyundrive 扫码授权，出结果后自动导入'
+          : 'RockPan 提示：请选择 GoogleDrive 授权，出结果后自动导入');
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = '一键导入当前页令牌';
@@ -291,7 +300,35 @@ func buildCaptureScript(provider string) string {
           }
         }
       }
-      if (PROVIDER === 'BaiduNetdisk' || PROVIDER === 'GoogleDrive') {
+      if (PROVIDER === 'Thunder' || PROVIDER === 'ThunderExpert') {
+        const ls = window.localStorage;
+        if (ls) {
+          let devId = ls.getItem('deviceid') || '';
+          for (let i = 0; i < ls.length; i++) {
+            const k = ls.key(i) || '';
+            if (k.startsWith('credentials_')) {
+              const cid = k.slice('credentials_'.length);
+              const credObj = JSON.parse(ls.getItem(k) || '{}');
+              if (credObj && typeof credObj.refresh_token === 'string' && credObj.refresh_token.length >= 16) {
+                let capTok = '';
+                try {
+                  const capObj = JSON.parse(ls.getItem('captcha_' + cid) || '{}');
+                  if (capObj && typeof capObj.token === 'string') capTok = capObj.token;
+                } catch (_) {}
+                deliver({
+                  login_type: 'refresh_token',
+                  refresh_token: credObj.refresh_token,
+                  client_id: cid,
+                  captcha_token: capTok,
+                  device_id: devId
+                });
+                return;
+              }
+            }
+          }
+        }
+      }
+      if (isOplistProvider()) {
         mountOplistHelperBar();
         const rt = findRefreshInDocument(false);
         if (rt) deliver({ refresh_token: rt });
