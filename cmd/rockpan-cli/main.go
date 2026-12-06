@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/errs"
@@ -27,6 +29,7 @@ import (
 func registerAdapters() {
 	yun139.Register()
 	wopan.Register()
+	cloud189.Register()
 	driver.MarkSlice1Initialized()
 }
 
@@ -96,10 +99,11 @@ func printUsage() {
   rockpan-cli [--data-dir <dir>] <command> [args]
 
 命令:
-  account add   --driver <139Yun|WoPan|189CloudPC|BaiduNetdisk|GoogleDrive> --label <名称> [--proxy <url>] --from-json-stdin
-  account list  列出全部已加密保存的账号及状态
-  ls            [--limit 20] <account_id> [path]
-  link-probe    <account_id> <file_path>   探测直链策略、所需 Header 与裸 302 Range 兼容性
+  account add     --driver <139Yun|WoPan|189CloudPC|BaiduNetdisk|GoogleDrive> --label <名称> [--backup-driver 189Cloud] [--proxy <url>] --from-json-stdin
+  account update  <account_id> --merge-json-stdin   增量合并二次短信码(sms_code)/验证码并重加密保存
+  account list    列出全部已加密保存的账号、主备驱动及降级状态
+  ls              [--limit 20] <account_id> [path]
+  link-probe      <account_id> <file_path>   探测直链策略、所需 Header 与裸 302 Range 兼容性
 `)
 }
 
@@ -162,10 +166,89 @@ func handleAccountCmd(ctx context.Context, dataDir, masterPwd string, args []str
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%-18s %-14s %-12s %-24s %s\n", "ID", "DRIVER", "STATUS", "PROXY", "LABEL")
+		fmt.Printf("%-18s %-14s %-22s %-12s %-22s %s\n", "ID", "DRIVER", "PRIMARY->BACKUP", "STATUS", "PROXY", "LABEL")
 		for _, a := range accs {
-			fmt.Printf("%-18s %-14s %-12s %-24s %s\n", a.ID, a.Driver, a.Status, a.Proxy, a.Label)
+			pair := a.PrimaryDriver
+			if pair == "" {
+				pair = a.Driver
+			}
+			if a.BackupDriver != "" {
+				pair = pair + "->" + a.BackupDriver
+			}
+			fmt.Printf("%-18s %-14s %-22s %-12s %-22s %s\n", a.ID, a.Driver, pair, a.Status, a.Proxy, a.Label)
 		}
+		return nil
+
+	case "update":
+		if len(args) < 2 {
+			return errors.New("用法: rockpan-cli account update <account_id> --merge-json-stdin")
+		}
+		accID := args[1]
+		fs := flag.NewFlagSet("account update", flag.ContinueOnError)
+		mergeStdin := fs.Bool("merge-json-stdin", false, "从标准输入读取增量 JSON（如 {\"sms_code\":\"123456\"}）")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		if !*mergeStdin {
+			return errors.New("必须指定 --merge-json-stdin 从标准输入传入增量 JSON")
+		}
+		acc, err := st.GetAccount(ctx, accID)
+		if err != nil {
+			return err
+		}
+		cred, err := st.GetCredential(ctx, accID)
+		if err != nil {
+			return err
+		}
+		plain, err := v.OpenCredential(accID, cred.Cipher, cred.Nonce)
+		if err != nil {
+			return err
+		}
+		defer vault.WipeBytes(plain)
+
+		baseMap := make(map[string]any)
+		if len(plain) > 0 {
+			if err := json.Unmarshal(plain, &baseMap); err != nil {
+				return err
+			}
+		}
+		patchBytes, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		defer vault.WipeBytes(patchBytes)
+		patchMap := make(map[string]any)
+		if err := json.Unmarshal(patchBytes, &patchMap); err != nil {
+			return err
+		}
+		for k, val := range patchMap {
+			baseMap[k] = val
+		}
+		mergedBytes, err := json.Marshal(baseMap)
+		if err != nil {
+			return err
+		}
+		defer vault.WipeBytes(mergedBytes)
+		cleanJSON := string(mergedBytes)
+		if spec, ok := driver.LookupAdapter(acc.Driver); ok && spec.SanitizeAddition != nil {
+			cleanJSON, err = spec.SanitizeAddition(cleanJSON, false)
+			if err != nil {
+				return err
+			}
+		}
+		cipherBlob, nonce, err := v.SealCredential(accID, []byte(cleanJSON))
+		if err != nil {
+			return err
+		}
+		acc.Status = "ok"
+		if err := st.SaveAccountWithCredential(ctx, acc, store.Credential{
+			AccountID: accID,
+			Cipher:    cipherBlob,
+			Nonce:     nonce,
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("已合并更新并重加密账号: id=%s driver=%s\n", accID, acc.Driver)
 		return nil
 
 	case "add":

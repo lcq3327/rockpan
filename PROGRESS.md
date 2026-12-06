@@ -9,7 +9,7 @@
 ## 当前状态
 
 - 阶段：切片 1（Windows + 百度/谷歌/天翼/联通/移动五盘 + 挂载 + 极简桌面壳，已拆卡 S1-01～S1-12）
-- 已完成卡片：11（M0-01～03, S1-01～08） + 切片 1 架构拆卡（S1-00）
+- 已完成卡片：12（M0-01～03, S1-01～09） + 切片 1 架构拆卡（S1-00）
 - 进行中：无
 - 阻塞：无
 
@@ -85,3 +85,8 @@
 - 已完成：实现 `core/driver/yun139`（覆盖 139 邮箱短信二次验证 `sms_required`、个人/家庭/群组配置补全）与 `core/driver/wopan`（联通网页端单点互踢 `401` 精准映射、`access_token` 16 字节长度校验），落地 `cmd/rockpan-cli`（stdin 加密建号、列目录与 `link-probe`）
 - 未完成：天翼主备双驱动在 `S1-09` 接入，百度与 Google 在 `S1-10` 接入
 - 坑：联通 `wopan-sdk-go` 用 `access_token[:16]` 作为请求体 AES 密钥，空或短于 16 字节的 `access_token` 在无 `refresh_token` 时会报 `crypto/aes: invalid key size`，必须在 `SanitizeAddition` 前置拦截并映射为 `ErrNeedRelogin`
+
+## S1-09 天翼云盘（189CloudPC 主 + 189Cloud 备）双驱动适配与故障降级 ✅ 2026-12-06
+- 已完成：实现 `core/driver/cloud189`（默认 `no_use_ocr=true` 阻断未知外部 OCR、覆盖新设备短信二次验证/图形验证码/扫码过期错误映射）与 `FallbackDriver`（主驱动故障或熔断时自动切备驱动读并支持半开探测恢复），扩展 `rockpan-cli account update --merge-json-stdin`
+- 未完成：百度网盘与谷歌云盘适配及独立代理验证在 `S1-10` 落地
+- 坑：`189CloudPC` 的 `CheckStatus: true` 依赖登录成功后生成的 `device_id` 与 `user_finger` 写回存储配置，增量填入 `sms_code` 时必须先解密原凭据合并字段再重加密保存，不可整块覆盖丢失设备指纹
