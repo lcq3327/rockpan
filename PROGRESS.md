@@ -110,3 +110,8 @@
 - 已完成：参考鸽子下载交互落地五盘一键扫码登录（天翼页内直出客户端二维码轮询、移动/联通/百度/谷歌独立隔离 WebView2 子窗口自动抓令牌关窗 + 扫码完自动挂载空闲盘符），手动填 Token 折叠为备选方案
 - 未完成：切片 1 交互闭环完成，进入真实日常挂载体验验证
 - 坑：Win32 下 `webview_go` 单进程主线程无法嵌套启动第二个 `w.Run()` 消息循环，且 WebView2 的 `--proxy-server` 启动参数仅在独立浏览器实例生效；采用 `RockPan.exe --login-helper` 子进程 + 独立临时 `WEBVIEW2_USER_DATA_FOLDER` + stdin JSON 传参可同时解决双窗口冲突、多账号 Cookie 串号与单账号代理隔离
+
+## S1-14 修复四盘扫码子窗口冲突并补齐手机验证码与复制认证链接多通道登录 ✅ 2026-12-06
+- 已完成：根治 `webview_go` 硬编码 `%APPDATA%\<exe名>` 导致的子窗口 `ERROR_INVALID_STATE` 空指针崩溃与 `-H=windowsgui` 无控制台句柄继承失败；新增联通/移动/天翼手机短信验证码直登、五盘一键复制认证链接/系统浏览器打开/认证链接二维码及手动粘贴回调链接或令牌换码挂盘四通道登录
+- 未完成：切片 1 多通道登录体验已闭环，后续按规划推进切片 2 新驱动与 WinFsp 大文件写支持
+- 坑：`webview_go` 的 `win32_edge_engine::embed` 完全忽略 `WEBVIEW2_USER_DATA_FOLDER` 环境变量而强制拼接 `GetModuleFileNameW` 文件名作为数据目录，子进程若与主进程同名且参数不同必触发 `ERROR_INVALID_STATE`；必须在父进程用同卷零拷贝硬链接 `.rockpan-scan-<随机ID>.exe` 派生并在 `Wait()` 后双清理硬链接与临时目录，同时显式绑定 `Stdout/Stderr = io.Discard`

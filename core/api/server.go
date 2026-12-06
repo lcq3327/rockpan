@@ -43,21 +43,25 @@ type Config struct {
 	VFS        *vfs.VFS
 	Gateway    *gw.Server
 	Platform   platform.Platform
-	StaticFS        fs.FS
-	OpenURLFn       func(url string) error
-	SpawnHelperFn   func(spec LoginHelperSpec) error
-	C189QREndpoints *cloud189.QREndpoints
+	StaticFS          fs.FS
+	OpenURLFn         func(url string) error
+	SpawnHelperFn     func(spec LoginHelperSpec) error
+	C189QREndpoints   *cloud189.QREndpoints
+	WoPanRoundTripper http.RoundTripper
+	OAuthHTTPClient   *http.Client
 }
 
 // Server 提供受随机会话保护的本机 UI 桥接服务。
 type Server struct {
-	cfg          Config
-	launchCode   string
-	authKey      string
-	statusNotes  sync.Map
-	scanSessions sync.Map
-	httpSrv      *http.Server
-	ln           net.Listener
+	cfg           Config
+	launchCode    string
+	authKey       string
+	statusNotes   sync.Map
+	scanSessions  sync.Map
+	smsSessions   sync.Map
+	oauthSessions sync.Map
+	httpSrv       *http.Server
+	ln            net.Listener
 }
 
 // NewServer 初始化本机回环 API 与静态页面服务。
@@ -254,6 +258,19 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/scan-login/") && strings.HasSuffix(path, "/status") && r.Method == http.MethodGet:
 		sid := strings.TrimSuffix(strings.TrimPrefix(path, "/api/scan-login/"), "/status")
 		s.handleScanLoginStatus(w, r, sid)
+	case path == "/api/sms-login/start" && r.Method == http.MethodPost:
+		s.handleSMSLoginStart(w, r)
+	case path == "/api/sms-login/verify" && r.Method == http.MethodPost:
+		s.handleSMSLoginVerify(w, r)
+	case path == "/api/oauth-link/start" && r.Method == http.MethodPost:
+		s.handleOAuthLinkStart(w, r)
+	case strings.HasPrefix(path, "/api/oauth-link/") && strings.HasSuffix(path, "/status") && r.Method == http.MethodGet:
+		sid := strings.TrimSuffix(strings.TrimPrefix(path, "/api/oauth-link/"), "/status")
+		s.handleOAuthLinkStatus(w, r, sid)
+	case path == "/api/oauth-link/exchange" && r.Method == http.MethodPost:
+		s.handleOAuthLinkExchange(w, r)
+	case path == "/api/open-url" && r.Method == http.MethodPost:
+		s.handleOpenURL(w, r)
 	case path == "/api/mounts" && r.Method == http.MethodGet:
 		s.handleListMounts(w, r)
 	case path == "/api/mounts" && r.Method == http.MethodPost:

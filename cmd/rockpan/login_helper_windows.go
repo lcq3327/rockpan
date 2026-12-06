@@ -19,12 +19,11 @@ import (
 	webview "github.com/webview/webview_go"
 )
 
-const desktopEdgeUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
-
 // runLoginHelperWindow 以独立子进程运行纯净隔离的 WebView2 官方扫码登录窗口：
-// 1. 每次登录使用独立临时用户数据目录（登录完自动彻底清除磁盘浏览缓存），避免旧网页 Cookie 干扰或换号冲突；
-// 2. 支持为 Google Drive 单独挂载 --proxy-server 参数，不影响主窗口与国内网盘；
-// 3. 在页面创建前注入 XHR / fetch / Storage / DOM 钩子，手机扫码成功瞬间自动捕获令牌经 127.0.0.1 回传主进程并自动关窗。
+// 1. 父进程通过同卷硬链接 `.rockpan-scan-<id>.exe` 启动本函数，使 webview_go 自动使用独立的 `%APPDATA%\.rockpan-scan-<id>.exe`
+//    数据目录，彻底消除与主窗口 `%APPDATA%\RockPan.exe` 的实例参数冲突（ERROR_INVALID_STATE），并在退出后由父进程自动清理；
+// 2. 仅当存在独立代理时附加 `--proxy-server=`，不再拼接带引号的 `--user-agent` 参数，保持原生 Edge Chromium 兼容态；
+// 3. 在页面创建前注入 XHR / fetch / Storage / DOM 钩子与辅助回传条，扫码或授权成功后自动将令牌经 127.0.0.1 回传主进程并关窗。
 func runLoginHelperWindow() error {
 	rawIn, err := io.ReadAll(io.LimitReader(os.Stdin, 32*1024))
 	if err != nil {
@@ -40,26 +39,20 @@ func runLoginHelperWindow() error {
 		return errors.New("login-helper: incomplete spec")
 	}
 
-	wvProfileDir, err := os.MkdirTemp("", "rockpan-scan-wv-*")
-	if err == nil {
-		_ = os.Setenv("WEBVIEW2_USER_DATA_FOLDER", wvProfileDir)
-		defer os.RemoveAll(wvProfileDir)
+	if proxy := strings.TrimSpace(spec.ProxyURL); proxy != "" {
+		_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--proxy-server="+proxy)
+	} else {
+		_ = os.Unsetenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
 	}
-
-	args := []string{`--user-agent="` + desktopEdgeUA + `"`}
-	if strings.TrimSpace(spec.ProxyURL) != "" {
-		args = append(args, "--proxy-server="+strings.TrimSpace(spec.ProxyURL))
-	}
-	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", strings.Join(args, " "))
 
 	w := webview.New(false)
-	if w == nil {
+	if w == nil || w.Window() == nil {
 		return errors.New("无法初始化扫码登录 WebView2 窗口")
 	}
 	defer w.Destroy()
 
 	w.SetTitle(spec.Title)
-	w.SetSize(520, 680, webview.HintNone)
+	w.SetSize(980, 720, webview.HintNone)
 
 	var once sync.Once
 	_ = w.Bind("__rockpanDeliverCred", func(payloadJSON string) {
@@ -107,23 +100,23 @@ func buildCaptureScript(provider string) string {
     }
   }
 
-  // 1. 中国移动云盘 (139Yun): 手机扫码成功后网页发起首个 API 请求携带 Authorization: Basic <base64>
+  // 1. 中国移动云盘 (139Yun): 手机扫码或网页登录成功后首个 API 请求携带 Authorization: Basic <base64>
   function tryCheck139Auth(val) {
     if (PROVIDER !== '139Yun' || typeof val !== 'string') return;
     const trimmed = val.trim();
-    if (!trimmed.startsWith('Basic ') || trimmed.length < 32) return;
+    if (!trimmed.toLowerCase().startsWith('basic ') || trimmed.length < 28) return;
     const b64 = trimmed.slice(6).trim();
     try {
       const dec = atob(b64);
-      if (dec.indexOf(':') > 0 && dec.indexOf('|') > 0) {
+      if (dec.indexOf(':') > 0) {
         deliver({ authorization: b64 });
       }
     } catch (_) {}
   }
 
-  // 2. 中国联通云盘 (WoPan): 扫码成功后响应或 Storage 出现 access_token (>=16位) + refresh_token
+  // 2. 中国联通云盘 (WoPan): 扫码或短信登录成功后响应或 Storage 出现 access_token (>=16位) + refresh_token
   function findWoPanPair(obj, depth) {
-    if (!obj || typeof obj !== 'object' || depth > 5) return null;
+    if (!obj || typeof obj !== 'object' || depth > 6) return null;
     const at = obj.access_token || obj.accessToken || obj.ACCESS_TOKEN;
     const rt = obj.refresh_token || obj.refreshToken || obj.REFRESH_TOKEN;
     if (typeof at === 'string' && at.length >= 16 && typeof rt === 'string' && rt.length >= 8) {
@@ -138,7 +131,7 @@ func buildCaptureScript(provider string) string {
 
   function tryCheckWoPanText(txt) {
     if (PROVIDER !== 'WoPan' || typeof txt !== 'string' || txt.length < 20) return;
-    if (txt.indexOf('token') < 0 && txt.indexOf('Token') < 0 && txt.indexOf('TOKEN') < 0) return;
+    if (txt.toLowerCase().indexOf('token') < 0) return;
     try {
       const parsed = JSON.parse(txt);
       const pair = findWoPanPair(parsed, 0);
@@ -146,45 +139,78 @@ func buildCaptureScript(provider string) string {
     } catch (_) {}
   }
 
-  // 3. 百度网盘 / 谷歌云盘 (OpenList 公共授权页回调提取 refresh_token)
+  // 3. 百度网盘 / 谷歌云盘 (OpenList 公共授权页回调提取 refresh_token，并渲染一键回传辅助条)
   function isLikelyRefresh(val) {
     if (typeof val !== 'string') return false;
     const s = val.trim();
     if (PROVIDER === 'GoogleDrive') {
-      return s.startsWith('1//') && s.length >= 28;
+      return s.startsWith('1//') && s.length >= 24;
     }
     if (PROVIDER === 'BaiduNetdisk') {
-      return /^\d{2}\.[0-9a-fA-F]{20,}\.\d+\.\d+/.test(s) || (s.length >= 36 && !s.includes(' ') && !s.includes('http'));
+      return /^\d{2}\.[0-9a-fA-F]{16,}\.\d+\.\d+/.test(s) || (s.length >= 36 && !s.includes(' ') && !s.includes('http'));
     }
     return false;
   }
 
-  function scanOplistCallbackDOM() {
-    if (PROVIDER !== 'BaiduNetdisk' && PROVIDER !== 'GoogleDrive') return;
-    const host = (location.hostname || '').toLowerCase();
-    const path = (location.pathname || '').toLowerCase();
-    if (!host.includes('oplist.org')) return;
-
-    // 优先查明确标注 refresh_token 的输入框、文本域或代码块
-    const inputs = document.querySelectorAll('input, textarea, code, pre');
-    for (const el of inputs) {
+  function findRefreshInDocument(forceLoose) {
+    const els = document.querySelectorAll('input, textarea, code, pre');
+    for (const el of els) {
       const idAndName = ((el.id || '') + ' ' + (el.getAttribute('name') || '') + ' ' + (el.getAttribute('placeholder') || '')).toLowerCase();
       const rawVal = ('value' in el ? el.value : el.textContent) || '';
       const v = rawVal.trim();
       if (!v) continue;
-      if (idAndName.includes('refresh') && v.length >= 20) {
-        deliver({ refresh_token: v });
-        return;
+      if (v.startsWith('{') && v.includes('refresh_token')) {
+        try {
+          const j = JSON.parse(v);
+          if (typeof j.refresh_token === 'string' && j.refresh_token.length >= 16) {
+            return j.refresh_token.trim();
+          }
+        } catch (_) {}
       }
-      if (path.includes('callback') && isLikelyRefresh(v)) {
-        // 若同页同时存在 access_token 与 refresh_token，优先检查紧邻标签文字
+      if (idAndName.includes('refresh') && v.length >= 20 && !v.includes(' ')) {
+        return v;
+      }
+      if ((forceLoose || (location.pathname || '').toLowerCase().includes('callback')) && isLikelyRefresh(v)) {
         const parentTxt = (el.parentElement ? el.parentElement.textContent : '') || '';
-        if (parentTxt.toLowerCase().includes('refresh') || PROVIDER === 'GoogleDrive') {
-          deliver({ refresh_token: v });
-          return;
+        if (forceLoose || parentTxt.toLowerCase().includes('refresh') || PROVIDER === 'GoogleDrive') {
+          return v;
         }
       }
     }
+    return '';
+  }
+
+  function mountOplistHelperBar() {
+    if (PROVIDER !== 'BaiduNetdisk' && PROVIDER !== 'GoogleDrive') return;
+    if (!document.body || document.getElementById('__rp_helper_bar')) return;
+    const host = (location.hostname || '').toLowerCase();
+    if (!host.includes('oplist.org')) return;
+
+    const bar = document.createElement('div');
+    bar.id = '__rp_helper_bar';
+    bar.style.cssText = 'position:fixed;bottom:14px;right:14px;z-index:2147483647;display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:10px;background:#1c1c1e;color:#fff;font:13px/1.4 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.28);';
+    const label = document.createElement('span');
+    label.textContent = PROVIDER === 'BaiduNetdisk'
+      ? 'RockPan 提示：请选择 BaiduNetdisk 扫码授权，出结果后自动导入'
+      : 'RockPan 提示：请选择 GoogleDrive 授权，出结果后自动导入';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '一键导入当前页令牌';
+    btn.style.cssText = 'padding:5px 10px;border:none;border-radius:6px;background:#0a84ff;color:#fff;font-weight:600;cursor:pointer;';
+    btn.onclick = function() {
+      const rt = findRefreshInDocument(true);
+      if (rt) {
+        deliver({ refresh_token: rt });
+      } else {
+        const manual = window.prompt('未在当前页面检测到 refresh_token，可直接在此粘贴 refresh_token：');
+        if (manual && manual.trim().length >= 16) {
+          deliver({ refresh_token: manual.trim() });
+        }
+      }
+    };
+    bar.appendChild(label);
+    bar.appendChild(btn);
+    document.body.appendChild(bar);
   }
 
   // Hook XMLHttpRequest
@@ -215,17 +241,25 @@ func buildCaptureScript(provider string) string {
   if (origFetch) {
     window.fetch = function(input, init) {
       try {
-        const hdrs = (init && init.headers) || (input && input.headers);
-        if (hdrs) {
+        const checkHdrContainer = function(hdrs) {
+          if (!hdrs) return;
           if (typeof hdrs.get === 'function') {
             const auth = hdrs.get('Authorization') || hdrs.get('authorization');
             if (auth) tryCheck139Auth(auth);
+          } else if (Array.isArray(hdrs)) {
+            for (const pair of hdrs) {
+              if (Array.isArray(pair) && String(pair[0]).toLowerCase() === 'authorization') {
+                tryCheck139Auth(String(pair[1]));
+              }
+            }
           } else if (typeof hdrs === 'object') {
             for (const k of Object.keys(hdrs)) {
               if (k.toLowerCase() === 'authorization') tryCheck139Auth(String(hdrs[k]));
             }
           }
-        }
+        };
+        if (init && init.headers) checkHdrContainer(init.headers);
+        if (input && typeof input === 'object' && input.headers) checkHdrContainer(input.headers);
       } catch (_) {}
       return origFetch.apply(this, arguments).then(function(resp) {
         try {
@@ -257,8 +291,12 @@ func buildCaptureScript(provider string) string {
           }
         }
       }
-      scanOplistCallbackDOM();
+      if (PROVIDER === 'BaiduNetdisk' || PROVIDER === 'GoogleDrive') {
+        mountOplistHelperBar();
+        const rt = findRefreshInDocument(false);
+        if (rt) deliver({ refresh_token: rt });
+      }
     } catch (_) {}
-  }, 700);
+  }, 650);
 })();`
 }

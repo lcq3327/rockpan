@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -284,5 +287,203 @@ func TestScanLoginEmbeddedHelperIPCSealing(t *testing.T) {
 	cred, err := st.GetCredential(ctx, stData.AccountID)
 	if err != nil || bytes.Contains(cred.Cipher, []byte("wopan_valid_16byte_key_abc")) {
 		t.Fatalf("扫码回传凭据未正确加密落盘: err=%v", err)
+	}
+}
+
+type mockRewriteRT struct {
+	target *url.URL
+	base   http.RoundTripper
+}
+
+func (m mockRewriteRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	cloned := req.Clone(req.Context())
+	cloned.URL.Scheme = m.target.Scheme
+	cloned.URL.Host = m.target.Host
+	cloned.Host = m.target.Host
+	return m.base.RoundTrip(cloned)
+}
+
+func TestIsolatedHelperBinaryHardlinkAndCleanup(t *testing.T) {
+	tmp := t.TempDir()
+	fakeExe := filepath.Join(tmp, "RockPan.exe")
+	if err := os.WriteFile(fakeExe, []byte("MZ-mock-binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeAppData := filepath.Join(tmp, "appdata")
+	t.Setenv("APPDATA", fakeAppData)
+
+	helperPath, cleanup, err := prepareIsolatedHelperBinary(fakeExe)
+	if err != nil {
+		t.Fatalf("prepareIsolatedHelperBinary 失败: %v", err)
+	}
+	if filepath.Base(helperPath) == "RockPan.exe" {
+		t.Fatalf("辅助进程文件名必须与主进程区分以避免 WebView2 数据目录冲突: %s", helperPath)
+	}
+	if _, err := os.Stat(helperPath); err != nil {
+		t.Fatalf("辅助进程可执行文件不存在: %v", err)
+	}
+
+	wvDataDir := filepath.Join(fakeAppData, filepath.Base(helperPath))
+	if err := os.MkdirAll(wvDataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(wvDataDir, "EBWebView.lock"), []byte("1"), 0o600)
+
+	cleanup()
+
+	if _, err := os.Stat(helperPath); !os.IsNotExist(err) {
+		t.Fatalf("cleanup 后辅助可执行文件应已清理: %v", err)
+	}
+	if _, err := os.Stat(wvDataDir); !os.IsNotExist(err) {
+		t.Fatalf("cleanup 后隔离 WebView2 数据目录应已清理: %v", err)
+	}
+	if _, err := os.Stat(fakeExe); err != nil {
+		t.Fatalf("cleanup 绝不可误删主程序自身: %v", err)
+	}
+}
+
+func TestMultiChannelSMSAndOAuthLinkExchange(t *testing.T) {
+	yun139.Register()
+	wopan.Register()
+	cloud189.Register()
+	baidu.Register()
+	gdrive.Register()
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	v := vault.New(nil)
+	env, _ := v.InitNew("")
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	// Mock 联通短信网关与百度 OAuth 换码网关
+	woMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if bytes.Contains(raw, []byte("PcWebLogin")) {
+			_, _ = w.Write([]byte(`{"status":"200","msg":"ok","rsp":{"rsp_code":"0000","rsp_desc":"ok","data":{"needSmsCode":"1"}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"200","msg":"ok","rsp":{"rsp_code":"0000","rsp_desc":"ok","data":{"access_token":"wo_sms_at_1234567890abcd","refresh_token":"wo_sms_rt_998877","expires_in":7200}}}`))
+	}))
+	defer woMock.Close()
+	woURL, _ := url.Parse(woMock.URL)
+
+	bdMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"bd_at_demo","refresh_token":"21.bd_exchanged_refresh_9876543210.2592000.123456"}`))
+	}))
+	defer bdMock.Close()
+	bdURL, _ := url.Parse(bdMock.URL)
+
+	srv, err := NewServer(Config{
+		ListenAddr:        "127.0.0.1:0",
+		Store:             st,
+		Vault:             v,
+		WoPanRoundTripper: mockRewriteRT{target: woURL, base: woMock.Client().Transport},
+		OAuthHTTPClient:   &http.Client{Transport: mockRewriteRT{target: bdURL, base: bdMock.Client().Transport}},
+		OpenURLFn:         func(_ string) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+	postAPI := func(path, body string) (*http.Response, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, b
+	}
+
+	// 1. 测试联通手机短信两步登录全链路
+	r1, b1 := postAPI("/api/sms-login/start", `{"driver":"WoPan","phone":"18612345678","password":"demoPwd","auto_mount":false}`)
+	if r1.StatusCode != http.StatusOK {
+		t.Fatalf("sms-login/start 失败: %d %s", r1.StatusCode, string(b1))
+	}
+	var smsStart struct {
+		SessionID string `json:"session_id"`
+		State     string `json:"state"`
+	}
+	_ = json.Unmarshal(b1, &smsStart)
+	if smsStart.State != "need_sms" || smsStart.SessionID == "" {
+		t.Fatalf("期望 need_sms，实际: %+v", smsStart)
+	}
+
+	r2, b2 := postAPI("/api/sms-login/verify", `{"session_id":"`+smsStart.SessionID+`","sms_code":"888666"}`)
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("sms-login/verify 失败: %d %s", r2.StatusCode, string(b2))
+	}
+	var smsDone struct {
+		State     string `json:"state"`
+		AccountID string `json:"account_id"`
+	}
+	_ = json.Unmarshal(b2, &smsDone)
+	if smsDone.State != "confirmed" || smsDone.AccountID == "" {
+		t.Fatalf("短信验证完成态异常: %+v", smsDone)
+	}
+	woCred, err := st.GetCredential(ctx, smsDone.AccountID)
+	if err != nil || bytes.Contains(woCred.Cipher, []byte("wo_sms_at_1234567890abcd")) {
+		t.Fatalf("短信登录凭据未加密落库: err=%v", err)
+	}
+
+	// 2. 测试复制认证链接 + 手动粘贴浏览器回调 URL 换取百度 OAuth 令牌
+	r3, b3 := postAPI("/api/oauth-link/start", `{
+		"driver":"BaiduNetdisk",
+		"client_id":"demo_cid",
+		"client_secret":"demo_csec",
+		"auto_mount":false
+	}`)
+	if r3.StatusCode != http.StatusOK {
+		t.Fatalf("oauth-link/start 失败: %d %s", r3.StatusCode, string(b3))
+	}
+	var olink struct {
+		SessionID   string `json:"session_id"`
+		Mode        string `json:"mode"`
+		AuthURL     string `json:"auth_url"`
+		RedirectURI string `json:"redirect_uri"`
+		QRDataURL   string `json:"qr_data_url"`
+	}
+	_ = json.Unmarshal(b3, &olink)
+	if olink.Mode != "local_oauth" || olink.QRDataURL == "" || !strings.Contains(olink.AuthURL, "openapi.baidu.com") {
+		t.Fatalf("oauth-link/start 返回异常: %+v", olink)
+	}
+	parsedAuth, _ := url.Parse(olink.AuthURL)
+	stateVal := parsedAuth.Query().Get("state")
+
+	cbPasted := olink.RedirectURI + "?code=auth_code_xyz&state=" + stateVal
+	r4, b4 := postAPI("/api/oauth-link/exchange", `{"session_id":"`+olink.SessionID+`","pasted_input":"`+cbPasted+`"}`)
+	if r4.StatusCode != http.StatusOK {
+		t.Fatalf("oauth-link/exchange 失败: %d %s", r4.StatusCode, string(b4))
+	}
+	var exDone struct {
+		State     string `json:"state"`
+		AccountID string `json:"account_id"`
+	}
+	_ = json.Unmarshal(b4, &exDone)
+	if exDone.State != "confirmed" || exDone.AccountID == "" {
+		t.Fatalf("粘贴回调换码结果异常: %+v", exDone)
 	}
 }

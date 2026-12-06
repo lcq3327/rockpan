@@ -36,7 +36,8 @@ func SanitizeAddition(rawJSON string, _ bool) (string, error) {
 		}
 	}
 	typ, _ := m["type"].(string)
-	if strings.TrimSpace(typ) == "" {
+	typ = strings.TrimSpace(typ)
+	if typ == "" || typ == "personal" {
 		m["type"] = "personal_new"
 	}
 	if _, ok := m["client_type"]; !ok {
@@ -47,6 +48,13 @@ func SanitizeAddition(rawJSON string, _ bool) (string, error) {
 	}
 
 	auth, _ := m["authorization"].(string)
+	auth = strings.TrimSpace(auth)
+	if len(auth) >= 6 && strings.EqualFold(auth[:6], "basic ") {
+		auth = strings.TrimSpace(auth[6:])
+	}
+	if auth != "" {
+		m["authorization"] = auth
+	}
 	user, _ := m["username"].(string)
 	cookies, _ := m["mail_cookies"].(string)
 	if m["type"] != "share" && strings.TrimSpace(auth) == "" && strings.TrimSpace(user) == "" && strings.TrimSpace(cookies) == "" {

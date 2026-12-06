@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +28,7 @@ import (
 
 // LoginHelperSpec 通过子进程标准输入传递给 --login-helper，避免命令行参数暴露一次性通信密钥或代理参数。
 type LoginHelperSpec struct {
-	Provider   string `json:"provider"`    // 139Yun | WoPan | BaiduNetdisk | GoogleDrive
+	Provider   string `json:"provider"`    // 139Yun | WoPan | BaiduNetdisk | GoogleDrive | 189CloudPC
 	Title      string `json:"title"`       // 窗口标题
 	TargetURL  string `json:"target_url"`  // 官方扫码或授权入口
 	DeliverURL string `json:"deliver_url"` // 主进程 127.0.0.1 回传地址
@@ -51,6 +52,7 @@ type scanSession struct {
 	yun139Type   string
 	expiresAt    time.Time
 
+	authURL       string
 	qrDataURL     string
 	state         string // waiting | scanned | confirmed | expired | error
 	message       string
@@ -64,7 +66,7 @@ type scanSession struct {
 
 type scanStartRequest struct {
 	Driver       string `json:"driver"`
-	Mode         string `json:"mode"` // native_qr | webview_scan
+	Mode         string `json:"mode"` // native_qr | webview_scan | device_qr
 	Label        string `json:"label"`
 	Proxy        string `json:"proxy"`
 	UseOnlineAPI bool   `json:"use_online_api"`
@@ -102,8 +104,8 @@ func (s *Server) handleScanLoginStart(w http.ResponseWriter, r *http.Request) {
 	if req.Profile == "" {
 		req.Profile = "stream"
 	}
-	if req.Yun139Type == "" {
-		req.Yun139Type = "personal"
+	if req.Yun139Type == "" || req.Yun139Type == "personal" {
+		req.Yun139Type = "personal_new"
 	}
 
 	sidSuffix, _ := randomHex(8)
@@ -135,6 +137,7 @@ func (s *Server) handleScanLoginStart(w http.ResponseWriter, r *http.Request) {
 		}
 		sess.c189QR = qrSess
 		sess.qrDataURL = qrSess.QRDataURL
+		sess.authURL = "https://cloud.189.cn/"
 		sess.message = "请打开手机「天翼云盘 App」扫一扫上方二维码"
 
 	case drvName == baidu.DriverName && req.Mode == "device_qr":
@@ -148,9 +151,9 @@ func (s *Server) handleScanLoginStart(w http.ResponseWriter, r *http.Request) {
 		sess.qrDataURL = devSess.QRDataURL
 		sess.message = "请打开手机「百度网盘 App」扫描上方设备授权码"
 
-	case drvName == yun139.DriverName || drvName == wopan.DriverName || drvName == baidu.DriverName || drvName == gdrive.DriverName:
+	case drvName == yun139.DriverName || drvName == wopan.DriverName || drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == cloud189.PrimaryDriverName:
 		if (drvName == baidu.DriverName || drvName == gdrive.DriverName) && !req.UseOnlineAPI {
-			writeJSONError(w, http.StatusBadRequest, "免填密钥一键扫码需勾选同意使用 OpenList 官方公共授权通道，或填入自建应用密钥")
+			writeJSONError(w, http.StatusBadRequest, "免填密钥一键扫码需勾选同意使用 OpenList 官方公共授权通道，或切换到「复制认证链接」填入自建应用密钥")
 			return
 		}
 		if drvName == gdrive.DriverName && sess.proxyURL == "" {
@@ -159,6 +162,7 @@ func (s *Server) handleScanLoginStart(w http.ResponseWriter, r *http.Request) {
 		}
 		sess.mode = "webview_scan"
 		targetURL, title := resolveEmbeddedLoginTarget(drvName)
+		sess.authURL = targetURL
 		spec := LoginHelperSpec{
 			Provider:   drvName,
 			Title:      title,
@@ -167,23 +171,28 @@ func (s *Server) handleScanLoginStart(w http.ResponseWriter, r *http.Request) {
 			IPCKey:     sess.ipcKey,
 			ProxyURL:   sess.proxyURL,
 		}
-		cmd, spawnErr := s.spawnHelperProcess(spec)
+		cmd, cleanupFn, spawnErr := s.spawnHelperProcess(spec)
 		if spawnErr != nil {
-			writeJSONError(w, http.StatusInternalServerError, "启动内嵌扫码窗口失败: "+spawnErr.Error())
+			writeJSONError(w, http.StatusInternalServerError, "启动独立扫码窗口失败: "+spawnErr.Error())
 			return
 		}
 		sess.helper = cmd
-		sess.message = "已弹出官方扫码登录窗口，请在窗口中用手机 App 扫码（成功后自动关窗并挂载）"
+		sess.message = "已弹出独立官方扫码窗口，请在弹窗内扫码或登录（完成后自动关窗并挂盘）"
 		if cmd != nil {
 			go func() {
 				_ = cmd.Wait()
+				if cleanupFn != nil {
+					cleanupFn()
+				}
 				sess.mu.Lock()
 				if sess.state == "waiting" || sess.state == "scanned" {
 					sess.state = "expired"
-					sess.message = "扫码登录窗口已关闭，如需继续请重新点击扫码登录"
+					sess.message = "扫码登录窗口已关闭，如需继续可重新打开弹窗或切换手机验证码 / 复制链接登录"
 				}
 				sess.mu.Unlock()
 			}()
+		} else if cleanupFn != nil {
+			cleanupFn()
 		}
 
 	default:
@@ -195,6 +204,7 @@ func (s *Server) handleScanLoginStart(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session_id":  sess.id,
 		"mode":        sess.mode,
+		"auth_url":    sess.authURL,
 		"qr_data_url": sess.qrDataURL,
 		"state":       sess.state,
 		"message":     sess.message,
@@ -219,7 +229,6 @@ func (s *Server) handleScanLoginStatus(w http.ResponseWriter, r *http.Request, s
 	baiduQR := sess.baiduQR
 	sess.mu.Unlock()
 
-	// 若是页内二维码且尚在等待中，触发一次后端轮询。
 	if curState == "waiting" || curState == "scanned" {
 		ctx, cancel := context.WithTimeout(r.Context(), 18*time.Second)
 		defer cancel()
@@ -259,6 +268,7 @@ func (s *Server) handleScanLoginStatus(w http.ResponseWriter, r *http.Request, s
 	resp := map[string]any{
 		"session_id":     sess.id,
 		"mode":           sess.mode,
+		"auth_url":       sess.authURL,
 		"qr_data_url":    sess.qrDataURL,
 		"state":          sess.state,
 		"message":        sess.message,
@@ -301,7 +311,6 @@ func (s *Server) handleScanIPCDeliver(w http.ResponseWriter, r *http.Request, se
 		return
 	}
 
-	// 按各驱动补充模式字段。
 	switch sess.driverName {
 	case yun139.DriverName:
 		captured["type"] = sess.yun139Type
@@ -332,61 +341,98 @@ func (s *Server) finalizeScanSession(ctx context.Context, sess *scanSession, add
 		sess.mu.Unlock()
 		return
 	}
-	drvName := sess.driverName
-	useOnline := sess.useOnlineAPI
-	lbl := sess.label
-	proxyURL := sess.proxyURL
-	enableBackup := sess.enableBackup
-	autoMount := sess.autoMount
-	letter := sess.letter
-	profile := sess.profile
+	p := sealAccountParams{
+		DriverName:   sess.driverName,
+		Label:        sess.label,
+		LoginHint:    loginHint,
+		ProxyURL:     sess.proxyURL,
+		UseOnlineAPI: sess.useOnlineAPI,
+		EnableBackup: sess.enableBackup,
+		AutoMount:    sess.autoMount,
+		Letter:       sess.letter,
+		Profile:      sess.profile,
+		Addition:     addition,
+	}
 	sess.mu.Unlock()
 
-	rawAdd, err := json.Marshal(addition)
+	accID, mountedLetter, statusMsg, err := s.sealAndMountAccount(ctx, p)
 	if err != nil {
-		sess.setError("序列化凭据失败: " + err.Error())
+		sess.setError(err.Error())
 		return
+	}
+
+	sess.mu.Lock()
+	sess.state = "confirmed"
+	sess.accountID = accID
+	sess.mountedLetter = mountedLetter
+	sess.message = statusMsg
+	sess.mu.Unlock()
+}
+
+func (sess *scanSession) setError(msg string) {
+	sess.mu.Lock()
+	sess.state = "error"
+	sess.message = msg
+	sess.mu.Unlock()
+}
+
+type sealAccountParams struct {
+	DriverName   string
+	Label        string
+	LoginHint    string
+	ProxyURL     string
+	UseOnlineAPI bool
+	EnableBackup bool
+	AutoMount    bool
+	Letter       string
+	Profile      string
+	Addition     map[string]any
+}
+
+func (s *Server) sealAndMountAccount(ctx context.Context, p sealAccountParams) (accID, mountedLetter, statusMsg string, err error) {
+	rawAdd, err := json.Marshal(p.Addition)
+	if err != nil {
+		return "", "", "", fmt.Errorf("序列化凭据失败: %w", err)
 	}
 	defer vault.WipeBytes(rawAdd)
 
 	cleanJSON := string(rawAdd)
-	if spec, ok := driver.LookupAdapter(drvName); ok && spec.SanitizeAddition != nil {
-		cleanJSON, err = spec.SanitizeAddition(cleanJSON, useOnline)
+	if spec, ok := driver.LookupAdapter(p.DriverName); ok && spec.SanitizeAddition != nil {
+		cleanJSON, err = spec.SanitizeAddition(cleanJSON, p.UseOnlineAPI)
 		if err != nil {
-			sess.setError(err.Error())
-			return
+			return "", "", "", err
 		}
 	}
 	cleanBytes := []byte(cleanJSON)
 	defer vault.WipeBytes(cleanBytes)
 
 	suf, _ := randomHex(6)
-	accID := "acc-" + suf
+	accID = "acc-" + suf
+	lbl := strings.TrimSpace(p.Label)
 	if lbl == "" {
-		baseTitle := friendlyDriverTitle(drvName)
-		if loginHint != "" {
-			lbl = fmt.Sprintf("%s (%s)", baseTitle, loginHint)
+		baseTitle := friendlyDriverTitle(p.DriverName)
+		if p.LoginHint != "" {
+			lbl = fmt.Sprintf("%s (%s)", baseTitle, p.LoginHint)
 		} else {
 			lbl = fmt.Sprintf("%s-%s", baseTitle, suf[:4])
 		}
 	}
 	var backupDrv string
-	if drvName == cloud189.PrimaryDriverName && enableBackup {
+	if p.DriverName == cloud189.PrimaryDriverName && p.EnableBackup {
 		backupDrv = cloud189.BackupDriverName
 	}
 
 	cipherBlob, nonce, err := s.cfg.Vault.SealCredential(accID, cleanBytes)
 	if err != nil {
-		sess.setError("加密保存凭据失败: " + err.Error())
-		return
+		return "", "", "", fmt.Errorf("加密保存凭据失败: %w", err)
 	}
 	err = s.cfg.Store.SaveAccountWithCredential(ctx, store.Account{
 		ID:            accID,
-		Driver:        drvName,
+		Driver:        p.DriverName,
 		Label:         lbl,
-		Proxy:         proxyURL,
-		UseOnlineAPI:  useOnline,
-		PrimaryDriver: drvName,
+		Proxy:         p.ProxyURL,
+		UseOnlineAPI:  p.UseOnlineAPI,
+		PrimaryDriver: p.DriverName,
 		BackupDriver:  backupDrv,
 		Status:        "ok",
 	}, store.Credential{
@@ -395,15 +441,17 @@ func (s *Server) finalizeScanSession(ctx context.Context, sess *scanSession, add
 		Nonce:     nonce,
 	})
 	if err != nil {
-		sess.setError("写入账号存储失败: " + err.Error())
-		return
+		return "", "", "", fmt.Errorf("写入账号存储失败: %w", err)
 	}
 
-	var mountedLetter string
-	statusMsg := fmt.Sprintf("已成功登录「%s」并加密入库", lbl)
+	statusMsg = fmt.Sprintf("已成功登录「%s」并加密入库", lbl)
+	profile := p.Profile
+	if profile == "" {
+		profile = "stream"
+	}
 
-	if autoMount {
-		chosenLetter := letter
+	if p.AutoMount {
+		chosenLetter := strings.TrimSpace(p.Letter)
 		if chosenLetter == "" && s.cfg.Platform != nil {
 			if free, fErr := s.cfg.Platform.AvailableDriveLetters(); fErr == nil && len(free) > 0 {
 				chosenLetter = free[0]
@@ -428,48 +476,92 @@ func (s *Server) finalizeScanSession(ctx context.Context, sess *scanSession, add
 			if saveErr := s.cfg.Store.SaveMount(ctx, m); saveErr == nil {
 				if actErr := s.ActivateMount(ctx, m); actErr == nil {
 					mountedLetter = normL
-					statusMsg = fmt.Sprintf("扫码登录成功！已自动挂载至本地盘符 %s", normL)
+					statusMsg = fmt.Sprintf("登录成功！已自动挂载至本地盘符 %s", normL)
 				} else {
-					statusMsg = fmt.Sprintf("账号已保存，但自动挂载盘符 %s 暂未完成：%v", normL, actErr)
+					statusMsg = fmt.Sprintf("账号已加密保存，但自动挂载盘符 %s 暂未完成：%v", normL, actErr)
 				}
 			}
 		}
 	}
-
-	sess.mu.Lock()
-	sess.state = "confirmed"
-	sess.accountID = accID
-	sess.mountedLetter = mountedLetter
-	sess.message = statusMsg
-	sess.mu.Unlock()
+	return accID, mountedLetter, statusMsg, nil
 }
 
-func (sess *scanSession) setError(msg string) {
-	sess.mu.Lock()
-	sess.state = "error"
-	sess.message = msg
-	sess.mu.Unlock()
-}
-
-func (s *Server) spawnHelperProcess(spec LoginHelperSpec) (*exec.Cmd, error) {
+// spawnHelperProcess 使用独立进程名硬链接派生 --login-helper 子进程：
+// 1. webview_go 在 Windows 上硬编码使用 `%APPDATA%\<当前exe文件名>` 作为 WebView2 userDataFolder，
+//    若子进程仍叫 RockPan.exe 且携带不同的浏览器启动参数，WebView2 会报 ERROR_INVALID_STATE 导致子窗口空指针退出；
+//    通过同卷零拷贝硬链接 `.rockpan-scan-<随机ID>.exe` 运行并在退出后清理硬链接与临时缓存目录，彻底消除实例冲突。
+// 2. 主进程编译为 `-H=windowsgui` 时默认无有效控制台句柄，显式将 Stdout/Stderr 绑定至 io.Discard 避免句柄继承失败。
+func (s *Server) spawnHelperProcess(spec LoginHelperSpec) (*exec.Cmd, func(), error) {
 	if s.cfg.SpawnHelperFn != nil {
-		return nil, s.cfg.SpawnHelperFn(spec)
+		return nil, nil, s.cfg.SpawnHelperFn(spec)
 	}
 	exePath, err := os.Executable()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	helperBin, cleanupFn, err := prepareIsolatedHelperBinary(exePath)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	specBytes, err := json.Marshal(spec)
 	if err != nil {
-		return nil, err
+		cleanupFn()
+		return nil, nil, err
 	}
-	cmd := exec.Command(exePath, "--login-helper")
+	cmd := exec.Command(helperBin, "--login-helper")
 	cmd.Stdin = bytes.NewReader(specBytes)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {
 		vault.WipeBytes(specBytes)
-		return nil, err
+		cleanupFn()
+		return nil, nil, err
 	}
-	return cmd, nil
+	return cmd, cleanupFn, nil
+}
+
+func prepareIsolatedHelperBinary(exePath string) (string, func(), error) {
+	rnd, _ := randomHex(6)
+	baseName := fmt.Sprintf(".rockpan-scan-%s.exe", rnd)
+	sameVolTarget := filepath.Join(filepath.Dir(exePath), baseName)
+
+	chosenPath := sameVolTarget
+	if linkErr := os.Link(exePath, sameVolTarget); linkErr != nil {
+		// 若安装目录只读或跨文件系统不支持硬链接，退化为拷贝到系统临时目录。
+		tmpTarget := filepath.Join(os.TempDir(), fmt.Sprintf("rockpan-scan-%s.exe", rnd))
+		if copyErr := copyExecutableFile(exePath, tmpTarget); copyErr != nil {
+			return "", nil, fmt.Errorf("创建独立扫码进程副本失败: %w", copyErr)
+		}
+		chosenPath = tmpTarget
+	}
+
+	cleanup := func() {
+		_ = os.Remove(chosenPath)
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			_ = os.RemoveAll(filepath.Join(appData, filepath.Base(chosenPath)))
+		}
+	}
+	return chosenPath, cleanup, nil
+}
+
+func copyExecutableFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	return out.Close()
 }
 
 func resolveEmbeddedLoginTarget(drvName string) (targetURL, title string) {
@@ -478,10 +570,12 @@ func resolveEmbeddedLoginTarget(drvName string) (targetURL, title string) {
 		return "https://yun.139.com/w/", "扫码登录 — 中国移动云盘（扫完自动关窗）"
 	case wopan.DriverName:
 		return "https://pan.wo.cn/", "扫码登录 — 中国联通云盘（扫完自动关窗）"
+	case cloud189.PrimaryDriverName:
+		return "https://cloud.189.cn/", "网页登录 — 天翼云盘"
 	case baidu.DriverName:
-		return "https://api.oplist.org/", "扫码授权 — 百度网盘（选择百度云盘扫码后自动导入）"
+		return "https://api.oplist.org/", "扫码授权 — 百度网盘（选择 baiduyun 扫码后自动导入）"
 	case gdrive.DriverName:
-		return "https://api.oplist.org/", "一键授权 — 谷歌云盘（选择 Google Drive 授权后自动导入）"
+		return "https://api.oplist.org/", "一键授权 — 谷歌云盘（选择 google 授权后自动导入）"
 	default:
 		return "https://api.oplist.org/", "RockPan 扫码授权"
 	}

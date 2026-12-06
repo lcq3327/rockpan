@@ -58,8 +58,29 @@ export interface ProxyProbeResponse {
 export interface ScanLoginStatus {
   session_id: string
   mode: 'native_qr' | 'webview_scan'
+  auth_url?: string
   qr_data_url?: string
   state: 'waiting' | 'scanned' | 'confirmed' | 'expired' | 'error'
+  message: string
+  account_id?: string
+  mounted_letter?: string
+}
+
+export interface SmsLoginResponse {
+  session_id?: string
+  state: 'need_sms' | 'confirmed'
+  message: string
+  account_id?: string
+  mounted_letter?: string
+}
+
+export interface OAuthLinkSession {
+  session_id: string
+  mode: 'local_oauth' | 'public_portal' | 'official_web'
+  auth_url: string
+  redirect_uri?: string
+  qr_data_url?: string
+  state: 'waiting' | 'confirmed' | 'expired' | 'error'
   message: string
   account_id?: string
   mounted_letter?: string
@@ -128,6 +149,71 @@ export const api = {
   },
   pollScanLogin(sessionId: string): Promise<ScanLoginStatus> {
     return requestJSON(`/api/scan-login/${encodeURIComponent(sessionId)}/status`)
+  },
+  startSmsLogin(body: {
+    driver: string
+    phone: string
+    password: string
+    label: string
+    proxy: string
+    enable_backup: boolean
+    auto_mount: boolean
+    letter: string
+    profile: string
+    yun139_type?: string
+  }): Promise<SmsLoginResponse> {
+    return requestJSON('/api/sms-login/start', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  verifySmsLogin(body: { session_id: string; sms_code: string }): Promise<SmsLoginResponse> {
+    return requestJSON('/api/sms-login/verify', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  startOAuthLink(body: {
+    driver: string
+    label: string
+    proxy: string
+    use_online_api: boolean
+    enable_backup: boolean
+    auto_mount: boolean
+    letter: string
+    profile: string
+    yun139_type?: string
+    client_id?: string
+    client_secret?: string
+    open_browser?: boolean
+  }): Promise<OAuthLinkSession> {
+    return requestJSON('/api/oauth-link/start', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  pollOAuthLink(sessionId: string): Promise<OAuthLinkSession> {
+    return requestJSON(`/api/oauth-link/${encodeURIComponent(sessionId)}/status`)
+  },
+  exchangeOAuthLink(body: {
+    session_id: string
+    pasted_input: string
+  }): Promise<{
+    state: string
+    account_id?: string
+    mounted_letter?: string
+    message: string
+  }> {
+    return requestJSON('/api/oauth-link/exchange', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  openExternalURL(url: string): Promise<{ ok: boolean }> {
+    return requestJSON('/api/open-url', {
+      method: 'POST',
+      body: JSON.stringify({ url })
+    })
   },
   patchAccount(id: string, patch: Record<string, unknown>): Promise<{ ok: boolean }> {
     return requestJSON(`/api/accounts/${encodeURIComponent(id)}/patch`, {

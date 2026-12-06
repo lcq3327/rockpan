@@ -14,9 +14,12 @@ func TestSanitizeAdditionAndErrorMapping(t *testing.T) {
 		t.Fatalf("空凭据应返回 ErrNeedRelogin，实际: %v", err)
 	}
 
-	cleaned, err := SanitizeAddition(`{"authorization":"Basic abcdef1234567890"}`, false)
+	cleaned, err := SanitizeAddition(`{"authorization":"Basic abcdef1234567890","type":"personal"}`, false)
 	if err != nil || !strings.Contains(cleaned, `"personal_new"`) {
 		t.Fatalf("SanitizeAddition 期望自动补全 personal_new，实际: %s err=%v", cleaned, err)
+	}
+	if strings.Contains(strings.ToLower(cleaned), "basic ") {
+		t.Fatalf("SanitizeAddition 应自动剥离 Basic 前缀，实际: %s", cleaned)
 	}
 
 	cases := []struct {

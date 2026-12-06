@@ -1,0 +1,871 @@
+package api
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/OpenListTeam/OpenList/v4/rockpanfacade"
+	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/baidu"
+	"github.com/lcq3327/rockpan/core/driver/cloud189"
+	"github.com/lcq3327/rockpan/core/driver/gdrive"
+	"github.com/lcq3327/rockpan/core/driver/wopan"
+	"github.com/lcq3327/rockpan/core/driver/yun139"
+	"github.com/lcq3327/rockpan/core/vault"
+	qrcode "github.com/skip2/go-qrcode"
+)
+
+type smsLoginSession struct {
+	mu           sync.Mutex
+	id           string
+	driverName   string
+	phone        string
+	loginPwdBuf  []byte
+	proxyURL     string
+	label        string
+	enableBackup bool
+	autoMount    bool
+	letter       string
+	profile      string
+	yun139Type   string
+	expiresAt    time.Time
+
+	yun139Sess *yun139.SMSLoginSession
+	c189Drv    rockpanfacade.Driver
+}
+
+func (sess *smsLoginSession) cleanup(ctx context.Context) {
+	sess.mu.Lock()
+	vault.WipeBytes(sess.loginPwdBuf)
+	sess.loginPwdBuf = nil
+	y139 := sess.yun139Sess
+	sess.yun139Sess = nil
+	c189 := sess.c189Drv
+	sess.c189Drv = nil
+	sess.mu.Unlock()
+
+	if y139 != nil {
+		y139.Close(ctx)
+	}
+	if c189 != nil {
+		_ = c189.Drop(ctx)
+	}
+}
+
+type smsStartRequest struct {
+	Driver       string `json:"driver"`
+	Phone        string `json:"phone"`
+	LoginPwd     string `json:"password"`
+	Label        string `json:"label"`
+	Proxy        string `json:"proxy"`
+	EnableBackup bool   `json:"enable_backup"`
+	AutoMount    bool   `json:"auto_mount"`
+	Letter       string `json:"letter"`
+	Profile      string `json:"profile"`
+	Yun139Type   string `json:"yun139_type"`
+}
+
+// handleSMSLoginStart 发起手机号 + 密码 + 短信验证码两阶段登录（支持中国移动云盘、中国联通云盘、天翼云盘）。
+func (s *Server) handleSMSLoginStart(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+
+	rawReq, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "读取请求失败")
+		return
+	}
+	defer vault.WipeBytes(rawReq)
+
+	var req smsStartRequest
+	if err := json.Unmarshal(rawReq, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "JSON 参数格式非法")
+		return
+	}
+
+	drvName := strings.TrimSpace(req.Driver)
+	phone := strings.TrimSpace(req.Phone)
+	pwd := strings.TrimSpace(req.LoginPwd)
+	if phone == "" || pwd == "" {
+		writeJSONError(w, http.StatusBadRequest, "请输入手机号与登录密码（首次发送验证码需校验账号）")
+		return
+	}
+	if req.Profile == "" {
+		req.Profile = "stream"
+	}
+	if req.Yun139Type == "" || req.Yun139Type == "personal" {
+		req.Yun139Type = "personal_new"
+	}
+
+	sidSuffix, _ := randomHex(8)
+	sess := &smsLoginSession{
+		id:           "sms-" + sidSuffix,
+		driverName:   drvName,
+		phone:        phone,
+		proxyURL:     strings.TrimSpace(req.Proxy),
+		label:        strings.TrimSpace(req.Label),
+		enableBackup: req.EnableBackup,
+		autoMount:    req.AutoMount,
+		letter:       strings.TrimSpace(req.Letter),
+		profile:      req.Profile,
+		yun139Type:   req.Yun139Type,
+		expiresAt:    time.Now().Add(5 * time.Minute),
+	}
+
+	switch drvName {
+	case wopan.DriverName:
+		out, err := wopan.SendLoginSMS(ctx, phone, pwd, sess.proxyURL, s.cfg.WoPanRoundTripper)
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		sess.loginPwdBuf = append([]byte(nil), pwd...)
+		s.smsSessions.Store(sess.id, sess)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session_id": sess.id,
+			"state":      "need_sms",
+			"message":    out.Message,
+		})
+
+	case yun139.DriverName:
+		ySess, out, err := yun139.StartSMSLogin(ctx, phone, pwd, req.Yun139Type, sess.proxyURL)
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		if !out.NeedSMS && len(out.Addition) > 0 {
+			accID, mounted, msg, sealErr := s.sealAndMountAccount(ctx, sealAccountParams{
+				DriverName: drvName,
+				Label:      sess.label,
+				LoginHint:  maskPhoneHint(phone),
+				ProxyURL:   sess.proxyURL,
+				AutoMount:  sess.autoMount,
+				Letter:     sess.letter,
+				Profile:    sess.profile,
+				Addition:   out.Addition,
+			})
+			if sealErr != nil {
+				writeJSONError(w, http.StatusBadRequest, sealErr.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"state":          "confirmed",
+				"account_id":     accID,
+				"mounted_letter": mounted,
+				"message":        msg,
+			})
+			return
+		}
+		sess.yun139Sess = ySess
+		s.smsSessions.Store(sess.id, sess)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session_id": sess.id,
+			"state":      "need_sms",
+			"message":    out.Message,
+		})
+
+	case cloud189.PrimaryDriverName:
+		cDrv, addMap, needSMS, msg, err := start189PasswordOrSMS(ctx, phone, pwd, sess.proxyURL)
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		if !needSMS {
+			accID, mounted, doneMsg, sealErr := s.sealAndMountAccount(ctx, sealAccountParams{
+				DriverName:   drvName,
+				Label:        sess.label,
+				LoginHint:    maskPhoneHint(phone),
+				ProxyURL:     sess.proxyURL,
+				EnableBackup: sess.enableBackup,
+				AutoMount:    sess.autoMount,
+				Letter:       sess.letter,
+				Profile:      sess.profile,
+				Addition:     addMap,
+			})
+			if sealErr != nil {
+				writeJSONError(w, http.StatusBadRequest, sealErr.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"state":          "confirmed",
+				"account_id":     accID,
+				"mounted_letter": mounted,
+				"message":        doneMsg,
+			})
+			return
+		}
+		sess.c189Drv = cDrv
+		s.smsSessions.Store(sess.id, sess)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session_id": sess.id,
+			"state":      "need_sms",
+			"message":    msg,
+		})
+
+	default:
+		writeJSONError(w, http.StatusBadRequest, "该网盘不支持手机号验证码登录，请使用扫码或复制认证链接")
+	}
+}
+
+func (s *Server) handleSMSLoginVerify(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+
+	rawReq, err := io.ReadAll(io.LimitReader(r.Body, 8*1024))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "读取请求失败")
+		return
+	}
+	defer vault.WipeBytes(rawReq)
+
+	var req struct {
+		SessionID string `json:"session_id"`
+		SMSCode   string `json:"sms_code"`
+	}
+	if err := json.Unmarshal(rawReq, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "参数格式非法")
+		return
+	}
+	smsCode := strings.TrimSpace(req.SMSCode)
+	if req.SessionID == "" || smsCode == "" {
+		writeJSONError(w, http.StatusBadRequest, "请输入收到的短信验证码")
+		return
+	}
+
+	val, ok := s.smsSessions.Load(req.SessionID)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "短信验证会话不存在或已过期，请重新发送验证码")
+		return
+	}
+	sess := val.(*smsLoginSession)
+	if time.Now().After(sess.expiresAt) {
+		s.smsSessions.Delete(req.SessionID)
+		sess.cleanup(ctx)
+		writeJSONError(w, http.StatusGone, "短信验证码已超时，请重新获取")
+		return
+	}
+
+	var addition map[string]any
+	switch sess.driverName {
+	case wopan.DriverName:
+		sess.mu.Lock()
+		pwdStr := string(sess.loginPwdBuf)
+		sess.mu.Unlock()
+		addition, err = wopan.VerifyLoginSMS(ctx, sess.phone, pwdStr, smsCode, sess.proxyURL, s.cfg.WoPanRoundTripper)
+	case yun139.DriverName:
+		if sess.yun139Sess == nil {
+			err = errors.New("移动云盘短信会话已关闭")
+		} else {
+			var out *yun139.SMSLoginResult
+			out, err = sess.yun139Sess.VerifySMS(ctx, smsCode)
+			if err == nil {
+				addition = out.Addition
+			}
+		}
+	case cloud189.PrimaryDriverName:
+		addition, err = verify189SMS(ctx, sess.c189Drv, smsCode, sess.proxyURL)
+	default:
+		err = errors.New("不支持的短信会话类型")
+	}
+
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	s.smsSessions.Delete(req.SessionID)
+	sess.cleanup(ctx)
+
+	accID, mounted, msg, sealErr := s.sealAndMountAccount(ctx, sealAccountParams{
+		DriverName:   sess.driverName,
+		Label:        sess.label,
+		LoginHint:    maskPhoneHint(sess.phone),
+		ProxyURL:     sess.proxyURL,
+		EnableBackup: sess.enableBackup,
+		AutoMount:    sess.autoMount,
+		Letter:       sess.letter,
+		Profile:      sess.profile,
+		Addition:     addition,
+	})
+	if sealErr != nil {
+		writeJSONError(w, http.StatusBadRequest, sealErr.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"state":          "confirmed",
+		"account_id":     accID,
+		"mounted_letter": mounted,
+		"message":        msg,
+	})
+}
+
+func start189PasswordOrSMS(ctx context.Context, phone, loginPwd, proxyURL string) (rockpanfacade.Driver, map[string]any, bool, string, error) {
+	initBytes, _ := json.Marshal(map[string]any{
+		"login_type": "password",
+		"username":   phone,
+		"password":   loginPwd,
+		"type":       "personal",
+	})
+	defer vault.WipeBytes(initBytes)
+
+	d, err := rockpanfacade.NewUninitDriver(cloud189.PrimaryDriverName, "", string(initBytes))
+	if err != nil {
+		return nil, nil, false, "", err
+	}
+	rCtx := driver.WithAccountRoute(ctx, driver.AccountRoute{
+		DriverName: cloud189.PrimaryDriverName,
+		ProxyURL:   proxyURL,
+	})
+	initErr := d.Init(rCtx)
+	if initErr == nil {
+		addMap, extErr := extract189Addition(rCtx, d)
+		return nil, addMap, false, "", extErr
+	}
+	if strings.Contains(initErr.Error(), "second device verification is required") {
+		return d, nil, true, "已向天翼绑定手机发送设备验证短信码，请输入验证码完成登录", nil
+	}
+	_ = d.Drop(rCtx)
+	if spec, ok := driver.LookupAdapter(cloud189.PrimaryDriverName); ok && spec.MapError != nil {
+		return nil, nil, false, "", spec.MapError("sms_start", initErr)
+	}
+	return nil, nil, false, "", initErr
+}
+
+func verify189SMS(ctx context.Context, d rockpanfacade.Driver, smsCode, proxyURL string) (map[string]any, error) {
+	if d == nil {
+		return nil, errors.New("天翼短信验证会话已失效，请重新获取验证码")
+	}
+	patchBytes, _ := json.Marshal(map[string]any{"sms_code": smsCode})
+	defer vault.WipeBytes(patchBytes)
+	if err := json.Unmarshal(patchBytes, d.GetAddition()); err != nil {
+		return nil, err
+	}
+	rCtx := driver.WithAccountRoute(ctx, driver.AccountRoute{
+		DriverName: cloud189.PrimaryDriverName,
+		ProxyURL:   proxyURL,
+	})
+	if err := d.Init(rCtx); err != nil {
+		if spec, ok := driver.LookupAdapter(cloud189.PrimaryDriverName); ok && spec.MapError != nil {
+			return nil, spec.MapError("sms_verify", err)
+		}
+		return nil, err
+	}
+	return extract189Addition(rCtx, d)
+}
+
+func extract189Addition(ctx context.Context, d rockpanfacade.Driver) (map[string]any, error) {
+	defer func() { _ = d.Drop(ctx) }()
+	raw, err := json.Marshal(d.GetAddition())
+	if err != nil {
+		return nil, err
+	}
+	defer vault.WipeBytes(raw)
+	out := make(map[string]any)
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	delete(out, "sms_code")
+	return out, nil
+}
+
+// --- 复制认证链接 / 本地非阻塞 OAuth 监听 / 粘贴回调或令牌直接挂盘 ---
+
+type oauthLinkSession struct {
+	mu           sync.Mutex
+	id           string
+	driverName   string
+	mode         string // local_oauth | public_portal | official_web
+	authURL      string
+	redirectURI  string
+	qrDataURL    string
+	stateNonce   string
+	pkceVerifier string
+	clientID     string
+	clientSecBuf []byte
+
+	label        string
+	proxyURL     string
+	useOnlineAPI bool
+	enableBackup bool
+	autoMount    bool
+	letter       string
+	profile      string
+	yun139Type   string
+	expiresAt    time.Time
+
+	state         string // waiting | confirmed | expired | error
+	message       string
+	accountID     string
+	mountedLetter string
+
+	cbSrv *http.Server
+}
+
+func (sess *oauthLinkSession) closeCallbackServer() {
+	sess.mu.Lock()
+	srv := sess.cbSrv
+	sess.cbSrv = nil
+	vault.WipeBytes(sess.clientSecBuf)
+	sess.clientSecBuf = nil
+	sess.mu.Unlock()
+	if srv != nil {
+		sc, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(sc)
+	}
+}
+
+type oauthLinkStartRequest struct {
+	Driver       string `json:"driver"`
+	Label        string `json:"label"`
+	Proxy        string `json:"proxy"`
+	UseOnlineAPI bool   `json:"use_online_api"`
+	EnableBackup bool   `json:"enable_backup"`
+	AutoMount    bool   `json:"auto_mount"`
+	Letter       string `json:"letter"`
+	Profile      string `json:"profile"`
+	Yun139Type   string `json:"yun139_type"`
+	ClientID     string `json:"client_id"`
+	ClientSec    string `json:"client_secret"`
+	OpenBrowser  bool   `json:"open_browser"`
+}
+
+// handleOAuthLinkStart 生成可一键复制、系统浏览器打开或手机扫码的认证链接会话（非阻塞，支持本地回环自动接码 + 手动粘贴兜底）。
+func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
+	rawReq, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "读取请求失败")
+		return
+	}
+	defer vault.WipeBytes(rawReq)
+
+	var req oauthLinkStartRequest
+	if err := json.Unmarshal(rawReq, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "参数格式非法")
+		return
+	}
+
+	drvName := strings.TrimSpace(req.Driver)
+	if drvName == "" {
+		writeJSONError(w, http.StatusBadRequest, "未指定网盘类型")
+		return
+	}
+	if req.Profile == "" {
+		req.Profile = "stream"
+	}
+	if req.Yun139Type == "" || req.Yun139Type == "personal" {
+		req.Yun139Type = "personal_new"
+	}
+	if drvName == gdrive.DriverName && strings.TrimSpace(req.Proxy) == "" {
+		writeJSONError(w, http.StatusBadRequest, "Google Drive 请先填写本机 HTTP/SOCKS5 代理地址")
+		return
+	}
+
+	sidSuffix, _ := randomHex(8)
+	sess := &oauthLinkSession{
+		id:           "olink-" + sidSuffix,
+		driverName:   drvName,
+		label:        strings.TrimSpace(req.Label),
+		proxyURL:     strings.TrimSpace(req.Proxy),
+		useOnlineAPI: req.UseOnlineAPI,
+		enableBackup: req.EnableBackup,
+		autoMount:    req.AutoMount,
+		letter:       strings.TrimSpace(req.Letter),
+		profile:      req.Profile,
+		yun139Type:   req.Yun139Type,
+		expiresAt:    time.Now().Add(8 * time.Minute),
+		state:        "waiting",
+	}
+
+	cid := strings.TrimSpace(req.ClientID)
+	csec := strings.TrimSpace(req.ClientSec)
+
+	switch {
+	case (drvName == baidu.DriverName || drvName == gdrive.DriverName) && cid != "" && csec != "":
+		ln, lErr := net.Listen("tcp", "127.0.0.1:0")
+		if lErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "启动本地 OAuth 回调监听失败: "+lErr.Error())
+			return
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		redirectURI := fmt.Sprintf("http://127.0.0.1:%d/callback", port)
+		stateNonce, _ := randomHex(12)
+
+		sess.mode = "local_oauth"
+		sess.redirectURI = redirectURI
+		sess.stateNonce = stateNonce
+		sess.clientID = cid
+		sess.clientSecBuf = append([]byte(nil), csec...)
+
+		if drvName == baidu.DriverName {
+			sess.authURL = baidu.BuildAuthorizeURL(cid, redirectURI, stateNonce)
+		} else {
+			verifier, challenge, pkceErr := gdrive.GeneratePKCE()
+			if pkceErr != nil {
+				_ = ln.Close()
+				writeJSONError(w, http.StatusInternalServerError, pkceErr.Error())
+				return
+			}
+			sess.pkceVerifier = verifier
+			sess.authURL = gdrive.BuildAuthorizeURL(cid, redirectURI, stateNonce, challenge)
+		}
+		sess.qrDataURL = encodeQRDataURL(sess.authURL)
+		sess.message = "请复制认证链接或在浏览器打开完成授权；若浏览器未能自动跳回，可直接把跳转后的地址栏链接粘贴到下方完成绑定"
+
+		cbMux := http.NewServeMux()
+		cbMux.HandleFunc("/callback", func(cw http.ResponseWriter, cr *http.Request) {
+			if cr.URL.Query().Get("state") != stateNonce {
+				http.Error(cw, "State mismatch", http.StatusBadRequest)
+				return
+			}
+			code := strings.TrimSpace(cr.URL.Query().Get("code"))
+			if code == "" {
+				http.Error(cw, "Missing authorization code", http.StatusBadRequest)
+				return
+			}
+			exCtx, exCancel := context.WithTimeout(context.Background(), 35*time.Second)
+			defer exCancel()
+			if exErr := s.completeOAuthCodeExchange(exCtx, sess, code); exErr != nil {
+				cw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				cw.WriteHeader(http.StatusBadGateway)
+				_, _ = cw.Write([]byte("RockPan 换取令牌失败：" + exErr.Error()))
+				return
+			}
+			cw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = cw.Write([]byte("RockPan 授权成功并已完成加密挂盘！您可以关闭此浏览器标签页。"))
+		})
+		cbSrv := &http.Server{Handler: cbMux, ReadHeaderTimeout: 10 * time.Second}
+		sess.cbSrv = cbSrv
+		go func() { _ = cbSrv.Serve(ln) }()
+		time.AfterFunc(8*time.Minute, sess.closeCallbackServer)
+
+	case drvName == baidu.DriverName || drvName == gdrive.DriverName:
+		if !req.UseOnlineAPI {
+			writeJSONError(w, http.StatusBadRequest, "请先勾选同意使用 OpenList 官方公共授权通道，或填入自建应用的 Client ID 与 Client Secret")
+			return
+		}
+		sess.mode = "public_portal"
+		sess.authURL = "https://api.oplist.org/"
+		sess.qrDataURL = encodeQRDataURL(sess.authURL)
+		sess.message = "请复制下方链接到任意浏览器（或手机扫码）打开，选择对应网盘完成授权后，将页面生成的 refresh_token 粘贴到下方即可挂盘"
+
+	default:
+		targetURL, _ := resolveEmbeddedLoginTarget(drvName)
+		sess.mode = "official_web"
+		sess.authURL = targetURL
+		sess.qrDataURL = encodeQRDataURL(targetURL)
+		sess.message = "可在系统浏览器中打开官方网页版登录，将获取到的令牌粘贴到下方直接挂盘"
+	}
+
+	s.oauthSessions.Store(sess.id, sess)
+	if req.OpenBrowser && sess.authURL != "" {
+		_ = s.cfg.OpenURLFn(sess.authURL)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id":   sess.id,
+		"mode":         sess.mode,
+		"auth_url":     sess.authURL,
+		"redirect_uri": sess.redirectURI,
+		"qr_data_url":  sess.qrDataURL,
+		"state":        sess.state,
+		"message":      sess.message,
+	})
+}
+
+func (s *Server) handleOAuthLinkStatus(w http.ResponseWriter, _ *http.Request, sessionID string) {
+	val, ok := s.oauthSessions.Load(sessionID)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "认证链接会话不存在或已过期")
+		return
+	}
+	sess := val.(*oauthLinkSession)
+
+	sess.mu.Lock()
+	if time.Now().After(sess.expiresAt) && sess.state == "waiting" {
+		sess.state = "expired"
+		sess.message = "认证链接会话已超时，请重新生成"
+	}
+	resp := map[string]any{
+		"session_id":     sess.id,
+		"mode":           sess.mode,
+		"auth_url":       sess.authURL,
+		"redirect_uri":   sess.redirectURI,
+		"qr_data_url":    sess.qrDataURL,
+		"state":          sess.state,
+		"message":        sess.message,
+		"account_id":     sess.accountID,
+		"mounted_letter": sess.mountedLetter,
+	}
+	sess.mu.Unlock()
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleOAuthLinkExchange 接收用户粘贴的回调完整 URL（含 ?code=...）、授权码或 refresh_token / JSON 凭据并完成换码与挂盘。
+func (s *Server) handleOAuthLinkExchange(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
+	defer cancel()
+
+	rawReq, err := io.ReadAll(io.LimitReader(r.Body, 32*1024))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "读取请求失败")
+		return
+	}
+	defer vault.WipeBytes(rawReq)
+
+	var req struct {
+		SessionID   string `json:"session_id"`
+		PastedInput string `json:"pasted_input"`
+	}
+	if err := json.Unmarshal(rawReq, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "参数格式非法")
+		return
+	}
+	pasted := strings.TrimSpace(req.PastedInput)
+	if req.SessionID == "" || pasted == "" {
+		writeJSONError(w, http.StatusBadRequest, "请粘贴浏览器回调链接、授权码或获取到的令牌内容")
+		return
+	}
+
+	val, ok := s.oauthSessions.Load(req.SessionID)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "认证会话已过期，请重新点击生成认证链接")
+		return
+	}
+	sess := val.(*oauthLinkSession)
+
+	// 情况 1：本地自建 OAuth 会话且粘贴的是回调链接或授权码
+	if sess.mode == "local_oauth" && !strings.HasPrefix(pasted, "{") {
+		code, stateParam := extractCodeFromCallbackInput(pasted)
+		if stateParam != "" && sess.stateNonce != "" && stateParam != sess.stateNonce {
+			writeJSONError(w, http.StatusBadRequest, "粘贴的回调链接 state 与当前会话不匹配，请使用最新生成的认证链接")
+			return
+		}
+		if code != "" {
+			if err := s.completeOAuthCodeExchange(ctx, sess, code); err != nil {
+				writeJSONError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+			sess.mu.Lock()
+			resp := map[string]any{
+				"state":          sess.state,
+				"account_id":     sess.accountID,
+				"mounted_letter": sess.mountedLetter,
+				"message":        sess.message,
+			}
+			sess.mu.Unlock()
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+	}
+
+	// 情况 2：粘贴了 refresh_token、Authorization 或整段 JSON 凭据
+	addition, parseErr := parsePastedCredentialForDriver(sess.driverName, pasted, sess.yun139Type, sess.useOnlineAPI)
+	if parseErr != nil {
+		writeJSONError(w, http.StatusBadRequest, parseErr.Error())
+		return
+	}
+
+	accID, mounted, msg, sealErr := s.sealAndMountAccount(ctx, sealAccountParams{
+		DriverName:   sess.driverName,
+		Label:        sess.label,
+		ProxyURL:     sess.proxyURL,
+		UseOnlineAPI: sess.useOnlineAPI,
+		EnableBackup: sess.enableBackup,
+		AutoMount:    sess.autoMount,
+		Letter:       sess.letter,
+		Profile:      sess.profile,
+		Addition:     addition,
+	})
+	if sealErr != nil {
+		writeJSONError(w, http.StatusBadRequest, sealErr.Error())
+		return
+	}
+
+	sess.mu.Lock()
+	sess.state = "confirmed"
+	sess.accountID = accID
+	sess.mountedLetter = mounted
+	sess.message = msg
+	sess.mu.Unlock()
+	sess.closeCallbackServer()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"state":          "confirmed",
+		"account_id":     accID,
+		"mounted_letter": mounted,
+		"message":        msg,
+	})
+}
+
+func (s *Server) completeOAuthCodeExchange(ctx context.Context, sess *oauthLinkSession, code string) error {
+	sess.mu.Lock()
+	if sess.state == "confirmed" {
+		sess.mu.Unlock()
+		return nil
+	}
+	drvName := sess.driverName
+	cid := sess.clientID
+	csec := string(sess.clientSecBuf)
+	redirectURI := sess.redirectURI
+	verifier := sess.pkceVerifier
+	proxyURL := sess.proxyURL
+	sess.mu.Unlock()
+
+	addMap := map[string]any{
+		"client_id":     cid,
+		"client_secret": csec,
+	}
+	if drvName == baidu.DriverName {
+		tok, err := baidu.ExchangeAuthCode(ctx, s.cfg.OAuthHTTPClient, cid, csec, code, redirectURI)
+		if err != nil {
+			return err
+		}
+		addMap["access_token"] = tok.AccessToken
+		addMap["refresh_token"] = tok.RefreshToken
+	} else {
+		tok, err := gdrive.ExchangeAuthCode(ctx, proxyURL, cid, csec, code, redirectURI, verifier)
+		if err != nil {
+			return err
+		}
+		addMap["access_token"] = tok.AccessToken
+		addMap["refresh_token"] = tok.RefreshToken
+	}
+
+	accID, mounted, msg, err := s.sealAndMountAccount(ctx, sealAccountParams{
+		DriverName:   sess.driverName,
+		Label:        sess.label,
+		ProxyURL:     sess.proxyURL,
+		UseOnlineAPI: false,
+		EnableBackup: sess.enableBackup,
+		AutoMount:    sess.autoMount,
+		Letter:       sess.letter,
+		Profile:      sess.profile,
+		Addition:     addMap,
+	})
+	if err != nil {
+		sess.mu.Lock()
+		sess.state = "error"
+		sess.message = err.Error()
+		sess.mu.Unlock()
+		return err
+	}
+
+	sess.mu.Lock()
+	sess.state = "confirmed"
+	sess.accountID = accID
+	sess.mountedLetter = mounted
+	sess.message = msg
+	sess.mu.Unlock()
+	go sess.closeCallbackServer()
+	return nil
+}
+
+// handleOpenURL 在用户默认系统浏览器打开受校验的 HTTPS 认证链接。
+func (s *Server) handleOpenURL(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "请求参数非法")
+		return
+	}
+	u, err := url.Parse(strings.TrimSpace(req.URL))
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		writeJSONError(w, http.StatusBadRequest, "仅允许在系统浏览器打开合法的 https:// 认证链接")
+		return
+	}
+	if err := s.cfg.OpenURLFn(u.String()); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "调用系统浏览器失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func extractCodeFromCallbackInput(input string) (code, state string) {
+	s := strings.TrimSpace(input)
+	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+		if u, err := url.Parse(s); err == nil {
+			return strings.TrimSpace(u.Query().Get("code")), strings.TrimSpace(u.Query().Get("state"))
+		}
+	}
+	if strings.Contains(s, "code=") {
+		qStr := s
+		if idx := strings.Index(qStr, "?"); idx >= 0 {
+			qStr = qStr[idx+1:]
+		}
+		if vals, err := url.ParseQuery(qStr); err == nil {
+			if c := strings.TrimSpace(vals.Get("code")); c != "" {
+				return c, strings.TrimSpace(vals.Get("state"))
+			}
+		}
+	}
+	return s, ""
+}
+
+func parsePastedCredentialForDriver(drvName, pasted, yun139Type string, useOnlineAPI bool) (map[string]any, error) {
+	out := make(map[string]any)
+	if strings.HasPrefix(pasted, "{") {
+		if err := json.Unmarshal([]byte(pasted), &out); err != nil {
+			return nil, errors.New("粘贴的 JSON 格式无法解析，请检查是否完整复制")
+		}
+	} else {
+		switch drvName {
+		case baidu.DriverName, gdrive.DriverName:
+			out["refresh_token"] = pasted
+		case yun139.DriverName:
+			out["authorization"] = pasted
+		case wopan.DriverName:
+			// 支持 `access_token,refresh_token` 或单独粘贴 refresh_token
+			if parts := strings.SplitN(pasted, ",", 2); len(parts) == 2 {
+				out["access_token"] = strings.TrimSpace(parts[0])
+				out["refresh_token"] = strings.TrimSpace(parts[1])
+			} else {
+				out["refresh_token"] = pasted
+			}
+		default:
+			return nil, errors.New("请粘贴完整的 JSON 凭据对象")
+		}
+	}
+
+	switch drvName {
+	case yun139.DriverName:
+		if _, ok := out["type"]; !ok {
+			out["type"] = yun139Type
+		}
+	case baidu.DriverName, gdrive.DriverName:
+		if useOnlineAPI {
+			out["use_online_api"] = true
+		}
+	}
+	return out, nil
+}
+
+func encodeQRDataURL(content string) string {
+	if strings.TrimSpace(content) == "" {
+		return ""
+	}
+	pngBytes, err := qrcode.Encode(content, qrcode.Medium, 256)
+	if err != nil {
+		return ""
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+}
+
+func maskPhoneHint(phone string) string {
+	p := strings.TrimSpace(phone)
+	if len(p) >= 7 {
+		return p[:3] + "****" + p[len(p)-4:]
+	}
+	return p
+}
