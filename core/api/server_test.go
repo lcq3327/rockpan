@@ -32,6 +32,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
 	"github.com/lcq3327/rockpan/core/driver/thunder"
+	webdavdrv "github.com/lcq3327/rockpan/core/driver/webdav"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/gw"
@@ -2777,5 +2778,305 @@ func TestExternalBridgeShareOptInGate(t *testing.T) {
 	})
 	if playCode != http.StatusForbidden {
 		t.Fatalf("未开启免转存知情同意时 open-player 期望 403，实际=%d body=%s", playCode, string(playRaw))
+	}
+}
+
+func TestLANGatewayToggleSourceCodeAndPairedPeerVFSMount(t *testing.T) {
+	webdavdrv.Register()
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// 1. 启动「桌面端」核心（包含一个模拟网盘挂载 /cloud 与测试文件 /cloud/note.md）。
+	stA, err := store.Open(ctx, filepath.Join(tmp, "desktop.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stA.Close()
+
+	memSealerA, _ := vault.NewMemorySealer()
+	vlA := vault.New(memSealerA)
+	envA, err := vlA.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = stA.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: envA.HasMasterPwd,
+		WrappedDEK:   envA.WrappedDEK,
+		Nonce:        envA.Nonce,
+		Salt:         envA.Salt,
+	})
+
+	vfsA := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "stageA")})
+	fakeA := fakedriver.New("acc-desk", "139Yun", nil)
+	noteContent := "hello from desktop rockpan core"
+	if err := fakeA.Put(ctx, "/", "note.md", bytes.NewReader([]byte(noteContent)), int64(len(noteContent)), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := vfsA.Mount(store.Mount{
+		ID:        "mnt-desk",
+		AccountID: "acc-desk",
+		VFSPath:   "/cloud",
+		Profile:   vfs.ProfileDocs,
+	}, fakeA); err != nil {
+		t.Fatal(err)
+	}
+
+	gwSrvA, err := gw.NewServer(gw.Config{
+		ListenAddr: "127.0.0.1:0",
+		VFS:        vfsA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gwSrvA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer gwSrvA.Close(ctx)
+
+	apiSrvA, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      stA,
+		Vault:      vlA,
+		VFS:        vfsA,
+		Gateway:    gwSrvA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := apiSrvA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer apiSrvA.Close(ctx)
+
+	cli := &http.Client{Timeout: 10 * time.Second}
+	doJSON := func(srv *Server, method, path string, payload any) (int, []byte) {
+		var rdr io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// 2. /api/gateway/lan 必须拦截通配地址 0.0.0.0、公网 IP 8.8.8.8 与不足 12 位的弱口令。
+	if code, _ := doJSON(apiSrvA, http.MethodPost, "/api/gateway/lan", map[string]any{
+		"enabled":    true,
+		"bind_ip":    "0.0.0.0",
+		"port":       8730,
+		"passphrase": "STRONG_LAN_PASSPHRASE_123",
+	}); code != http.StatusForbidden {
+		t.Fatalf("0.0.0.0 局域网绑定期望 403，实际=%d", code)
+	}
+	if code, _ := doJSON(apiSrvA, http.MethodPost, "/api/gateway/lan", map[string]any{
+		"enabled":    true,
+		"bind_ip":    "8.8.8.8",
+		"port":       8730,
+		"passphrase": "STRONG_LAN_PASSPHRASE_123",
+	}); code != http.StatusForbidden {
+		t.Fatalf("公网 IP 局域网绑定期望 403，实际=%d", code)
+	}
+	if code, _ := doJSON(apiSrvA, http.MethodPost, "/api/gateway/lan", map[string]any{
+		"enabled":    true,
+		"bind_ip":    "127.0.0.1",
+		"port":       0,
+		"passphrase": "short",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("不足 12 位弱口令期望 400，实际=%d", code)
+	}
+
+	// 3. 动态开启局域网 WebDAV，验证配置加密落库、暴露只读 /SOURCE-CODE.txt 与禁止写入/删除。
+	lanPass := "S501_DESKTOP_LAN_AUTH_KEY_9876"
+	lanCode, lanRaw := doJSON(apiSrvA, http.MethodPost, "/api/gateway/lan", map[string]any{
+		"enabled":    true,
+		"bind_ip":    "127.0.0.1",
+		"port":       0,
+		"basic_user": "rockpan",
+		"passphrase": lanPass,
+	})
+	if lanCode != http.StatusOK {
+		t.Fatalf("开启局域网共享失败: code=%d body=%s", lanCode, string(lanRaw))
+	}
+	var lanDTO LANGatewayStatusDTO
+	_ = json.Unmarshal(lanRaw, &lanDTO)
+	if !lanDTO.Active || !lanDTO.Enabled || lanDTO.SourceCodePath != "/SOURCE-CODE.txt" || lanDTO.SourceCodeNotice == "" || !strings.HasPrefix(lanDTO.BaseURL, "http://127.0.0.1:") {
+		t.Fatalf("局域网状态响应异常: %+v", lanDTO)
+	}
+	storedLANPref, err := stA.GetPref(ctx, prefGatewayLANState)
+	if err != nil || strings.Contains(storedLANPref, lanPass) {
+		t.Fatalf("严重违规：gateway.lan.v1 持久化包含明文口令或读取失败: err=%v raw=%s", err, storedLANPref)
+	}
+
+	// 校验只读 AGPL 声明文件。
+	srcReq, _ := http.NewRequest(http.MethodGet, lanDTO.BaseURL+"/SOURCE-CODE.txt", nil)
+	srcReq.SetBasicAuth("rockpan", lanPass)
+	srcResp, err := cli.Do(srcReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcBody, _ := io.ReadAll(srcResp.Body)
+	_ = srcResp.Body.Close()
+	if srcResp.StatusCode != http.StatusOK || !strings.Contains(string(srcBody), "AGPL-3.0") {
+		t.Fatalf("GET /SOURCE-CODE.txt 异常: status=%d body=%s", srcResp.StatusCode, string(srcBody))
+	}
+	putSrcReq, _ := http.NewRequest(http.MethodPut, lanDTO.BaseURL+"/SOURCE-CODE.txt", strings.NewReader("overwrite"))
+	putSrcReq.SetBasicAuth("rockpan", lanPass)
+	putSrcResp, err := cli.Do(putSrcReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = putSrcResp.Body.Close()
+	if putSrcResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("PUT /SOURCE-CODE.txt 期望 403，实际=%d", putSrcResp.StatusCode)
+	}
+
+	// 4. 在桌面端签发配对码（默认绑定当前激活的 LAN 地址与只读权限）。
+	qrCode, qrRaw := doJSON(apiSrvA, http.MethodPost, "/api/mobile/pair/create", map[string]any{
+		"label":       "书房桌面核心",
+		"ttl_minutes": 15,
+	})
+	if qrCode != http.StatusOK {
+		t.Fatalf("签发配对二维码失败: code=%d body=%s", qrCode, string(qrRaw))
+	}
+	var qrRes struct {
+		PairURI string `json:"pair_uri"`
+		DavURL  string `json:"dav_url"`
+	}
+	_ = json.Unmarshal(qrRaw, &qrRes)
+	if !strings.HasPrefix(qrRes.PairURI, "rockpan://pair?") || qrRes.DavURL != lanDTO.BaseURL+"/" {
+		t.Fatalf("配对码未自动对齐当前局域网地址: %+v (lan=%s)", qrRes, lanDTO.BaseURL)
+	}
+
+	// 5. 启动「客户端/手机端」核心，导入配对码并验证自动经 WebDav 驱动挂入 /peer-<id>。
+	stB, err := store.Open(ctx, filepath.Join(tmp, "mobile.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stB.Close()
+
+	memSealerB, _ := vault.NewMemorySealer()
+	vlB := vault.New(memSealerB)
+	envB, _ := vlB.InitNew("")
+	_ = stB.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: envB.HasMasterPwd,
+		WrappedDEK:   envB.WrappedDEK,
+		Nonce:        envB.Nonce,
+		Salt:         envB.Salt,
+	})
+	mgrB, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: filepath.Join(tmp, "dataB"),
+		TempDir: filepath.Join(tmp, "tmpB"),
+		Store:   stB,
+		Vault:   vlB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vfsB := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "stageB")})
+	apiSrvB, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      stB,
+		Vault:      vlB,
+		DriverMgr:  mgrB,
+		VFS:        vfsB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := apiSrvB.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer apiSrvB.Close(ctx)
+
+	impCode, impRaw := doJSON(apiSrvB, http.MethodPost, "/api/mobile/pair/import", map[string]any{
+		"qr_text": qrRes.PairURI,
+	})
+	if impCode != http.StatusOK {
+		t.Fatalf("导入配对二维码失败: code=%d body=%s", impCode, string(impRaw))
+	}
+	var impRes struct {
+		Peer PairedPeerDTO `json:"peer"`
+	}
+	_ = json.Unmarshal(impRaw, &impRes)
+	if !impRes.Peer.Mounted || !impRes.Peer.ReadOnly || !strings.HasPrefix(impRes.Peer.VFSPath, "/peer-") {
+		t.Fatalf("配对导入后未自动挂载至 VFS /peer-<id>: %+v", impRes.Peer)
+	}
+
+	// 6. 通过 /api/vfs/ls 与底层 VFS 读取对端文件及 SOURCE-CODE.txt，并验证只读拦截。
+	lsCode, lsRaw := doJSON(apiSrvB, http.MethodGet, "/api/vfs/ls?path="+url.QueryEscape(impRes.Peer.VFSPath), nil)
+	if lsCode != http.StatusOK || !strings.Contains(string(lsRaw), "cloud") || !strings.Contains(string(lsRaw), "SOURCE-CODE.txt") {
+		t.Fatalf("配对节点 /api/vfs/ls 目录内容异常: code=%d body=%s", lsCode, string(lsRaw))
+	}
+	lk, _, err := vfsB.ResolveLink(ctx, impRes.Peer.VFSPath+"/cloud/note.md", nil)
+	if err != nil {
+		t.Fatalf("读取对端配对文件 ResolveLink 失败: %v", err)
+	}
+	rc, err := lk.OpenRange(ctx, 0, -1)
+	if err != nil {
+		t.Fatalf("读取对端配对文件 OpenRange 失败: %v", err)
+	}
+	gotNote, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(gotNote) != noteContent {
+		t.Fatalf("通过 VFS /peer-<id> 读取内容不符: got=%q want=%q", string(gotNote), noteContent)
+	}
+	if _, wErr := vfsB.OpenWrite(ctx, impRes.Peer.VFSPath+"/cloud/blocked.txt"); wErr == nil {
+		t.Fatalf("默认只读配对节点应拒绝写入操作")
+	}
+
+	// 7. 模拟进程重启恢复：使用同一 SQLite 与 Vault 初始化新 VFS + Server，调用 RestorePairedPeerMounts 自动重挂。
+	vfsB2 := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "stageB2")})
+	mgrB2, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: filepath.Join(tmp, "dataB2"),
+		TempDir: filepath.Join(tmp, "tmpB2"),
+		Store:   stB,
+		Vault:   vlB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiSrvB2, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      stB,
+		Vault:      vlB,
+		DriverMgr:  mgrB2,
+		VFS:        vfsB2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiSrvB2.RestorePairedPeerMounts(ctx)
+	if mountsB2 := vfsB2.ListMounts(); len(mountsB2) != 1 || mountsB2[0].Mount.VFSPath != impRes.Peer.VFSPath {
+		t.Fatalf("重启恢复配对节点 VFS 挂载失败: %+v", mountsB2)
+	}
+	_ = mgrB2.CloseAccount(ctx, impRes.Peer.ID)
+
+	// 8. 删除配对节点同步卸载 VFS，并关闭桌面端局域网网关。
+	delCode, _ := doJSON(apiSrvB, http.MethodDelete, "/api/mobile/pair/peers/"+impRes.Peer.ID, nil)
+	if delCode != http.StatusOK {
+		t.Fatalf("删除配对节点失败: code=%d", delCode)
+	}
+	if remaining := vfsB.ListMounts(); len(remaining) != 0 {
+		t.Fatalf("删除配对节点后应从 VFS 卸载，残留=%+v", remaining)
+	}
+
+	offCode, offRaw := doJSON(apiSrvA, http.MethodPost, "/api/gateway/lan", map[string]any{"enabled": false})
+	if offCode != http.StatusOK {
+		t.Fatalf("关闭局域网共享失败: code=%d body=%s", offCode, string(offRaw))
+	}
+	var offDTO LANGatewayStatusDTO
+	_ = json.Unmarshal(offRaw, &offDTO)
+	if offDTO.Active || offDTO.Enabled {
+		t.Fatalf("关闭后局域网状态应为 false: %+v", offDTO)
 	}
 }

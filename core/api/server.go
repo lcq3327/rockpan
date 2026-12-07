@@ -329,6 +329,10 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleDeleteMount(w, r, id)
 	case path == "/api/diagnostics/export" && r.Method == http.MethodGet:
 		s.handleExportDiagnostics(w, r)
+	case path == "/api/gateway/lan" && r.Method == http.MethodGet:
+		s.handleGetGatewayLAN(w, r)
+	case path == "/api/gateway/lan" && r.Method == http.MethodPost:
+		s.handleSetGatewayLAN(w, r)
 	case path == "/api/mobile/rom-guides" && r.Method == http.MethodGet:
 		s.handleGetROMGuides(w, r)
 	case path == "/api/mobile/lan-candidates" && r.Method == http.MethodGet:

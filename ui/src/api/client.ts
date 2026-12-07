@@ -231,6 +231,9 @@ export interface PairQRCreateResponse {
   label: string
   expires_at: number
   lan_notice: string
+  lan_enabled?: boolean
+  read_only?: boolean
+  source_code_path?: string
 }
 
 export interface PairedPeerItem {
@@ -238,7 +241,26 @@ export interface PairedPeerItem {
   label: string
   dav_url: string
   user: string
+  vfs_path?: string
+  read_only?: boolean
+  mounted?: boolean
+  mount_error?: string
   paired_at: number
+  lan_notice: string
+}
+
+export interface LANGatewayStatus {
+  enabled: boolean
+  active: boolean
+  bind_ip: string
+  port: number
+  listen_addr: string
+  base_url: string
+  basic_user: string
+  has_credential: boolean
+  candidate_ips: string[]
+  source_code_path: string
+  source_code_notice: string
   lan_notice: string
 }
 
@@ -822,10 +844,29 @@ export const api = {
     const qs = q.toString()
     return requestJSON(`/api/mobile/rom-guides${qs ? '?' + qs : ''}`)
   },
+  getGatewayLAN(): Promise<LANGatewayStatus> {
+    return requestJSON('/api/gateway/lan')
+  },
+  setGatewayLAN(body: {
+    enabled: boolean
+    bind_ip?: string
+    port?: number
+    basic_user?: string
+    passphrase?: string
+    rotate_credential?: boolean
+  }): Promise<LANGatewayStatus> {
+    return requestJSON('/api/gateway/lan', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
   getLANCandidates(): Promise<{
     gateway_addr: string
     candidates: string[]
     lan_notice: string
+    lan_enabled?: boolean
+    lan_base_url?: string
+    source_code_path?: string
   }> {
     return requestJSON('/api/mobile/lan-candidates')
   },
@@ -833,16 +874,20 @@ export const api = {
     target_url?: string
     label?: string
     ttl_minutes?: number
+    read_only?: boolean
   }): Promise<PairQRCreateResponse> {
     return requestJSON('/api/mobile/pair/create', {
       method: 'POST',
       body: JSON.stringify(body)
     })
   },
-  importPairQR(qrText: string): Promise<{ peer: PairedPeerItem }> {
+  importPairQR(qrText: string, readOnly?: boolean): Promise<{ peer: PairedPeerItem }> {
     return requestJSON('/api/mobile/pair/import', {
       method: 'POST',
-      body: JSON.stringify({ qr_text: qrText })
+      body: JSON.stringify({
+        qr_text: qrText,
+        ...(typeof readOnly === 'boolean' ? { read_only: readOnly } : {})
+      })
     })
   },
   listPairedPeers(): Promise<{ peers: PairedPeerItem[] }> {

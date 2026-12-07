@@ -24,6 +24,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
 	"github.com/lcq3327/rockpan/core/driver/thunder"
+	"github.com/lcq3327/rockpan/core/driver/webdav"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/errs"
@@ -147,6 +148,7 @@ func registerAllAdapters() {
 	quarkuc.Register()
 	aliyundrive.Register()
 	thunder.Register()
+	webdav.Register()
 	driver.MarkSlice1Initialized()
 }
 
@@ -355,6 +357,7 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 				}
 			}
 			apiSrv.RestoreTempShareMounts(autoCtx)
+			apiSrv.RestorePairedPeerMounts(autoCtx)
 		}()
 	}
 
@@ -625,8 +628,32 @@ func (rt *Runtime) handleROMGuide(req BridgeRequest) any {
 	return guide
 }
 
+func loadPairedPeerLabels(ctx context.Context, st *store.Store) map[string]string {
+	out := make(map[string]string)
+	if st == nil {
+		return out
+	}
+	raw, err := st.GetPref(ctx, "mobile_paired_peers_v1")
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return out
+	}
+	var peers []struct {
+		ID    string `json:"id"`
+		Label string `json:"label"`
+	}
+	if json.Unmarshal([]byte(raw), &peers) == nil {
+		for _, p := range peers {
+			if p.ID != "" && strings.TrimSpace(p.Label) != "" {
+				out[p.ID] = strings.TrimSpace(p.Label)
+			}
+		}
+	}
+	return out
+}
+
 func buildSAFRoots(st *store.Store, vfsInst *vfs.VFS) []SAFRoot {
 	accMap := make(map[string]store.Account)
+	peerLabels := make(map[string]string)
 	if st != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if accs, err := st.ListAccounts(ctx); err == nil {
@@ -634,6 +661,7 @@ func buildSAFRoots(st *store.Store, vfsInst *vfs.VFS) []SAFRoot {
 				accMap[a.ID] = a
 			}
 		}
+		peerLabels = loadPairedPeerLabels(ctx, st)
 		cancel()
 	}
 
@@ -643,6 +671,9 @@ func buildSAFRoots(st *store.Store, vfsInst *vfs.VFS) []SAFRoot {
 		m := b.Mount
 		acc := accMap[m.AccountID]
 		title := strings.TrimSpace(acc.Label)
+		if title == "" {
+			title = peerLabels[m.AccountID]
+		}
 		if title == "" {
 			title = b.Driver.DriverName()
 		}
@@ -694,6 +725,8 @@ func statSAFDoc(ctx context.Context, st *store.Store, vfsInst *vfs.VFS, rawDocID
 	if isMountRoot && st != nil {
 		if acc, aErr := st.GetAccount(ctx, binding.Mount.AccountID); aErr == nil && acc.Label != "" {
 			displayName = acc.Label
+		} else if lbl := loadPairedPeerLabels(ctx, st)[binding.Mount.AccountID]; lbl != "" {
+			displayName = lbl
 		}
 	}
 	doc := toSAFDoc(cleanID, ent, binding.Mount.ReadOnly, isMountRoot)

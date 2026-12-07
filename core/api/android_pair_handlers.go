@@ -16,16 +16,22 @@ import (
 	"strings"
 	"time"
 
+	webdavdrv "github.com/lcq3327/rockpan/core/driver/webdav"
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/gw"
+	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/vfs"
 	qrcode "github.com/skip2/go-qrcode"
 )
 
 const (
 	prefMobilePairedPeers = "mobile_paired_peers_v1"
+	prefGatewayLANState   = "gateway.lan.v1"
 	pairCredAADPrefix     = "pair:"
+	lanGatewayCredAAD     = "gateway:lan"
 	lanPairNoticeText     = "局域网 WebDAV 采用 HTTP + BasicAuth 传输，请仅在家庭或可信局域网 / Tailscale 内网环境使用"
+	sourceCodeNoticeText  = "AGPL-3.0 合规固定提示（不可关闭）：开启局域网 WebDAV 共享后，根目录将自动暴露只读文件 /SOURCE-CODE.txt（含仓库地址、开源许可与当前版本号）。"
 )
 
 var apiCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
@@ -153,24 +159,313 @@ func matchROMGuideDTO(manufacturer, brand string) ROMGuideDTO {
 
 // PairedPeerRecord 持久化在 pref 中的已配对桌面核心记录（鉴权码经 Vault AES-256-GCM 密文存储，绝不明文落库）。
 type PairedPeerRecord struct {
-	ID         string `json:"id"`
-	Label      string `json:"label"`
-	WebDAVURL  string `json:"dav_url"`
-	Username   string `json:"user"`
-	CipherB64  string `json:"cipher_b64"`
-	NonceB64   string `json:"nonce_b64"`
-	PairedAt   int64  `json:"paired_at"`
-	LANNotice  string `json:"lan_notice"`
-}
-
-// PairedPeerDTO 面向前端展示的脱敏配对节点信息。
-type PairedPeerDTO struct {
 	ID        string `json:"id"`
 	Label     string `json:"label"`
 	WebDAVURL string `json:"dav_url"`
 	Username  string `json:"user"`
+	VFSPath   string `json:"vfs_path,omitempty"`
+	ReadOnly  bool   `json:"read_only"`
+	CipherB64 string `json:"cipher_b64"`
+	NonceB64  string `json:"nonce_b64"`
 	PairedAt  int64  `json:"paired_at"`
 	LANNotice string `json:"lan_notice"`
+}
+
+// PairedPeerDTO 面向前端展示的脱敏配对节点信息。
+type PairedPeerDTO struct {
+	ID         string `json:"id"`
+	Label      string `json:"label"`
+	WebDAVURL  string `json:"dav_url"`
+	Username   string `json:"user"`
+	VFSPath    string `json:"vfs_path"`
+	ReadOnly   bool   `json:"read_only"`
+	Mounted    bool   `json:"mounted"`
+	MountError string `json:"mount_error,omitempty"`
+	PairedAt   int64  `json:"paired_at"`
+	LANNotice  string `json:"lan_notice"`
+}
+
+type lanGatewayPref struct {
+	Enabled   bool   `json:"enabled"`
+	BindIP    string `json:"bind_ip"`
+	Port      int    `json:"port"`
+	BasicUser string `json:"basic_user"`
+	CipherB64 string `json:"cipher_b64"`
+	NonceB64  string `json:"nonce_b64"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+// LANGatewayStatusDTO 面向前端展示的局域网 WebDAV 共享状态与脱敏配置。
+type LANGatewayStatusDTO struct {
+	Enabled          bool     `json:"enabled"`
+	Active           bool     `json:"active"`
+	BindIP           string   `json:"bind_ip"`
+	Port             int      `json:"port"`
+	ListenAddr       string   `json:"listen_addr"`
+	BaseURL          string   `json:"base_url"`
+	BasicUser        string   `json:"basic_user"`
+	HasCredential    bool     `json:"has_credential"`
+	CandidateIPs     []string `json:"candidate_ips"`
+	SourceCodePath   string   `json:"source_code_path"`
+	SourceCodeNotice string   `json:"source_code_notice"`
+	LANNotice        string   `json:"lan_notice"`
+}
+
+func peerVFSPath(rec PairedPeerRecord) string {
+	if strings.TrimSpace(rec.VFSPath) != "" {
+		return rec.VFSPath
+	}
+	return "/" + strings.TrimPrefix(strings.TrimSpace(rec.ID), "/")
+}
+
+func (s *Server) handleGetGatewayLAN(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	writeJSON(w, http.StatusOK, s.buildLANGatewayDTO(ctx))
+}
+
+func (s *Server) handleSetGatewayLAN(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	if s.cfg.Gateway == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "WebDAV 网关尚未就绪")
+		return
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 8192))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "读取请求失败")
+		return
+	}
+	defer vault.WipeBytes(rawBody)
+
+	var req struct {
+		Enabled          bool   `json:"enabled"`
+		BindIP           string `json:"bind_ip"`
+		Port             *int   `json:"port"`
+		BasicUser        string `json:"basic_user"`
+		Passphrase       string `json:"passphrase"`
+		RotateCredential bool   `json:"rotate_credential"`
+	}
+	if err := json.Unmarshal(rawBody, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "局域网网关配置 JSON 非法")
+		return
+	}
+
+	pref, _ := s.loadLANGatewayPref(ctx)
+	if !req.Enabled {
+		if err := s.cfg.Gateway.DisableLAN(ctx); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		pref.Enabled = false
+		pref.UpdatedAt = time.Now().Unix()
+		if s.cfg.Store != nil {
+			_ = s.saveLANGatewayPref(ctx, pref)
+		}
+		s.RecordAuditEvent("", "gw", "disable_lan_webdav", "/", 0, nil, "")
+		writeJSON(w, http.StatusOK, s.buildLANGatewayDTO(ctx))
+		return
+	}
+
+	bindIP := strings.TrimSpace(req.BindIP)
+	if bindIP == "" {
+		bindIP = strings.TrimSpace(pref.BindIP)
+	}
+	if bindIP == "" {
+		if cands := discoverPrivateLANIPs(); len(cands) > 0 {
+			bindIP = cands[0]
+		}
+	}
+	if bindIP == "" {
+		writeJSONError(w, http.StatusBadRequest, "未发现可用的局域网私网 IP，请手动指定可信内网 IP")
+		return
+	}
+
+	port := 8730
+	if req.Port != nil {
+		port = *req.Port
+	} else if pref.Port > 0 {
+		port = pref.Port
+	}
+	if port < 0 || port > 65535 {
+		writeJSONError(w, http.StatusBadRequest, "局域网 WebDAV 端口必须在 0～65535 之间")
+		return
+	}
+
+	listenAddr, parsedIP, valErr := gw.ValidateLANListenAddr(net.JoinHostPort(bindIP, strconv.Itoa(port)))
+	if valErr != nil {
+		writeJSONError(w, errs.HTTPStatus(valErr), valErr.Error())
+		return
+	}
+
+	user := strings.TrimSpace(req.BasicUser)
+	if user == "" {
+		user = strings.TrimSpace(pref.BasicUser)
+	}
+	if user == "" {
+		user = "rockpan"
+	}
+
+	var credBytes []byte
+	defer func() { vault.WipeBytes(credBytes) }()
+
+	if trimmedPass := strings.TrimSpace(req.Passphrase); trimmedPass != "" {
+		if len(trimmedPass) < 12 {
+			writeJSONError(w, http.StatusBadRequest, "局域网 WebDAV 共享口令长度至少为 12 位")
+			return
+		}
+		credBytes = []byte(trimmedPass)
+	} else if !req.RotateCredential && pref.CipherB64 != "" && pref.NonceB64 != "" && s.cfg.Vault != nil && s.cfg.Vault.IsUnlocked() {
+		if cBlob, cErr := base64.StdEncoding.DecodeString(pref.CipherB64); cErr == nil {
+			if nonce, nErr := base64.StdEncoding.DecodeString(pref.NonceB64); nErr == nil {
+				if plain, oErr := s.cfg.Vault.OpenCredential(lanGatewayCredAAD, cBlob, nonce); oErr == nil && len(plain) >= 12 {
+					credBytes = plain
+				}
+			}
+		}
+	}
+	if len(credBytes) == 0 {
+		rndHex, rErr := randomHex(16)
+		if rErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "生成局域网强凭据失败")
+			return
+		}
+		credBytes = []byte(rndHex)
+	}
+
+	if s.cfg.Vault != nil && s.cfg.Vault.IsUnlocked() {
+		cipherBlob, nonce, sErr := s.cfg.Vault.SealCredential(lanGatewayCredAAD, credBytes)
+		if sErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "加密保存局域网共享凭据失败")
+			return
+		}
+		pref.CipherB64 = base64.StdEncoding.EncodeToString(cipherBlob)
+		pref.NonceB64 = base64.StdEncoding.EncodeToString(nonce)
+	}
+
+	lanSt, enErr := s.cfg.Gateway.EnableLAN(ctx, listenAddr, user, string(credBytes))
+	if enErr != nil {
+		writeJSONError(w, errs.HTTPStatus(enErr), enErr.Error())
+		return
+	}
+
+	pref.Enabled = true
+	pref.BindIP = parsedIP.String()
+	pref.Port = lanSt.Port
+	pref.BasicUser = lanSt.BasicUser
+	pref.UpdatedAt = time.Now().Unix()
+	if s.cfg.Store != nil {
+		if saveErr := s.saveLANGatewayPref(ctx, pref); saveErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, saveErr.Error())
+			return
+		}
+	}
+
+	s.RecordAuditEvent("", "gw", "enable_lan_webdav", "/", 0, nil, "addr="+lanSt.ListenAddr)
+	writeJSON(w, http.StatusOK, s.buildLANGatewayDTO(ctx))
+}
+
+// RestoreLANGateway 在核心启动或保险箱解锁后自动恢复持久化开启的局域网 WebDAV 监听。
+func (s *Server) RestoreLANGateway(ctx context.Context) {
+	if s.cfg.Store == nil || s.cfg.Gateway == nil || s.cfg.Vault == nil || !s.cfg.Vault.IsUnlocked() {
+		return
+	}
+	pref, ok := s.loadLANGatewayPref(ctx)
+	if !ok || !pref.Enabled || strings.TrimSpace(pref.BindIP) == "" || pref.CipherB64 == "" || pref.NonceB64 == "" {
+		return
+	}
+	cBlob, err := base64.StdEncoding.DecodeString(pref.CipherB64)
+	if err != nil {
+		return
+	}
+	nonce, err := base64.StdEncoding.DecodeString(pref.NonceB64)
+	if err != nil {
+		return
+	}
+	plain, err := s.cfg.Vault.OpenCredential(lanGatewayCredAAD, cBlob, nonce)
+	if err != nil {
+		return
+	}
+	defer vault.WipeBytes(plain)
+
+	port := pref.Port
+	if port <= 0 {
+		port = 8730
+	}
+	addr := net.JoinHostPort(strings.TrimSpace(pref.BindIP), strconv.Itoa(port))
+	_, _ = s.cfg.Gateway.EnableLAN(ctx, addr, pref.BasicUser, string(plain))
+}
+
+func (s *Server) buildLANGatewayDTO(ctx context.Context) LANGatewayStatusDTO {
+	pref, _ := s.loadLANGatewayPref(ctx)
+	var live gw.LANStatus
+	if s.cfg.Gateway != nil {
+		live = s.cfg.Gateway.LANStatus()
+	}
+	cands := discoverPrivateLANIPs()
+	bindIP := live.BindIP
+	if bindIP == "" {
+		bindIP = pref.BindIP
+	}
+	if bindIP == "" && len(cands) > 0 {
+		bindIP = cands[0]
+	}
+	port := live.Port
+	if port <= 0 {
+		port = pref.Port
+	}
+	if port <= 0 {
+		port = 8730
+	}
+	user := live.BasicUser
+	if user == "" {
+		user = pref.BasicUser
+	}
+	if user == "" {
+		user = "rockpan"
+	}
+	return LANGatewayStatusDTO{
+		Enabled:          live.Enabled || pref.Enabled,
+		Active:           live.Enabled,
+		BindIP:           bindIP,
+		Port:             port,
+		ListenAddr:       live.ListenAddr,
+		BaseURL:          live.BaseURL,
+		BasicUser:        user,
+		HasCredential:    live.Enabled || (pref.CipherB64 != "" && pref.NonceB64 != ""),
+		CandidateIPs:     cands,
+		SourceCodePath:   gw.SourceCodeVFSPath,
+		SourceCodeNotice: sourceCodeNoticeText,
+		LANNotice:        lanPairNoticeText,
+	}
+}
+
+func (s *Server) loadLANGatewayPref(ctx context.Context) (lanGatewayPref, bool) {
+	if s.cfg.Store == nil {
+		return lanGatewayPref{}, false
+	}
+	raw, err := s.cfg.Store.GetPref(ctx, prefGatewayLANState)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return lanGatewayPref{}, false
+	}
+	var pref lanGatewayPref
+	if err := json.Unmarshal([]byte(raw), &pref); err != nil {
+		return lanGatewayPref{}, false
+	}
+	return pref, true
+}
+
+func (s *Server) saveLANGatewayPref(ctx context.Context, pref lanGatewayPref) error {
+	if s.cfg.Store == nil {
+		return errors.New("store is nil")
+	}
+	b, err := json.Marshal(pref)
+	if err != nil {
+		return err
+	}
+	return s.cfg.Store.SetPref(ctx, prefGatewayLANState, string(b))
 }
 
 func (s *Server) handleGetROMGuides(w http.ResponseWriter, r *http.Request) {
@@ -186,8 +481,14 @@ func (s *Server) handleGetROMGuides(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListLANCandidates(w http.ResponseWriter, _ *http.Request) {
 	port := "8730"
 	gwAddr := gw.DefaultListenAddr
+	var lanSt gw.LANStatus
 	if s.cfg.Gateway != nil {
-		gwAddr = s.cfg.Gateway.Addr()
+		lanSt = s.cfg.Gateway.LANStatus()
+		if lanSt.Enabled && lanSt.ListenAddr != "" {
+			gwAddr = lanSt.ListenAddr
+		} else {
+			gwAddr = s.cfg.Gateway.Addr()
+		}
 		if _, p, err := net.SplitHostPort(gwAddr); err == nil && p != "" {
 			port = p
 		}
@@ -198,9 +499,12 @@ func (s *Server) handleListLANCandidates(w http.ResponseWriter, _ *http.Request)
 		candidates = []string{"http://127.0.0.1:" + port + "/"}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"gateway_addr": gwAddr,
-		"candidates":   candidates,
-		"lan_notice":   lanPairNoticeText,
+		"gateway_addr":     gwAddr,
+		"candidates":       candidates,
+		"lan_notice":       lanPairNoticeText,
+		"lan_enabled":      lanSt.Enabled,
+		"lan_base_url":     lanSt.BaseURL,
+		"source_code_path": gw.SourceCodeVFSPath,
 	})
 }
 
@@ -209,6 +513,7 @@ func (s *Server) handleCreatePairQR(w http.ResponseWriter, r *http.Request) {
 		TargetURL  string `json:"target_url"`
 		Label      string `json:"label"`
 		TTLMinutes int    `json:"ttl_minutes"`
+		ReadOnly   *bool  `json:"read_only"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "配对请求格式非法")
@@ -219,17 +524,22 @@ func (s *Server) handleCreatePairQR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	lanSt := s.cfg.Gateway.LANStatus()
 	rawTarget := strings.TrimSpace(req.TargetURL)
 	if rawTarget == "" {
-		port := "8730"
-		if _, p, err := net.SplitHostPort(s.cfg.Gateway.Addr()); err == nil && p != "" {
-			port = p
-		}
-		cands := discoverPrivateLANURLs(port)
-		if len(cands) > 0 {
-			rawTarget = cands[0]
+		if lanSt.Enabled && lanSt.BaseURL != "" {
+			rawTarget = lanSt.BaseURL + "/"
 		} else {
-			rawTarget = s.cfg.Gateway.BaseURL() + "/"
+			port := "8730"
+			if _, p, err := net.SplitHostPort(s.cfg.Gateway.Addr()); err == nil && p != "" {
+				port = p
+			}
+			cands := discoverPrivateLANURLs(port)
+			if len(cands) > 0 {
+				rawTarget = cands[0]
+			} else {
+				rawTarget = s.cfg.Gateway.BaseURL() + "/"
+			}
 		}
 	}
 
@@ -239,10 +549,17 @@ func (s *Server) handleCreatePairQR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, authCode := s.cfg.Gateway.Credentials()
+	user, authCode, hasLAN := s.cfg.Gateway.LANCredentials()
+	if !hasLAN {
+		user, authCode = s.cfg.Gateway.Credentials()
+	}
 	if len(authCode) < 12 {
 		writeJSONError(w, http.StatusForbidden, "网关鉴权凭据长度不足 12 位，拒绝生成局域网配对二维码")
 		return
+	}
+	readOnly := true
+	if req.ReadOnly != nil {
+		readOnly = *req.ReadOnly
 	}
 	ttlMin := req.TTLMinutes
 	if ttlMin <= 0 || ttlMin > 120 {
@@ -260,6 +577,11 @@ func (s *Server) handleCreatePairQR(w http.ResponseWriter, r *http.Request) {
 	q.Set("dav_url", cleanURL)
 	q.Set("user", user)
 	q.Set("key", authCode)
+	if readOnly {
+		q.Set("ro", "1")
+	} else {
+		q.Set("ro", "0")
+	}
 	q.Set("exp", strconv.FormatInt(expUnix, 10))
 	pairURI := "rockpan://pair?" + q.Encode()
 
@@ -272,17 +594,20 @@ func (s *Server) handleCreatePairQR(w http.ResponseWriter, r *http.Request) {
 
 	s.RecordAuditEvent("", "api", "create_lan_pair_qr", "/", 0, nil, "dav_url="+cleanURL)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"pair_uri":    pairURI,
-		"qr_data_url": qrDataURL,
-		"dav_url":     cleanURL,
-		"label":       lbl,
-		"expires_at":  expUnix,
-		"lan_notice":  lanPairNoticeText,
+		"pair_uri":         pairURI,
+		"qr_data_url":      qrDataURL,
+		"dav_url":          cleanURL,
+		"label":            lbl,
+		"expires_at":       expUnix,
+		"lan_notice":       lanPairNoticeText,
+		"lan_enabled":      lanSt.Enabled,
+		"read_only":        readOnly,
+		"source_code_path": gw.SourceCodeVFSPath,
 	})
 }
 
 func (s *Server) handleImportPairQR(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 8192))
@@ -293,17 +618,21 @@ func (s *Server) handleImportPairQR(w http.ResponseWriter, r *http.Request) {
 	defer vault.WipeBytes(rawBody)
 
 	var req struct {
-		QRText string `json:"qr_text"`
+		QRText   string `json:"qr_text"`
+		ReadOnly *bool  `json:"read_only"`
 	}
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "请求 JSON 非法")
 		return
 	}
 
-	label, cleanURL, user, authCode, parseErr := parseAndValidatePairText(req.QRText, time.Now())
+	label, cleanURL, user, authCode, readOnly, parseErr := parseAndValidatePairText(req.QRText, time.Now())
 	if parseErr != nil {
 		writeJSONError(w, errs.HTTPStatus(parseErr), parseErr.Error())
 		return
+	}
+	if req.ReadOnly != nil {
+		readOnly = *req.ReadOnly
 	}
 	if s.cfg.Store == nil || s.cfg.Vault == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "保险箱或存储尚未就绪")
@@ -326,6 +655,13 @@ func (s *Server) handleImportPairQR(w http.ResponseWriter, r *http.Request) {
 	for _, existing := range peers {
 		if existing.WebDAVURL != cleanURL {
 			filtered = append(filtered, existing)
+			continue
+		}
+		if s.cfg.VFS != nil {
+			s.cfg.VFS.Unmount(peerVFSPath(existing))
+		}
+		if s.cfg.DriverMgr != nil {
+			_ = s.cfg.DriverMgr.CloseAccount(ctx, existing.ID)
 		}
 	}
 	rec := PairedPeerRecord{
@@ -333,6 +669,8 @@ func (s *Server) handleImportPairQR(w http.ResponseWriter, r *http.Request) {
 		Label:     label,
 		WebDAVURL: cleanURL,
 		Username:  user,
+		VFSPath:   "/" + peerID,
+		ReadOnly:  readOnly,
 		CipherB64: base64.StdEncoding.EncodeToString(cipherBlob),
 		NonceB64:  base64.StdEncoding.EncodeToString(nonce),
 		PairedAt:  time.Now().Unix(),
@@ -344,15 +682,29 @@ func (s *Server) handleImportPairQR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.RecordAuditEvent(peerID, "lan_pair", "import_pair_qr", "/", 0, nil, "dav_url="+cleanURL)
+	var mounted bool
+	var mountErrMsg string
+	if s.cfg.DriverMgr != nil && s.cfg.VFS != nil {
+		if mErr := s.mountPairedPeer(ctx, rec); mErr != nil {
+			mountErrMsg = mErr.Error()
+		} else {
+			mounted = true
+		}
+	}
+
+	s.RecordAuditEvent(peerID, "lan_pair", "import_pair_qr", peerVFSPath(rec), 0, nil, "dav_url="+cleanURL)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"peer": PairedPeerDTO{
-			ID:        rec.ID,
-			Label:     rec.Label,
-			WebDAVURL: rec.WebDAVURL,
-			Username:  rec.Username,
-			PairedAt:  rec.PairedAt,
-			LANNotice: rec.LANNotice,
+			ID:         rec.ID,
+			Label:      rec.Label,
+			WebDAVURL:  rec.WebDAVURL,
+			Username:   rec.Username,
+			VFSPath:    peerVFSPath(rec),
+			ReadOnly:   rec.ReadOnly,
+			Mounted:    mounted,
+			MountError: mountErrMsg,
+			PairedAt:   rec.PairedAt,
+			LANNotice:  rec.LANNotice,
 		},
 	})
 }
@@ -361,14 +713,25 @@ func (s *Server) handleListPairedPeers(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
+	activeVFS := make(map[string]bool)
+	if s.cfg.VFS != nil {
+		for _, b := range s.cfg.VFS.ListMounts() {
+			activeVFS[b.Mount.VFSPath] = true
+		}
+	}
+
 	records := s.loadPairedPeers(ctx)
 	dtos := make([]PairedPeerDTO, len(records))
 	for i, rec := range records {
+		vp := peerVFSPath(rec)
 		dtos[i] = PairedPeerDTO{
 			ID:        rec.ID,
 			Label:     rec.Label,
 			WebDAVURL: rec.WebDAVURL,
 			Username:  rec.Username,
+			VFSPath:   vp,
+			ReadOnly:  rec.ReadOnly,
+			Mounted:   activeVFS[vp],
 			PairedAt:  rec.PairedAt,
 			LANNotice: rec.LANNotice,
 		}
@@ -377,21 +740,96 @@ func (s *Server) handleListPairedPeers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeletePairedPeer(w http.ResponseWriter, r *http.Request, id string) {
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
 	records := s.loadPairedPeers(ctx)
 	next := make([]PairedPeerRecord, 0, len(records))
 	for _, rec := range records {
-		if rec.ID != id {
-			next = append(next, rec)
+		if rec.ID == id {
+			if s.cfg.VFS != nil {
+				s.cfg.VFS.Unmount(peerVFSPath(rec))
+			}
+			if s.cfg.DriverMgr != nil {
+				_ = s.cfg.DriverMgr.CloseAccount(ctx, rec.ID)
+			}
+			continue
 		}
+		next = append(next, rec)
 	}
 	if err := s.savePairedPeers(ctx, next); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// RestorePairedPeerMounts 在核心启动或解锁后自动将已保存的局域网配对节点经 WebDav 驱动挂入本机 VFS（/peer-<id>）。
+func (s *Server) RestorePairedPeerMounts(ctx context.Context) {
+	if s.cfg.Store == nil || s.cfg.Vault == nil || !s.cfg.Vault.IsUnlocked() {
+		return
+	}
+	for _, rec := range s.loadPairedPeers(ctx) {
+		_ = s.mountPairedPeer(ctx, rec)
+	}
+}
+
+func (s *Server) mountPairedPeer(ctx context.Context, rec PairedPeerRecord) error {
+	if s.cfg.DriverMgr == nil || s.cfg.VFS == nil || s.cfg.Vault == nil {
+		return nil
+	}
+	if !s.cfg.Vault.IsUnlocked() {
+		return errs.WrapWithDetail(errs.ErrPermission, "lan_pair", "mount", "vault_locked", "凭据保险箱尚未解锁", nil)
+	}
+	cBlob, err := base64.StdEncoding.DecodeString(rec.CipherB64)
+	if err != nil {
+		return err
+	}
+	nonce, err := base64.StdEncoding.DecodeString(rec.NonceB64)
+	if err != nil {
+		return err
+	}
+	plainKey, err := s.cfg.Vault.OpenCredential(pairCredAADPrefix+rec.ID, cBlob, nonce)
+	if err != nil {
+		return errs.WrapWithDetail(errs.ErrPermission, "lan_pair", "open_cred", "decrypt_failed", "解封配对节点凭据失败", err)
+	}
+	defer vault.WipeBytes(plainKey)
+
+	addJSON, err := json.Marshal(map[string]any{
+		"vendor":                   "other",
+		"address":                  rec.WebDAVURL,
+		"username":                 rec.Username,
+		"password":                 string(plainKey),
+		"root_folder_path":         "/",
+		"tls_insecure_skip_verify": false,
+	})
+	if err != nil {
+		return err
+	}
+	defer vault.WipeBytes(addJSON)
+
+	drv, err := s.cfg.DriverMgr.InstantiateRaw(ctx, store.Account{
+		ID:            rec.ID,
+		Driver:        webdavdrv.DriverName,
+		Label:         rec.Label,
+		PrimaryDriver: webdavdrv.DriverName,
+		Status:        "ok",
+	}, string(addJSON))
+	if err != nil {
+		return err
+	}
+	s.cfg.DriverMgr.RegisterCustomDriver(rec.ID, drv)
+
+	return s.cfg.VFS.Mount(store.Mount{
+		ID:        rec.ID,
+		AccountID: rec.ID,
+		VFSPath:   peerVFSPath(rec),
+		Profile:   vfs.ProfileDocs,
+		ReadOnly:  rec.ReadOnly,
+		AutoMount: true,
+		LinkMode:  "proxy",
+		CreatedAt: rec.PairedAt,
+	}, drv)
 }
 
 func (s *Server) loadPairedPeers(ctx context.Context) []PairedPeerRecord {
@@ -418,10 +856,11 @@ func (s *Server) savePairedPeers(ctx context.Context, list []PairedPeerRecord) e
 	return s.cfg.Store.SetPref(ctx, prefMobilePairedPeers, string(b))
 }
 
-func parseAndValidatePairText(raw string, now time.Time) (label, cleanURL, user, authCode string, err error) {
+func parseAndValidatePairText(raw string, now time.Time) (label, cleanURL, user, authCode string, readOnly bool, err error) {
+	readOnly = true
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", "", "", "", errs.WrapWithDetail(errs.ErrNotSupported, "api", "parse_pair", "empty", "配对内容不能为空", nil)
+		return "", "", "", "", true, errs.WrapWithDetail(errs.ErrNotSupported, "api", "parse_pair", "empty", "配对内容不能为空", nil)
 	}
 	var ver int
 	var exp int64
@@ -433,16 +872,20 @@ func parseAndValidatePairText(raw string, now time.Time) (label, cleanURL, user,
 			DavURL string `json:"dav_url"`
 			User   string `json:"user"`
 			Key    string `json:"key"`
+			RO     *bool  `json:"ro"`
 			Exp    int64  `json:"exp"`
 		}
 		if jErr := json.Unmarshal([]byte(trimmed), &obj); jErr != nil {
-			return "", "", "", "", errs.WrapWithDetail(errs.ErrNotSupported, "api", "parse_pair", "bad_json", "配对 JSON 格式非法", jErr)
+			return "", "", "", "", true, errs.WrapWithDetail(errs.ErrNotSupported, "api", "parse_pair", "bad_json", "配对 JSON 格式非法", jErr)
 		}
 		ver, label, cleanURL, user, authCode, exp = obj.V, obj.Label, obj.DavURL, obj.User, obj.Key, obj.Exp
+		if obj.RO != nil {
+			readOnly = *obj.RO
+		}
 	} else {
 		u, uErr := url.Parse(trimmed)
 		if uErr != nil || !strings.EqualFold(u.Scheme, "rockpan") || !strings.EqualFold(u.Host, "pair") {
-			return "", "", "", "", errs.WrapWithDetail(errs.ErrNotSupported, "api", "parse_pair", "bad_uri", "不是合法的 rockpan://pair 二维码", uErr)
+			return "", "", "", "", true, errs.WrapWithDetail(errs.ErrNotSupported, "api", "parse_pair", "bad_uri", "不是合法的 rockpan://pair 二维码", uErr)
 		}
 		q := u.Query()
 		ver, _ = strconv.Atoi(q.Get("v"))
@@ -451,25 +894,29 @@ func parseAndValidatePairText(raw string, now time.Time) (label, cleanURL, user,
 		cleanURL = strings.TrimSpace(q.Get("dav_url"))
 		user = strings.TrimSpace(q.Get("user"))
 		authCode = strings.TrimSpace(q.Get("key"))
+		roRaw := strings.TrimSpace(q.Get("ro"))
+		if roRaw == "0" || strings.EqualFold(roRaw, "false") {
+			readOnly = false
+		}
 	}
 
 	if ver != 0 && ver != 1 {
-		return "", "", "", "", errs.WrapWithDetail(errs.ErrNotSupported, "api", "parse_pair", "bad_ver", fmt.Sprintf("不支持的配对版本 %d", ver), nil)
+		return "", "", "", "", true, errs.WrapWithDetail(errs.ErrNotSupported, "api", "parse_pair", "bad_ver", fmt.Sprintf("不支持的配对版本 %d", ver), nil)
 	}
 	if exp > 0 && now.Unix() > exp {
-		return "", "", "", "", errs.WrapWithDetail(errs.ErrPermission, "api", "parse_pair", "expired", "该配对二维码已过期，请在电脑端重新生成", nil)
+		return "", "", "", "", true, errs.WrapWithDetail(errs.ErrPermission, "api", "parse_pair", "expired", "该配对二维码已过期，请在电脑端重新生成", nil)
 	}
 	normURL, vErr := validateTrustedLANURL(cleanURL)
 	if vErr != nil {
-		return "", "", "", "", vErr
+		return "", "", "", "", true, vErr
 	}
 	if strings.TrimSpace(user) == "" || len(strings.TrimSpace(authCode)) < 12 {
-		return "", "", "", "", errs.WrapWithDetail(errs.ErrPermission, "api", "parse_pair", "weak_cred", "配对凭据无效或长度不足 12 位", nil)
+		return "", "", "", "", true, errs.WrapWithDetail(errs.ErrPermission, "api", "parse_pair", "weak_cred", "配对凭据无效或长度不足 12 位", nil)
 	}
 	if strings.TrimSpace(label) == "" {
 		label = "RockPan 局域网核心"
 	}
-	return strings.TrimSpace(label), normURL, strings.TrimSpace(user), strings.TrimSpace(authCode), nil
+	return strings.TrimSpace(label), normURL, strings.TrimSpace(user), strings.TrimSpace(authCode), readOnly, nil
 }
 
 func validateTrustedLANURL(rawURL string) (string, error) {
@@ -507,13 +954,13 @@ func validateTrustedLANURL(rawURL string) (string, error) {
 	return u.String(), nil
 }
 
-func discoverPrivateLANURLs(port string) []string {
+func discoverPrivateLANIPs() []string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil
 	}
 	seen := make(map[string]bool)
-	var urls []string
+	var ips []string
 	for _, ifc := range ifaces {
 		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
 			continue
@@ -542,14 +989,23 @@ func discoverPrivateLANURLs(port string) []string {
 				continue
 			}
 			if na.IsPrivate() || apiCGNATPrefix.Contains(na) {
-				u := fmt.Sprintf("http://%s:%s/", na.String(), port)
-				if !seen[u] {
-					seen[u] = true
-					urls = append(urls, u)
+				s := na.String()
+				if !seen[s] {
+					seen[s] = true
+					ips = append(ips, s)
 				}
 			}
 		}
 	}
-	sort.Strings(urls)
+	sort.Strings(ips)
+	return ips
+}
+
+func discoverPrivateLANURLs(port string) []string {
+	ips := discoverPrivateLANIPs()
+	urls := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		urls = append(urls, fmt.Sprintf("http://%s:%s/", ip, port))
+	}
 	return urls
 }

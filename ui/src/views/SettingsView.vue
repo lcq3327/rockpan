@@ -1,16 +1,29 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { Activity, Copy, Link2, Play, QrCode, Save, Trash2 } from 'lucide-vue-next'
+import { computed, onMounted, ref } from 'vue'
+import {
+  Activity,
+  Copy,
+  Link2,
+  Play,
+  QrCode,
+  RefreshCw,
+  Save,
+  ShieldAlert,
+  Trash2,
+  Wifi
+} from 'lucide-vue-next'
 import {
   api,
   type DetectedPlayerItem,
   type ExternalRPCPresetItem,
+  type LANGatewayStatus,
   type PairedPeerItem,
   type PairQRCreateResponse
 } from '../api/client'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpRow from '../components/RpRow.vue'
 import RpSheet from '../components/RpSheet.vue'
+import RpSwitch from '../components/RpSwitch.vue'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 
@@ -27,11 +40,28 @@ const emit = defineEmits<{
 const lanCandidates = ref<string[]>([])
 const selectedTargetURL = ref('')
 const pairLabel = ref('我的电脑 RockPan')
+const pairReadOnly = ref(true)
 const pairResult = ref<PairQRCreateResponse | null>(null)
 const showPairQRSheet = ref(false)
 const pairInputText = ref('')
 const pairedPeers = ref<PairedPeerItem[]>([])
 const busy = ref(false)
+
+// 可信局域网 WebDAV 动态开关与 AGPL SOURCE-CODE.txt 状态
+const lanStatus = ref<LANGatewayStatus | null>(null)
+const lanBindIP = ref('')
+const lanPort = ref(8730)
+const lanPassphrase = ref('')
+const lanBusy = ref(false)
+
+const lanEffectiveEnabled = computed(() => Boolean(lanStatus.value?.active))
+const lanBindCandidates = computed(() => {
+  const ips = lanStatus.value?.candidate_ips ?? []
+  if (lanBindIP.value && !ips.includes(lanBindIP.value)) {
+    return [lanBindIP.value, ...ips]
+  }
+  return ips
+})
 
 // 外部下载器 RPC 与桌面播放器联动配置
 const extEndpoint = ref('http://127.0.0.1:16800/jsonrpc')
@@ -50,12 +80,24 @@ const extBusy = ref(false)
 
 async function loadPairingState() {
   try {
-    const [candRes, peerRes] = await Promise.all([
+    const [lanRes, candRes, peerRes] = await Promise.all([
+      api.getGatewayLAN(),
       api.getLANCandidates(),
       api.listPairedPeers()
     ])
+    lanStatus.value = lanRes
+    if (lanRes.bind_ip) {
+      lanBindIP.value = lanRes.bind_ip
+    } else if (lanRes.candidate_ips.length > 0 && !lanBindIP.value) {
+      lanBindIP.value = lanRes.candidate_ips[0]
+    }
+    if (lanRes.port > 0) {
+      lanPort.value = lanRes.port
+    }
     lanCandidates.value = candRes.candidates
-    if (!selectedTargetURL.value && candRes.candidates.length > 0) {
+    if (lanRes.active && lanRes.base_url) {
+      selectedTargetURL.value = `${lanRes.base_url}/`
+    } else if (!selectedTargetURL.value && candRes.candidates.length > 0) {
       selectedTargetURL.value = candRes.candidates[0]
     }
     pairedPeers.value = peerRes.peers
@@ -64,13 +106,53 @@ async function loadPairingState() {
   }
 }
 
+async function applyLANGatewayConfig(enable: boolean, rotateCred = false) {
+  lanBusy.value = true
+  try {
+    const portNum = Number(lanPort.value)
+    const res = await api.setGatewayLAN({
+      enabled: enable,
+      bind_ip: lanBindIP.value.trim(),
+      port: Number.isFinite(portNum) ? portNum : 8730,
+      passphrase: lanPassphrase.value.trim() || undefined,
+      rotate_credential: rotateCred
+    })
+    lanStatus.value = res
+    if (res.bind_ip) lanBindIP.value = res.bind_ip
+    if (res.port > 0) lanPort.value = res.port
+    lanPassphrase.value = ''
+    if (res.active && res.base_url) {
+      selectedTargetURL.value = `${res.base_url}/`
+    }
+    await loadPairingState()
+    if (enable) {
+      emit(
+        'notify',
+        'success',
+        `可信局域网 WebDAV 已启用 (${res.base_url})，根目录已暴露只读 ${res.source_code_path}`
+      )
+    } else {
+      emit('notify', 'info', '已关闭局域网 WebDAV 共享，恢复仅限 127.0.0.1 回环监听')
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '切换局域网 WebDAV 共享状态失败')
+  } finally {
+    lanBusy.value = false
+  }
+}
+
+async function handleToggleLAN(nextVal: boolean) {
+  await applyLANGatewayConfig(nextVal, false)
+}
+
 async function handleGeneratePairQR() {
   busy.value = true
   try {
     const res = await api.createPairQR({
       target_url: selectedTargetURL.value.trim(),
       label: pairLabel.value.trim() || '我的电脑 RockPan',
-      ttl_minutes: 15
+      ttl_minutes: 15,
+      read_only: pairReadOnly.value
     })
     pairResult.value = res
     showPairQRSheet.value = true
@@ -100,7 +182,8 @@ async function handleImportPair() {
   try {
     const res = await api.importPairQR(pairInputText.value.trim())
     pairInputText.value = ''
-    emit('notify', 'success', `已加密配对至「${res.peer.label}」(${res.peer.dav_url})`)
+    const vfsHint = res.peer.mounted && res.peer.vfs_path ? ` · 已挂载至 ${res.peer.vfs_path}` : ''
+    emit('notify', 'success', `已加密配对至「${res.peer.label}」(${res.peer.dav_url})${vfsHint}`)
     await loadPairingState()
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '导入局域网配对码失败')
@@ -339,15 +422,122 @@ onMounted(async () => {
       </div>
     </RpInsetList>
 
-    <!-- 设计方案 §11.5：手机连电脑 Core 的可信局域网二维码配对 -->
+    <!-- 设计方案 §11.5 & D-017：可信局域网 WebDAV 动态开关、AGPL SOURCE-CODE.txt 与配对挂入 VFS -->
     <RpInsetList
-      title="跨端协同：手机扫码连接电脑核心（仅限可信局域网）"
-      footer="安全提示：局域网 WebDAV 采用 HTTP + BasicAuth 传输，仅允许私网 IP 或 Tailscale (100.64/10) 内网地址；公网明文 HTTP 会被内核直接拦截。"
+      title="跨端协同：局域网 WebDAV 与手机扫码配对 (D-017)"
+      footer="安全与合规：局域网共享严格绑定选定的 RFC1918 私网或 Tailscale (100.64/10) IP（严禁裸绑全网通配地址），需 ≥12 位强 BasicAuth 凭据；配对节点将自动以 WebDav 驱动挂入本机 VFS。"
     >
+      <RpRow
+        title="可信局域网 WebDAV 共享"
+        :subtitle="
+          lanEffectiveEnabled
+            ? `运行中：${lanStatus?.base_url}（已自动挂载只读 ${lanStatus?.source_code_path || '/SOURCE-CODE.txt'}）`
+            : '当前仅允许本机 127.0.0.1 访问，开启后可供同局域网或 Tailscale 设备挂载读取'
+        "
+        :status-dot="lanEffectiveEnabled ? 'ok' : 'idle'"
+      >
+        <template #icon>
+          <Wifi :size="18" :stroke-width="1.6" />
+        </template>
+        <template #trailing>
+          <RpSwitch
+            :model-value="lanEffectiveEnabled"
+            :disabled="lanBusy"
+            label="切换可信局域网 WebDAV 共享"
+            @update:model-value="handleToggleLAN"
+          />
+        </template>
+      </RpRow>
+
+      <!-- 不可关闭的 AGPL-3.0 §13 源码声明固定提示栏 -->
+      <div class="rp-agpl-notice" role="status" aria-live="polite">
+        <ShieldAlert :size="16" :stroke-width="1.6" class="rp-agpl-notice__icon" />
+        <div class="rp-agpl-notice__body">
+          <div class="rp-agpl-notice__title">AGPL-3.0 网络服务源码义务（固定提示）</div>
+          <p class="rp-agpl-notice__text">
+            {{
+              lanStatus?.source_code_notice ||
+              '开启局域网 WebDAV 共享后，根目录将自动暴露只读虚拟文件 /SOURCE-CODE.txt（含仓库地址、开源许可与当前版本号）。'
+            }}
+          </p>
+        </div>
+      </div>
+
       <div class="rp-pair-panel">
         <div class="rp-pair-panel__row">
           <div class="rp-pair-panel__field">
-            <label class="rp-label" for="pair-url-in">本机可信局域网地址</label>
+            <label class="rp-label" for="lan-bind-ip">绑定私网 IP（仅限内网 / Tailscale）</label>
+            <select
+              id="lan-bind-ip"
+              v-model="lanBindIP"
+              class="rp-select rp-input--mono"
+              :disabled="lanBusy"
+              aria-label="选择局域网 WebDAV 绑定私网 IP"
+            >
+              <option v-if="lanBindCandidates.length === 0" value="">未检测到活跃私网网卡</option>
+              <option v-for="ip in lanBindCandidates" :key="ip" :value="ip">{{ ip }}</option>
+            </select>
+          </div>
+          <div class="rp-pair-panel__field">
+            <label class="rp-label" for="lan-port-in">监听端口</label>
+            <input
+              id="lan-port-in"
+              v-model.number="lanPort"
+              type="number"
+              min="1"
+              max="65535"
+              class="rp-input rp-input--mono"
+              :disabled="lanBusy"
+            />
+          </div>
+          <div class="rp-pair-panel__field">
+            <label class="rp-label" for="lan-pass-in">
+              共享访问口令（≥12 位）
+              <span v-if="lanStatus?.has_credential" class="rp-secret-badge">
+                已由 Vault 加密托管
+              </span>
+            </label>
+            <input
+              id="lan-pass-in"
+              v-model="lanPassphrase"
+              type="password"
+              class="rp-input rp-input--mono"
+              :disabled="lanBusy"
+              :placeholder="
+                lanStatus?.has_credential
+                  ? '留空沿用当前强凭据（输入至少 12 位则更新）'
+                  : '留空自动生成 32 位高熵随机凭据'
+              "
+            />
+          </div>
+        </div>
+        <div class="rp-pair-panel__actions">
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="lanBusy || !lanBindIP"
+            @click="applyLANGatewayConfig(true, false)"
+          >
+            <Save :size="15" :stroke-width="1.5" />
+            <span>{{ lanEffectiveEnabled ? '应用并重启局域网监听' : '按所选私网 IP 开启共享' }}</span>
+          </button>
+          <button
+            v-if="lanEffectiveEnabled"
+            type="button"
+            class="rp-btn rp-btn--ghost"
+            :disabled="lanBusy"
+            @click="applyLANGatewayConfig(true, true)"
+          >
+            <RefreshCw :size="15" :stroke-width="1.5" />
+            <span>轮换随机强口令</span>
+          </button>
+        </div>
+
+        <div class="rp-pair-panel__divider" />
+
+        <div class="rp-pair-panel__row">
+          <div class="rp-pair-panel__field">
+            <label class="rp-label" for="pair-url-in">配对二维码目标地址</label>
             <input
               id="pair-url-in"
               v-model="selectedTargetURL"
@@ -369,7 +559,11 @@ onMounted(async () => {
             />
           </div>
         </div>
-        <div class="rp-pair-panel__actions">
+        <div class="rp-pair-panel__actions rp-pair-panel__actions--wrap">
+          <label class="rp-check-inline">
+            <input v-model="pairReadOnly" type="checkbox" />
+            <span>对端默认以只读挂载（/peer-*，保护电脑云盘防误改）</span>
+          </label>
           <button
             type="button"
             class="rp-btn rp-btn--primary"
@@ -385,7 +579,7 @@ onMounted(async () => {
 
         <div class="rp-pair-panel__import">
           <label class="rp-label" for="pair-import-in">
-            在手机端导入电脑配对码（支持扫码唤起或粘贴 rockpan://pair?...）
+            导入其他设备配对码（导入后自动以 WebDav 驱动挂入本机 VFS /peer-* 与 Android SAF）
           </label>
           <div class="rp-pair-panel__import-row">
             <input
@@ -401,7 +595,7 @@ onMounted(async () => {
               @click="handleImportPair"
             >
               <Link2 :size="16" :stroke-width="1.5" />
-              <span>验证并导入</span>
+              <span>验证并挂载</span>
             </button>
           </div>
         </div>
@@ -410,9 +604,9 @@ onMounted(async () => {
       <RpRow
         v-for="peer in pairedPeers"
         :key="peer.id"
-        :title="peer.label"
-        :subtitle="`${peer.dav_url} · 账号 ${peer.user} · 凭据已由 Vault 加密保护`"
-        status-dot="ok"
+        :title="`${peer.label} (${peer.vfs_path || '/' + peer.id})`"
+        :subtitle="`${peer.dav_url} · ${peer.read_only ? '只读' : '可读写'} · ${peer.mounted ? '已挂入 VFS（可在文件浏览器与 SAF 浏览）' : '未激活（待重连）'}`"
+        :status-dot="peer.mounted ? 'ok' : 'idle'"
       >
         <template #trailing>
           <button
@@ -634,5 +828,56 @@ onMounted(async () => {
 
 .rp-ext-secret-row .rp-input {
   flex: 1;
+}
+
+.rp-agpl-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  margin: var(--space-3) var(--space-4) 0;
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-orange-tint);
+  color: var(--color-label-primary);
+}
+
+.rp-agpl-notice__icon {
+  flex-shrink: 0;
+  margin-top: 0.125rem;
+  color: var(--color-orange);
+}
+
+.rp-agpl-notice__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.rp-agpl-notice__title {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-agpl-notice__text {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-pair-panel__actions--wrap {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.rp-check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 2.75rem;
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+  cursor: pointer;
 }
 </style>

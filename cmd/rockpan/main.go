@@ -24,6 +24,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
 	"github.com/lcq3327/rockpan/core/driver/thunder"
+	"github.com/lcq3327/rockpan/core/driver/webdav"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/errs"
@@ -48,6 +49,7 @@ func registerSlice1Adapters() {
 	quarkuc.Register()
 	aliyundrive.Register()
 	thunder.Register()
+	webdav.Register()
 	driver.MarkSlice1Initialized()
 }
 
@@ -213,21 +215,22 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 		_ = gwSrv.Close(shutCtx)
 	}()
 
-	// 后台恢复已开启 AutoMount 的挂载配置。
+	// 后台恢复已开启 AutoMount 的挂载配置、临时分享挂载、局域网共享与已配对节点。
 	if !smokeTest {
 		go func() {
 			autoCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
+			apiSrv.RestoreLANGateway(autoCtx)
 			mounts, listErr := st.ListMounts(autoCtx)
-			if listErr != nil {
-				return
-			}
-			for _, m := range mounts {
-				if m.AutoMount {
-					_ = apiSrv.ActivateMount(autoCtx, m)
+			if listErr == nil {
+				for _, m := range mounts {
+					if m.AutoMount {
+						_ = apiSrv.ActivateMount(autoCtx, m)
+					}
 				}
 			}
 			apiSrv.RestoreTempShareMounts(autoCtx)
+			apiSrv.RestorePairedPeerMounts(autoCtx)
 		}()
 	}
 

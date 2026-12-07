@@ -1,6 +1,7 @@
 package gw
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -13,6 +14,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	stdpath "path"
 	"strconv"
@@ -25,6 +27,8 @@ import (
 	"github.com/lcq3327/rockpan/core/vfs"
 	"golang.org/x/net/webdav"
 )
+
+var lanCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 const (
 	// DefaultListenAddr 默认仅绑定本机回环 8730 端口（D-007 / D-013）。
@@ -75,15 +79,64 @@ type Config struct {
 	AllowTestRedirectHTTP bool
 }
 
-// Server 承载本机鉴权 WebDAV Class 2 服务、302/Range 智能分流与 HMAC 签名直连流旁路。
+// LANStatus 描述局域网 WebDAV 动态监听的实时状态。
+type LANStatus struct {
+	Enabled        bool   `json:"enabled"`
+	ListenAddr     string `json:"listen_addr"`
+	BindIP         string `json:"bind_ip"`
+	Port           int    `json:"port"`
+	BaseURL        string `json:"base_url"`
+	BasicUser      string `json:"basic_user"`
+	SourceCodePath string `json:"source_code_path"`
+}
+
+// ValidateLANListenAddr 校验并规范化局域网 WebDAV 监听地址，仅允许绑定的可信私网（RFC1918/ULA）、Tailscale (100.64/10) 或回环 IP，严禁全网卡通配地址与公网 IP。
+func ValidateLANListenAddr(addr string) (normalizedAddr string, bindIP netip.Addr, err error) {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return "", netip.Addr{}, errs.WrapWithDetail(errs.ErrPermission, "gw", "validate_lan", "empty_lan_addr", "局域网监听地址不能为空", nil)
+	}
+	host, portStr, splitErr := net.SplitHostPort(trimmed)
+	if splitErr != nil {
+		return "", netip.Addr{}, errs.WrapWithDetail(errs.ErrNotSupported, "gw", "validate_lan", "bad_lan_addr", fmt.Sprintf("非法监听地址 %q", trimmed), splitErr)
+	}
+	port, portErr := strconv.Atoi(strings.TrimSpace(portStr))
+	if portErr != nil || port < 0 || port > 65535 {
+		return "", netip.Addr{}, errs.WrapWithDetail(errs.ErrNotSupported, "gw", "validate_lan", "bad_lan_port", fmt.Sprintf("非法端口 %q", portStr), portErr)
+	}
+	cleanHost := strings.Trim(strings.TrimSpace(host), "[]")
+	if cleanHost == "" || cleanHost == "*" {
+		return "", netip.Addr{}, errs.WrapWithDetail(errs.ErrPermission, "gw", "validate_lan", "wildcard_bind_forbidden", "禁止绑定通配监听地址，请选择具体的局域网私网 IP", nil)
+	}
+	ip, parseErr := netip.ParseAddr(cleanHost)
+	if parseErr != nil {
+		return "", netip.Addr{}, errs.WrapWithDetail(errs.ErrPermission, "gw", "validate_lan", "non_ip_bind_forbidden", "局域网 WebDAV 必须绑定明确的内网 IP 地址", parseErr)
+	}
+	ip = ip.Unmap()
+	if ip.IsUnspecified() {
+		return "", netip.Addr{}, errs.WrapWithDetail(errs.ErrPermission, "gw", "validate_lan", "unspecified_bind_forbidden", "安全拦截：禁止绑定全网卡未指定监听地址，请指定明确私网 IP", nil)
+	}
+	if !ip.IsPrivate() && !lanCGNATPrefix.Contains(ip) && !ip.IsLoopback() {
+		return "", netip.Addr{}, errs.WrapWithDetail(errs.ErrPermission, "gw", "validate_lan", "untrusted_lan_bind", "安全拦截：局域网 WebDAV 仅允许绑定 RFC1918 私网、Tailscale (100.64/10) 或回环地址", nil)
+	}
+	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), ip, nil
+}
+
+// Server 承载本机鉴权 WebDAV Class 2 服务、302/Range 智能分流、动态局域网网关与 HMAC 签名直连流旁路。
 type Server struct {
-	cfg        Config
-	basicUser  string
-	basicKey   string
-	hmacKey    []byte
-	davHandler *webdav.Handler
-	httpSrv    *http.Server
-	ln         net.Listener
+	cfg           Config
+	bindIP        netip.Addr
+	basicUser     string
+	basicKey      string
+	hmacKey       []byte
+	sourceContent []byte
+	sourceModTime time.Time
+	davHandler    *webdav.Handler
+	httpSrv       *http.Server
+	ln            net.Listener
+
+	lanMu  sync.RWMutex
+	lanSrv *Server
 }
 
 // NewServer 校验监听边界并初始化网关实例（未传入凭据时自动生成高熵随机凭据驻留内存）。
@@ -99,12 +152,21 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gw: 非法监听地址 %q: %w", addr, err)
 	}
+	var bindIP netip.Addr
 	if !cfg.AllowLAN {
 		if !isLoopbackHost(host) {
 			return nil, errs.WrapWithDetail(errs.ErrPermission, "gw", "init", "non_loopback_bind", "默认禁止监听非回环地址，如需局域网访问请显式开启 AllowLAN 并设置强凭据", nil)
 		}
-	} else if len(strings.TrimSpace(cfg.BasicKey)) < 12 {
-		return nil, errs.WrapWithDetail(errs.ErrPermission, "gw", "init", "weak_lan_cred", "开启局域网监听时必须设置至少 12 位强凭据", nil)
+	} else {
+		normAddr, parsedIP, lanErr := ValidateLANListenAddr(addr)
+		if lanErr != nil {
+			return nil, lanErr
+		}
+		addr = normAddr
+		bindIP = parsedIP
+		if len(strings.TrimSpace(cfg.BasicKey)) < 12 {
+			return nil, errs.WrapWithDetail(errs.ErrPermission, "gw", "init", "weak_lan_cred", "开启局域网监听时必须设置至少 12 位强凭据", nil)
+		}
 	}
 	cfg.ListenAddr = addr
 
@@ -126,13 +188,23 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
+	var srcContent []byte
+	var srcMod time.Time
+	if cfg.AllowLAN {
+		srcContent = buildSourceCodeText()
+		srcMod = time.Now().UTC().Truncate(time.Second)
+	}
+
 	s := &Server{
-		cfg:       cfg,
-		basicUser: user,
-		basicKey:  key,
-		hmacKey:   hmacKey,
+		cfg:           cfg,
+		bindIP:        bindIP,
+		basicUser:     user,
+		basicKey:      key,
+		hmacKey:       hmacKey,
+		sourceContent: srcContent,
+		sourceModTime: srcMod,
 		davHandler: &webdav.Handler{
-			FileSystem: newDAVFS(cfg.VFS),
+			FileSystem: newDAVFS(cfg.VFS, cfg.AllowLAN),
 			LockSystem: webdav.NewMemLS(),
 		},
 	}
@@ -156,12 +228,120 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Close 优雅停止网关监听。
+// Close 优雅停止主网关与可能开启的局域网子网关监听。
 func (s *Server) Close(ctx context.Context) error {
+	_ = s.DisableLAN(ctx)
 	if s.httpSrv == nil {
 		return nil
 	}
 	return s.httpSrv.Shutdown(ctx)
+}
+
+// EnableLAN 动态启停或热更新独立局域网 WebDAV 监听（仅允许选定私网/Tailscale IP 且必须提供 ≥12 位强凭据，根目录自动暴露只读 SOURCE-CODE.txt）。
+func (s *Server) EnableLAN(ctx context.Context, listenAddr, basicUser, basicKey string) (LANStatus, error) {
+	normAddr, _, err := ValidateLANListenAddr(listenAddr)
+	if err != nil {
+		return LANStatus{}, err
+	}
+	trimmedKey := strings.TrimSpace(basicKey)
+	if len(trimmedKey) < 12 {
+		return LANStatus{}, errs.WrapWithDetail(errs.ErrPermission, "gw", "enable_lan", "weak_lan_cred", "开启局域网监听时必须设置至少 12 位强凭据", nil)
+	}
+	trimmedUser := strings.TrimSpace(basicUser)
+	if trimmedUser == "" {
+		trimmedUser = s.basicUser
+	}
+
+	s.lanMu.Lock()
+	defer s.lanMu.Unlock()
+
+	if s.lanSrv != nil {
+		shutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = s.lanSrv.Close(shutCtx)
+		cancel()
+		s.lanSrv = nil
+	}
+
+	lanSrv, err := NewServer(Config{
+		ListenAddr:            normAddr,
+		AllowLAN:              true,
+		BasicUser:             trimmedUser,
+		BasicKey:              trimmedKey,
+		VFS:                   s.cfg.VFS,
+		AllowTestRedirectHTTP: s.cfg.AllowTestRedirectHTTP,
+	})
+	if err != nil {
+		return LANStatus{}, err
+	}
+	if err := lanSrv.Start(); err != nil {
+		return LANStatus{}, err
+	}
+	s.lanSrv = lanSrv
+	return lanSrv.ownLANStatus(), nil
+}
+
+// DisableLAN 停止当前激活的局域网 WebDAV 监听（主回环网关保持运行）。
+func (s *Server) DisableLAN(ctx context.Context) error {
+	s.lanMu.Lock()
+	lan := s.lanSrv
+	s.lanSrv = nil
+	s.lanMu.Unlock()
+	if lan == nil {
+		return nil
+	}
+	shutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return lan.Close(shutCtx)
+}
+
+// LANStatus 返回当前局域网 WebDAV 监听状态快照。
+func (s *Server) LANStatus() LANStatus {
+	s.lanMu.RLock()
+	lan := s.lanSrv
+	s.lanMu.RUnlock()
+	if lan != nil {
+		return lan.ownLANStatus()
+	}
+	if s.cfg.AllowLAN {
+		return s.ownLANStatus()
+	}
+	return LANStatus{
+		Enabled:        false,
+		SourceCodePath: SourceCodeVFSPath,
+	}
+}
+
+// LANCredentials 返回当前激活局域网监听的 BasicAuth 凭据（未启用时 ok=false，严禁写入日志）。
+func (s *Server) LANCredentials() (user string, key string, ok bool) {
+	s.lanMu.RLock()
+	lan := s.lanSrv
+	s.lanMu.RUnlock()
+	if lan != nil {
+		return lan.basicUser, lan.basicKey, true
+	}
+	if s.cfg.AllowLAN {
+		return s.basicUser, s.basicKey, true
+	}
+	return "", "", false
+}
+
+func (s *Server) ownLANStatus() LANStatus {
+	actual := s.Addr()
+	host, portStr, _ := net.SplitHostPort(actual)
+	port, _ := strconv.Atoi(portStr)
+	cleanHost := strings.Trim(host, "[]")
+	if cleanHost == "" && s.bindIP.IsValid() {
+		cleanHost = s.bindIP.String()
+	}
+	return LANStatus{
+		Enabled:        true,
+		ListenAddr:     actual,
+		BindIP:         cleanHost,
+		Port:           port,
+		BaseURL:        s.BaseURL(),
+		BasicUser:      s.basicUser,
+		SourceCodePath: SourceCodeVFSPath,
+	}
 }
 
 // Addr 返回实际监听的 host:port（如 "127.0.0.1:8730"）。
@@ -205,8 +385,13 @@ func (s *Server) computeHMAC(expStr, cleanVFSPath string) string {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	// 1. Host 头校验（防浏览器 DNS Rebinding 攻击访问 127.0.0.1）。
-	if !s.cfg.AllowLAN && !isAllowedRequestHost(r.Host) {
+	// 1. Host 头校验（回环模式阻断 DNS Rebinding；局域网模式仅放行私网/Tailscale/回环/.local 主机）。
+	if !s.cfg.AllowLAN {
+		if !isAllowedRequestHost(r.Host) {
+			http.Error(w, "Forbidden Host", http.StatusForbidden)
+			return
+		}
+	} else if !isAllowedLANRequestHost(r.Host, s.bindIP) {
 		http.Error(w, "Forbidden Host", http.StatusForbidden)
 		return
 	}
@@ -225,6 +410,20 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("WWW-Authenticate", `Basic realm="RockPan WebDAV"`)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
+	}
+
+	// 3b. 局域网模式下根目录自动暴露 AGPL-3.0 §13 虚拟文件 /SOURCE-CODE.txt（严格只读）。
+	if s.cfg.AllowLAN && isSourceCodePath(r.URL.Path) {
+		switch r.Method {
+		case http.MethodPut, http.MethodDelete, http.MethodPost, "MKCOL", "MOVE":
+			http.Error(w, "Forbidden: SOURCE-CODE.txt is read-only", http.StatusForbidden)
+			return
+		case http.MethodGet, http.MethodHead:
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("ETag", computeETag(s.sourceModTime, int64(len(s.sourceContent))))
+			http.ServeContent(w, r, SourceCodeFileName, s.sourceModTime, bytes.NewReader(s.sourceContent))
+			return
+		}
 	}
 
 	// 4. PROPPATCH 优雅返回 501 Not Implemented（设计方案 §23.3：避免探测自定义属性的客户端把 403/500 当成致命故障）。
@@ -496,6 +695,30 @@ func isAllowedRequestHost(hostPort string) bool {
 		h = strings.Trim(h, "[]")
 	}
 	return isLoopbackHost(h)
+}
+
+func isAllowedLANRequestHost(hostPort string, bindIP netip.Addr) bool {
+	if hostPort == "" {
+		return false
+	}
+	h := hostPort
+	if splitHost, _, err := net.SplitHostPort(hostPort); err == nil {
+		h = splitHost
+	} else {
+		h = strings.Trim(h, "[]")
+	}
+	if isLoopbackHost(h) || strings.HasSuffix(strings.ToLower(h), ".local") {
+		return true
+	}
+	ip, err := netip.ParseAddr(strings.Trim(h, "[]"))
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	if bindIP.IsValid() && ip == bindIP {
+		return true
+	}
+	return ip.IsPrivate() || lanCGNATPrefix.Contains(ip) || ip.IsLoopback()
 }
 
 // etagMatchesHeader 按 RFC 7232 匹配 If-Match（强比较）或 If-None-Match（允许 W/ 弱比较）条件列表。

@@ -1,6 +1,7 @@
 package gw
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,28 +9,83 @@ import (
 	"mime"
 	"os"
 	stdpath "path"
+	"strings"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/version"
 	"github.com/lcq3327/rockpan/core/vfs"
 	"golang.org/x/net/webdav"
 )
 
-// davFS 将 *vfs.VFS 适配为 golang.org/x/net/webdav.FileSystem。
-type davFS struct {
-	vfs *vfs.VFS
+const (
+	// SourceCodeFileName 为局域网 WebDAV 根目录暴露的 AGPL-3.0 §13 只读源码声明文件名。
+	SourceCodeFileName = "SOURCE-CODE.txt"
+	// SourceCodeVFSPath 为局域网 WebDAV 根目录下虚拟源码说明文件的规范路径。
+	SourceCodeVFSPath = "/SOURCE-CODE.txt"
+)
+
+func buildSourceCodeText() []byte {
+	info := version.Current()
+	body := fmt.Sprintf(`RockPan — 统一网盘挂载客户端 (GNU AGPL-3.0 §13 源码声明)
+====================================================================
+
+本机正在通过局域网 WebDAV 向您提供网络服务。依据 GNU Affero General
+Public License v3.0 (AGPL-3.0) 第 13 条规定，任何通过网络与本服务交互
+的用户均有权免费获取本软件及修改后上游驱动层的完整对应源代码。
+
+- 主项目源码仓库：https://github.com/lcq3327/rockpan
+- 上游驱动 Fork：https://github.com/lcq3327/OpenList (branch: rockpan, base: v4.2.10)
+- 许可证：GNU Affero General Public License v3.0 (AGPL-3.0)
+
+当前运行构建信息：
+- Version: %s
+- Commit: %s
+- BuildTime: %s
+- Toolchain: %s (%s/%s)
+
+此文件由 RockPan 局域网 WebDAV 网关动态生成并设为只读。
+`, info.Version, info.Commit, info.BuildTime, info.GoVersion, info.OS, info.Arch)
+	return []byte(body)
 }
 
-func newDAVFS(v *vfs.VFS) *davFS {
-	return &davFS{vfs: v}
+func isSourceCodePath(name string) bool {
+	return strings.EqualFold(normalizeReqPath(name), SourceCodeVFSPath)
+}
+
+// davFS 将 *vfs.VFS 适配为 golang.org/x/net/webdav.FileSystem。
+type davFS struct {
+	vfs              *vfs.VFS
+	exposeSourceCode bool
+	sourceContent    []byte
+	sourceModTime    time.Time
+}
+
+func newDAVFS(v *vfs.VFS, exposeSourceCode bool) *davFS {
+	var src []byte
+	if exposeSourceCode {
+		src = buildSourceCodeText()
+	}
+	return &davFS{
+		vfs:              v,
+		exposeSourceCode: exposeSourceCode,
+		sourceContent:    src,
+		sourceModTime:    time.Now().UTC().Truncate(time.Second),
+	}
 }
 
 func (d *davFS) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
+	if d.exposeSourceCode && isSourceCodePath(name) {
+		return os.ErrPermission
+	}
 	return toOSErr(d.vfs.MakeDir(ctx, name))
 }
 
 func (d *davFS) RemoveAll(ctx context.Context, name string) error {
+	if d.exposeSourceCode && isSourceCodePath(name) {
+		return os.ErrPermission
+	}
 	err := d.vfs.Remove(ctx, name)
 	if errors.Is(err, errs.ErrNotFound) {
 		return nil
@@ -38,10 +94,16 @@ func (d *davFS) RemoveAll(ctx context.Context, name string) error {
 }
 
 func (d *davFS) Rename(ctx context.Context, oldName, newName string) error {
+	if d.exposeSourceCode && (isSourceCodePath(oldName) || isSourceCodePath(newName)) {
+		return os.ErrPermission
+	}
 	return toOSErr(d.vfs.MoveOrRename(ctx, oldName, newName))
 }
 
 func (d *davFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	if d.exposeSourceCode && isSourceCodePath(name) {
+		return d.sourceFileInfo(), nil
+	}
 	ent, err := d.vfs.Stat(ctx, name)
 	if err != nil {
 		return nil, toOSErr(err)
@@ -49,7 +111,26 @@ func (d *davFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	return newDAVFileInfo(ent), nil
 }
 
+func (d *davFS) sourceFileInfo() davFileInfo {
+	return davFileInfo{
+		name:    SourceCodeFileName,
+		size:    int64(len(d.sourceContent)),
+		modTime: d.sourceModTime,
+		isDir:   false,
+	}
+}
+
 func (d *davFS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode) (webdav.File, error) {
+	if d.exposeSourceCode && isSourceCodePath(name) {
+		if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 {
+			return nil, os.ErrPermission
+		}
+		return &davVirtualReadFile{
+			info:   d.sourceFileInfo(),
+			reader: bytes.NewReader(d.sourceContent),
+		}, nil
+	}
+
 	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 {
 		wh, err := d.vfs.OpenWrite(ctx, name)
 		if err != nil {
@@ -68,9 +149,16 @@ func (d *davFS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMo
 		if err != nil {
 			return nil, toOSErr(err)
 		}
-		infos := make([]os.FileInfo, len(entries))
-		for i, ch := range entries {
-			infos[i] = newDAVFileInfo(ch)
+		infos := make([]os.FileInfo, 0, len(entries)+1)
+		hasSource := false
+		for _, ch := range entries {
+			if strings.EqualFold(ch.Name, SourceCodeFileName) {
+				hasSource = true
+			}
+			infos = append(infos, newDAVFileInfo(ch))
+		}
+		if d.exposeSourceCode && normalizeReqPath(name) == "/" && !hasSource {
+			infos = append(infos, d.sourceFileInfo())
 		}
 		return &davDirFile{info: info, children: infos}, nil
 	}
@@ -237,6 +325,20 @@ func (f *davLazyReadFile) Close() error {
 		return err
 	}
 	return nil
+}
+
+type davVirtualReadFile struct {
+	info   davFileInfo
+	reader *bytes.Reader
+}
+
+func (f *davVirtualReadFile) Stat() (os.FileInfo, error)     { return f.info, nil }
+func (f *davVirtualReadFile) Write([]byte) (int, error)      { return 0, os.ErrPermission }
+func (f *davVirtualReadFile) Readdir(int) ([]os.FileInfo, error) { return nil, os.ErrInvalid }
+func (f *davVirtualReadFile) Close() error                   { return nil }
+func (f *davVirtualReadFile) Read(p []byte) (int, error)     { return f.reader.Read(p) }
+func (f *davVirtualReadFile) Seek(offset int64, whence int) (int64, error) {
+	return f.reader.Seek(offset, whence)
 }
 
 func toOSErr(err error) error {

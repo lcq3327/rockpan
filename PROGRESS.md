@@ -10,8 +10,8 @@
 ## 当前状态
 
 - 阶段：切片 1～4 已全量收官，切片 5（V1.2）规划卡 `S5-00` 已定稿
-- 已完成卡片：34（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00）
-- 待开发卡片：3（S5-01～S5-03）
+- 已完成卡片：35（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～01）
+- 待开发卡片：2（S5-02～S5-03）
 - 进行中：无
 - 阻塞：无
 
@@ -112,3 +112,8 @@
 - 已完成：基于切片 4 收官后的全仓代码审计与原设计方案（v0.7）缺口核查，锁定决策 `D-017`（局域网 WebDAV 动态私网监听与 AGPL `SOURCE-CODE.txt`、配对节点经上游 `drivers/webdav` 自动挂入 VFS、Vault 锁定态安全启动、后台探针温和错峰阈值、多线程分片 `WriteAt` 与默认关闭的删除二次确认护栏），并产出 `docs/slice-5-plan.md` 与 `docs/cards/S5-00.md`～`S5-03.md`
 - 未完成：`S5-01`～`S5-03` 待按推荐顺序一卡一新对话实施（推荐先用 `v0.4.0` 做一轮真机体验验收后再开 `S5-01`）
 - 坑：局域网 WebDAV 网关切为 `AllowLAN` 时严禁裸绑全网卡通配地址，必须绑定已校私网 IP 且同步暴露根目录虚拟 `SOURCE-CODE.txt`；`Vault` 启用主密码双因子时，桌面端若直接把解封失败当致命退出会导致用户无法在 GUI 内输口令解锁，必须以锁定态拉起回环 UI 并在解锁后触发延迟 `AutoMount`
+
+## S5-01 局域网 WebDAV 动态开关、AGPL 虚拟 SOURCE-CODE.txt 与配对节点挂入 VFS ✅ 2026-12-08
+- 已完成：扩展 `core/gw/{server,davfs}.go` 实现局域网动态监听（`EnableLAN`/`DisableLAN`/`ValidateLANListenAddr` 仅放行私网/Tailscale `100.64/10`/回环 IP 且 ≥12 位强 BasicAuth）及根目录只读 AGPL-3.0 §13 虚拟文件 `/SOURCE-CODE.txt`；零修改 `third_party` 新建 `core/driver/webdav/adapter.go`（硬锁 `tls_insecure_skip_verify=false` 与 `LinkMustProxy`）并在 `cmd/rockpan`、`core/platform/android` 注册；打通 `GET/POST /api/gateway/lan` 与配对导入/重启自动挂入 `VFS` `/peer-<id>` 及 `SettingsView.vue` HIG 开关与固定合规提示栏
+- 未完成：Vault 主密码锁定态启动与后台错峰探针（`S5-02`）、多线程分片下载与云端轻维护（`S5-03`）待按序推进
+- 坑：① `tools/verify` 对非测试 Go 文件全局扫描字面 `"0.0.0.0"` 与 `InsecureSkipVerify: true`，局域网通配拦截必须走 `netip.Addr.IsUnspecified()` 而非字面串；② 切换局域网口令或端口热重启监听时必须先优雅关闭旧 `lanSrv` 再 `net.Listen`，且 `handleImportPairQR` 替换同 URL 旧节点时要先卸载旧 `/peer-*` 并调用 `DriverMgr.CloseAccount` 释放上游 `WebDav` 12 小时刷新协程
