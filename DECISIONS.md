@@ -133,6 +133,23 @@
 - 理由：在吸收 `GeZi-downloader` 与 RE 系下载工具高频交互优点的同时，守住 RockPan 零信任安全边界、三端编译一致性与 Apple HIG 视觉克制性。
 - 影响：切片 4 任务卡按 `S4-01`～`S4-05` 正交拆解（见 `docs/slice-4-plan.md`），全部 5 张卡保持零破坏性数据库 schema 变更。
 
+### D-017 切片 5（V1.2）真链路闭环边界：局域网共享隔离、保险箱锁定态启动与分片/写维护护栏
+- 日期：2026-12-08
+- 决定：
+  1. **局域网 WebDAV 动态启停与配对挂入 VFS**：
+     - 桌面端默认仍严格仅监听 `127.0.0.1:8730`（守住 D-013）；仅当用户在设置页显式开启「可信局域网 WebDAV 共享」时，才允许动态按选定的私网 IP（RFC1918 或 Tailscale `100.64.0.0/10`，严禁裸绑 `0.0.0.0`）启动独立局域网网关监听或热切换监听地址，并要求 ≥12 位强 BasicAuth 凭据，同时在局域网 WebDAV 根目录自动注入只读虚拟文件 `SOURCE-CODE.txt`（满足 AGPL-3.0 §13 与设计方案 §2.2）。
+     - 客户端/Android 导入 `rockpan://pair` 配对节点后，复用上游已有 `third_party/openlist/drivers/webdav` 经新建 `core/driver/webdav` 适配器（锁死 `TlsInsecureSkipVerify = false`、校验可信私网或 HTTPS）以只读优先/可配方式自动挂载至本机 `VFS`（`/peer-<id>`），使其直接出现在 Android SAF `DocumentsProvider` 与应用内文件浏览器中，零新增第三方依赖。
+  2. **Vault 主密码锁定态启动生命周期**：
+     - 当 SQLite `vault_meta.has_master_pwd = 1` 且环境变量 `ROCKPAN_MASTER_PASSWORD` 为空时，桌面端 `cmd/rockpan` 不再启动即报错退出，而是以**锁定态（Locked Mode）**拉起本机回环 `apiSrv` 与 WebView2 窗口（延迟激活 `AutoMount`、临时分享挂载与后台探针），前端展示全屏 Apple HIG 主密码解锁遮罩；经 `POST /api/vault/unlock` 验证解封 DEK 后再触发自动挂载并立即 `vault.WipeBytes` 清零明文口令。
+     - 设置/修改/关闭主密码调用已有 `Vault.ChangeMasterPassword`（O(1) 重封装 DEK，不重加密账号凭据），严禁将主密码写入日志、诊断包或任何配置文件。
+  3. **后台健康探针频率与告警门槛**：
+     - 激活已有 `probe_log` 表，后台巡检协程仅对已解锁且状态非 `disabled` 的账号按温和周期（默认启动延迟 2 分钟首次轻检，之后每 6 小时或每日一次，单账号间隔错峰）调用带 30s `ctx` 的 `List("/")` 轻量探活；连续失败达到阈值（默认 3 次）时写 `status=degraded/need_relogin` 并通过顶栏状态胶囊/横幅给出“三条人话”引导与一键重试/重登入口，绝不因高频轮询触发网盘风控。
+  4. **单大文件多线程分片下载与云端轻维护写护栏**：
+     - 激活已有 `xfer_chunk` 表，仅在非 `sequential_play`（边下边播保持首尾顺序流）且目标文件 ≥ 16 MiB、服务端确认支持 `206 Partial Content` 时启用多线程分片共写同一 `.part` 文件 `WriteAt` 偏移，并提供省流（×0.5）/标准（×1.0）/超载（×3.0，仅限单任务且 UI 显式风险提示）三档倍率。
+     - 云端文件浏览器（`RpFileBrowserSheet`）升级轻维护能力（新建目录、改名、同盘移动、跨盘流式复制），**云端删除/批量删除默认关闭**（需在设置页显式开启且执行前必须输入目标名称二次确认，遵守设计方案 §23.5 防误删红线），不引入新数据库表（审计记录写入 `RecordAuditEvent` 脱敏诊断环）。
+- 理由：打通设置页跨端扫码配对的真链路断点、激活仓库中已就绪但未接入 UI 的主密码双因子与探针表，并在严守 AGPL-3.0 §13 与防误删红线的前提下补全大文件多线程分片与轻维护闭环。
+- 影响：切片 5 任务卡按 `S5-01`～`S5-03` 正交拆解（见 `docs/slice-5-plan.md`），全部 3 张实现卡保持零新增依赖、零数据库 schema 变更。
+
 ---
 
 ## 新增格式

@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 1～4（V1 核心 27 张卡 + V1.1 体验与下载增强 6 张卡）已全量收官
-- 已完成卡片：33（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05）
-- 待开发卡片：无（待定下阶段规划或运行 `/release-build`）
+- 阶段：切片 1～4 已全量收官，切片 5（V1.2）规划卡 `S5-00` 已定稿
+- 已完成卡片：34（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00）
+- 待开发卡片：3（S5-01～S5-03）
 - 进行中：无
 - 阻塞：无
 
@@ -107,3 +107,8 @@
 - 已完成：经用户确认修正白名单后更新 `ui/design/tokens.json` 与生成 `ui/src/styles/tokens.css`、`ui/src/api/client.ts`（`?delete_temp=0|1` 与 `RockPanDesktop` 桥接），零新依赖落地 `RpSegmented.vue`、`RpProgressRing.vue`、`RpStatusPill.vue`、`RpInspector.vue` 并升级 `App.vue`、`RpBanner.vue`、`TransfersBackupView.vue`、`AccountsMountsView.vue`（顶栏毛玻璃灵动胶囊 3 秒自动回缩仅 `error` 持久横幅、宽屏 `≥1180px` 三栏 Inspector / 窄屏回退 `RpSheet`、传输单行 ≤ 3 要素与保留/删除 `.part` 双态确认、迷你网速窗）；实现 `cmd/rockpan/tray_windows.go` 纯标准库 Win32 `Shell_NotifyIconW` 托盘常驻、右键菜单与 `WM_CLOSE` 最小化持久化及 `tray_other.go` 非 Windows 桩，通过 `--smoke-test` 与全量门禁
 - 未完成：切片 4 全部 6 张卡（`S4-00`～`S4-05`）已收官，无遗留代码卡；桌面托盘右键交互与迷你悬浮窗的真实 Win32 GUI 视觉效果需在桌面窗口手动双击验证
 - 坑：① `tools/verify` 对 `ui/src/` 非注释行全局扫描字面色值与 `font-size: Npx`，SVG 环形进度轨道与状态描边必须走 CSS `currentColor` / `var(--color-ring-track)` 而非内联字面值，且 `.vue` 注释中也不可残留十六进制示例；② `cmd/rockpan/tray_windows.go` 使用 `syscall.NewCallback` 挂载主窗 `GWLP_WNDPROC` 与隐藏托盘窗口回调时，必须在包级 `sync.Once` 中只注册一次并在 `Close()` 时恢复原窗口过程与投递 `WM_APP+2` 销毁隐藏窗口，同时保持 `--smoke-test` 完全绕过托盘初始化以免阻塞无头冒烟退出
+
+## S5-00 切片 5（V1.2）架构边界锁定与三张正交任务卡拆解 ✅ 2026-12-08
+- 已完成：基于切片 4 收官后的全仓代码审计与原设计方案（v0.7）缺口核查，锁定决策 `D-017`（局域网 WebDAV 动态私网监听与 AGPL `SOURCE-CODE.txt`、配对节点经上游 `drivers/webdav` 自动挂入 VFS、Vault 锁定态安全启动、后台探针温和错峰阈值、多线程分片 `WriteAt` 与默认关闭的删除二次确认护栏），并产出 `docs/slice-5-plan.md` 与 `docs/cards/S5-00.md`～`S5-03.md`
+- 未完成：`S5-01`～`S5-03` 待按推荐顺序一卡一新对话实施（推荐先用 `v0.4.0` 做一轮真机体验验收后再开 `S5-01`）
+- 坑：局域网 WebDAV 网关切为 `AllowLAN` 时严禁裸绑全网卡通配地址，必须绑定已校私网 IP 且同步暴露根目录虚拟 `SOURCE-CODE.txt`；`Vault` 启用主密码双因子时，桌面端若直接把解封失败当致命退出会导致用户无法在 GUI 内输口令解锁，必须以锁定态拉起回环 UI 并在解锁后触发延迟 `AutoMount`
