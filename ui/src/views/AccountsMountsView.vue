@@ -29,6 +29,7 @@ import RpFileBrowserSheet, {
 } from '../components/RpFileBrowserSheet.vue'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpRow from '../components/RpRow.vue'
+import RpSegmented, { type SegmentedOption } from '../components/RpSegmented.vue'
 import RpSheet from '../components/RpSheet.vue'
 import RpSwitch from '../components/RpSwitch.vue'
 
@@ -37,11 +38,13 @@ const props = defineProps<{
   mounts: MountItem[]
   freeLetters: string[]
   loading: boolean
+  selectedMountId?: string | null
 }>()
 
 const emit = defineEmits<{
   reload: []
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
+  selectMount: [mount: MountItem]
 }>()
 
 type LoginTab = 'scan' | 'sms' | 'link' | 'token'
@@ -313,6 +316,10 @@ const availableTabs = computed(() => {
   tabs.push({ key: 'token', label: '手动填凭据' })
   return tabs
 })
+
+const loginSegmentedOptions = computed<SegmentedOption[]>(() =>
+  availableTabs.value.map((t) => ({ value: t.key, label: t.label }))
+)
 
 function stopPolling() {
   if (pollTimer !== null) {
@@ -1009,62 +1016,76 @@ async function handleExportDiagnostics() {
       :loading="loading && mounts.length === 0"
       :empty="mounts.length === 0"
       empty-text="尚未挂载盘符 — 点击上方任一网盘卡片登录即可一步挂载到 Z: 等空闲盘符"
+      footer="点击任意挂载行可在详情栏查看场景档参数、直链/中继模式、VFS 与本地路径详情。"
     >
-      <RpRow
+      <div
         v-for="m in mounts"
         :key="m.id"
-        :title="`${m.letter}  ${m.account_label || m.driver}`"
-        :subtitle="`${profileTitleFor(m.profile)}${m.effective_link_mode === 'proxy' ? ' · 本机中继保 ETag' : ' · 智能直链'} · VFS ${m.vfs_path}${m.crypt_enabled ? ' · 端到端加密' : ''}${m.read_only ? ' · 只读保护' : ''}${m.active ? ' · 已映射至资源管理器' : ' · 未挂载'}`"
-        :status-dot="m.active ? 'ok' : 'idle'"
+        class="rp-mount-row-wrap"
+        :class="{ 'rp-mount-row-wrap--selected': selectedMountId === m.id }"
+        role="button"
+        tabindex="0"
+        :aria-label="`查看挂载详情：${m.letter} ${m.account_label || m.driver}`"
+        @click="emit('selectMount', m)"
+        @keydown.enter="emit('selectMount', m)"
+        @keydown.space.prevent="emit('selectMount', m)"
       >
-        <template #trailing>
-          <button
-            v-if="m.active"
-            type="button"
-            class="rp-btn rp-btn--primary"
-            :disabled="busy"
-            :aria-label="`在应用内浏览 ${m.letter} 的云端文件并批量下载`"
-            @click="openMountCloudBrowser(m)"
-          >
-            <FolderSearch :size="15" :stroke-width="1.5" />
-            <span>浏览文件</span>
-          </button>
-          <button
-            type="button"
-            class="rp-btn rp-btn--secondary"
-            :disabled="busy"
-            :aria-label="`切换盘符 ${m.letter} 的使用场景档`"
-            @click="openProfileSwitcher(m)"
-          >
-            <SlidersHorizontal :size="15" :stroke-width="1.5" />
-            <span>场景档</span>
-          </button>
-          <button
-            v-if="m.active"
-            type="button"
-            class="rp-btn rp-btn--ghost"
-            :aria-label="`在资源管理器打开 ${m.letter}`"
-            @click="handleRevealMount(m)"
-          >
-            <FolderOpen :size="16" :stroke-width="1.5" />
-            <span>打开盘符</span>
-          </button>
-          <button
-            type="button"
-            class="rp-btn rp-btn--danger-text"
-            :aria-label="`删除挂载 ${m.letter}`"
-            @click="handleDeleteMount(m)"
-          >
-            <span>删除</span>
-          </button>
-          <RpSwitch
-            :model-value="m.active"
-            :disabled="busy"
-            :label="`切换盘符 ${m.letter} 挂载状态`"
-            @update:model-value="(val) => handleToggleMount(m, val)"
-          />
-        </template>
-      </RpRow>
+        <RpRow
+          :title="`${m.letter}  ${m.account_label || m.driver}`"
+          :subtitle="`${profileTitleFor(m.profile)}${m.effective_link_mode === 'proxy' ? ' · 本机中继保 ETag' : ' · 智能直链'} · ${m.active ? '已挂载' : '未挂载'}`"
+          :status-dot="m.active ? 'ok' : 'idle'"
+        >
+          <template #trailing>
+            <div class="rp-mount-row-wrap__actions" @click.stop>
+              <button
+                v-if="m.active"
+                type="button"
+                class="rp-btn rp-btn--primary"
+                :disabled="busy"
+                :aria-label="`在应用内浏览 ${m.letter} 的云端文件并批量下载`"
+                @click="openMountCloudBrowser(m)"
+              >
+                <FolderSearch :size="15" :stroke-width="1.5" />
+                <span>浏览文件</span>
+              </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary"
+                :disabled="busy"
+                :aria-label="`切换盘符 ${m.letter} 的使用场景档`"
+                @click="openProfileSwitcher(m)"
+              >
+                <SlidersHorizontal :size="15" :stroke-width="1.5" />
+                <span>场景档</span>
+              </button>
+              <button
+                v-if="m.active"
+                type="button"
+                class="rp-btn rp-btn--ghost"
+                :aria-label="`在资源管理器打开 ${m.letter}`"
+                @click="handleRevealMount(m)"
+              >
+                <FolderOpen :size="16" :stroke-width="1.5" />
+                <span>打开盘符</span>
+              </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--danger-text"
+                :aria-label="`删除挂载 ${m.letter}`"
+                @click="handleDeleteMount(m)"
+              >
+                <span>删除</span>
+              </button>
+              <RpSwitch
+                :model-value="m.active"
+                :disabled="busy"
+                :label="`切换盘符 ${m.letter} 挂载状态`"
+                @update:model-value="(val) => handleToggleMount(m, val)"
+              />
+            </div>
+          </template>
+        </RpRow>
+      </div>
     </RpInsetList>
 
     <!-- 已加密托管的网盘账号 -->
@@ -1117,20 +1138,12 @@ async function handleExportDiagnostics() {
       @close="closeLoginSheet"
     >
       <!-- Apple HIG Segmented 登录方式切换栏 -->
-      <div class="rp-segmented" role="tablist" aria-label="选择登录方式">
-        <button
-          v-for="tab in availableTabs"
-          :key="tab.key"
-          type="button"
-          role="tab"
-          class="rp-segmented__item"
-          :class="{ 'rp-segmented__item--active': activeTab === tab.key }"
-          :aria-selected="activeTab === tab.key"
-          @click="switchLoginTab(tab.key)"
-        >
-          {{ tab.label }}
-        </button>
-      </div>
+      <RpSegmented
+        :model-value="activeTab"
+        :options="loginSegmentedOptions"
+        aria-label="选择登录方式"
+        @update:model-value="(val) => switchLoginTab(val as LoginTab)"
+      />
 
       <!-- Google 独立代理前置行（自动记忆上次端口） -->
       <div v-if="loginForm.driver === 'GoogleDrive'">
@@ -1864,39 +1877,39 @@ async function handleExportDiagnostics() {
   background-color: var(--color-accent-tint);
 }
 
-.rp-badge--exp {
-  color: var(--color-orange);
-  background-color: var(--color-orange-tint);
+.rp-mount-row-wrap {
+  cursor: pointer;
+  border-top: 1px solid var(--color-separator);
+  transition: background-color var(--dur-fast) var(--ease-press);
 }
 
-.rp-segmented {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: 1fr;
-  gap: var(--space-1);
-  padding: var(--space-1);
-  border-radius: var(--radius-sm);
+.rp-mount-row-wrap:first-child {
+  border-top: none;
+}
+
+.rp-mount-row-wrap:hover {
   background-color: var(--color-bg-secondary);
 }
 
-.rp-segmented__item {
-  min-height: 2.25rem;
-  padding: 0 var(--space-2);
-  border: none;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  color: var(--color-label-secondary);
-  font-size: var(--text-footnote);
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ease-press),
-    color var(--dur-fast) var(--ease-press);
+.rp-mount-row-wrap--selected {
+  background-color: var(--color-accent-tint);
 }
 
-.rp-segmented__item--active {
-  background-color: var(--color-bg-tertiary);
-  color: var(--color-label-primary);
-  box-shadow: var(--shadow-card);
+.rp-mount-row-wrap:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.rp-mount-row-wrap__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-badge--exp {
+  color: var(--color-orange);
+  background-color: var(--color-orange-tint);
 }
 
 .rp-consent-box {

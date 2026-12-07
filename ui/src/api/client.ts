@@ -365,9 +365,24 @@ export interface AndroidHostBridge {
   getDeviceInfo?: () => string
 }
 
+export interface DesktopHostState {
+  mini_mode: boolean
+  minimize_to_tray: boolean
+  tray_ready: boolean
+}
+
+export interface DesktopHostBridge {
+  getState: () => Promise<DesktopHostState>
+  setMiniMode: (enable: boolean) => Promise<DesktopHostState>
+  setMinimizeToTray: (enable: boolean) => Promise<DesktopHostState>
+  hideToTray: () => Promise<void>
+  quit: () => Promise<void>
+}
+
 declare global {
   interface Window {
     RockPanAndroid?: AndroidHostBridge
+    RockPanDesktop?: DesktopHostBridge
   }
 }
 
@@ -663,8 +678,13 @@ export const api = {
       method: 'POST'
     })
   },
-  deleteXferTask(id: string): Promise<{ ok: boolean }> {
-    return requestJSON(`/api/xfer/tasks/${encodeURIComponent(id)}`, {
+  deleteXferTask(
+    id: string,
+    deleteTemp?: boolean
+  ): Promise<{ ok: boolean; delete_temp?: boolean }> {
+    const qs =
+      typeof deleteTemp === 'boolean' ? `?delete_temp=${deleteTemp ? '1' : '0'}` : ''
+    return requestJSON(`/api/xfer/tasks/${encodeURIComponent(id)}${qs}`, {
       method: 'DELETE'
     })
   },

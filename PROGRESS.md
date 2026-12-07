@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 1～3（V1 核心 27 张卡）已全量收官；切片 4（V1.1 体验与下载增强）已完成 `S4-00`～`S4-04`，待推进 `S4-05`
-- 已完成卡片：32（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～04）
-- 待开发卡片：`S4-05`（见 `docs/slice-4-plan.md`）
+- 阶段：切片 1～4（V1 核心 27 张卡 + V1.1 体验与下载增强 6 张卡）已全量收官
+- 已完成卡片：33（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05）
+- 待开发卡片：无（待定下阶段规划或运行 `/release-build`）
 - 进行中：无
 - 阻塞：无
 
@@ -102,3 +102,8 @@
 - 已完成：零新依赖、零 schema 变更落地 `core/api/external_bridge_handlers.go`（Vault 加密存储 `rpc_secret`、10s `ctx` Aria2/Motrix JSON-RPC 2.0 握手与推送 6h `127.0.0.1` HMAC 免密流、无 shell `exec.Command` 外部播放器自动探测调起及 `/__part_stream/` 边下边播 `.part` HMAC Range 流），接线 `core/api/server.go` 与 `cmd/rockpan/main.go`，并在 `SettingsView.vue`、`RpFileBrowserSheet.vue`、`CryptShareView.vue` 与 `TransfersBackupView.vue` 新增联动入口
 - 未完成：切片 4 收官卡 `S4-05`（顶栏灵动状态胶囊与宽屏 `RpInspector` 传输详情面板）待推进
 - 坑：① `core/errs.HTTPStatus(errs.ErrConflict)` 统一映射为 WebDAV `412 Precondition Failed`，外部播放器的“边下边播未就绪”拦截须在桥接层显式转为 `409 Conflict`；② `sequential_play` 开启后 `.part` 稀疏尾部预取会直接撑大 `os.Stat` 体积，`/__part_stream/` 端点必须在签名校验后二次核验 `Playable` 状态才能交由 `http.ServeContent` 响应 64 位 `Range` 拖动
+
+## S4-05 Apple HIG 交互升级（顶栏灵动胶囊、宽屏 Inspector、环形进度）与桌面托盘驻留 ✅ 2026-12-08
+- 已完成：经用户确认修正白名单后更新 `ui/design/tokens.json` 与生成 `ui/src/styles/tokens.css`、`ui/src/api/client.ts`（`?delete_temp=0|1` 与 `RockPanDesktop` 桥接），零新依赖落地 `RpSegmented.vue`、`RpProgressRing.vue`、`RpStatusPill.vue`、`RpInspector.vue` 并升级 `App.vue`、`RpBanner.vue`、`TransfersBackupView.vue`、`AccountsMountsView.vue`（顶栏毛玻璃灵动胶囊 3 秒自动回缩仅 `error` 持久横幅、宽屏 `≥1180px` 三栏 Inspector / 窄屏回退 `RpSheet`、传输单行 ≤ 3 要素与保留/删除 `.part` 双态确认、迷你网速窗）；实现 `cmd/rockpan/tray_windows.go` 纯标准库 Win32 `Shell_NotifyIconW` 托盘常驻、右键菜单与 `WM_CLOSE` 最小化持久化及 `tray_other.go` 非 Windows 桩，通过 `--smoke-test` 与全量门禁
+- 未完成：切片 4 全部 6 张卡（`S4-00`～`S4-05`）已收官，无遗留代码卡；桌面托盘右键交互与迷你悬浮窗的真实 Win32 GUI 视觉效果需在桌面窗口手动双击验证
+- 坑：① `tools/verify` 对 `ui/src/` 非注释行全局扫描字面色值与 `font-size: Npx`，SVG 环形进度轨道与状态描边必须走 CSS `currentColor` / `var(--color-ring-track)` 而非内联字面值，且 `.vue` 注释中也不可残留十六进制示例；② `cmd/rockpan/tray_windows.go` 使用 `syscall.NewCallback` 挂载主窗 `GWLP_WNDPROC` 与隐藏托盘窗口回调时，必须在包级 `sync.Once` 中只注册一次并在 `Close()` 时恢复原窗口过程与投递 `WM_APP+2` 销毁隐藏窗口，同时保持 `--smoke-test` 完全绕过托盘初始化以免阻塞无头冒烟退出

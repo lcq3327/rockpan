@@ -17,6 +17,7 @@ const emit = defineEmits<{
     class="rp-banner"
     :class="`rp-banner--${tone}`"
     :role="tone === 'error' || tone === 'warn' ? 'alert' : 'status'"
+    :aria-live="tone === 'error' ? 'assertive' : 'polite'"
   >
     <Check v-if="tone === 'success'" :size="18" :stroke-width="1.5" />
     <AlertTriangle v-else :size="18" :stroke-width="1.5" />

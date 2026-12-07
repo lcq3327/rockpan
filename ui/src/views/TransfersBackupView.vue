@@ -1,15 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
   FolderOpen,
   FolderSync,
-  Pause,
-  Play,
   Plus,
   RefreshCw,
-  Send,
   Trash2,
   X
 } from 'lucide-vue-next'
@@ -18,26 +15,37 @@ import {
   type AccountItem,
   type BackupJobItem,
   type MountItem,
+  type XferEngineSummary,
   type XferTaskItem
 } from '../api/client'
 import RpFileBrowserSheet, {
   type BrowserSelectedResult
 } from '../components/RpFileBrowserSheet.vue'
 import RpInsetList from '../components/RpInsetList.vue'
+import RpProgressRing from '../components/RpProgressRing.vue'
 import RpRow from '../components/RpRow.vue'
+import RpSegmented, { type SegmentedOption } from '../components/RpSegmented.vue'
 import RpSheet from '../components/RpSheet.vue'
 import RpSwitch from '../components/RpSwitch.vue'
 
 const props = defineProps<{
   accounts: AccountItem[]
   mounts: MountItem[]
+  selectedTaskId?: string | null
+  refreshTick?: number
 }>()
 
 const emit = defineEmits<{
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
   activeCount: [count: number]
+  telemetry: [payload: { tasks: XferTaskItem[]; summary: XferEngineSummary | null }]
+  selectTask: [task: XferTaskItem]
+  taskDeleted: [taskId: string]
 }>()
 
+type TransferSegment = 'active' | 'done' | 'backup'
+
+const activeSegment = ref<TransferSegment>('active')
 const tasks = ref<XferTaskItem[]>([])
 const backupJobs = ref<BackupJobItem[]>([])
 const loading = ref(false)
@@ -45,6 +53,7 @@ const busy = ref(false)
 
 const showBackupSheet = ref(false)
 const showTaskSheet = ref(false)
+const deleteConfirmTask = ref<XferTaskItem | null>(null)
 
 const backupForm = reactive({
   accountId: '',
@@ -93,11 +102,23 @@ const pickerState = reactive<{
 
 let pollTimer: number | null = null
 
+const activeTasks = computed(() => tasks.value.filter((t) => t.status !== 'done'))
+const doneTasks = computed(() => tasks.value.filter((t) => t.status === 'done'))
+const displayedTasks = computed(() =>
+  activeSegment.value === 'done' ? doneTasks.value : activeTasks.value
+)
+
+const segmentOptions = computed<SegmentedOption[]>(() => [
+  { value: 'active', label: '进行中', count: activeTasks.value.length },
+  { value: 'done', label: '已完成', count: doneTasks.value.length },
+  { value: 'backup', label: '自动备份', count: backupJobs.value.length }
+])
+
 const runningOrQueuedCount = computed(
   () => tasks.value.filter((t) => t.status === 'running' || t.status === 'queued').length
 )
 
-const hasDoneTasks = computed(() => tasks.value.some((t) => t.status === 'done'))
+const hasDoneTasks = computed(() => doneTasks.value.length > 0)
 
 function mountRootForAccount(accId: string): string {
   const m = props.mounts.find((item) => item.account_id === accId && item.active)
@@ -119,6 +140,10 @@ async function loadData(silent = false) {
     tasks.value = tRes.tasks
     backupJobs.value = bRes.jobs
     emit('activeCount', runningOrQueuedCount.value)
+    emit('telemetry', {
+      tasks: tRes.tasks,
+      summary: tRes.summary ?? null
+    })
   } catch (err) {
     if (!silent) {
       emit('notify', 'error', err instanceof Error ? err.message : '读取传输队列失败')
@@ -127,6 +152,13 @@ async function loadData(silent = false) {
     if (!silent) loading.value = false
   }
 }
+
+watch(
+  () => props.refreshTick,
+  () => {
+    loadData(true)
+  }
+)
 
 onMounted(() => {
   loadData()
@@ -443,12 +475,38 @@ async function handleResumeTask(t: XferTaskItem) {
   }
 }
 
-async function handleDeleteTask(t: XferTaskItem) {
+async function handleRingToggle(t: XferTaskItem) {
+  if (t.status === 'running' || t.status === 'queued') {
+    await handlePauseTask(t)
+  } else if (t.status === 'paused' || t.status === 'failed') {
+    await handleResumeTask(t)
+  }
+}
+
+function handleRequestDeleteTask(t: XferTaskItem) {
+  if (t.status === 'done') {
+    void executeDeleteTask(t, false)
+    return
+  }
+  deleteConfirmTask.value = t
+}
+
+async function executeDeleteTask(t: XferTaskItem, deleteTemp: boolean) {
+  busy.value = true
   try {
-    await api.deleteXferTask(t.id)
+    await api.deleteXferTask(t.id, deleteTemp)
+    deleteConfirmTask.value = null
+    emit('taskDeleted', t.id)
+    emit(
+      'notify',
+      'info',
+      deleteTemp ? '已删除任务并清理本地 .part 临时文件' : '已移除任务记录（保留本地 .part 断点）'
+    )
     await loadData(true)
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '删除任务失败')
+  } finally {
+    busy.value = false
   }
 }
 
@@ -456,37 +514,10 @@ async function handleClearDone() {
   busy.value = true
   try {
     await api.clearDoneXferTasks()
+    emit('notify', 'info', '已清理已完成传输记录')
     await loadData(true)
   } finally {
     busy.value = false
-  }
-}
-
-async function handlePlayTask(t: XferTaskItem) {
-  try {
-    const res = await api.openExternalPlayer({ xfer_task_id: t.id })
-    if (!res.launched && res.stream_url) {
-      try {
-        await navigator.clipboard.writeText(res.stream_url)
-        emit('notify', 'info', `${res.message}（已复制 6 小时 HMAC 流地址到剪贴板）`)
-      } catch {
-        emit('notify', 'info', `${res.message}：${res.stream_url}`)
-      }
-    } else {
-      emit('notify', 'success', res.message)
-    }
-  } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '唤起外部播放器失败')
-  }
-}
-
-async function handlePushTaskToRPC(t: XferTaskItem) {
-  if (!t.vfs_path) return
-  try {
-    const res = await api.pushExternalRPC({ vfs_path: t.vfs_path })
-    emit('notify', 'success', `已通过本机 HMAC 流推送至 ${res.endpoint}`)
-  } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '推送 Aria2 / Motrix RPC 失败')
   }
 }
 
@@ -502,32 +533,53 @@ function formatBytes(bytes: number): string {
   return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`
 }
 
+function formatSpeed(bps?: number): string {
+  if (!bps || bps <= 0) return ''
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s']
+  let idx = 0
+  let val = bps
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx++
+  }
+  return `${val.toFixed(idx <= 1 ? 0 : 1)} ${units[idx]}`
+}
+
+function formatETA(sec?: number): string {
+  if (!sec || sec <= 0) return ''
+  if (sec < 60) return `剩余 ${sec}s`
+  const min = Math.floor(sec / 60)
+  const remSec = sec % 60
+  if (min < 60) return `剩余 ${min}m${remSec > 0 ? remSec + 's' : ''}`
+  const hrs = Math.floor(min / 60)
+  return `剩余 ${hrs}h${min % 60}m`
+}
+
 function progressPercent(t: XferTaskItem): number {
   if (t.status === 'done') return 100
   if (t.total_bytes <= 0) return 0
   return Math.min(100, Math.round((t.done_bytes / t.total_bytes) * 100))
 }
 
-function statusDotForTask(status: XferTaskItem['status']): 'ok' | 'degraded' | 'error' | 'idle' {
-  if (status === 'done') return 'ok'
-  if (status === 'running') return 'degraded'
-  if (status === 'failed') return 'error'
-  return 'idle'
+function taskTitle(t: XferTaskItem): string {
+  const raw = t.direction === 'upload' ? t.local_path : t.vfs_path
+  return shortLeafName(raw) || raw || t.id
 }
 
-function statusLabelForTask(t: XferTaskItem): string {
-  switch (t.status) {
-    case 'running':
-      return '传输中'
-    case 'queued':
-      return '排队中'
-    case 'paused':
-      return '已暂停（保留断点）'
-    case 'done':
-      return '已完成'
-    case 'failed':
-      return `失败：${t.err_msg || '网络中断，可点击续传重试'}`
+function taskSummaryLine(t: XferTaskItem): string {
+  const pct = `${progressPercent(t)}%`
+  if (t.status === 'running') {
+    const spd = formatSpeed(t.speed_bps)
+    const eta = formatETA(t.eta_sec)
+    const parts = [spd || `${pct} · 传输中`]
+    if (eta) parts.push(eta)
+    if (t.direction === 'download' && t.playable) parts.push('边下边播就绪')
+    return parts.join(' · ')
   }
+  if (t.status === 'queued') return `${pct} · 排队中`
+  if (t.status === 'paused') return `${pct} · 已暂停`
+  if (t.status === 'done') return `${formatBytes(t.total_bytes)} · 已完成`
+  return `${pct} · 失败（点此查看详情）`
 }
 </script>
 
@@ -552,8 +604,33 @@ function statusLabelForTask(t: XferTaskItem): string {
       </div>
     </header>
 
+    <div class="rp-section-bar">
+      <RpSegmented
+        :model-value="activeSegment"
+        :options="segmentOptions"
+        aria-label="筛选传输或自动备份视图"
+        @update:model-value="(val) => (activeSegment = val as TransferSegment)"
+      />
+      <div class="rp-section-bar__btns">
+        <button type="button" class="rp-btn rp-btn--ghost" @click="loadData()">
+          <RefreshCw :size="15" :stroke-width="1.5" />
+          <span>刷新</span>
+        </button>
+        <button
+          v-if="activeSegment === 'done' && hasDoneTasks"
+          type="button"
+          class="rp-btn rp-btn--ghost"
+          :disabled="busy"
+          @click="handleClearDone"
+        >
+          <span>清理已完成</span>
+        </button>
+      </div>
+    </div>
+
     <!-- 本地 -> 网盘单向增量备份规则（D-003） -->
     <RpInsetList
+      v-if="activeSegment === 'backup'"
       title="本地 → 网盘单向增量备份（D-003）"
       :loading="loading && backupJobs.length === 0"
       :empty="backupJobs.length === 0"
@@ -589,127 +666,71 @@ function statusLabelForTask(t: XferTaskItem): string {
       </RpRow>
     </RpInsetList>
 
-    <!-- 分片断点传输队列 -->
-    <div class="rp-section-bar">
-      <span class="rp-section-bar__title">分片断点传输队列</span>
-      <div class="rp-section-bar__btns">
-        <button type="button" class="rp-btn rp-btn--ghost" @click="loadData()">
-          <RefreshCw :size="15" :stroke-width="1.5" />
-          <span>刷新</span>
-        </button>
-        <button
-          v-if="hasDoneTasks"
-          type="button"
-          class="rp-btn rp-btn--ghost"
-          :disabled="busy"
-          @click="handleClearDone"
-        >
-          <span>清理已完成</span>
-        </button>
-      </div>
-    </div>
-
+    <!-- 分片断点传输队列（单行严格 ≤ 3 要素，详情收归 Inspector） -->
     <RpInsetList
-      :loading="loading && tasks.length === 0"
-      :empty="tasks.length === 0"
-      empty-text="当前没有传输任务"
+      v-else
+      :loading="loading && displayedTasks.length === 0"
+      :empty="displayedTasks.length === 0"
+      :empty-text="
+        activeSegment === 'done'
+          ? '暂无已完成的传输记录'
+          : '当前没有进行中的传输任务 — 点击「新建传输」或直接拖放文件进窗口即可上传'
+      "
+      footer="点击任意传输行可在右侧详情栏查看实时速率、ETA、看门狗重连次数与边下边播/外部推送操作。"
     >
-      <div v-for="t in tasks" :key="t.id" class="rp-task-item">
-        <div class="rp-task-item__row">
-          <div class="rp-task-item__info">
-            <div class="rp-task-item__title-line">
-              <ArrowUpFromLine
-                v-if="t.direction === 'upload'"
-                :size="16"
-                :stroke-width="1.6"
-                class="rp-task-item__icon"
-              />
-              <ArrowDownToLine
-                v-else
-                :size="16"
-                :stroke-width="1.6"
-                class="rp-task-item__icon"
-              />
-              <span
-                class="rp-status-dot"
-                :class="`rp-status-dot--${statusDotForTask(t.status)}`"
-              />
-              <span class="rp-task-item__name">
-                {{ t.direction === 'upload' ? t.local_path : t.vfs_path }}
-              </span>
-              <span
-                v-if="t.direction === 'download' && t.playable && t.status !== 'done'"
-                class="rp-playable-badge"
-              >
-                边下边播就绪
-              </span>
-            </div>
-            <div class="rp-task-item__meta">
-              {{ formatBytes(t.done_bytes) }} / {{ formatBytes(t.total_bytes) }}
-              ({{ progressPercent(t) }}%)
-              <template v-if="t.speed_bps && t.speed_bps > 0">
-                · {{ formatBytes(t.speed_bps) }}/s
-              </template>
-              · {{ statusLabelForTask(t) }}
-            </div>
-          </div>
+      <div
+        v-for="t in displayedTasks"
+        :key="t.id"
+        class="rp-task-item"
+        :class="{ 'rp-task-item--selected': selectedTaskId === t.id }"
+        role="button"
+        tabindex="0"
+        :aria-label="`查看任务详情：${taskTitle(t)}`"
+        @click="emit('selectTask', t)"
+        @keydown.enter="emit('selectTask', t)"
+        @keydown.space.prevent="emit('selectTask', t)"
+      >
+        <div class="rp-task-item__lead" aria-hidden="true">
+          <ArrowUpFromLine
+            v-if="t.direction === 'upload'"
+            :size="18"
+            :stroke-width="1.6"
+            class="rp-task-item__icon"
+          />
+          <ArrowDownToLine
+            v-else
+            :size="18"
+            :stroke-width="1.6"
+            class="rp-task-item__icon"
+          />
+        </div>
 
-          <div class="rp-task-item__actions">
-            <button
-              v-if="t.direction === 'download' && (t.playable || t.status === 'done')"
-              type="button"
-              class="rp-btn rp-btn--secondary"
-              :aria-label="`使用外部播放器播放 ${t.id}`"
-              @click="handlePlayTask(t)"
-            >
-              <Play :size="14" :stroke-width="1.6" />
-              <span>播放</span>
-            </button>
-            <button
-              v-if="t.direction === 'download' && t.vfs_path"
-              type="button"
-              class="rp-btn rp-btn--ghost"
-              :aria-label="`推送 ${t.id} 至 Aria2 / Motrix`"
-              title="推送至 Aria2 / Motrix"
-              @click="handlePushTaskToRPC(t)"
-            >
-              <Send :size="14" :stroke-width="1.5" />
-            </button>
-            <button
-              v-if="t.status === 'running' || t.status === 'queued'"
-              type="button"
-              class="rp-btn rp-btn--secondary"
-              @click="handlePauseTask(t)"
-            >
-              <Pause :size="14" :stroke-width="1.6" />
-              <span>暂停</span>
-            </button>
-            <button
-              v-else-if="t.status === 'paused' || t.status === 'failed'"
-              type="button"
-              class="rp-btn rp-btn--primary"
-              @click="handleResumeTask(t)"
-            >
-              <Play :size="14" :stroke-width="1.6" />
-              <span>续传</span>
-            </button>
-            <button
-              type="button"
-              class="rp-btn rp-btn--ghost"
-              :aria-label="`删除任务 ${t.id}`"
-              @click="handleDeleteTask(t)"
-            >
-              <Trash2 :size="15" :stroke-width="1.5" />
-            </button>
+        <div class="rp-task-item__info">
+          <div class="rp-task-item__name">{{ taskTitle(t) }}</div>
+          <div
+            class="rp-task-item__meta"
+            :class="{ 'rp-task-item__meta--err': t.status === 'failed' }"
+          >
+            {{ taskSummaryLine(t) }}
           </div>
         </div>
 
-        <div class="rp-progress">
-          <div
-            class="rp-progress__fill"
-            :class="{ 'rp-progress__fill--done': t.status === 'done' }"
-            :style="{ width: `${progressPercent(t)}%` }"
+        <div class="rp-task-item__actions" @click.stop>
+          <RpProgressRing
+            :percent="progressPercent(t)"
+            :status="t.status"
+            :disabled="busy"
+            @toggle="handleRingToggle(t)"
           />
+          <button
+            type="button"
+            class="rp-task-item__del"
+            :disabled="busy"
+            :aria-label="`移除或删除任务 ${taskTitle(t)}`"
+            @click="handleRequestDeleteTask(t)"
+          >
+            <Trash2 :size="16" :stroke-width="1.5" />
+          </button>
         </div>
       </div>
     </RpInsetList>
@@ -1021,6 +1042,44 @@ function statusLabelForTask(t: XferTaskItem): string {
       </template>
     </RpSheet>
 
+    <!-- 双态取消/删除未完成传输确认 Sheet（隔离保留 .part 与彻底删除） -->
+    <RpSheet
+      :open="Boolean(deleteConfirmTask)"
+      title="移除未完成传输任务"
+      @close="deleteConfirmTask = null"
+    >
+      <template v-if="deleteConfirmTask">
+        <p class="rp-del-sheet__desc">
+          任务「{{ taskTitle(deleteConfirmTask) }}」尚未完成。您可以仅移除队列记录并保留本地
+          <code>.part</code> 断点文件以备后续续传，或彻底清理本地临时文件释放磁盘空间。
+        </p>
+        <div class="rp-del-sheet__choices">
+          <button
+            type="button"
+            class="rp-btn rp-btn--ghost rp-del-sheet__btn"
+            :disabled="busy"
+            @click="executeDeleteTask(deleteConfirmTask, false)"
+          >
+            仅移除记录（保留 .part）
+          </button>
+          <div class="rp-del-sheet__divider" />
+          <button
+            type="button"
+            class="rp-btn rp-btn--danger-solid rp-del-sheet__btn"
+            :disabled="busy"
+            @click="executeDeleteTask(deleteConfirmTask, true)"
+          >
+            彻底删除任务及本地 .part 临时文件
+          </button>
+        </div>
+      </template>
+      <template #footer>
+        <button type="button" class="rp-btn rp-btn--ghost" @click="deleteConfirmTask = null">
+          返回队列
+        </button>
+      </template>
+    </RpSheet>
+
     <!-- 可复用云端 / 本地安全目录与多文件选择器 Sheet -->
     <RpFileBrowserSheet
       :open="pickerState.open"
@@ -1064,16 +1123,11 @@ function statusLabelForTask(t: XferTaskItem): string {
 
 .rp-section-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  margin: var(--space-6) 0 var(--space-2);
-  padding: 0 var(--space-2);
-}
-
-.rp-section-bar__title {
-  font-size: var(--text-subheadline);
-  font-weight: 600;
-  color: var(--color-label-secondary);
+  gap: var(--space-3);
+  margin: 0 0 var(--space-4);
 }
 
 .rp-section-bar__btns {
@@ -1084,37 +1138,47 @@ function statusLabelForTask(t: XferTaskItem): string {
 
 .rp-task-item {
   display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 4rem;
   padding: var(--space-3) var(--space-4);
   border-bottom: 1px solid var(--color-separator);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-press);
 }
 
 .rp-task-item:last-child {
   border-bottom: none;
 }
 
-.rp-task-item__row {
+.rp-task-item:hover {
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-task-item--selected {
+  background-color: var(--color-accent-tint);
+}
+
+.rp-task-item:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.rp-task-item__lead {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent);
+  flex-shrink: 0;
 }
 
 .rp-task-item__info {
   flex: 1;
   min-width: 0;
-}
-
-.rp-task-item__title-line {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.rp-task-item__icon {
-  color: var(--color-accent);
-  flex-shrink: 0;
 }
 
 .rp-task-item__name {
@@ -1130,54 +1194,81 @@ function statusLabelForTask(t: XferTaskItem): string {
   margin-top: var(--space-1);
   font-size: var(--text-footnote);
   color: var(--color-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-task-item__meta--err {
+  color: var(--color-red);
 }
 
 .rp-task-item__actions {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-}
-
-.rp-progress {
-  width: 100%;
-  height: 0.375rem;
-  border-radius: var(--radius-pill);
-  background-color: var(--color-bg-secondary);
-  overflow: hidden;
-}
-
-.rp-progress__fill {
-  height: 100%;
-  border-radius: var(--radius-pill);
-  background-color: var(--color-accent);
-  transition: width var(--dur-normal) var(--ease-press);
-}
-
-.rp-progress__fill--done {
-  background-color: var(--color-green);
-}
-
-.rp-status-dot {
-  width: 0.5rem;
-  height: 0.5rem;
-  border-radius: var(--radius-pill);
+  gap: var(--space-1);
   flex-shrink: 0;
 }
 
-.rp-status-dot--ok {
-  background-color: var(--color-green);
+.rp-task-item__del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-secondary);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-press),
+    color var(--dur-fast) var(--ease-press);
 }
 
-.rp-status-dot--degraded {
-  background-color: var(--color-accent);
+.rp-task-item__del:hover:not(:disabled) {
+  background-color: var(--color-red-tint);
+  color: var(--color-red);
 }
 
-.rp-status-dot--error {
+.rp-task-item__del:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.rp-del-sheet__desc {
+  margin: 0;
+  font-size: var(--text-body);
+  color: var(--color-label-secondary);
+  line-height: 1.5;
+}
+
+.rp-del-sheet__choices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.rp-del-sheet__divider {
+  height: 1px;
+  background-color: var(--color-separator);
+  margin: var(--space-1) 0;
+}
+
+.rp-del-sheet__btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.rp-btn--danger-solid {
   background-color: var(--color-red);
+  color: var(--color-accent-contrast);
 }
 
-.rp-status-dot--idle {
-  background-color: var(--color-gray);
+@media (prefers-reduced-motion: reduce) {
+  .rp-task-item,
+  .rp-task-item__del {
+    transition: none;
+  }
 }
 
 .rp-inline-toggle {

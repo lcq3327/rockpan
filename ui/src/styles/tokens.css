@@ -23,6 +23,9 @@
   --color-switch-track: rgba(120, 120, 128, 0.18);
   --color-switch-knob: #FFFFFF;
   --color-focus: #007AFF;
+  --color-ring-track: rgba(120, 120, 128, 0.20);
+  --color-segment-bg: rgba(118, 118, 128, 0.12);
+  --color-segment-active: #FFFFFF;
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.08);
   --shadow-sheet: 0 20px 48px rgba(0, 0, 0, 0.18);
   --shadow-knob: 0 2px 6px rgba(0, 0, 0, 0.18);
@@ -81,6 +84,9 @@
   --color-switch-track: rgba(120, 120, 128, 0.36);
   --color-switch-knob: #FFFFFF;
   --color-focus: #0A84FF;
+  --color-ring-track: rgba(120, 120, 128, 0.38);
+  --color-segment-bg: rgba(118, 118, 128, 0.28);
+  --color-segment-active: #3A3A3C;
   --shadow-card: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   --shadow-sheet: 0 20px 48px rgba(0, 0, 0, 0.56);
   --shadow-knob: 0 2px 6px rgba(0, 0, 0, 0.42);
@@ -110,6 +116,9 @@
   --color-switch-track: rgba(120, 120, 128, 0.36);
   --color-switch-knob: #FFFFFF;
   --color-focus: #0A84FF;
+  --color-ring-track: rgba(120, 120, 128, 0.38);
+  --color-segment-bg: rgba(118, 118, 128, 0.28);
+  --color-segment-active: #3A3A3C;
   --shadow-card: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   --shadow-sheet: 0 20px 48px rgba(0, 0, 0, 0.56);
   --shadow-knob: 0 2px 6px rgba(0, 0, 0, 0.42);

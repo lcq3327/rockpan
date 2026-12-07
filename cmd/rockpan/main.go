@@ -235,6 +235,7 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 		return runSmokeVerify(apiSrv)
 	}
 
+	configureDesktopHost(st)
 	return runDesktopWebView("RockPan — 统一网盘挂载客户端", apiSrv.LaunchURL())
 }
 
