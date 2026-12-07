@@ -13,8 +13,10 @@ import {
   Folder,
   HardDrive,
   Home,
+  Play,
   RefreshCw,
   Search,
+  Send,
   X
 } from 'lucide-vue-next'
 import {
@@ -77,6 +79,8 @@ const errorMsg = ref('')
 const keyword = ref('')
 const selectedSet = ref<Set<string>>(new Set())
 const selectedAccountMap = ref<Record<string, string>>({})
+const bridgeBusy = ref(false)
+const bridgeBanner = ref<{ tone: 'info' | 'success' | 'error'; text: string } | null>(null)
 
 let fetchSeq = 0
 
@@ -284,6 +288,97 @@ function clearSelection() {
   selectedSet.value = new Set()
 }
 
+const showVFSExternalActions = computed(
+  () => props.source === 'vfs' && currentPath.value !== '' && currentPath.value !== '/'
+)
+
+const selectedVFSFilePaths = computed(() => {
+  const byPath = new Map(rows.value.map((r) => [r.path, r]))
+  const out: string[] = []
+  for (const p of selectedSet.value) {
+    const row = byPath.get(p)
+    if (!row || !row.isDir) {
+      out.push(p)
+    }
+  }
+  return out
+})
+
+async function handlePushRowToRPC(row: UnifiedBrowserRow) {
+  if (row.isDir || bridgeBusy.value) return
+  bridgeBusy.value = true
+  bridgeBanner.value = null
+  try {
+    const res = await api.pushExternalRPC({ vfs_path: row.path, out: row.name })
+    bridgeBanner.value = {
+      tone: 'success',
+      text: `已推送「${row.name}」至 Aria2 / Motrix (${res.endpoint})`
+    }
+  } catch (err) {
+    bridgeBanner.value = {
+      tone: 'error',
+      text: err instanceof Error ? err.message : '推送 Aria2 / Motrix RPC 失败'
+    }
+  } finally {
+    bridgeBusy.value = false
+  }
+}
+
+async function handlePushSelectedToRPC() {
+  if (selectedVFSFilePaths.value.length === 0 || bridgeBusy.value) return
+  bridgeBusy.value = true
+  bridgeBanner.value = null
+  try {
+    const res = await api.pushExternalRPC({ vfs_paths: selectedVFSFilePaths.value })
+    bridgeBanner.value = {
+      tone: 'success',
+      text: `已将 ${res.pushed_count} 个云端文件通过本机 HMAC 流推送至 Aria2 / Motrix`
+    }
+  } catch (err) {
+    bridgeBanner.value = {
+      tone: 'error',
+      text: err instanceof Error ? err.message : '批量推送 Aria2 / Motrix 失败'
+    }
+  } finally {
+    bridgeBusy.value = false
+  }
+}
+
+async function handleOpenRowInPlayer(row: UnifiedBrowserRow) {
+  if (row.isDir || bridgeBusy.value) return
+  bridgeBusy.value = true
+  bridgeBanner.value = null
+  try {
+    const res = await api.openExternalPlayer({ vfs_path: row.path })
+    if (!res.launched && res.stream_url) {
+      try {
+        await navigator.clipboard.writeText(res.stream_url)
+        bridgeBanner.value = {
+          tone: 'info',
+          text: `${res.message}（已复制 6 小时 HMAC 流地址到剪贴板）`
+        }
+      } catch {
+        bridgeBanner.value = {
+          tone: 'info',
+          text: `${res.message}：${res.stream_url}`
+        }
+      }
+    } else {
+      bridgeBanner.value = {
+        tone: 'success',
+        text: res.message
+      }
+    }
+  } catch (err) {
+    bridgeBanner.value = {
+      tone: 'error',
+      text: err instanceof Error ? err.message : '唤起外部播放器失败'
+    }
+  } finally {
+    bridgeBusy.value = false
+  }
+}
+
 function handleConfirm() {
   if (!canConfirm.value) return
   if (props.mode === 'dir') {
@@ -345,6 +440,7 @@ watch(
       rows.value = []
       selectedSet.value = new Set()
       selectedAccountMap.value = {}
+      bridgeBanner.value = null
       const startPath = props.source === 'vfs' ? props.initialPath || '/' : props.initialPath || ''
       fetchDirectory(startPath)
     }
@@ -465,6 +561,22 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
       </div>
 
       <!-- 主列表区：覆盖 Skeleton 加载态 / 错误态 / 空目录态 / 条目列表 -->
+      <div
+        v-if="bridgeBanner"
+        class="rp-fb-banner"
+        :class="`rp-fb-banner--${bridgeBanner.tone}`"
+      >
+        <span>{{ bridgeBanner.text }}</span>
+        <button
+          type="button"
+          class="rp-fb-banner__close"
+          aria-label="关闭外部联动提示"
+          @click="bridgeBanner = null"
+        >
+          <X :size="14" :stroke-width="1.5" />
+        </button>
+      </div>
+
       <div class="rp-fb-list" role="listbox" :aria-multiselectable="mode === 'multi'">
         <!-- 1. Skeleton 加载态 -->
         <div v-if="loading" class="rp-fb-skeleton" aria-busy="true" aria-label="正在加载目录">
@@ -577,6 +689,29 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
                 class="rp-fb-row__chevron"
               />
             </button>
+
+            <div v-if="showVFSExternalActions && !row.isDir" class="rp-fb-row__actions">
+              <button
+                type="button"
+                class="rp-fb-icon-btn"
+                :disabled="bridgeBusy"
+                :aria-label="`用外部播放器播放 ${row.name}`"
+                title="外部播放器播放 (HMAC 流)"
+                @click.stop="handleOpenRowInPlayer(row)"
+              >
+                <Play :size="15" :stroke-width="1.5" />
+              </button>
+              <button
+                type="button"
+                class="rp-fb-icon-btn"
+                :disabled="bridgeBusy"
+                :aria-label="`推送 ${row.name} 至 Aria2 / Motrix`"
+                title="推送至 Aria2 / Motrix"
+                @click.stop="handlePushRowToRPC(row)"
+              >
+                <Send :size="15" :stroke-width="1.5" />
+              </button>
+            </div>
           </div>
         </template>
       </div>
@@ -592,6 +727,16 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
           </code>
         </div>
         <div class="rp-fb-footer__btns">
+          <button
+            v-if="showVFSExternalActions && mode === 'multi' && selectedVFSFilePaths.length > 0"
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="bridgeBusy || loading"
+            @click="handlePushSelectedToRPC"
+          >
+            <Send :size="14" :stroke-width="1.5" />
+            <span>推送至 Aria2 ({{ selectedVFSFilePaths.length }})</span>
+          </button>
           <button type="button" class="rp-btn rp-btn--ghost" @click="emit('close')">
             <span>取消</span>
           </button>
@@ -956,6 +1101,51 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
 .rp-fb-row__chevron {
   color: var(--color-label-tertiary);
   flex-shrink: 0;
+}
+
+.rp-fb-row__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding-right: var(--space-2);
+  flex-shrink: 0;
+}
+
+.rp-fb-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  font-size: var(--text-footnote);
+  border-bottom: 1px solid var(--color-separator);
+}
+
+.rp-fb-banner--success {
+  background-color: var(--color-green-tint);
+  color: var(--color-green);
+}
+
+.rp-fb-banner--info {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent);
+}
+
+.rp-fb-banner--error {
+  background-color: var(--color-red-tint);
+  color: var(--color-red);
+}
+
+.rp-fb-banner__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2rem;
+  min-height: 2rem;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
 }
 
 .rp-fb-skeleton {

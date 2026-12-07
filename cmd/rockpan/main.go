@@ -184,15 +184,16 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 	}
 
 	apiSrv, err := api.NewServer(api.Config{
-		ListenAddr: "127.0.0.1:0",
-		Store:      st,
-		Vault:      v,
-		DriverMgr:  drvMgr,
-		VFS:        vfsInst,
-		Xfer:       xferEng,
-		Gateway:    gwSrv,
-		Platform:   plat,
-		StaticFS:   distFS,
+		ListenAddr:   "127.0.0.1:0",
+		Store:        st,
+		Vault:        v,
+		DriverMgr:    drvMgr,
+		VFS:          vfsInst,
+		Xfer:         xferEng,
+		Gateway:      gwSrv,
+		StreamSigner: gwSrv,
+		Platform:     plat,
+		StaticFS:     distFS,
 	})
 	if err != nil {
 		return err

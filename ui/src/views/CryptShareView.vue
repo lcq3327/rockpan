@@ -4,11 +4,14 @@ import {
   Copy,
   Download,
   Folder,
+  FolderOpen,
   FileText,
   HardDrive,
   Lock,
+  Play,
   QrCode,
   RefreshCw,
+  Send,
   Share2,
   ShieldAlert,
   Trash2
@@ -22,6 +25,7 @@ import {
   type ShareNodeItem,
   type TempShareMountItem
 } from '../api/client'
+import RpFileBrowserSheet from '../components/RpFileBrowserSheet.vue'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpRow from '../components/RpRow.vue'
 import RpSheet from '../components/RpSheet.vue'
@@ -89,6 +93,8 @@ const showExportSheet = ref(false)
 const activeExport = ref<ExportBundle | null>(null)
 const activeShareNode = ref<ShareNodeItem | null>(null)
 const localSavePath = ref('')
+const tempBrowseOpen = ref(false)
+const tempBrowsePath = ref('/')
 
 const quarkUcAccounts = computed(() =>
   props.accounts.filter((a) => a.driver === 'Quark' || a.driver === 'UC')
@@ -452,6 +458,68 @@ async function handleDeleteTempMount(item: TempShareMountItem) {
   }
 }
 
+function openTempMountBrowser(item: TempShareMountItem) {
+  tempBrowsePath.value = item.vfs_path || '/'
+  tempBrowseOpen.value = true
+}
+
+async function handlePushShareNodeRPC(node: ShareNodeItem) {
+  if (!directLinkOptIn.value) {
+    confirmToSRiskChecked.value = false
+    showOptInSheet.value = true
+    return
+  }
+  if (!parsedSessionId.value || !shareForm.accountId) {
+    emit('notify', 'warn', '请先选择本机已登录的自有夸克或 UC 账号')
+    return
+  }
+  busy.value = true
+  try {
+    const res = await api.pushExternalRPC({
+      share_session_id: parsedSessionId.value,
+      share_account_id: shareForm.accountId,
+      share_fid: node.fid,
+      out: node.name
+    })
+    emit('notify', 'success', `已通过本机 HMAC 流推送「${node.name}」至 ${res.endpoint}`)
+    await loadShareSettings()
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '推送 Aria2 / Motrix 失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handlePlayShareNode(node: ShareNodeItem) {
+  if (!directLinkOptIn.value) {
+    confirmToSRiskChecked.value = false
+    showOptInSheet.value = true
+    return
+  }
+  if (!parsedSessionId.value || !shareForm.accountId) {
+    emit('notify', 'warn', '请先选择本机已登录的自有夸克或 UC 账号')
+    return
+  }
+  busy.value = true
+  try {
+    const res = await api.openExternalPlayer({
+      share_session_id: parsedSessionId.value,
+      share_account_id: shareForm.accountId,
+      share_fid: node.fid
+    })
+    if (!res.launched && res.stream_url) {
+      await copyText(res.stream_url, '本机 6 小时免密流地址')
+    } else {
+      emit('notify', 'success', res.message)
+    }
+    await loadShareSettings()
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '外部播放器调起失败')
+  } finally {
+    busy.value = false
+  }
+}
+
 async function copyText(text: string, label: string) {
   try {
     await navigator.clipboard.writeText(text)
@@ -697,6 +765,28 @@ function formatRemainDays(expiresAt: number): string {
           <button
             v-if="!node.is_dir"
             type="button"
+            class="rp-btn rp-btn--ghost"
+            :disabled="busy"
+            :aria-label="`使用外部播放器播放 ${node.name}`"
+            @click="handlePlayShareNode(node)"
+          >
+            <Play :size="14" :stroke-width="1.5" />
+            <span>播放</span>
+          </button>
+          <button
+            v-if="!node.is_dir"
+            type="button"
+            class="rp-btn rp-btn--ghost"
+            :disabled="busy"
+            :aria-label="`推送 ${node.name} 至 Aria2 / Motrix`"
+            @click="handlePushShareNodeRPC(node)"
+          >
+            <Send :size="14" :stroke-width="1.5" />
+            <span>推送 Aria2</span>
+          </button>
+          <button
+            v-if="!node.is_dir"
+            type="button"
             class="rp-btn rp-btn--secondary"
             :disabled="busy"
             @click="handleOpenDirectExport(node)"
@@ -722,6 +812,15 @@ function formatRemainDays(expiresAt: number): string {
         :status-dot="tm.active ? 'ok' : 'idle'"
       >
         <template #trailing>
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="busy"
+            @click="openTempMountBrowser(tm)"
+          >
+            <FolderOpen :size="15" :stroke-width="1.5" />
+            <span>浏览与播放</span>
+          </button>
           <button
             type="button"
             class="rp-btn rp-btn--danger-text"
@@ -822,6 +921,27 @@ function formatRemainDays(expiresAt: number): string {
       @close="showExportSheet = false"
     >
       <div v-if="activeExport" class="rp-export-stack">
+        <div v-if="activeShareNode" class="rp-export-bridge-bar">
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="busy"
+            @click="handlePlayShareNode(activeShareNode)"
+          >
+            <Play :size="15" :stroke-width="1.5" />
+            <span>外部播放器播放 (HMAC 流)</span>
+          </button>
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="busy"
+            @click="handlePushShareNodeRPC(activeShareNode)"
+          >
+            <Send :size="15" :stroke-width="1.5" />
+            <span>一键推送至 Aria2 / Motrix</span>
+          </button>
+        </div>
+
         <div>
           <label class="rp-label" for="exp-local">方式一：直接投递到 RockPan 断点续传队列（推荐，不暴露 Cookie）</label>
           <div class="rp-input-inline">
@@ -879,6 +999,17 @@ function formatRemainDays(expiresAt: number): string {
         </button>
       </template>
     </RpSheet>
+
+    <RpFileBrowserSheet
+      :open="tempBrowseOpen"
+      source="vfs"
+      mode="multi"
+      :initial-path="tempBrowsePath"
+      title="浏览临时分享文件（支持外部播放与推送 Aria2）"
+      confirm-label="完成"
+      @close="tempBrowseOpen = false"
+      @confirm="tempBrowseOpen = false"
+    />
   </div>
 </template>
 
@@ -1104,6 +1235,12 @@ function formatRemainDays(expiresAt: number): string {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+}
+
+.rp-export-bridge-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
 }
 
 .rp-input-inline {

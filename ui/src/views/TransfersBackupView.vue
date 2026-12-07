@@ -9,6 +9,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Send,
   Trash2,
   X
 } from 'lucide-vue-next'
@@ -57,7 +58,8 @@ const taskForm = reactive({
   accountId: '',
   direction: 'download' as 'upload' | 'download',
   localPath: '',
-  vfsPath: ''
+  vfsPath: '',
+  sequentialPlay: false
 })
 
 const taskBatchPaths = ref<string[]>([])
@@ -159,6 +161,7 @@ function openNewTask() {
   taskForm.direction = 'download'
   taskForm.localPath = localStorage.getItem('rockpan_last_dl_dir') || ''
   taskForm.vfsPath = rootVFS !== '/' ? rootVFS : '/'
+  taskForm.sequentialPlay = false
   taskBatchPaths.value = []
   taskPickedDirMode.value = Boolean(taskForm.localPath)
   showTaskSheet.value = true
@@ -166,6 +169,7 @@ function openNewTask() {
 
 function handleTaskDirectionChange() {
   taskBatchPaths.value = []
+  taskForm.sequentialPlay = false
   if (taskForm.direction === 'download') {
     taskForm.localPath = localStorage.getItem('rockpan_last_dl_dir') || ''
     taskForm.vfsPath = mountRootForAccount(taskForm.accountId)
@@ -370,7 +374,8 @@ async function handleCreateTask() {
           account_id: taskForm.accountId,
           direction: 'download',
           local_path: cleanLocal,
-          vfs_path: cleanVFS
+          vfs_path: cleanVFS,
+          sequential_play: taskForm.sequentialPlay || undefined
         })
         showTaskSheet.value = false
         emit('notify', 'success', '断点下载任务已加入队列')
@@ -454,6 +459,34 @@ async function handleClearDone() {
     await loadData(true)
   } finally {
     busy.value = false
+  }
+}
+
+async function handlePlayTask(t: XferTaskItem) {
+  try {
+    const res = await api.openExternalPlayer({ xfer_task_id: t.id })
+    if (!res.launched && res.stream_url) {
+      try {
+        await navigator.clipboard.writeText(res.stream_url)
+        emit('notify', 'info', `${res.message}（已复制 6 小时 HMAC 流地址到剪贴板）`)
+      } catch {
+        emit('notify', 'info', `${res.message}：${res.stream_url}`)
+      }
+    } else {
+      emit('notify', 'success', res.message)
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '唤起外部播放器失败')
+  }
+}
+
+async function handlePushTaskToRPC(t: XferTaskItem) {
+  if (!t.vfs_path) return
+  try {
+    const res = await api.pushExternalRPC({ vfs_path: t.vfs_path })
+    emit('notify', 'success', `已通过本机 HMAC 流推送至 ${res.endpoint}`)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '推送 Aria2 / Motrix RPC 失败')
   }
 }
 
@@ -604,14 +637,44 @@ function statusLabelForTask(t: XferTaskItem): string {
               <span class="rp-task-item__name">
                 {{ t.direction === 'upload' ? t.local_path : t.vfs_path }}
               </span>
+              <span
+                v-if="t.direction === 'download' && t.playable && t.status !== 'done'"
+                class="rp-playable-badge"
+              >
+                边下边播就绪
+              </span>
             </div>
             <div class="rp-task-item__meta">
               {{ formatBytes(t.done_bytes) }} / {{ formatBytes(t.total_bytes) }}
-              ({{ progressPercent(t) }}%) · {{ statusLabelForTask(t) }}
+              ({{ progressPercent(t) }}%)
+              <template v-if="t.speed_bps && t.speed_bps > 0">
+                · {{ formatBytes(t.speed_bps) }}/s
+              </template>
+              · {{ statusLabelForTask(t) }}
             </div>
           </div>
 
           <div class="rp-task-item__actions">
+            <button
+              v-if="t.direction === 'download' && (t.playable || t.status === 'done')"
+              type="button"
+              class="rp-btn rp-btn--secondary"
+              :aria-label="`使用外部播放器播放 ${t.id}`"
+              @click="handlePlayTask(t)"
+            >
+              <Play :size="14" :stroke-width="1.6" />
+              <span>播放</span>
+            </button>
+            <button
+              v-if="t.direction === 'download' && t.vfs_path"
+              type="button"
+              class="rp-btn rp-btn--ghost"
+              :aria-label="`推送 ${t.id} 至 Aria2 / Motrix`"
+              title="推送至 Aria2 / Motrix"
+              @click="handlePushTaskToRPC(t)"
+            >
+              <Send :size="14" :stroke-width="1.5" />
+            </button>
             <button
               v-if="t.status === 'running' || t.status === 'queued'"
               type="button"
@@ -845,6 +908,17 @@ function statusLabelForTask(t: XferTaskItem): string {
               <span>浏览选择…</span>
             </button>
           </div>
+        </div>
+
+        <div
+          v-if="taskBatchPaths.length === 0 && !taskPickedDirMode"
+          class="rp-inline-toggle"
+        >
+          <div>
+            <div class="rp-label">边下边播优先模式</div>
+            <div class="rp-hint">优先顺序拉取文件首部并预取尾部 1 MiB 索引，就绪后可立即调用外部播放器</div>
+          </div>
+          <RpSwitch v-model="taskForm.sequentialPlay" label="开启边下边播优先模式" />
         </div>
       </template>
 
@@ -1170,5 +1244,15 @@ function statusLabelForTask(t: XferTaskItem): string {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.rp-playable-badge {
+  flex-shrink: 0;
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-green-tint);
+  color: var(--color-green);
+  font-size: var(--text-caption);
+  font-weight: 600;
 }
 </style>

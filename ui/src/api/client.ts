@@ -115,6 +115,20 @@ export interface XferTaskItem {
   err_msg: string
   created_at: number
   updated_at: number
+  speed_bps?: number
+  eta_sec?: number
+  reconnects?: number
+  sequential_play?: boolean
+  playable?: boolean
+  playable_bytes?: number
+  tail_prefetched?: boolean
+}
+
+export interface XferEngineSummary {
+  total_download_bps: number
+  total_upload_bps: number
+  active_downloads: number
+  active_uploads: number
 }
 
 export interface BackupJobItem {
@@ -293,6 +307,56 @@ export interface XferBatchResponse {
   tasks: XferTaskItem[]
   enqueued_count: number
   skipped_dirs: number
+}
+
+export interface DetectedPlayerItem {
+  id: string
+  name: string
+  path: string
+}
+
+export interface ExternalRPCPresetItem {
+  id: string
+  label: string
+  rpc_endpoint: string
+}
+
+export interface ExternalBridgeSettings {
+  rpc_endpoint: string
+  has_rpc_secret: boolean
+  default_dir: string
+  player_path: string
+  detected_players: DetectedPlayerItem[]
+  presets: ExternalRPCPresetItem[]
+  os: string
+}
+
+export interface ExternalRPCTestResponse {
+  ok: boolean
+  endpoint: string
+  version: string
+  enabled_features?: string[]
+}
+
+export interface ExternalPushRPCResponse {
+  ok: boolean
+  pushed_count: number
+  endpoint: string
+  items: Array<{
+    file_name: string
+    stream_url: string
+    gid: string
+  }>
+}
+
+export interface ExternalOpenPlayerResponse {
+  ok: boolean
+  mode: 'desktop_exec' | 'stream_url'
+  launched: boolean
+  player_path?: string
+  stream_url: string
+  file_name: string
+  message: string
 }
 
 export interface AndroidHostBridge {
@@ -551,7 +615,7 @@ export const api = {
       method: 'POST'
     })
   },
-  listXferTasks(): Promise<{ tasks: XferTaskItem[] }> {
+  listXferTasks(): Promise<{ tasks: XferTaskItem[]; summary?: XferEngineSummary }> {
     return requestJSON('/api/xfer/tasks')
   },
   createXferTask(body: {
@@ -559,6 +623,7 @@ export const api = {
     direction: 'upload' | 'download'
     local_path: string
     vfs_path: string
+    sequential_play?: boolean
   }): Promise<XferTaskItem> {
     return requestJSON('/api/xfer/tasks', {
       method: 'POST',
@@ -766,6 +831,59 @@ export const api = {
   deletePairedPeer(id: string): Promise<{ ok: boolean }> {
     return requestJSON(`/api/mobile/pair/peers/${encodeURIComponent(id)}`, {
       method: 'DELETE'
+    })
+  },
+  getExternalSettings(): Promise<ExternalBridgeSettings> {
+    return requestJSON('/api/external/settings')
+  },
+  saveExternalSettings(body: {
+    rpc_endpoint: string
+    rpc_secret?: string
+    clear_rpc_secret?: boolean
+    default_dir?: string
+    player_path?: string
+  }): Promise<ExternalBridgeSettings> {
+    return requestJSON('/api/external/settings', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  testExternalRPC(body?: {
+    rpc_endpoint?: string
+    rpc_secret?: string
+  }): Promise<ExternalRPCTestResponse> {
+    return requestJSON('/api/external/test-rpc', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {})
+    })
+  },
+  pushExternalRPC(body: {
+    vfs_path?: string
+    vfs_paths?: string[]
+    share_session_id?: string
+    share_account_id?: string
+    share_fid?: string
+    dir?: string
+    out?: string
+    rpc_endpoint?: string
+    rpc_secret?: string
+  }): Promise<ExternalPushRPCResponse> {
+    return requestJSON('/api/external/push-rpc', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  openExternalPlayer(body: {
+    vfs_path?: string
+    xfer_task_id?: string
+    share_session_id?: string
+    share_account_id?: string
+    share_fid?: string
+    player_path?: string
+  }): Promise<ExternalOpenPlayerResponse> {
+    return requestJSON('/api/external/open-player', {
+      method: 'POST',
+      body: JSON.stringify(body)
     })
   }
 }

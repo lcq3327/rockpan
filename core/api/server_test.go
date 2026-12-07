@@ -2167,3 +2167,615 @@ func TestXferTelemetryDiskSpaceSequentialPlayAndDeleteTempAPI(t *testing.T) {
 		t.Fatalf("满盘预检期望 507，实际 code=%d body=%s", fullCode, string(fullRaw))
 	}
 }
+
+func TestExternalBridgeRPCSettingsAndPush(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "ext_rpc.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	vl := vault.New(nil)
+	env, err := vl.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeDrv := fakedriver.New("acc-ext-1", "139Yun", nil)
+	sampleContent := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-ROCKPAN-STREAM")
+	if err := fakeDrv.MakeDir(ctx, "/", "电影"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fakeDrv.Put(ctx, "/电影", "测试视频 4K.mp4", bytes.NewReader(sampleContent), int64(len(sampleContent)), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	v := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "staging")})
+	if err := v.Mount(store.Mount{
+		ID:        "mnt-ext-1",
+		AccountID: "acc-ext-1",
+		VFSPath:   "/pan",
+		Profile:   vfs.ProfileStream,
+	}, fakeDrv); err != nil {
+		t.Fatal(err)
+	}
+
+	gwSrv, err := gw.NewServer(gw.Config{
+		ListenAddr: "127.0.0.1:0",
+		VFS:        v,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gwSrv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer gwSrv.Close(ctx)
+
+	type recordedRPC struct {
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	var rpcMu sync.Mutex
+	var recorded []recordedRPC
+
+	mockAria2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      any             `json:"id"`
+			Method  string          `json:"method"`
+			Params  json.RawMessage `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad rpc", http.StatusBadRequest)
+			return
+		}
+		rpcMu.Lock()
+		recorded = append(recorded, recordedRPC{Method: req.Method, Params: req.Params})
+		rpcMu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "aria2.getVersion":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"version":         "1.37.0",
+					"enabledFeatures": []string{"Async DNS", "HTTPS"},
+				},
+			})
+		case "aria2.addUri":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  "gid-rockpan-001",
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"error":   map[string]any{"code": -32601, "message": "Method not found"},
+			})
+		}
+	}))
+	defer mockAria2.Close()
+
+	srv, err := NewServer(Config{
+		ListenAddr:   "127.0.0.1:0",
+		Store:        st,
+		Vault:        vl,
+		VFS:          v,
+		Gateway:      gwSrv,
+		StreamSigner: gwSrv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+	doJSON := func(method, path string, payload any) (int, []byte) {
+		var rdr io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	const rpcSecret = "super-secret-aria2-token-999"
+	saveCode, saveRaw := doJSON(http.MethodPost, "/api/external/settings", map[string]any{
+		"rpc_endpoint": mockAria2.URL,
+		"rpc_secret":   rpcSecret,
+		"default_dir":  `D:\Downloads\RockPan`,
+	})
+	if saveCode != http.StatusOK {
+		t.Fatalf("保存外部联动配置失败: %d %s", saveCode, string(saveRaw))
+	}
+	if strings.Contains(string(saveRaw), rpcSecret) {
+		t.Fatal("POST /api/external/settings 响应禁止回传明文 RPC 密钥")
+	}
+
+	prefRaw, err := st.GetPref(ctx, prefExternalBridgeSettings)
+	if err != nil {
+		t.Fatalf("读取 pref 失败: %v", err)
+	}
+	if strings.Contains(prefRaw, rpcSecret) {
+		t.Fatalf("安全事故：pref 表中包含明文 rpc_secret: %s", prefRaw)
+	}
+	dbBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(dbBytes, []byte(rpcSecret)) {
+		t.Fatal("安全事故：SQLite 数据库文件中检出明文 rpc_secret！")
+	}
+
+	getCode, getRaw := doJSON(http.MethodGet, "/api/external/settings", nil)
+	if getCode != http.StatusOK || strings.Contains(string(getRaw), rpcSecret) {
+		t.Fatalf("GET /api/external/settings 异常或泄漏密钥: %d %s", getCode, string(getRaw))
+	}
+	if !strings.Contains(string(getRaw), `"has_rpc_secret":true`) {
+		t.Fatalf("期望 has_rpc_secret=true: %s", string(getRaw))
+	}
+
+	// 验证 aria2.getVersion 携带 token:<secret>。
+	testCode, testRaw := doJSON(http.MethodPost, "/api/external/test-rpc", map[string]any{})
+	if testCode != http.StatusOK || !strings.Contains(string(testRaw), `"version":"1.37.0"`) {
+		t.Fatalf("POST /api/external/test-rpc 失败: %d %s", testCode, string(testRaw))
+	}
+
+	// 验证推送 VFS 文件到 aria2.addUri 并校验 127.0.0.1 HMAC 免密流可 Range 读取。
+	pushCode, pushRaw := doJSON(http.MethodPost, "/api/external/push-rpc", map[string]any{
+		"vfs_paths": []string{"/pan/电影/测试视频 4K.mp4"},
+	})
+	if pushCode != http.StatusOK {
+		t.Fatalf("POST /api/external/push-rpc 失败: %d %s", pushCode, string(pushRaw))
+	}
+	var pushResp struct {
+		OK          bool   `json:"ok"`
+		PushedCount int    `json:"pushed_count"`
+		Items       []struct {
+			FileName  string `json:"file_name"`
+			StreamURL string `json:"stream_url"`
+			GID       string `json:"gid"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(pushRaw, &pushResp)
+	if !pushResp.OK || pushResp.PushedCount != 1 || len(pushResp.Items) != 1 || pushResp.Items[0].GID != "gid-rockpan-001" {
+		t.Fatalf("push-rpc 返回结构异常: %s", string(pushRaw))
+	}
+
+	rpcMu.Lock()
+	defer rpcMu.Unlock()
+	if len(recorded) != 2 {
+		t.Fatalf("期望记录 2 次 RPC 调用，实际=%d", len(recorded))
+	}
+
+	var verParams []string
+	_ = json.Unmarshal(recorded[0].Params, &verParams)
+	if recorded[0].Method != "aria2.getVersion" || len(verParams) != 1 || verParams[0] != "token:"+rpcSecret {
+		t.Fatalf("aria2.getVersion 参数异常: method=%s params=%s", recorded[0].Method, string(recorded[0].Params))
+	}
+
+	var addParams []json.RawMessage
+	_ = json.Unmarshal(recorded[1].Params, &addParams)
+	if recorded[1].Method != "aria2.addUri" || len(addParams) != 3 {
+		t.Fatalf("aria2.addUri 参数异常: method=%s params=%s", recorded[1].Method, string(recorded[1].Params))
+	}
+	var tok string
+	var uris []string
+	var opts map[string]string
+	_ = json.Unmarshal(addParams[0], &tok)
+	_ = json.Unmarshal(addParams[1], &uris)
+	_ = json.Unmarshal(addParams[2], &opts)
+
+	if tok != "token:"+rpcSecret {
+		t.Fatalf("aria2.addUri token 参数不匹配: %q", tok)
+	}
+	if len(uris) != 1 || !strings.HasPrefix(uris[0], "http://127.0.0.1:") || !strings.Contains(uris[0], "/s/") {
+		t.Fatalf("aria2.addUri 必须接收本机 HMAC 签名流 URL: %v", uris)
+	}
+	if opts["out"] != "测试视频 4K.mp4" || opts["dir"] != `D:\Downloads\RockPan` {
+		t.Fatalf("aria2.addUri 选项参数不匹配: %+v", opts)
+	}
+
+	// 直接用无 BasicAuth 的普通 HTTP 客户端以 Range 请求拉取签发的 127.0.0.1 HMAC 流。
+	streamReq, _ := http.NewRequest(http.MethodGet, uris[0], nil)
+	streamReq.Header.Set("Range", "bytes=10-19")
+	streamResp, err := cli.Do(streamReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamBody, _ := io.ReadAll(streamResp.Body)
+	_ = streamResp.Body.Close()
+	if streamResp.StatusCode != http.StatusPartialContent || string(streamBody) != "ABCDEFGHIJ" {
+		t.Fatalf("HMAC 签名流 Range 读取异常: status=%d body=%q", streamResp.StatusCode, string(streamBody))
+	}
+}
+
+func TestExternalBridgePlayablePartStreamAndPlayer(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "ext_play.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	accID := "acc-ext-play"
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            accID,
+		Driver:        "139Yun",
+		Label:         "S404播放测试盘",
+		PrimaryDriver: "139Yun",
+	}, store.Credential{
+		AccountID: accID,
+		Cipher:    []byte{1},
+		Nonce:     []byte("123456789012"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const fileSize = 2*1024*1024 + 512*1024
+	videoData := make([]byte, fileSize)
+	for i := range videoData {
+		videoData[i] = byte(i % 251)
+	}
+	baseFake := fakedriver.New(accID, "139Yun", nil)
+	_ = baseFake.Put(ctx, "/", "movie.mp4", bytes.NewReader(videoData), int64(len(videoData)), time.Now())
+
+	releaseGate := make(chan struct{})
+	headReached := make(chan struct{})
+	spyDrv := &apiSeqPlayDriver{
+		FakeDriver:    baseFake,
+		raw:           videoData,
+		headGateBytes: 256 * 1024,
+	}
+	spyDrv.setGate(releaseGate, headReached)
+
+	v := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "staging")})
+	if err := v.Mount(store.Mount{
+		ID:        "mnt-ext-play",
+		AccountID: accID,
+		VFSPath:   "/media",
+		Profile:   vfs.ProfileStream,
+	}, spyDrv); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := xfer.NewEngine(xfer.Config{
+		Store:             st,
+		VFS:               v,
+		MaxConcurrent:     2,
+		IdleTimeout:       5 * time.Second,
+		DiskSpaceReserve:  32 * 1024 * 1024,
+		TailPrefetchBytes: 1024 * 1024,
+		Watchdog:          xfer.WatchdogConfig{Disabled: true},
+		FreeSpaceFn: func(string) (uint64, error) {
+			return 512 * 1024 * 1024, nil
+		},
+	})
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	dummyPlayer := filepath.Join(tmp, "fake-player.exe")
+	if err := os.WriteFile(dummyPlayer, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var launchedMu sync.Mutex
+	var launchedExe, launchedURL string
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		VFS:        v,
+		Xfer:       eng,
+		LaunchPlayerFn: func(playerExe, streamURL string) error {
+			launchedMu.Lock()
+			launchedExe = playerExe
+			launchedURL = streamURL
+			launchedMu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+	doJSON := func(method, path string, payload any) (int, []byte) {
+		var rdr io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// 1. 先创建一条普通未完成的队列/暂停任务，验证未就绪时必须返回 409 Conflict。
+	notReadyID := "xfer-not-ready"
+	if err := st.SaveXferTask(ctx, store.XferTask{
+		ID:        notReadyID,
+		AccountID: accID,
+		Direction: "download",
+		LocalPath: filepath.Join(tmp, "notready.mp4"),
+		VFSPath:   "/media/movie.mp4",
+		Status:    "paused",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nrCode, _ := doJSON(http.MethodPost, "/api/external/open-player", map[string]any{
+		"xfer_task_id": notReadyID,
+		"player_path":  dummyPlayer,
+	})
+	if nrCode != http.StatusConflict {
+		t.Fatalf("未就绪下载任务期望 409 Conflict，实际=%d", nrCode)
+	}
+
+	// 2. 启动 sequential_play 任务并等待进入 playable=true。
+	dst := filepath.Join(tmp, "out", "movie.mp4")
+	code, createRaw := doJSON(http.MethodPost, "/api/xfer/tasks", map[string]any{
+		"account_id":      accID,
+		"direction":       "download",
+		"local_path":      dst,
+		"vfs_path":        "/media/movie.mp4",
+		"sequential_play": true,
+	})
+	if code != http.StatusOK {
+		close(releaseGate)
+		t.Fatalf("创建 sequential_play 任务失败: %d %s", code, string(createRaw))
+	}
+	var created XferTaskDTO
+	_ = json.Unmarshal(createRaw, &created)
+
+	select {
+	case <-headReached:
+	case <-time.After(4 * time.Second):
+		close(releaseGate)
+		t.Fatal("等待边下边播首部就绪超时")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	playableReady := false
+	for time.Now().Before(deadline) {
+		lCode, listRaw := doJSON(http.MethodGet, "/api/xfer/tasks", nil)
+		if lCode == http.StatusOK {
+			var listResp struct {
+				Tasks []XferTaskDTO `json:"tasks"`
+			}
+			_ = json.Unmarshal(listRaw, &listResp)
+			for _, tk := range listResp.Tasks {
+				if tk.ID == created.ID && tk.Playable {
+					playableReady = true
+					break
+				}
+			}
+		}
+		if playableReady {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !playableReady {
+		close(releaseGate)
+		t.Fatal("任务未能及时进入 playable 状态")
+	}
+
+	// 3. 调起外部播放器并验证直接传参（非 shell）与 /__part_stream/ HMAC 签名校验 + Range 读取。
+	playCode, playRaw := doJSON(http.MethodPost, "/api/external/open-player", map[string]any{
+		"xfer_task_id": created.ID,
+		"player_path":  dummyPlayer,
+	})
+	if playCode != http.StatusOK {
+		close(releaseGate)
+		t.Fatalf("open-player 失败: %d %s", playCode, string(playRaw))
+	}
+
+	launchedMu.Lock()
+	gotExe, gotURL := launchedExe, launchedURL
+	launchedMu.Unlock()
+	if gotExe != filepath.Clean(dummyPlayer) || !strings.Contains(gotURL, "/__part_stream/") {
+		close(releaseGate)
+		t.Fatalf("播放器调起参数异常: exe=%q url=%q", gotExe, gotURL)
+	}
+
+	rngReq, _ := http.NewRequest(http.MethodGet, gotURL, nil)
+	rngReq.Header.Set("Range", "bytes=4-19")
+	rngResp, err := cli.Do(rngReq)
+	if err != nil {
+		close(releaseGate)
+		t.Fatal(err)
+	}
+	rngBody, _ := io.ReadAll(rngResp.Body)
+	_ = rngResp.Body.Close()
+	if rngResp.StatusCode != http.StatusPartialContent || !bytes.Equal(rngBody, videoData[4:20]) {
+		close(releaseGate)
+		t.Fatalf("边下边播 .part 流 Range 校验失败: status=%d len=%d", rngResp.StatusCode, len(rngBody))
+	}
+
+	// 篡改签名必须返回 403。
+	tamperedURL := strings.Replace(gotURL, "/__part_stream/", "/__part_stream/9", 1)
+	tampResp, err := cli.Get(tamperedURL)
+	if err != nil {
+		close(releaseGate)
+		t.Fatal(err)
+	}
+	_ = tampResp.Body.Close()
+	if tampResp.StatusCode != http.StatusForbidden {
+		close(releaseGate)
+		t.Fatalf("篡改 .part 流签名期望 403，实际=%d", tampResp.StatusCode)
+	}
+
+	close(releaseGate)
+	_, _ = doJSON(http.MethodDelete, "/api/xfer/tasks/"+created.ID+"?delete_temp=1", nil)
+}
+
+func TestExternalBridgeShareOptInGate(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "ext_share_gate.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	vl := vault.New(nil)
+	env, err := vl.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	accID := "acc-q-gate"
+	credBytes := []byte(`{"cookie":"__puus=gate_cookie_val"}`)
+	ciph, nonce, err := vl.SealCredential(accID, credBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            accID,
+		Driver:        "Quark",
+		Label:         "夸克门禁号",
+		PrimaryDriver: "Quark",
+	}, store.Credential{
+		AccountID: accID,
+		Cipher:    ciph,
+		Nonce:     nonce,
+	})
+
+	shareUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/share/sharepage/token":
+			_, _ = w.Write([]byte(`{"status":200,"code":0,"data":{"stoken":"st_gate","title":"门禁测试"}}`))
+		case "/share/sharepage/detail":
+			_, _ = w.Write([]byte(`{"status":200,"code":0,"data":{"list":[{"fid":"f1","file_name":"demo.mp4","size":1024,"file":true,"updated_at":1733500000000,"share_fid_token":"tk1"}]},"metadata":{"_total":1}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer shareUpstream.Close()
+
+	v := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "staging")})
+	gwSrv, err := gw.NewServer(gw.Config{ListenAddr: "127.0.0.1:0", VFS: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = gwSrv.Start()
+	defer gwSrv.Close(ctx)
+
+	srv, err := NewServer(Config{
+		ListenAddr:   "127.0.0.1:0",
+		Store:        st,
+		Vault:        vl,
+		VFS:          v,
+		Gateway:      gwSrv,
+		StreamSigner: gwSrv,
+		ShareEndpoints: &share.Endpoints{
+			QuarkAPIBase: shareUpstream.URL,
+			HTTPClient:   shareUpstream.Client(),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = srv.Start()
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+	doJSON := func(method, path string, payload any) (int, []byte) {
+		var rdr io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	pCode, pRaw := doJSON(http.MethodPost, "/api/share/parse", map[string]any{
+		"raw_text":   "https://pan.quark.cn/s/gate01",
+		"account_id": accID,
+	})
+	if pCode != http.StatusOK {
+		t.Fatalf("解析分享失败: %d %s", pCode, string(pRaw))
+	}
+	var pRes struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(pRaw, &pRes)
+
+	// direct_link_opt_in=false 时，无论是推 RPC 还是外部播放器都必须被 403 门禁拦下。
+	pushCode, pushRaw := doJSON(http.MethodPost, "/api/external/push-rpc", map[string]any{
+		"share_session_id": pRes.SessionID,
+		"share_account_id": accID,
+		"share_fid":        "f1",
+	})
+	if pushCode != http.StatusForbidden {
+		t.Fatalf("未开启免转存知情同意时 push-rpc 期望 403，实际=%d body=%s", pushCode, string(pushRaw))
+	}
+
+	playCode, playRaw := doJSON(http.MethodPost, "/api/external/open-player", map[string]any{
+		"share_session_id": pRes.SessionID,
+		"share_account_id": accID,
+		"share_fid":        "f1",
+	})
+	if playCode != http.StatusForbidden {
+		t.Fatalf("未开启免转存知情同意时 open-player 期望 403，实际=%d body=%s", playCode, string(playRaw))
+	}
+}

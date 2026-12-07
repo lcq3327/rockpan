@@ -38,19 +38,26 @@ import (
 
 const sidCookieKey = "rp_sid"
 
+// StreamURLSigner 抽象本机网关的 HMAC 签名流签发能力，使无网关轻量单测与无头/移动端可按需注入。
+type StreamURLSigner interface {
+	SignStreamURL(vfsPath string, ttl time.Duration) string
+}
+
 // Config 配置本机 UI 桥接与静态资源服务。
 type Config struct {
-	ListenAddr string // 默认 "127.0.0.1:0"
-	Store      *store.Store
-	Vault      *vault.Vault
-	DriverMgr  *driver.Manager
+	ListenAddr         string // 默认 "127.0.0.1:0"
+	Store              *store.Store
+	Vault              *vault.Vault
+	DriverMgr          *driver.Manager
 	VFS                *vfs.VFS
 	Xfer               *xfer.Engine
 	Gateway            *gw.Server
-	Platform   platform.Platform
-	StaticFS          fs.FS
-	OpenURLFn         func(url string) error
-	SpawnHelperFn     func(spec LoginHelperSpec) error
+	StreamSigner       StreamURLSigner
+	Platform           platform.Platform
+	StaticFS           fs.FS
+	OpenURLFn          func(url string) error
+	LaunchPlayerFn     func(playerExe, streamURL string) error
+	SpawnHelperFn      func(spec LoginHelperSpec) error
 	C189QREndpoints    *cloud189.QREndpoints
 	QuarkUCQREndpoints *quarkuc.QREndpoints
 	ShareEndpoints     *share.Endpoints
@@ -65,6 +72,7 @@ type Server struct {
 	cfg           Config
 	launchCode    string
 	authKey       string
+	partStreamKey []byte
 	diagLogs      *diagLogRing
 	statusNotes   sync.Map
 	scanSessions  sync.Map
@@ -92,6 +100,9 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.OpenURLFn == nil {
 		cfg.OpenURLFn = defaultOpenBrowser
 	}
+	if cfg.StreamSigner == nil && cfg.Gateway != nil {
+		cfg.StreamSigner = cfg.Gateway
+	}
 
 	lc, err := randomHex(16)
 	if err != nil {
@@ -101,12 +112,17 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	pk := make([]byte, 32)
+	if _, err := rand.Read(pk); err != nil {
+		return nil, err
+	}
 
 	s := &Server{
-		cfg:        cfg,
-		launchCode: lc,
-		authKey:    ak,
-		diagLogs:   newDiagLogRing(diagLogRingCapacity),
+		cfg:           cfg,
+		launchCode:    lc,
+		authKey:       ak,
+		partStreamKey: pk,
+		diagLogs:      newDiagLogRing(diagLogRingCapacity),
 	}
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
@@ -191,6 +207,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/__scan_ipc/") {
 		sid := strings.TrimPrefix(r.URL.Path, "/__scan_ipc/")
 		s.handleScanIPCDeliver(w, r, sid)
+		return
+	}
+
+	// 1c. 受 HMAC 签名保护的边下边播本地 .part 只读 Range 流（仅回环、6 小时过期）。
+	if strings.HasPrefix(r.URL.Path, "/__part_stream/") {
+		s.handleSignedPartStream(w, r)
 		return
 	}
 
@@ -371,6 +393,16 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/share/temp-mounts/") && r.Method == http.MethodDelete:
 		id := strings.TrimPrefix(path, "/api/share/temp-mounts/")
 		s.handleDeleteTempShareMount(w, r, id)
+	case path == "/api/external/settings" && r.Method == http.MethodGet:
+		s.handleGetExternalSettings(w, r)
+	case path == "/api/external/settings" && r.Method == http.MethodPost:
+		s.handleSaveExternalSettings(w, r)
+	case path == "/api/external/test-rpc" && r.Method == http.MethodPost:
+		s.handleTestExternalRPC(w, r)
+	case path == "/api/external/push-rpc" && r.Method == http.MethodPost:
+		s.handlePushExternalRPC(w, r)
+	case path == "/api/external/open-player" && r.Method == http.MethodPost:
+		s.handleOpenExternalPlayer(w, r)
 	default:
 		writeJSONError(w, http.StatusNotFound, "未知接口路径")
 	}

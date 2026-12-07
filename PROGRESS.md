@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 1～3（V1 核心 27 张卡）已全量收官；切片 4（V1.1 体验与下载增强）已完成 `S4-00`～`S4-03`，待推进 `S4-04`～`S4-05`
-- 已完成卡片：31（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～03）
-- 待开发卡片：`S4-04`、`S4-05`（见 `docs/slice-4-plan.md`）
+- 阶段：切片 1～3（V1 核心 27 张卡）已全量收官；切片 4（V1.1 体验与下载增强）已完成 `S4-00`～`S4-04`，待推进 `S4-05`
+- 已完成卡片：32（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～04）
+- 待开发卡片：`S4-05`（见 `docs/slice-4-plan.md`）
 - 进行中：无
 - 阻塞：无
 
@@ -97,3 +97,8 @@
 - 已完成：零新依赖、零 schema 变更落地 `core/xfer/metrics.go`（20 桶 5s 滑动窗口速率、`ETA` 与引擎级上下行汇总）、`core/xfer/diskspace_{windows,unix}.go`（`GetDiskFreeSpaceEx` / `unix.Statfs` 预留 32MiB 下载前空间拦截）、`core/xfer/engine.go`（Range 慢连接看门狗自动换连续传、`sequential_play` 尾部 1MiB 稀疏预取 + 首部顺序就绪 `playable` 及 `DeleteTask` 双态 `.part` 控制）与 `core/api/xfer_handlers.go` 遥测/汇总/`?delete_temp=0|1` 接口
 - 未完成：本机网关 HMAC 流一键推送 Aria2/Motrix RPC 与外部播放器调起待 `S4-04` 推进
 - 坑：① 开启 `sequential_play` 先稀疏写 `.part` 尾部 1MiB 后文件 `st.Size()` 会立即跳至总大小，暂停恢复时绝不能再用 `os.Stat` 尺寸作为 `Range` 续传起点，必须从内存 `seqOffset` 恢复并统一用 `WriteAt` 替代 `O_APPEND`；② `DeleteTask` 取消运行中任务后必须等待 `runningEntry.doneCh` 关闭本地 `.part` 句柄再执行 `os.Remove`，否则 Windows 文件锁会导致 `?delete_temp=1` 删除失败
+
+## S4-04 本机网关 HMAC 流一键推送 Aria2/Motrix RPC 与外部播放器调起 ✅ 2026-12-08
+- 已完成：零新依赖、零 schema 变更落地 `core/api/external_bridge_handlers.go`（Vault 加密存储 `rpc_secret`、10s `ctx` Aria2/Motrix JSON-RPC 2.0 握手与推送 6h `127.0.0.1` HMAC 免密流、无 shell `exec.Command` 外部播放器自动探测调起及 `/__part_stream/` 边下边播 `.part` HMAC Range 流），接线 `core/api/server.go` 与 `cmd/rockpan/main.go`，并在 `SettingsView.vue`、`RpFileBrowserSheet.vue`、`CryptShareView.vue` 与 `TransfersBackupView.vue` 新增联动入口
+- 未完成：切片 4 收官卡 `S4-05`（顶栏灵动状态胶囊与宽屏 `RpInspector` 传输详情面板）待推进
+- 坑：① `core/errs.HTTPStatus(errs.ErrConflict)` 统一映射为 WebDAV `412 Precondition Failed`，外部播放器的“边下边播未就绪”拦截须在桥接层显式转为 `409 Conflict`；② `sequential_play` 开启后 `.part` 稀疏尾部预取会直接撑大 `os.Stat` 体积，`/__part_stream/` 端点必须在签名校验后二次核验 `Playable` 状态才能交由 `http.ServeContent` 响应 64 位 `Range` 拖动
