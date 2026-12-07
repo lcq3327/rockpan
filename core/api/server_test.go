@@ -1213,3 +1213,123 @@ func TestMountProfileHotSwitchAndDiagnosticsZipZeroCredentialLeak(t *testing.T) 
 		t.Fatalf("recent_logs.jsonl 未记录热切换结构化日志: %s", foundFiles["recent_logs.jsonl"])
 	}
 }
+
+func TestMobileROMGuidesAndLANPairingVaultSealing(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "mobile_pair.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	v := vault.New(nil)
+	env, err := v.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	vfsInst := vfs.New(vfs.Config{StagingDir: tmp})
+	pairSecret := "LAN_PAIR_SECRET_CODE_NEVER_PLAINTEXT_9988"
+	gwSrv, err := gw.NewServer(gw.Config{
+		ListenAddr: "127.0.0.1:0",
+		BasicUser:  "rockpan",
+		BasicKey:   pairSecret,
+		VFS:        vfsInst,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = gwSrv.Start()
+	defer gwSrv.Close(ctx)
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      v,
+		VFS:        vfsInst,
+		Gateway:    gwSrv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+	doJSON := func(method, path string, body any) (int, []byte) {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// 1. 查询国产机型保活向导（匹配 vivo/OriginOS）。
+	code, romRaw := doJSON(http.MethodGet, "/api/mobile/rom-guides?manufacturer=vivo&brand=iQOO", nil)
+	if code != http.StatusOK || !strings.Contains(string(romRaw), `"vendor_key":"vivo"`) {
+		t.Fatalf("查询 vivo 保活向导失败: code=%d body=%s", code, string(romRaw))
+	}
+
+	// 2. 公网 IP 明文 HTTP 配对请求必须被 403 安全拦截。
+	badCode, _ := doJSON(http.MethodPost, "/api/mobile/pair/create", map[string]any{
+		"target_url": "http://8.8.4.4:8730/",
+	})
+	if badCode != http.StatusForbidden {
+		t.Fatalf("公网明文 HTTP 配对期望 403，实际=%d", badCode)
+	}
+
+	// 3. 可信私网 IP 生成配对二维码 PNG DataURL，并在手机侧导入（验证 SQLite pref 零明文落盘）。
+	okCode, createRaw := doJSON(http.MethodPost, "/api/mobile/pair/create", map[string]any{
+		"target_url":  "http://192.168.10.50:8730/",
+		"label":       "客厅 NAS",
+		"ttl_minutes": 15,
+	})
+	if okCode != http.StatusOK {
+		t.Fatalf("生成私网配对二维码失败: code=%d body=%s", okCode, string(createRaw))
+	}
+	var createRes struct {
+		PairURI   string `json:"pair_uri"`
+		QRDataURL string `json:"qr_data_url"`
+	}
+	_ = json.Unmarshal(createRaw, &createRes)
+	if !strings.HasPrefix(createRes.PairURI, "rockpan://pair?") || !strings.HasPrefix(createRes.QRDataURL, "data:image/png;base64,") {
+		t.Fatalf("配对二维码格式异常: %+v", createRes)
+	}
+
+	impCode, impRaw := doJSON(http.MethodPost, "/api/mobile/pair/import", map[string]any{
+		"qr_text": createRes.PairURI,
+	})
+	if impCode != http.StatusOK {
+		t.Fatalf("导入配对二维码失败: code=%d body=%s", impCode, string(impRaw))
+	}
+
+	// 验证列表接口与底层 pref 表绝不出现明文鉴权码。
+	listCode, listRaw := doJSON(http.MethodGet, "/api/mobile/pair/peers", nil)
+	if listCode != http.StatusOK || strings.Contains(string(listRaw), pairSecret) {
+		t.Fatalf("配对列表接口异常或泄漏了明文密钥: code=%d body=%s", listCode, string(listRaw))
+	}
+	storedPref, err := st.GetPref(ctx, prefMobilePairedPeers)
+	if err != nil || strings.Contains(storedPref, pairSecret) {
+		t.Fatalf("严重违规：pref 表中存储了明文配对密钥或读取失败: err=%v raw=%s", err, storedPref)
+	}
+}

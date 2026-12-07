@@ -182,4 +182,10 @@ const navItems: Array<{ key: NavKey; label: string }> = [
 .rp-sidebar__dot--warn {
   background-color: var(--color-orange);
 }
+
+@media (max-width: 56rem) {
+  .rp-sidebar {
+    display: none;
+  }
+}
 </style>

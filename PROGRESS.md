@@ -8,8 +8,8 @@
 
 ## 当前状态
 
-- 阶段：切片 3 进行中（切片 1～2 已全量收官，S3-01～S3-02 已完成）
-- 已完成卡片：25（M0-01～03, S1-00～14, S2-01～06, S3-01～02）
+- 阶段：切片 3 进行中（S3-01～S3-03 已完成，仅剩收官打包卡 S3-04）
+- 已完成卡片：26（M0-01～03, S1-00～14, S2-01～06, S3-01～03）
 - 进行中：无
 - 阻塞：无
 
@@ -155,3 +155,8 @@
 - 已完成：落地 `core/vault/{keystore_bridge.go,seal_android.go}`（BLAKE2b 域分离 + AES-256-GCM 绑定 AAD 硬件密钥桥并严拒未初始化裸奔，修正 `seal_linux.go` 为 `linux && !android`）、`core/platform/android`（SAF `Platform`、小米/华为/荣耀/OPPO/vivo/三星分步保活向导、可信私网/Tailscale 配对校验与紧凑 JSON 调度器）及 `cmd/rockpan-android`（`-buildmode=c-shared` 导出层与 `jni_android.go` 原生绑定）
 - 未完成：Android Kotlin 壳工程（`DocumentsProvider`、前台常驻服务、扫码配对）与移动端 iOS HIG TabBar 响应式布局由 `S3-03` 承接
 - 坑：① Go 工具链编译 `GOOS=android` 时隐式同时满足 `linux` 编译标签，`seal_linux.go` 必须显式加 `&& !android` 否则与 `seal_android.go` 发生符号重定义；② 后台恢复挂载协程在 `Stop()` 关闭 SQLite 前必须经 `WaitGroup` 取消等待退出，且单测中 `t.TempDir()` 须先于 `t.Cleanup(rt.Stop)` 注册（LIFO 逆序），否则 Windows 下删除临时目录时数据库文件句柄尚未释放
+
+## S3-03 Android Kotlin 壳工程（DocumentsProvider、前台服务、扫码配对）与移动端 iOS HIG TabBar 适配 ✅ 2026-12-07
+- 已完成：新建 `android/` 标准 Gradle Kotlin 壳工程（`KeystoreManager.kt` 硬件 `AndroidKeyStore` 根密钥封装、`RockPanDocumentsProvider.kt` 完整 SAF 文件树读写与 >4GB 流管道、`CoreKeepAliveService.kt` 常驻通知 + 30s 断线自愈、`MainActivity.kt` 触感反馈与深链唤起）；落地 `core/api/android_pair_handlers.go`（可信局域网配对二维码签发与 Vault 加密导入、国产 ROM 保活指引）；实现移动端 iOS HIG `RpTabBar.vue`（5 项底部栏、无手势横线装饰）与可折叠 `Large Title` 响应式布局
+- 未完成：三端 AGPL-3.0 合规打包器 `tools/release`、补丁摘要生成与 CI 构建矩阵由切片 3 收官卡 `S3-04` 承接
+- 坑：① `core/platform/android` 已导入 `core/api` 拉起内嵌会话服务，`core/api` 绝不可反向 import `core/platform/android`，需保持单向依赖避免循环引用；② Android 相机扫 `rockpan://pair` 唤起 `/__launch/<code>?pair_uri=...` 时，服务端 302 跳转 `/` 必须显式透传 `pair_uri` 查询参数否则种完会话 Cookie 后深链载荷会丢失

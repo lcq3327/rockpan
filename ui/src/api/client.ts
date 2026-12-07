@@ -193,6 +193,45 @@ export interface TempShareMountItem {
   active?: boolean
 }
 
+export interface ROMGuideItem {
+  vendor_key: string
+  display_name: string
+  summary: string
+  primary_intent: string
+  vendor_component?: string
+  steps: string[]
+}
+
+export interface PairQRCreateResponse {
+  pair_uri: string
+  qr_data_url: string
+  dav_url: string
+  label: string
+  expires_at: number
+  lan_notice: string
+}
+
+export interface PairedPeerItem {
+  id: string
+  label: string
+  dav_url: string
+  user: string
+  paired_at: number
+  lan_notice: string
+}
+
+export interface AndroidHostBridge {
+  hapticTick?: () => void
+  openKeepAliveSettings?: (intentAction: string, vendorComponent?: string) => boolean
+  getDeviceInfo?: () => string
+}
+
+declare global {
+  interface Window {
+    RockPanAndroid?: AndroidHostBridge
+  }
+}
+
 async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers)
   headers.set('X-RockPan-Client', 'webview')
@@ -574,6 +613,47 @@ export const api = {
   },
   deleteTempShareMount(id: string): Promise<{ ok: boolean }> {
     return requestJSON(`/api/share/temp-mounts/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    })
+  },
+  getROMGuides(params?: {
+    manufacturer?: string
+    brand?: string
+  }): Promise<{ matched: ROMGuideItem; guides: ROMGuideItem[] }> {
+    const q = new URLSearchParams()
+    if (params?.manufacturer) q.set('manufacturer', params.manufacturer)
+    if (params?.brand) q.set('brand', params.brand)
+    const qs = q.toString()
+    return requestJSON(`/api/mobile/rom-guides${qs ? '?' + qs : ''}`)
+  },
+  getLANCandidates(): Promise<{
+    gateway_addr: string
+    candidates: string[]
+    lan_notice: string
+  }> {
+    return requestJSON('/api/mobile/lan-candidates')
+  },
+  createPairQR(body: {
+    target_url?: string
+    label?: string
+    ttl_minutes?: number
+  }): Promise<PairQRCreateResponse> {
+    return requestJSON('/api/mobile/pair/create', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  importPairQR(qrText: string): Promise<{ peer: PairedPeerItem }> {
+    return requestJSON('/api/mobile/pair/import', {
+      method: 'POST',
+      body: JSON.stringify({ qr_text: qrText })
+    })
+  },
+  listPairedPeers(): Promise<{ peers: PairedPeerItem[] }> {
+    return requestJSON('/api/mobile/pair/peers')
+  },
+  deletePairedPeer(id: string): Promise<{ ok: boolean }> {
+    return requestJSON(`/api/mobile/pair/peers/${encodeURIComponent(id)}`, {
       method: 'DELETE'
     })
   }

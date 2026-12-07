@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RockPan</string>
+    <string name="keepalive_channel_name">RockPan 网盘挂载常驻服务</string>
+    <string name="keepalive_notification_title">RockPan 统一网盘挂载运行中</string>
+</resources>

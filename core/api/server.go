@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -178,7 +179,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			HttpOnly: true,
 			SameSite: http.SameSiteStrictMode,
 		})
-		http.Redirect(w, r, "/", http.StatusFound)
+		dest := "/"
+		if pairURI := strings.TrimSpace(r.URL.Query().Get("pair_uri")); pairURI != "" {
+			dest = "/?pair_uri=" + url.QueryEscape(pairURI)
+		}
+		http.Redirect(w, r, dest, http.StatusFound)
 		return
 	}
 
@@ -302,6 +307,19 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleDeleteMount(w, r, id)
 	case path == "/api/diagnostics/export" && r.Method == http.MethodGet:
 		s.handleExportDiagnostics(w, r)
+	case path == "/api/mobile/rom-guides" && r.Method == http.MethodGet:
+		s.handleGetROMGuides(w, r)
+	case path == "/api/mobile/lan-candidates" && r.Method == http.MethodGet:
+		s.handleListLANCandidates(w, r)
+	case path == "/api/mobile/pair/create" && r.Method == http.MethodPost:
+		s.handleCreatePairQR(w, r)
+	case path == "/api/mobile/pair/import" && r.Method == http.MethodPost:
+		s.handleImportPairQR(w, r)
+	case path == "/api/mobile/pair/peers" && r.Method == http.MethodGet:
+		s.handleListPairedPeers(w, r)
+	case strings.HasPrefix(path, "/api/mobile/pair/peers/") && r.Method == http.MethodDelete:
+		id := strings.TrimPrefix(path, "/api/mobile/pair/peers/")
+		s.handleDeletePairedPeer(w, r, id)
 	case path == "/api/xfer/tasks" && r.Method == http.MethodGet:
 		s.handleListXferTasks(w, r)
 	case path == "/api/xfer/tasks" && r.Method == http.MethodPost:

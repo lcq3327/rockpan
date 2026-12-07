@@ -1,0 +1,101 @@
+package io.rockpan.app.core
+
+import android.content.Context
+import android.os.Build
+import android.os.PowerManager
+import io.rockpan.app.security.KeystoreManager
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * 对应 cmd/rockpan-android/jni_android.go 中导出的静态 JNI 符号。
+ * 所有跨边界交互统一走紧凑 JSON，避免细粒度频繁跨 JNI 调用开销。
+ */
+object RockPanNative {
+    init {
+        System.loadLibrary("rockpan")
+    }
+
+    @JvmStatic
+    external fun nativeStart(cfgJson: String): String
+
+    @JvmStatic
+    external fun nativeCall(reqJson: String): String
+
+    @JvmStatic
+    external fun nativeStop(): String
+}
+
+class BridgeException(val errClass: String, message: String) : Exception(message)
+
+object CoreBridge {
+    const val AUTHORITY = "io.rockpan.documents"
+
+    @Volatile
+    private var lastLaunchUrl: String = ""
+
+    @Synchronized
+    fun ensureStarted(context: Context, foregroundRunning: Boolean = false): JSONObject {
+        val appCtx = context.applicationContext
+        val dataDir = File(appCtx.filesDir, "rockpan").apply { mkdirs() }
+        val cacheDir = File(appCtx.cacheDir, "rockpan-staging").apply { mkdirs() }
+        val seedB64 = KeystoreManager.loadOrCreateSeedBase64(appCtx)
+
+        val cfg = JSONObject().apply {
+            put("data_dir", dataDir.absolutePath)
+            put("cache_dir", cacheDir.absolutePath)
+            put("keystore_seed_b64", seedB64)
+            put("authority", AUTHORITY)
+            put("hints", buildRuntimeHints(appCtx, foregroundRunning))
+        }
+
+        val resp = parseEnvelope(RockPanNative.nativeStart(cfg.toString()))
+        val launch = resp.optString("launch_url", "")
+        if (launch.isNotEmpty()) {
+            lastLaunchUrl = launch
+        }
+        return resp
+    }
+
+    fun call(req: JSONObject): JSONObject {
+        val raw = RockPanNative.nativeCall(req.toString())
+        return parseEnvelope(raw)
+    }
+
+    @Synchronized
+    fun restartCore(context: Context, foregroundRunning: Boolean = true): JSONObject {
+        runCatching { RockPanNative.nativeStop() }
+        return ensureStarted(context, foregroundRunning)
+    }
+
+    fun syncRuntimeHints(context: Context, foregroundRunning: Boolean): JSONObject {
+        val req = JSONObject().apply {
+            put("op", "update_hints")
+            put("hints", buildRuntimeHints(context.applicationContext, foregroundRunning))
+        }
+        return call(req)
+    }
+
+    fun buildRuntimeHints(appCtx: Context, foregroundRunning: Boolean): JSONObject {
+        val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val unrestricted = pm?.isIgnoringBatteryOptimizations(appCtx.packageName) ?: false
+        return JSONObject().apply {
+            put("manufacturer", Build.MANUFACTURER ?: "")
+            put("brand", Build.BRAND ?: "")
+            put("sdk_int", Build.VERSION.SDK_INT)
+            put("battery_unrestricted", unrestricted)
+            put("foreground_service", foregroundRunning)
+            put("authority", AUTHORITY)
+        }
+    }
+
+    private fun parseEnvelope(rawJson: String): JSONObject {
+        val root = JSONObject(rawJson)
+        if (!root.optBoolean("ok", false)) {
+            val ec = root.optString("ec", "unknown")
+            val msg = root.optString("err", "Go core bridge error")
+            throw BridgeException(ec, msg)
+        }
+        return root.optJSONObject("d") ?: JSONObject()
+    }
+}

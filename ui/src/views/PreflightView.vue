@@ -1,7 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { Check, Copy, RefreshCw } from 'lucide-vue-next'
-import type { PreflightItem, PreflightResponse } from '../api/client'
+import { computed, onMounted, ref } from 'vue'
+import { Check, Copy, ExternalLink, RefreshCw, Smartphone } from 'lucide-vue-next'
+import {
+  api,
+  type PreflightItem,
+  type PreflightResponse,
+  type ROMGuideItem
+} from '../api/client'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpRow from '../components/RpRow.vue'
 
@@ -16,6 +21,57 @@ const emit = defineEmits<{
 }>()
 
 const copiedKey = ref<string>('')
+const romGuides = ref<ROMGuideItem[]>([])
+const activeVendorKey = ref<string>('xiaomi')
+const hasAndroidHost = computed(() => Boolean(window.RockPanAndroid))
+
+const selectedGuide = computed(
+  () => romGuides.value.find((g) => g.vendor_key === activeVendorKey.value) ?? romGuides.value[0]
+)
+
+const preflightSubtitle = computed(() => {
+  if (props.report?.os === 'android') {
+    return '检查 Android SAF 系统级存储入口、Keystore 硬件加密与国产机型后台保活策略'
+  }
+  if (props.report?.os === 'linux') {
+    return '只读检查 Linux 原生 FUSE 挂载权限与无头网关隔离状态'
+  }
+  return '纯只读检查 Windows 盘符挂载环境，绝不静默提权修改系统注册表'
+})
+
+async function loadROMGuides() {
+  try {
+    let mfr = ''
+    let brand = ''
+    const rawDev = window.RockPanAndroid?.getDeviceInfo?.()
+    if (rawDev) {
+      const parsed = JSON.parse(rawDev) as { manufacturer?: string; brand?: string }
+      mfr = parsed.manufacturer || ''
+      brand = parsed.brand || ''
+    }
+    const res = await api.getROMGuides({ manufacturer: mfr, brand })
+    romGuides.value = res.guides
+    if (res.matched?.vendor_key) {
+      activeVendorKey.value = res.matched.vendor_key
+    }
+  } catch {
+    // 忽略加载失败，保留页面主流程可用
+  }
+}
+
+function openAndroidKeepAliveSettings() {
+  const g = selectedGuide.value
+  if (!g || !window.RockPanAndroid?.openKeepAliveSettings) return
+  window.RockPanAndroid.hapticTick?.()
+  const ok = window.RockPanAndroid.openKeepAliveSettings(g.primary_intent, g.vendor_component)
+  if (!ok) {
+    emit('notify', 'info', '已打开系统应用设置页，请按下方分步指引调整省电策略')
+  }
+}
+
+onMounted(() => {
+  loadROMGuides()
+})
 
 const fixableScript = computed(() => {
   if (!props.report) return ''
@@ -52,7 +108,7 @@ async function copyText(key: string, text: string) {
       <div>
         <h1 class="rp-view__title">概览与环境体检</h1>
         <p class="rp-view__subtitle">
-          纯只读检查 Windows 盘符挂载环境，绝不静默提权修改系统注册表
+          {{ preflightSubtitle }}
         </p>
       </div>
       <div class="rp-view__actions">
@@ -97,7 +153,7 @@ async function copyText(key: string, text: string) {
     </RpInsetList>
 
     <RpInsetList
-      title="Windows 挂载前置项检查"
+      :title="report?.os === 'android' ? 'Android 挂载与保活前置检查' : '挂载前置项检查'"
       footer="提示：超过 4GB 的原盘视频可直接通过网关内置的 HMAC 签名直连流在外部播放器流畅拖动。"
       :loading="loading && !report"
       :empty="!report || report.items.length === 0"
@@ -134,6 +190,56 @@ async function copyText(key: string, text: string) {
         </RpRow>
       </template>
     </RpInsetList>
+
+    <!-- 设计方案 §11.3：小米/华为/荣耀/OPPO/vivo/三星 分机型后台保活分步向导 -->
+    <RpInsetList
+      v-if="romGuides.length > 0"
+      title="Android 分机型后台存活向导（微信 / WPS / 系统文件选择器不断流）"
+      :footer="selectedGuide?.summary"
+    >
+      <div class="rp-vendor-bar" role="tablist" aria-label="选择手机厂商查看保活步骤">
+        <button
+          v-for="g in romGuides"
+          :key="g.vendor_key"
+          type="button"
+          role="tab"
+          class="rp-vendor-pill"
+          :class="{ 'rp-vendor-pill--active': activeVendorKey === g.vendor_key }"
+          :aria-selected="activeVendorKey === g.vendor_key"
+          @click="activeVendorKey = g.vendor_key"
+        >
+          <Smartphone :size="14" :stroke-width="1.6" />
+          <span>{{ g.display_name.split('（')[0] }}</span>
+        </button>
+      </div>
+
+      <template v-if="selectedGuide">
+        <RpRow
+          v-for="(stepText, idx) in selectedGuide.steps"
+          :key="`${selectedGuide.vendor_key}-${idx}`"
+          :title="`第 ${idx + 1} 步`"
+          :subtitle="stepText"
+          status-dot="ok"
+        />
+        <RpRow
+          v-if="hasAndroidHost"
+          title="快捷跳转系统省电与自启动设置"
+          :subtitle="selectedGuide.display_name"
+        >
+          <template #trailing>
+            <button
+              type="button"
+              class="rp-btn rp-btn--primary"
+              aria-label="打开当前手机系统省电策略设置"
+              @click="openAndroidKeepAliveSettings"
+            >
+              <ExternalLink :size="15" :stroke-width="1.5" />
+              <span>去设置</span>
+            </button>
+          </template>
+        </RpRow>
+      </template>
+    </RpInsetList>
   </div>
 </template>
 
@@ -160,7 +266,39 @@ async function copyText(key: string, text: string) {
 
 .rp-view__actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
+}
+
+.rp-vendor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--color-separator);
+}
+
+.rp-vendor-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 2.25rem;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-separator);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-secondary);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-press),
+    color var(--dur-fast) var(--ease-press);
+}
+
+.rp-vendor-pill--active {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent);
 }
 </style>
