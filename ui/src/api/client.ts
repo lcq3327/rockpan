@@ -220,6 +220,73 @@ export interface PairedPeerItem {
   lan_notice: string
 }
 
+export interface BrowserBreadcrumbItem {
+  label: string
+  path: string
+}
+
+export type BrowserMediaCategory =
+  | 'folder'
+  | 'drive'
+  | 'home'
+  | 'downloads'
+  | 'docs'
+  | 'video'
+  | 'audio'
+  | 'image'
+  | 'doc'
+  | 'archive'
+  | 'other'
+
+export interface VFSBrowserEntryItem {
+  name: string
+  vfs_path: string
+  size: number
+  mod_time: number
+  is_dir: boolean
+  category: BrowserMediaCategory
+  account_id?: string
+  mount_label?: string
+}
+
+export interface VFSDirListResponse {
+  path: string
+  parent_path: string
+  account_id: string
+  breadcrumbs: BrowserBreadcrumbItem[]
+  entries: VFSBrowserEntryItem[]
+}
+
+export interface LocalFSRootItem {
+  label: string
+  path: string
+  category: BrowserMediaCategory
+}
+
+export interface LocalFSEntryItem {
+  name: string
+  path: string
+  size: number
+  mod_time: number
+  is_dir: boolean
+  category: BrowserMediaCategory
+}
+
+export interface LocalFSListResponse {
+  path: string
+  parent_path: string
+  is_root_list: boolean
+  roots: LocalFSRootItem[]
+  breadcrumbs: BrowserBreadcrumbItem[]
+  entries: LocalFSEntryItem[]
+}
+
+export interface XferBatchResponse {
+  tasks: XferTaskItem[]
+  enqueued_count: number
+  skipped_dirs: number
+}
+
 export interface AndroidHostBridge {
   hapticTick?: () => void
   openKeepAliveSettings?: (intentAction: string, vendorComponent?: string) => boolean
@@ -485,6 +552,29 @@ export const api = {
     vfs_path: string
   }): Promise<XferTaskItem> {
     return requestJSON('/api/xfer/tasks', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  listVFSDir(path = '/'): Promise<VFSDirListResponse> {
+    const q = new URLSearchParams({ path })
+    return requestJSON(`/api/vfs/ls?${q.toString()}`)
+  },
+  listLocalFS(params?: { path?: string; include_files?: boolean }): Promise<LocalFSListResponse> {
+    const q = new URLSearchParams()
+    if (params?.path) q.set('path', params.path)
+    q.set('include_files', params?.include_files ? '1' : '0')
+    return requestJSON(`/api/fs/local-list?${q.toString()}`)
+  },
+  createXferBatch(body: {
+    account_id?: string
+    direction: 'download' | 'upload'
+    vfs_paths?: string[]
+    target_local_dir?: string
+    local_paths?: string[]
+    target_vfs_dir?: string
+  }): Promise<XferBatchResponse> {
+    return requestJSON('/api/xfer/batch', {
       method: 'POST',
       body: JSON.stringify(body)
     })

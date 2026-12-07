@@ -1,0 +1,800 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	stdpath "path"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/store"
+	"github.com/lcq3327/rockpan/core/vfs"
+)
+
+const vfsBrowserListTimeout = 60 * time.Second
+
+// BrowserBreadcrumb 表示云端或本地路径面包屑节点。
+type BrowserBreadcrumb struct {
+	Label string `json:"label"`
+	Path  string `json:"path"`
+}
+
+// VFSBrowserEntry 表示只读云端目录枚举项（若挂载开启 Crypt，VFS 已自动呈现解密后逻辑名与逻辑大小）。
+type VFSBrowserEntry struct {
+	Name       string `json:"name"`
+	VFSPath    string `json:"vfs_path"`
+	Size       int64  `json:"size"`
+	ModTime    int64  `json:"mod_time"`
+	IsDir      bool   `json:"is_dir"`
+	Category   string `json:"category"`
+	AccountID  string `json:"account_id,omitempty"`
+	MountLabel string `json:"mount_label,omitempty"`
+}
+
+// LocalFSRoot 表示本机快捷目录或可用盘符入口。
+type LocalFSRoot struct {
+	Label    string `json:"label"`
+	Path     string `json:"path"`
+	Category string `json:"category"`
+}
+
+// LocalFSEntry 表示受限本地文件系统枚举项。
+type LocalFSEntry struct {
+	Name     string `json:"name"`
+	Path     string `json:"path"`
+	Size     int64  `json:"size"`
+	ModTime  int64  `json:"mod_time"`
+	IsDir    bool   `json:"is_dir"`
+	Category string `json:"category"`
+}
+
+func (s *Server) handleVFSList(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.VFS == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统尚未初始化")
+		return
+	}
+	start := time.Now()
+	// 严格遵循 D-013：列表类元数据请求派生自 r.Context() 并施加 60s 显式超时，严禁使用 context.Background()。
+	ctx, cancel := context.WithTimeout(r.Context(), vfsBrowserListTimeout)
+	defer cancel()
+
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if hasDotDotSegment(rawPath) {
+		writeJSONError(w, http.StatusBadRequest, "禁止云端路径越界访问 (..)")
+		return
+	}
+	cleanP := normalizeBrowserVFSPath(rawPath)
+
+	mountMeta := s.snapshotMountLabels(ctx)
+	var currentAccID string
+	if cleanP != "/" {
+		if binding, _, err := s.cfg.VFS.Resolve(cleanP); err == nil {
+			currentAccID = binding.Mount.AccountID
+		}
+	}
+
+	entries, err := s.cfg.VFS.List(ctx, cleanP)
+	s.RecordAuditEvent(currentAccID, "vfs", "vfs_ls", cleanP, time.Since(start), err, "")
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+
+	items := make([]VFSBrowserEntry, 0, len(entries))
+	for _, ent := range entries {
+		var modUnix int64
+		if !ent.ModTime.IsZero() {
+			modUnix = ent.ModTime.Unix()
+		}
+		accID := currentAccID
+		var mLabel string
+		if info, ok := mountMeta[ent.Path]; ok {
+			if accID == "" {
+				accID = info.accountID
+			}
+			mLabel = info.displayLabel
+		}
+		items = append(items, VFSBrowserEntry{
+			Name:       ent.Name,
+			VFSPath:    ent.Path,
+			Size:       ent.Size,
+			ModTime:    modUnix,
+			IsDir:      ent.IsDir,
+			Category:   inferMediaCategory(ent.Name, ent.IsDir),
+			AccountID:  accID,
+			MountLabel: mLabel,
+		})
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].IsDir != items[j].IsDir {
+			return items[i].IsDir
+		}
+		return strings.ToLower(items[i].Name) < strings.ToLower(items[j].Name)
+	})
+
+	parentPath := ""
+	if cleanP != "/" {
+		parentPath = stdpath.Dir(cleanP)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":        cleanP,
+		"parent_path": parentPath,
+		"account_id":  currentAccID,
+		"breadcrumbs": buildVFSBreadcrumbs(cleanP, mountMeta),
+		"entries":     items,
+	})
+}
+
+type mountLabelInfo struct {
+	accountID    string
+	displayLabel string
+}
+
+func (s *Server) snapshotMountLabels(ctx context.Context) map[string]mountLabelInfo {
+	out := make(map[string]mountLabelInfo)
+	if s.cfg.VFS == nil {
+		return out
+	}
+	accLabels := make(map[string]string)
+	if s.cfg.Store != nil {
+		if accs, err := s.cfg.Store.ListAccounts(ctx); err == nil {
+			for _, a := range accs {
+				accLabels[a.ID] = a.Label
+			}
+		}
+	}
+	for _, b := range s.cfg.VFS.ListMounts() {
+		lbl := strings.TrimSpace(accLabels[b.Mount.AccountID])
+		if b.Mount.Letter != "" && lbl != "" {
+			lbl = b.Mount.Letter + " " + lbl
+		} else if b.Mount.Letter != "" {
+			lbl = b.Mount.Letter + " " + strings.TrimPrefix(b.Mount.VFSPath, "/")
+		}
+		out[b.Mount.VFSPath] = mountLabelInfo{
+			accountID:    b.Mount.AccountID,
+			displayLabel: lbl,
+		}
+	}
+	return out
+}
+
+func buildVFSBreadcrumbs(cleanP string, mountMeta map[string]mountLabelInfo) []BrowserBreadcrumb {
+	crumbs := []BrowserBreadcrumb{{Label: "全部挂载网盘", Path: "/"}}
+	if cleanP == "/" {
+		return crumbs
+	}
+	segs := strings.Split(strings.TrimPrefix(cleanP, "/"), "/")
+	cur := ""
+	for idx, seg := range segs {
+		if seg == "" {
+			continue
+		}
+		cur += "/" + seg
+		label := seg
+		if idx == 0 {
+			if info, ok := mountMeta[cur]; ok && info.displayLabel != "" {
+				label = info.displayLabel
+			}
+		}
+		crumbs = append(crumbs, BrowserBreadcrumb{Label: label, Path: cur})
+	}
+	return crumbs
+}
+
+func (s *Server) handleLocalFSList(w http.ResponseWriter, r *http.Request) {
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	incRaw := strings.TrimSpace(r.URL.Query().Get("include_files"))
+	includeFiles := incRaw == "1" || strings.EqualFold(incRaw, "true")
+
+	roots := discoverLocalRoots()
+	if rawPath == "" {
+		entries := make([]LocalFSEntry, 0, len(roots))
+		for _, rt := range roots {
+			entries = append(entries, LocalFSEntry{
+				Name:     rt.Label,
+				Path:     rt.Path,
+				IsDir:    true,
+				Category: rt.Category,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"path":         "",
+			"parent_path":  "",
+			"is_root_list": true,
+			"roots":        roots,
+			"breadcrumbs":  []BrowserBreadcrumb{{Label: "本机位置", Path: ""}},
+			"entries":      entries,
+		})
+		return
+	}
+
+	cleanPath, code, errMsg := validateAndCleanLocalPath(rawPath)
+	if errMsg != "" {
+		writeJSONError(w, code, errMsg)
+		return
+	}
+	if isForbiddenRockPanLocalPath(cleanPath) {
+		writeJSONError(w, http.StatusForbidden, "安全策略拒绝读取 RockPan 自身数据库或保险箱密钥路径")
+		return
+	}
+
+	fi, err := os.Stat(cleanPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeJSONError(w, http.StatusNotFound, "本地目录不存在")
+			return
+		}
+		if os.IsPermission(err) {
+			writeJSONError(w, http.StatusForbidden, "操作系统拒绝访问该本地目录")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, "无法读取该本地路径")
+		return
+	}
+	if !fi.IsDir() {
+		writeJSONError(w, http.StatusBadRequest, "目标本地路径不是文件夹")
+		return
+	}
+
+	dirEntries, err := os.ReadDir(cleanPath)
+	if err != nil {
+		if os.IsPermission(err) {
+			writeJSONError(w, http.StatusForbidden, "没有权限读取该目录内容")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "枚举本地目录失败")
+		return
+	}
+
+	items := make([]LocalFSEntry, 0, len(dirEntries))
+	for _, de := range dirEntries {
+		name := de.Name()
+		fullPath := filepath.Join(cleanPath, name)
+		if isSensitiveRockPanEntry(name, fullPath) {
+			continue
+		}
+
+		isDir := de.IsDir()
+		var size int64
+		var modUnix int64
+		if de.Type()&os.ModeSymlink != 0 {
+			// 对符号链接做目标解析校验，防止通过软链绕过敏感数据文件黑名单。
+			resolved, lErr := filepath.EvalSymlinks(fullPath)
+			if lErr != nil || isForbiddenRockPanLocalPath(resolved) {
+				continue
+			}
+			tfi, sErr := os.Stat(resolved)
+			if sErr != nil {
+				continue
+			}
+			isDir = tfi.IsDir()
+			size = tfi.Size()
+			modUnix = tfi.ModTime().Unix()
+		} else if info, iErr := de.Info(); iErr == nil {
+			size = info.Size()
+			modUnix = info.ModTime().Unix()
+		}
+
+		if !isDir && !includeFiles {
+			continue
+		}
+		items = append(items, LocalFSEntry{
+			Name:     name,
+			Path:     fullPath,
+			Size:     size,
+			ModTime:  modUnix,
+			IsDir:    isDir,
+			Category: inferMediaCategory(name, isDir),
+		})
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].IsDir != items[j].IsDir {
+			return items[i].IsDir
+		}
+		return strings.ToLower(items[i].Name) < strings.ToLower(items[j].Name)
+	})
+
+	parentPath := ""
+	if dir := filepath.Dir(cleanPath); dir != cleanPath {
+		parentPath = dir
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":         cleanPath,
+		"parent_path":  parentPath,
+		"is_root_list": false,
+		"roots":        roots,
+		"breadcrumbs":  buildLocalBreadcrumbs(cleanPath),
+		"entries":      items,
+	})
+}
+
+func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Xfer == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "传输引擎未启用")
+		return
+	}
+	if s.cfg.VFS == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统尚未初始化")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), vfsBrowserListTimeout)
+	defer cancel()
+
+	var req struct {
+		AccountID      string   `json:"account_id"`
+		Direction      string   `json:"direction"`
+		VFSPaths       []string `json:"vfs_paths"`
+		TargetLocalDir string   `json:"target_local_dir"`
+		LocalPaths     []string `json:"local_paths"`
+		TargetVFSDir   string   `json:"target_vfs_dir"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "批量传输请求参数格式非法")
+		return
+	}
+
+	direction := strings.TrimSpace(req.Direction)
+	if direction != "download" && direction != "upload" {
+		writeJSONError(w, http.StatusBadRequest, "传输方向必须为 download 或 upload")
+		return
+	}
+
+	const maxBatchTasks = 500
+	var enqueued []store.XferTask
+	skippedDirs := 0
+
+	if direction == "download" {
+		if len(req.VFSPaths) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "请至少勾选一个待下载的云端文件或目录")
+			return
+		}
+		cleanLocalDir, code, errMsg := validateAndCleanLocalPath(req.TargetLocalDir)
+		if errMsg != "" {
+			writeJSONError(w, code, errMsg)
+			return
+		}
+		if isForbiddenRockPanLocalPath(cleanLocalDir) {
+			writeJSONError(w, http.StatusForbidden, "禁止将文件下载至 RockPan 内部数据目录")
+			return
+		}
+		if fi, stErr := os.Stat(cleanLocalDir); stErr == nil && !fi.IsDir() {
+			writeJSONError(w, http.StatusBadRequest, "目标本地保存路径不是文件夹")
+			return
+		}
+
+		for _, rawVP := range req.VFSPaths {
+			if len(enqueued) >= maxBatchTasks {
+				break
+			}
+			if hasDotDotSegment(rawVP) {
+				writeJSONError(w, http.StatusBadRequest, "云端路径包含非法越界段 (..)")
+				return
+			}
+			cleanVP := normalizeBrowserVFSPath(rawVP)
+			if cleanVP == "/" {
+				writeJSONError(w, http.StatusBadRequest, "不能直接整盘下载虚拟根目录")
+				return
+			}
+			binding, _, resErr := s.cfg.VFS.Resolve(cleanVP)
+			if resErr != nil {
+				writeJSONError(w, errs.HTTPStatus(resErr), resErr.Error())
+				return
+			}
+			accID := strings.TrimSpace(req.AccountID)
+			if accID == "" {
+				accID = binding.Mount.AccountID
+			}
+
+			ent, statErr := s.cfg.VFS.Stat(ctx, cleanVP)
+			if statErr != nil {
+				writeJSONError(w, errs.HTTPStatus(statErr), statErr.Error())
+				return
+			}
+			if !ent.IsDir {
+				dstLocal := filepath.Join(cleanLocalDir, sanitizeLocalLeafName(ent.Name))
+				if isForbiddenRockPanLocalPath(dstLocal) {
+					writeJSONError(w, http.StatusForbidden, "目标文件名命中本地敏感保护策略")
+					return
+				}
+				t, enqErr := s.cfg.Xfer.Enqueue(ctx, accID, "download", dstLocal, cleanVP)
+				if enqErr != nil {
+					writeJSONError(w, errs.HTTPStatus(enqErr), enqErr.Error())
+					return
+				}
+				enqueued = append(enqueued, t)
+				continue
+			}
+
+			// 单层目录展开下载：在本地目标目录下创建同名子目录，将该层全部直接文件批量入队。
+			children, lsErr := s.cfg.VFS.List(ctx, cleanVP)
+			if lsErr != nil {
+				writeJSONError(w, errs.HTTPStatus(lsErr), lsErr.Error())
+				return
+			}
+			subDir := filepath.Join(cleanLocalDir, sanitizeLocalLeafName(ent.Name))
+			for _, child := range children {
+				if len(enqueued) >= maxBatchTasks {
+					break
+				}
+				if child.IsDir {
+					skippedDirs++
+					continue
+				}
+				dstLocal := filepath.Join(subDir, sanitizeLocalLeafName(child.Name))
+				if isForbiddenRockPanLocalPath(dstLocal) {
+					continue
+				}
+				t, enqErr := s.cfg.Xfer.Enqueue(ctx, accID, "download", dstLocal, child.Path)
+				if enqErr != nil {
+					writeJSONError(w, errs.HTTPStatus(enqErr), enqErr.Error())
+					return
+				}
+				enqueued = append(enqueued, t)
+			}
+		}
+	} else {
+		if len(req.LocalPaths) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "请至少选择一个待上传的本地文件或目录")
+			return
+		}
+		if hasDotDotSegment(req.TargetVFSDir) {
+			writeJSONError(w, http.StatusBadRequest, "目标云端路径包含非法越界段 (..)")
+			return
+		}
+		cleanTargetVFS := normalizeBrowserVFSPath(req.TargetVFSDir)
+		if cleanTargetVFS == "/" {
+			writeJSONError(w, http.StatusBadRequest, "请选择具体已挂载网盘下的目标目录，不能直接上传至虚拟根 /")
+			return
+		}
+		binding, _, resErr := s.cfg.VFS.Resolve(cleanTargetVFS)
+		if resErr != nil {
+			writeJSONError(w, errs.HTTPStatus(resErr), resErr.Error())
+			return
+		}
+		accID := strings.TrimSpace(req.AccountID)
+		if accID == "" {
+			accID = binding.Mount.AccountID
+		}
+
+		for _, rawLP := range req.LocalPaths {
+			if len(enqueued) >= maxBatchTasks {
+				break
+			}
+			cleanLP, code, errMsg := validateAndCleanLocalPath(rawLP)
+			if errMsg != "" {
+				writeJSONError(w, code, errMsg)
+				return
+			}
+			if isForbiddenRockPanLocalPath(cleanLP) {
+				writeJSONError(w, http.StatusForbidden, "安全策略禁止上传 RockPan 自身数据库或保险箱密钥文件")
+				return
+			}
+			fi, stErr := os.Stat(cleanLP)
+			if stErr != nil {
+				writeJSONError(w, http.StatusNotFound, "待上传的本地路径不存在")
+				return
+			}
+			if !fi.IsDir() {
+				dstVFS := stdpath.Join(cleanTargetVFS, vfs.ToWindowsName(filepath.Base(cleanLP)))
+				t, enqErr := s.cfg.Xfer.Enqueue(ctx, accID, "upload", cleanLP, dstVFS)
+				if enqErr != nil {
+					writeJSONError(w, errs.HTTPStatus(enqErr), enqErr.Error())
+					return
+				}
+				enqueued = append(enqueued, t)
+				continue
+			}
+
+			// 单层本地目录展开上传：确保远端同名子目录存在，并将直接子文件入队。
+			dirEntries, rdErr := os.ReadDir(cleanLP)
+			if rdErr != nil {
+				writeJSONError(w, http.StatusForbidden, "无法读取待上传本地目录")
+				return
+			}
+			subVFSDir := stdpath.Join(cleanTargetVFS, vfs.ToWindowsName(filepath.Base(cleanLP)))
+			if mkErr := s.cfg.VFS.MakeDir(ctx, subVFSDir); mkErr != nil && !errors.Is(mkErr, errs.ErrAlreadyExists) {
+				// 若目标子目录已存在则忽略，其余权限/只读错误直接回传。
+				if _, checkErr := s.cfg.VFS.Stat(ctx, subVFSDir); checkErr != nil {
+					writeJSONError(w, errs.HTTPStatus(mkErr), mkErr.Error())
+					return
+				}
+			}
+			for _, de := range dirEntries {
+				if len(enqueued) >= maxBatchTasks {
+					break
+				}
+				childPath := filepath.Join(cleanLP, de.Name())
+				if isSensitiveRockPanEntry(de.Name(), childPath) {
+					continue
+				}
+				if de.IsDir() {
+					skippedDirs++
+					continue
+				}
+				if de.Type()&os.ModeSymlink != 0 {
+					continue
+				}
+				dstVFS := stdpath.Join(subVFSDir, vfs.ToWindowsName(de.Name()))
+				t, enqErr := s.cfg.Xfer.Enqueue(ctx, accID, "upload", childPath, dstVFS)
+				if enqErr != nil {
+					writeJSONError(w, errs.HTTPStatus(enqErr), enqErr.Error())
+					return
+				}
+				enqueued = append(enqueued, t)
+			}
+		}
+	}
+
+	if len(enqueued) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "所选条目中没有可传输的文件（子目录为空或仅含嵌套文件夹）")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tasks":          enqueued,
+		"enqueued_count": len(enqueued),
+		"skipped_dirs":   skippedDirs,
+	})
+}
+
+func hasDotDotSegment(raw string) bool {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeBrowserVFSPath(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	if s == "" || s == "/" {
+		return "/"
+	}
+	return stdpath.Clean("/" + strings.TrimPrefix(s, "/"))
+}
+
+func validateAndCleanLocalPath(raw string) (cleanPath string, status int, errMsg string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", http.StatusBadRequest, "本地路径不能为空"
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", http.StatusBadRequest, "本地路径包含非法空字符"
+	}
+	if hasDotDotSegment(trimmed) {
+		return "", http.StatusBadRequest, "禁止本地路径越界访问 (..)"
+	}
+	// 阻断 Windows 设备命名空间与 UNC 网络路径探测（如 \\.\、\\?\、\\server\share）。
+	if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, "//") {
+		return "", http.StatusForbidden, "禁止通过本机选择器访问 UNC 网络共享或设备命名空间"
+	}
+	if runtime.GOOS == "windows" && len(trimmed) == 2 && trimmed[1] == ':' {
+		c := trimmed[0]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			trimmed += `\`
+		}
+	}
+	if !filepath.IsAbs(trimmed) {
+		return "", http.StatusBadRequest, "本地路径必须为绝对路径"
+	}
+	return filepath.Clean(trimmed), 0, ""
+}
+
+func isForbiddenRockPanLocalPath(cleanPath string) bool {
+	base := filepath.Base(cleanPath)
+	if isSensitiveRockPanFileName(base) {
+		return true
+	}
+	if customKey := strings.TrimSpace(os.Getenv("ROCKPAN_VAULT_KEY_FILE")); customKey != "" {
+		if sameLocalPath(cleanPath, filepath.Clean(customKey)) {
+			return true
+		}
+	}
+	for _, dir := range protectedRockPanDataDirs() {
+		if isSameOrSubLocalPath(cleanPath, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSensitiveRockPanEntry(name, fullPath string) bool {
+	if isSensitiveRockPanFileName(name) {
+		return true
+	}
+	return isForbiddenRockPanLocalPath(fullPath)
+}
+
+func isSensitiveRockPanFileName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	if lower == "rockpan.db" || strings.HasPrefix(lower, "rockpan.db-") || strings.HasPrefix(lower, "rockpan.db.") {
+		return true
+	}
+	if lower == "vault.key" || lower == ".rockpan-machine.key" {
+		return true
+	}
+	if strings.HasPrefix(lower, "vault") && strings.HasSuffix(lower, ".key") {
+		return true
+	}
+	return false
+}
+
+func protectedRockPanDataDirs() []string {
+	var dirs []string
+	if appData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); appData != "" {
+		dirs = append(dirs, filepath.Clean(filepath.Join(appData, "RockPan")))
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		dirs = append(dirs, filepath.Clean(filepath.Join(xdg, "rockpan")))
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" && home != "/" {
+		dirs = append(dirs, filepath.Clean(filepath.Join(home, ".config", "rockpan")))
+	}
+	return dirs
+}
+
+func sameLocalPath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func isSameOrSubLocalPath(target, baseDir string) bool {
+	if baseDir == "" {
+		return false
+	}
+	tClean := filepath.Clean(target)
+	bClean := filepath.Clean(baseDir)
+	if sameLocalPath(tClean, bClean) {
+		return true
+	}
+	sep := string(filepath.Separator)
+	prefix := bClean
+	if !strings.HasSuffix(prefix, sep) {
+		prefix += sep
+	}
+	if runtime.GOOS == "windows" {
+		return strings.HasPrefix(strings.ToLower(tClean), strings.ToLower(prefix))
+	}
+	return strings.HasPrefix(tClean, prefix)
+}
+
+func sanitizeLocalLeafName(name string) string {
+	clean := strings.TrimSpace(name)
+	clean = strings.ReplaceAll(clean, "/", "_")
+	clean = strings.ReplaceAll(clean, `\`, "_")
+	if clean == "" || clean == "." || clean == ".." {
+		return "unnamed_item"
+	}
+	return clean
+}
+
+func discoverLocalRoots() []LocalFSRoot {
+	var roots []LocalFSRoot
+	seen := make(map[string]bool)
+	addRoot := func(label, p, category string) {
+		if strings.TrimSpace(p) == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		key := clean
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(clean)
+		}
+		if seen[key] || isForbiddenRockPanLocalPath(clean) {
+			return
+		}
+		if fi, err := os.Stat(clean); err == nil && fi.IsDir() {
+			seen[key] = true
+			roots = append(roots, LocalFSRoot{
+				Label:    label,
+				Path:     clean,
+				Category: category,
+			})
+		}
+	}
+
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		addRoot("用户主目录", home, "home")
+		addRoot("下载 (Downloads)", filepath.Join(home, "Downloads"), "downloads")
+		addRoot("文档 (Documents)", filepath.Join(home, "Documents"), "docs")
+		addRoot("桌面 (Desktop)", filepath.Join(home, "Desktop"), "folder")
+	}
+
+	if runtime.GOOS == "windows" {
+		for ch := 'C'; ch <= 'Z'; ch++ {
+			drive := string(ch) + `:\`
+			addRoot("本地磁盘 ("+string(ch)+":)", drive, "drive")
+		}
+		for ch := 'A'; ch <= 'B'; ch++ {
+			drive := string(ch) + `:\`
+			addRoot("磁盘 ("+string(ch)+":)", drive, "drive")
+		}
+	} else {
+		addRoot("系统根目录 (/)", "/", "drive")
+		addRoot("共享存储 (/storage/emulated/0)", "/storage/emulated/0", "drive")
+	}
+	return roots
+}
+
+func buildLocalBreadcrumbs(cleanPath string) []BrowserBreadcrumb {
+	crumbs := []BrowserBreadcrumb{{Label: "本机位置", Path: ""}}
+	if cleanPath == "" {
+		return crumbs
+	}
+	vol := filepath.VolumeName(cleanPath)
+	sep := string(filepath.Separator)
+	if vol != "" {
+		rootPath := vol + sep
+		crumbs = append(crumbs, BrowserBreadcrumb{Label: vol, Path: rootPath})
+		rest := strings.TrimPrefix(cleanPath, rootPath)
+		rest = strings.TrimPrefix(rest, vol)
+		rest = strings.Trim(rest, `/\`)
+		if rest == "" {
+			return crumbs
+		}
+		cur := rootPath
+		for _, seg := range strings.Split(rest, sep) {
+			if seg == "" {
+				continue
+			}
+			cur = filepath.Join(cur, seg)
+			crumbs = append(crumbs, BrowserBreadcrumb{Label: seg, Path: cur})
+		}
+		return crumbs
+	}
+
+	crumbs = append(crumbs, BrowserBreadcrumb{Label: "/", Path: "/"})
+	rest := strings.Trim(cleanPath, "/")
+	if rest == "" {
+		return crumbs
+	}
+	cur := "/"
+	for _, seg := range strings.Split(rest, "/") {
+		if seg == "" {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		crumbs = append(crumbs, BrowserBreadcrumb{Label: seg, Path: cur})
+	}
+	return crumbs
+}
+
+func inferMediaCategory(name string, isDir bool) string {
+	if isDir {
+		return "folder"
+	}
+	ext := strings.ToLower(stdpath.Ext(strings.ReplaceAll(name, `\`, "/")))
+	switch ext {
+	case ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".ts", ".m2ts", ".rmvb", ".m4v":
+		return "video"
+	case ".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".ape", ".opus", ".wma":
+		return "audio"
+	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".heic", ".avif", ".tiff":
+		return "image"
+	case ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".epub":
+		return "doc"
+	case ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst", ".iso":
+		return "archive"
+	default:
+		return "other"
+	}
+}

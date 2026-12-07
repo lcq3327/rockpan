@@ -82,3 +82,8 @@
 - 已完成：对标 `GeZi-downloader` 与 RE 系下载工具锁定决策 `D-016`（页内 VFS/本地安全路径浏览、纯 Go `gozxing` MIT/Apache-2.0 二维码解码预审、本机 `SignStreamURL` HMAC 免密流桥接外部 Aria2/Motrix/播放器防 403、HIG 容器边界），产出 `docs/slice-4-plan.md` 与 `docs/cards/S4-01.md`～`S4-05.md`，并将 `M0-01`～`S1-14` 归档至 `docs/progress-archive.md`
 - 未完成：`S4-01`～`S4-05` 待在独立新建对话中按 `/card <卡号>` 逐卡实施（其中 `S4-02` 动手改 `go.mod` 前须经用户确认新增 `gozxing` 依赖）
 - 坑：① `.agents/rules/ui-tokens.md` 硬约束 Android `RpTabBar` ≤ 5 项且 `backdrop-filter` 仅允许用于 Sidebar/导航栏/Sheet/右键菜单四处，故云端文件浏览器须走 Sheet/下钻入口而非新增第 6 个底部 Tab，顶栏灵动胶囊须挂载于顶部导航栏容器内；② 网盘原始直链常强校验动态 `Cookie`/`UA`，推给外部下载器必须投递 `127.0.0.1` HMAC 免密中继流而非裸上游 URL
+
+## S4-01 应用内云端文件浏览器、本地安全目录选择器与批量入队 ✅ 2026-12-08
+- 已完成：落地 `core/api/vfs_browser_handlers.go`（`GET /api/vfs/ls` 60s `ctx` 列表超时与 Crypt 透明逻辑视图、`GET /api/fs/local-list` 盘符/快捷目录枚举与 `rockpan.db*`/`vault.key` 黑名单拦截、`POST /api/xfer/batch` 多文件与单层目录批量上传/下载入队）及安全单测；新建 HIG `RpFileBrowserSheet.vue`（面包屑导航、关键字过滤、`Skeleton`/空态/错误态、单选目录与多选文件双模式）并接入 `TransfersBackupView.vue` 与 `AccountsMountsView.vue`，保持 Android `RpTabBar` 5 项不膨胀
+- 未完成：分享链接增强（二维码图片解码、剪切板智能感知、递归多选批量转存/拉取）待 `S4-02` 推进
+- 坑：① `RpFileBrowserSheet` 作为二级抽屉叠在新建传输/备份 `RpSheet` 之上时，必须在 `keydown` 捕获阶段拦截 `Escape` 并 `stopImmediatePropagation()`，否则按一次 `Esc` 会把底层表单抽屉一并误关丢失已填内容；② 本地目录枚举除过滤 `rockpan.db*`/`vault.key` 文件名外，还需对符号链接做 `filepath.EvalSymlinks` 校验防止软链绕过黑名单

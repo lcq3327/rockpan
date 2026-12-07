@@ -320,10 +320,16 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/mobile/pair/peers/") && r.Method == http.MethodDelete:
 		id := strings.TrimPrefix(path, "/api/mobile/pair/peers/")
 		s.handleDeletePairedPeer(w, r, id)
+	case path == "/api/vfs/ls" && r.Method == http.MethodGet:
+		s.handleVFSList(w, r)
+	case path == "/api/fs/local-list" && r.Method == http.MethodGet:
+		s.handleLocalFSList(w, r)
 	case path == "/api/xfer/tasks" && r.Method == http.MethodGet:
 		s.handleListXferTasks(w, r)
 	case path == "/api/xfer/tasks" && r.Method == http.MethodPost:
 		s.handleCreateXferTask(w, r)
+	case path == "/api/xfer/batch" && r.Method == http.MethodPost:
+		s.handleCreateXferBatch(w, r)
 	case strings.HasPrefix(path, "/api/xfer/tasks/") && strings.HasSuffix(path, "/pause") && r.Method == http.MethodPost:
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/xfer/tasks/"), "/pause")
 		s.handlePauseXferTask(w, r, id)

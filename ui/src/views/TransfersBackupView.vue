@@ -3,12 +3,14 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
+  FolderOpen,
   FolderSync,
   Pause,
   Play,
   Plus,
   RefreshCw,
-  Trash2
+  Trash2,
+  X
 } from 'lucide-vue-next'
 import {
   api,
@@ -17,6 +19,9 @@ import {
   type MountItem,
   type XferTaskItem
 } from '../api/client'
+import RpFileBrowserSheet, {
+  type BrowserSelectedResult
+} from '../components/RpFileBrowserSheet.vue'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpRow from '../components/RpRow.vue'
 import RpSheet from '../components/RpSheet.vue'
@@ -50,9 +55,38 @@ const backupForm = reactive({
 
 const taskForm = reactive({
   accountId: '',
-  direction: 'upload' as 'upload' | 'download',
+  direction: 'download' as 'upload' | 'download',
   localPath: '',
   vfsPath: ''
+})
+
+const taskBatchPaths = ref<string[]>([])
+const taskPickedDirMode = ref(false)
+
+type PickerTarget =
+  | 'backup-local-dir'
+  | 'backup-remote-dir'
+  | 'task-dl-vfs-multi'
+  | 'task-dl-local-dir'
+  | 'task-up-local-multi'
+  | 'task-up-vfs-dir'
+
+const pickerState = reactive<{
+  open: boolean
+  target: PickerTarget
+  source: 'vfs' | 'local'
+  mode: 'dir' | 'multi'
+  initialPath: string
+  title: string
+  confirmLabel: string
+}>({
+  open: false,
+  target: 'backup-local-dir',
+  source: 'local',
+  mode: 'dir',
+  initialPath: '',
+  title: '',
+  confirmLabel: ''
 })
 
 let pollTimer: number | null = null
@@ -62,6 +96,13 @@ const runningOrQueuedCount = computed(
 )
 
 const hasDoneTasks = computed(() => tasks.value.some((t) => t.status === 'done'))
+
+function mountRootForAccount(accId: string): string {
+  const m = props.mounts.find((item) => item.account_id === accId && item.active)
+  if (m) return m.vfs_path
+  const anyM = props.mounts.find((item) => item.account_id === accId)
+  return anyM ? anyM.vfs_path : '/'
+}
 
 function defaultMountPrefixForAccount(accId: string): string {
   const m = props.mounts.find((item) => item.account_id === accId)
@@ -113,12 +154,134 @@ function openNewBackup() {
 
 function openNewTask() {
   const firstAcc = props.mounts[0]?.account_id || props.accounts[0]?.id || ''
-  const firstMount = props.mounts.find((m) => m.account_id === firstAcc)
+  const rootVFS = mountRootForAccount(firstAcc)
   taskForm.accountId = firstAcc
-  taskForm.direction = 'upload'
-  taskForm.localPath = ''
-  taskForm.vfsPath = firstMount ? `${firstMount.vfs_path}/` : '/'
+  taskForm.direction = 'download'
+  taskForm.localPath = localStorage.getItem('rockpan_last_dl_dir') || ''
+  taskForm.vfsPath = rootVFS !== '/' ? rootVFS : '/'
+  taskBatchPaths.value = []
+  taskPickedDirMode.value = Boolean(taskForm.localPath)
   showTaskSheet.value = true
+}
+
+function handleTaskDirectionChange() {
+  taskBatchPaths.value = []
+  if (taskForm.direction === 'download') {
+    taskForm.localPath = localStorage.getItem('rockpan_last_dl_dir') || ''
+    taskForm.vfsPath = mountRootForAccount(taskForm.accountId)
+    taskPickedDirMode.value = Boolean(taskForm.localPath)
+  } else {
+    taskForm.localPath = ''
+    taskForm.vfsPath = mountRootForAccount(taskForm.accountId)
+    taskPickedDirMode.value = taskForm.vfsPath !== '/'
+  }
+}
+
+function clearTaskBatchSelection() {
+  taskBatchPaths.value = []
+}
+
+function openPicker(target: PickerTarget) {
+  pickerState.target = target
+  switch (target) {
+    case 'backup-local-dir':
+      pickerState.source = 'local'
+      pickerState.mode = 'dir'
+      pickerState.initialPath = backupForm.localDir.trim()
+      pickerState.title = '选择本地待备份源文件夹'
+      pickerState.confirmLabel = '使用此本地目录'
+      break
+    case 'backup-remote-dir':
+      pickerState.source = 'vfs'
+      pickerState.mode = 'dir'
+      pickerState.initialPath =
+        backupForm.remoteVFSDir.trim() || mountRootForAccount(backupForm.accountId)
+      pickerState.title = '选择云端备份目标目录'
+      pickerState.confirmLabel = '使用此云端目录'
+      break
+    case 'task-dl-vfs-multi':
+      pickerState.source = 'vfs'
+      pickerState.mode = 'multi'
+      pickerState.initialPath = mountRootForAccount(taskForm.accountId)
+      pickerState.title = '勾选待下载的云端文件或单层目录'
+      pickerState.confirmLabel = '确认加入待下载列表'
+      break
+    case 'task-dl-local-dir':
+      pickerState.source = 'local'
+      pickerState.mode = 'dir'
+      pickerState.initialPath =
+        taskForm.localPath.trim() || localStorage.getItem('rockpan_last_dl_dir') || ''
+      pickerState.title = '选择本地下载保存目录'
+      pickerState.confirmLabel = '保存到此目录'
+      break
+    case 'task-up-local-multi':
+      pickerState.source = 'local'
+      pickerState.mode = 'multi'
+      pickerState.initialPath = localStorage.getItem('rockpan_last_up_dir') || ''
+      pickerState.title = '勾选待上传的本地文件或单层目录'
+      pickerState.confirmLabel = '确认加入待上传列表'
+      break
+    case 'task-up-vfs-dir':
+      pickerState.source = 'vfs'
+      pickerState.mode = 'dir'
+      pickerState.initialPath =
+        taskForm.vfsPath.trim() || mountRootForAccount(taskForm.accountId)
+      pickerState.title = '选择云端上传目标目录'
+      pickerState.confirmLabel = '上传到此云端目录'
+      break
+  }
+  pickerState.open = true
+}
+
+function handlePickerConfirm(res: BrowserSelectedResult) {
+  pickerState.open = false
+  switch (pickerState.target) {
+    case 'backup-local-dir':
+      backupForm.localDir = res.currentPath
+      break
+    case 'backup-remote-dir':
+      backupForm.remoteVFSDir = res.currentPath
+      if (res.accountId) {
+        backupForm.accountId = res.accountId
+      }
+      break
+    case 'task-dl-vfs-multi':
+      taskBatchPaths.value = res.paths
+      if (res.paths.length === 1) {
+        taskForm.vfsPath = res.paths[0]
+      }
+      if (res.accountId) {
+        taskForm.accountId = res.accountId
+      }
+      break
+    case 'task-dl-local-dir':
+      taskForm.localPath = res.currentPath
+      taskPickedDirMode.value = true
+      localStorage.setItem('rockpan_last_dl_dir', res.currentPath)
+      break
+    case 'task-up-local-multi':
+      taskBatchPaths.value = res.paths
+      if (res.paths.length === 1) {
+        taskForm.localPath = res.paths[0]
+      }
+      if (res.currentPath) {
+        localStorage.setItem('rockpan_last_up_dir', res.currentPath)
+      }
+      break
+    case 'task-up-vfs-dir':
+      taskForm.vfsPath = res.currentPath
+      taskPickedDirMode.value = true
+      if (res.accountId) {
+        taskForm.accountId = res.accountId
+      }
+      break
+  }
+}
+
+function shortLeafName(p: string): string {
+  const norm = p.replace(/\\/g, '/').replace(/\/+$/, '')
+  const idx = norm.lastIndexOf('/')
+  return idx >= 0 ? norm.slice(idx + 1) : norm
 }
 
 async function handleSaveBackup() {
@@ -177,23 +340,81 @@ async function handleDeleteBackup(job: BackupJobItem) {
 }
 
 async function handleCreateTask() {
-  if (!taskForm.accountId || !taskForm.localPath.trim() || !taskForm.vfsPath.trim()) {
-    emit('notify', 'warn', '请填写完整的本地文件路径与网盘虚拟路径')
+  if (!taskForm.accountId) {
+    emit('notify', 'warn', '请先选择所属网盘账号')
+    return
+  }
+  const cleanLocal = taskForm.localPath.trim()
+  const cleanVFS = taskForm.vfsPath.trim()
+
+  if (taskForm.direction === 'download') {
+    const sources = taskBatchPaths.value.length > 0 ? taskBatchPaths.value : cleanVFS ? [cleanVFS] : []
+    if (sources.length === 0 || !cleanLocal) {
+      emit('notify', 'warn', '请浏览勾选待下载的云端文件，并指定本地保存目录')
+      return
+    }
+    busy.value = true
+    try {
+      if (taskBatchPaths.value.length > 0 || taskPickedDirMode.value) {
+        const res = await api.createXferBatch({
+          account_id: taskForm.accountId,
+          direction: 'download',
+          vfs_paths: sources,
+          target_local_dir: cleanLocal
+        })
+        localStorage.setItem('rockpan_last_dl_dir', cleanLocal)
+        showTaskSheet.value = false
+        emit('notify', 'success', `已批量加入 ${res.enqueued_count} 条断点下载任务`)
+      } else {
+        await api.createXferTask({
+          account_id: taskForm.accountId,
+          direction: 'download',
+          local_path: cleanLocal,
+          vfs_path: cleanVFS
+        })
+        showTaskSheet.value = false
+        emit('notify', 'success', '断点下载任务已加入队列')
+      }
+      await loadData(true)
+    } catch (err) {
+      emit('notify', 'error', err instanceof Error ? err.message : '创建下载任务失败')
+    } finally {
+      busy.value = false
+    }
+    return
+  }
+
+  // 上传方向：支持多选本地文件/单层目录批量上传到目标云端目录，也保留单文件精确路径上传。
+  const localSources =
+    taskBatchPaths.value.length > 0 ? taskBatchPaths.value : cleanLocal ? [cleanLocal] : []
+  if (localSources.length === 0 || !cleanVFS) {
+    emit('notify', 'warn', '请浏览勾选待上传的本地文件，并指定网盘目标目录')
     return
   }
   busy.value = true
   try {
-    await api.createXferTask({
-      account_id: taskForm.accountId,
-      direction: taskForm.direction,
-      local_path: taskForm.localPath.trim(),
-      vfs_path: taskForm.vfsPath.trim()
-    })
-    showTaskSheet.value = false
-    emit('notify', 'success', '传输任务已加入队列')
+    if (taskBatchPaths.value.length > 0 || taskPickedDirMode.value || cleanVFS.endsWith('/')) {
+      const res = await api.createXferBatch({
+        account_id: taskForm.accountId,
+        direction: 'upload',
+        local_paths: localSources,
+        target_vfs_dir: cleanVFS
+      })
+      showTaskSheet.value = false
+      emit('notify', 'success', `已批量加入 ${res.enqueued_count} 条分片上传任务`)
+    } else {
+      await api.createXferTask({
+        account_id: taskForm.accountId,
+        direction: 'upload',
+        local_path: cleanLocal,
+        vfs_path: cleanVFS
+      })
+      showTaskSheet.value = false
+      emit('notify', 'success', '分片上传任务已加入队列')
+    }
     await loadData(true)
   } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '创建传输任务失败')
+    emit('notify', 'error', err instanceof Error ? err.message : '创建上传任务失败')
   } finally {
     busy.value = false
   }
@@ -461,23 +682,43 @@ function statusLabelForTask(t: XferTaskItem): string {
       </div>
 
       <div>
-        <label class="rp-label" for="bk-local">本地源文件夹绝对路径</label>
-        <input
-          id="bk-local"
-          v-model="backupForm.localDir"
-          class="rp-input"
-          placeholder="例如：D:\Projects\Notes"
-        />
+        <label class="rp-label" for="bk-local">本地源文件夹路径</label>
+        <div class="rp-picker-field">
+          <input
+            id="bk-local"
+            v-model="backupForm.localDir"
+            class="rp-input"
+            placeholder="点击右侧浏览选择，或手动输入本地绝对路径"
+          />
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary rp-picker-field__btn"
+            @click="openPicker('backup-local-dir')"
+          >
+            <FolderOpen :size="15" :stroke-width="1.5" />
+            <span>浏览选择…</span>
+          </button>
+        </div>
       </div>
 
       <div>
-        <label class="rp-label" for="bk-remote">网盘挂载目标路径（需对应已开启挂载的 VFS 路径）</label>
-        <input
-          id="bk-remote"
-          v-model="backupForm.remoteVFSDir"
-          class="rp-input"
-          placeholder="例如：/z-a1b2/BackupNotes"
-        />
+        <label class="rp-label" for="bk-remote">网盘挂载目标目录（可浏览选择后在末尾追加新子目录名）</label>
+        <div class="rp-picker-field">
+          <input
+            id="bk-remote"
+            v-model="backupForm.remoteVFSDir"
+            class="rp-input"
+            placeholder="例如：/z-a1b2/BackupNotes"
+          />
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary rp-picker-field__btn"
+            @click="openPicker('backup-remote-dir')"
+          >
+            <FolderOpen :size="15" :stroke-width="1.5" />
+            <span>浏览云端…</span>
+          </button>
+        </div>
       </div>
 
       <div class="rp-inline-toggle">
@@ -503,13 +744,18 @@ function statusLabelForTask(t: XferTaskItem): string {
       </template>
     </RpSheet>
 
-    <!-- 新建单文件上传/断点下载 Sheet -->
-    <RpSheet :open="showTaskSheet" title="新建大文件断点传输任务" @close="showTaskSheet = false">
+    <!-- 新建批量/单文件上传与断点下载 Sheet -->
+    <RpSheet :open="showTaskSheet" title="新建批量或大文件断点传输" @close="showTaskSheet = false">
       <div>
         <label class="rp-label" for="tk-dir">传输方向</label>
-        <select id="tk-dir" v-model="taskForm.direction" class="rp-select">
-          <option value="upload">上传（本地文件 → 网盘挂载路径）</option>
-          <option value="download">断点下载（网盘挂载路径 → 本地文件 .part 续传）</option>
+        <select
+          id="tk-dir"
+          v-model="taskForm.direction"
+          class="rp-select"
+          @change="handleTaskDirectionChange"
+        >
+          <option value="download">批量/断点下载（云端挂载文件 → 本地目录 .part 续传）</option>
+          <option value="upload">批量/分片上传（本地文件或单层目录 → 云端挂载目录）</option>
         </select>
       </div>
 
@@ -522,25 +768,165 @@ function statusLabelForTask(t: XferTaskItem): string {
         </select>
       </div>
 
-      <div>
-        <label class="rp-label" for="tk-local">本地文件完整路径</label>
-        <input
-          id="tk-local"
-          v-model="taskForm.localPath"
-          class="rp-input"
-          placeholder="例如：D:\Downloads\movie_4k.mkv"
-        />
-      </div>
+      <template v-if="taskForm.direction === 'download'">
+        <div>
+          <label class="rp-label" for="tk-vfs-dl">待下载的云端文件或单层目录</label>
+          <div v-if="taskBatchPaths.length > 0" class="rp-picked-summary">
+            <div class="rp-picked-summary__top">
+              <span class="rp-picked-summary__count">
+                已勾选 {{ taskBatchPaths.length }} 项云端条目
+              </span>
+              <div class="rp-picked-summary__actions">
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary"
+                  @click="openPicker('task-dl-vfs-multi')"
+                >
+                  <FolderOpen :size="14" :stroke-width="1.5" />
+                  <span>重新勾选…</span>
+                </button>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--ghost"
+                  aria-label="清空已选云端条目并改回手动输入"
+                  @click="clearTaskBatchSelection"
+                >
+                  <X :size="14" :stroke-width="1.5" />
+                </button>
+              </div>
+            </div>
+            <div class="rp-picked-summary__chips">
+              <span
+                v-for="p in taskBatchPaths.slice(0, 4)"
+                :key="p"
+                class="rp-picked-chip"
+              >
+                {{ shortLeafName(p) }}
+              </span>
+              <span v-if="taskBatchPaths.length > 4" class="rp-picked-chip">
+                +{{ taskBatchPaths.length - 4 }} 项
+              </span>
+            </div>
+          </div>
+          <div v-else class="rp-picker-field">
+            <input
+              id="tk-vfs-dl"
+              v-model="taskForm.vfsPath"
+              class="rp-input"
+              placeholder="点击右侧浏览多选云端文件，或手动输入 VFS 路径"
+            />
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary rp-picker-field__btn"
+              @click="openPicker('task-dl-vfs-multi')"
+            >
+              <FolderOpen :size="15" :stroke-width="1.5" />
+              <span>浏览勾选…</span>
+            </button>
+          </div>
+        </div>
 
-      <div>
-        <label class="rp-label" for="tk-vfs">网盘虚拟文件路径（VFS Path）</label>
-        <input
-          id="tk-vfs"
-          v-model="taskForm.vfsPath"
-          class="rp-input"
-          placeholder="例如：/z-a1b2/Movies/movie_4k.mkv"
-        />
-      </div>
+        <div>
+          <label class="rp-label" for="tk-local-dl">本地保存目录（高级模式也可手动填完整目标文件路径）</label>
+          <div class="rp-picker-field">
+            <input
+              id="tk-local-dl"
+              v-model="taskForm.localPath"
+              class="rp-input"
+              placeholder="点击右侧选择本地保存文件夹"
+              @input="taskPickedDirMode = false"
+            />
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary rp-picker-field__btn"
+              @click="openPicker('task-dl-local-dir')"
+            >
+              <FolderOpen :size="15" :stroke-width="1.5" />
+              <span>浏览选择…</span>
+            </button>
+          </div>
+        </div>
+      </template>
+
+      <template v-else>
+        <div>
+          <label class="rp-label" for="tk-local-up">待上传的本地文件或单层目录</label>
+          <div v-if="taskBatchPaths.length > 0" class="rp-picked-summary">
+            <div class="rp-picked-summary__top">
+              <span class="rp-picked-summary__count">
+                已勾选 {{ taskBatchPaths.length }} 项本地条目
+              </span>
+              <div class="rp-picked-summary__actions">
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary"
+                  @click="openPicker('task-up-local-multi')"
+                >
+                  <FolderOpen :size="14" :stroke-width="1.5" />
+                  <span>重新勾选…</span>
+                </button>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--ghost"
+                  aria-label="清空已选本地条目并改回手动输入"
+                  @click="clearTaskBatchSelection"
+                >
+                  <X :size="14" :stroke-width="1.5" />
+                </button>
+              </div>
+            </div>
+            <div class="rp-picked-summary__chips">
+              <span
+                v-for="p in taskBatchPaths.slice(0, 4)"
+                :key="p"
+                class="rp-picked-chip"
+              >
+                {{ shortLeafName(p) }}
+              </span>
+              <span v-if="taskBatchPaths.length > 4" class="rp-picked-chip">
+                +{{ taskBatchPaths.length - 4 }} 项
+              </span>
+            </div>
+          </div>
+          <div v-else class="rp-picker-field">
+            <input
+              id="tk-local-up"
+              v-model="taskForm.localPath"
+              class="rp-input"
+              placeholder="点击右侧浏览多选本地文件，或手动输入绝对路径"
+            />
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary rp-picker-field__btn"
+              @click="openPicker('task-up-local-multi')"
+            >
+              <FolderOpen :size="15" :stroke-width="1.5" />
+              <span>浏览勾选…</span>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <label class="rp-label" for="tk-vfs-up">网盘上传目标目录（VFS Path）</label>
+          <div class="rp-picker-field">
+            <input
+              id="tk-vfs-up"
+              v-model="taskForm.vfsPath"
+              class="rp-input"
+              placeholder="点击右侧选择云端目标目录"
+              @input="taskPickedDirMode = false"
+            />
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary rp-picker-field__btn"
+              @click="openPicker('task-up-vfs-dir')"
+            >
+              <FolderOpen :size="15" :stroke-width="1.5" />
+              <span>浏览云端…</span>
+            </button>
+          </div>
+        </div>
+      </template>
 
       <template #footer>
         <button type="button" class="rp-btn rp-btn--ghost" @click="showTaskSheet = false">
@@ -552,10 +938,26 @@ function statusLabelForTask(t: XferTaskItem): string {
           :disabled="busy"
           @click="handleCreateTask"
         >
-          加入传输队列
+          {{
+            taskBatchPaths.length > 1
+              ? `批量入队 (${taskBatchPaths.length} 项)`
+              : '加入传输队列'
+          }}
         </button>
       </template>
     </RpSheet>
+
+    <!-- 可复用云端 / 本地安全目录与多文件选择器 Sheet -->
+    <RpFileBrowserSheet
+      :open="pickerState.open"
+      :source="pickerState.source"
+      :mode="pickerState.mode"
+      :initial-path="pickerState.initialPath"
+      :title="pickerState.title"
+      :confirm-label="pickerState.confirmLabel"
+      @close="pickerState.open = false"
+      @confirm="handlePickerConfirm"
+    />
   </div>
 </template>
 
@@ -709,5 +1111,64 @@ function statusLabelForTask(t: XferTaskItem): string {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
+}
+
+.rp-picker-field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-picker-field__btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.rp-picked-summary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-picked-summary__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rp-picked-summary__count {
+  font-size: var(--text-subheadline);
+  font-weight: 600;
+  color: var(--color-accent);
+}
+
+.rp-picked-summary__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-picked-summary__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.rp-picked-chip {
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-bg-tertiary);
+  border: 1px solid var(--color-separator);
+  font-size: var(--text-caption);
+  color: var(--color-label-primary);
+  max-width: 14rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

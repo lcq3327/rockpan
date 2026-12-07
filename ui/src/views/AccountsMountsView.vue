@@ -6,6 +6,7 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  FolderSearch,
   KeyRound,
   Link2,
   MessageSquareCode,
@@ -23,6 +24,9 @@ import {
   type OAuthLinkSession,
   type ScanLoginStatus
 } from '../api/client'
+import RpFileBrowserSheet, {
+  type BrowserSelectedResult
+} from '../components/RpFileBrowserSheet.vue'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpRow from '../components/RpRow.vue'
 import RpSheet from '../components/RpSheet.vue'
@@ -197,6 +201,28 @@ const showSmsSheet = ref(false)
 const showMountSheet = ref(false)
 const showProfileSheet = ref(false)
 const profileTargetMount = ref<MountItem | null>(null)
+
+const mountBrowser = reactive<{
+  open: boolean
+  step: 'pick-cloud' | 'pick-local'
+  mount: MountItem | null
+  source: 'vfs' | 'local'
+  mode: 'dir' | 'multi'
+  initialPath: string
+  title: string
+  confirmLabel: string
+  selectedVFSPaths: string[]
+}>({
+  open: false,
+  step: 'pick-cloud',
+  mount: null,
+  source: 'vfs',
+  mode: 'multi',
+  initialPath: '/',
+  title: '',
+  confirmLabel: '',
+  selectedVFSPaths: []
+})
 const activeTab = ref<LoginTab>('scan')
 const busy = ref(false)
 const exportingDiag = ref(false)
@@ -784,6 +810,67 @@ function openProfileSwitcher(m: MountItem) {
   showProfileSheet.value = true
 }
 
+function openMountCloudBrowser(m: MountItem) {
+  if (!m.active) {
+    emit('notify', 'warn', `请先开启盘符 ${m.letter} 右侧挂载开关以激活云端目录`)
+    return
+  }
+  mountBrowser.mount = m
+  mountBrowser.step = 'pick-cloud'
+  mountBrowser.source = 'vfs'
+  mountBrowser.mode = 'multi'
+  mountBrowser.initialPath = m.vfs_path
+  mountBrowser.title = `浏览云端文件 — ${m.letter} ${m.account_label || m.driver}`
+  mountBrowser.confirmLabel = '下一步：选本地保存目录'
+  mountBrowser.selectedVFSPaths = []
+  mountBrowser.open = true
+}
+
+async function handleMountBrowserConfirm(res: BrowserSelectedResult) {
+  if (mountBrowser.step === 'pick-cloud') {
+    mountBrowser.selectedVFSPaths = res.paths
+    mountBrowser.step = 'pick-local'
+    mountBrowser.source = 'local'
+    mountBrowser.mode = 'dir'
+    mountBrowser.initialPath = localStorage.getItem('rockpan_last_dl_dir') || ''
+    mountBrowser.title = `选择本地保存目录（将批量下载 ${res.paths.length} 项）`
+    mountBrowser.confirmLabel = '立即批量下载'
+    // 先关闭再下一帧重开以触发组件按本地目录源重新拉取列表
+    mountBrowser.open = false
+    window.setTimeout(() => {
+      mountBrowser.open = true
+    }, 0)
+    return
+  }
+
+  const targetMount = mountBrowser.mount
+  const vfsPaths = mountBrowser.selectedVFSPaths
+  mountBrowser.open = false
+  if (!targetMount || vfsPaths.length === 0 || !res.currentPath) {
+    return
+  }
+
+  busy.value = true
+  try {
+    const batchRes = await api.createXferBatch({
+      account_id: targetMount.account_id,
+      direction: 'download',
+      vfs_paths: vfsPaths,
+      target_local_dir: res.currentPath
+    })
+    localStorage.setItem('rockpan_last_dl_dir', res.currentPath)
+    emit(
+      'notify',
+      'success',
+      `已将 ${batchRes.enqueued_count} 个云端文件加入断点下载队列（保存至 ${res.currentPath}）`
+    )
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '批量下载入队失败')
+  } finally {
+    busy.value = false
+  }
+}
+
 async function handleSwitchMountProfile(nextProfile: ProfileOptionSpec) {
   const target = profileTargetMount.value
   if (!target) return
@@ -931,6 +1018,17 @@ async function handleExportDiagnostics() {
         :status-dot="m.active ? 'ok' : 'idle'"
       >
         <template #trailing>
+          <button
+            v-if="m.active"
+            type="button"
+            class="rp-btn rp-btn--primary"
+            :disabled="busy"
+            :aria-label="`在应用内浏览 ${m.letter} 的云端文件并批量下载`"
+            @click="openMountCloudBrowser(m)"
+          >
+            <FolderSearch :size="15" :stroke-width="1.5" />
+            <span>浏览文件</span>
+          </button>
           <button
             type="button"
             class="rp-btn rp-btn--secondary"
@@ -1648,6 +1746,18 @@ async function handleExportDiagnostics() {
         </RpRow>
       </RpInsetList>
     </RpSheet>
+
+    <!-- 应用内云端文件树浏览与一键批量下载 Sheet -->
+    <RpFileBrowserSheet
+      :open="mountBrowser.open"
+      :source="mountBrowser.source"
+      :mode="mountBrowser.mode"
+      :initial-path="mountBrowser.initialPath"
+      :title="mountBrowser.title"
+      :confirm-label="mountBrowser.confirmLabel"
+      @close="mountBrowser.open = false"
+      @confirm="handleMountBrowserConfirm"
+    />
   </div>
 </template>
 

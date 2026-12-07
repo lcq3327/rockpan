@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
@@ -1331,5 +1332,367 @@ func TestMobileROMGuidesAndLANPairingVaultSealing(t *testing.T) {
 	storedPref, err := st.GetPref(ctx, prefMobilePairedPeers)
 	if err != nil || strings.Contains(storedPref, pairSecret) {
 		t.Fatalf("严重违规：pref 表中存储了明文配对密钥或读取失败: err=%v raw=%s", err, storedPref)
+	}
+}
+
+type ctxProbeFSDriver struct {
+	driver.FSDriver
+	onList func(ctx context.Context)
+}
+
+func (d *ctxProbeFSDriver) List(ctx context.Context, dir string) ([]driver.Entry, error) {
+	if d.onList != nil {
+		d.onList(ctx)
+	}
+	return d.FSDriver.List(ctx, dir)
+}
+
+func TestVFSBrowserLocalListAndBatchXferEndpoints(t *testing.T) {
+	quarkuc.Register()
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "rockpan.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	memSealer, _ := vault.NewMemorySealer()
+	vl := vault.New(memSealer)
+	env, err := vl.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	mgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: tmp,
+		TempDir: tmp,
+		Store:   st,
+		Vault:   vl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	accID := "acc-s401"
+	credSecret := "S401_NEVER_LEAK_COOKIE_VALUE_8899"
+	cBlob, cNonce, err := vl.SealCredential(accID, []byte(`{"cookie":"__puus=`+credSecret+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            accID,
+		Driver:        "Quark",
+		Label:         "主网盘",
+		PrimaryDriver: "Quark",
+	}, store.Credential{
+		AccountID: accID,
+		Cipher:    cBlob,
+		Nonce:     cNonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var observedRemaining time.Duration
+	var observedHasDeadline bool
+	rawFake := fakedriver.New(accID, "Quark", nil)
+	probedDrv := &ctxProbeFSDriver{
+		FSDriver: rawFake,
+		onList: func(listCtx context.Context) {
+			if dl, ok := listCtx.Deadline(); ok {
+				observedHasDeadline = true
+				observedRemaining = time.Until(dl)
+			}
+		},
+	}
+	mgr.RegisterCustomDriver(accID, probedDrv)
+
+	v := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "staging")})
+	// 使用 transfer 档（0 缓存）以每次确定性触发底层 Driver.List 校验 60s ctx 超时传递。
+	plainMnt := store.Mount{
+		ID:        "mnt-plain-s401",
+		AccountID: accID,
+		VFSPath:   "/cloud",
+		Letter:    "Z:",
+		Profile:   vfs.ProfileTransfer,
+	}
+	_ = st.SaveMount(ctx, plainMnt)
+	if err := v.Mount(plainMnt, probedDrv); err != nil {
+		t.Fatal(err)
+	}
+
+	// 准备云端目录结构：空目录 /cloud/empty、媒体文件 /cloud/movie.mkv、单层目录 /cloud/pack/{a.txt,b.pdf}。
+	_ = v.MakeDir(ctx, "/cloud/empty")
+	_ = v.MakeDir(ctx, "/cloud/pack")
+	_ = v.MakeDir(ctx, "/cloud/uploads")
+	writeVFSFile := func(vp, content string) {
+		wh, wErr := v.OpenWrite(ctx, vp)
+		if wErr != nil {
+			t.Fatal(wErr)
+		}
+		_, _ = wh.Write([]byte(content))
+		if cErr := wh.Close(); cErr != nil {
+			t.Fatal(cErr)
+		}
+	}
+	writeVFSFile("/cloud/movie.mkv", "FAKE-MKV-STREAM-DATA")
+	writeVFSFile("/cloud/pack/a.txt", "PACK-A")
+	writeVFSFile("/cloud/pack/b.pdf", "PACK-B-PDF")
+
+	// 另挂一个开启 Crypt 文件名+内容加密的挂载点 /secretbox，验证 /api/vfs/ls 自动呈现解密后逻辑视图。
+	rawCryptBackend := fakedriver.New(accID+"-crypt", "Quark", nil)
+	cryptMnt := store.Mount{
+		ID:        "mnt-crypt-s401",
+		AccountID: accID,
+		VFSPath:   "/secretbox",
+		Letter:    "Y:",
+		Profile:   vfs.ProfileDocs,
+	}
+	_ = st.SaveMount(ctx, cryptMnt)
+	_ = v.Mount(cryptMnt, rawCryptBackend)
+
+	xferEng := xfer.NewEngine(xfer.Config{
+		Store:         st,
+		VFS:           v,
+		MaxConcurrent: 2,
+	})
+	if err := xferEng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer xferEng.Close()
+
+	fastKDF := vfs.CryptKDFParams{Time: 1, MemoryKiB: 8 * 1024, Threads: 1}
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vl,
+		DriverMgr:  mgr,
+		VFS:        v,
+		Xfer:       xferEng,
+		CryptKDF:   &fastKDF,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+	doJSON := func(method, path string, payload any) (int, []byte) {
+		var rdr io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if strings.Contains(string(raw), credSecret) {
+			t.Fatalf("响应泄漏了明文账号凭据: %s", string(raw))
+		}
+		return resp.StatusCode, raw
+	}
+
+	// 启用 /secretbox 的 Crypt 透明加密并写入逻辑文件。
+	mgr.RegisterCustomDriver(accID, rawCryptBackend)
+	cryptPass := "S401_CRYPT_MOUNT_PASSPHRASE_SECRET"
+	cCode, cRaw := doJSON(http.MethodPost, "/api/crypt/mounts/mnt-crypt-s401", map[string]any{
+		"enabled":       true,
+		"passphrase":    cryptPass,
+		"encrypt_names": true,
+	})
+	if cCode != http.StatusOK {
+		t.Fatalf("开启 Crypt 失败: %d %s", cCode, string(cRaw))
+	}
+	mgr.RegisterCustomDriver(accID, probedDrv)
+	writeVFSFile("/secretbox/机密合同.pdf", "CONFIDENTIAL-CONTRACT")
+
+	// 1. VFS 根挂载列表枚举。
+	code, rootRaw := doJSON(http.MethodGet, "/api/vfs/ls?path=/", nil)
+	if code != http.StatusOK {
+		t.Fatalf("枚举 VFS 根失败: %d %s", code, string(rootRaw))
+	}
+	var rootResp struct {
+		Path    string            `json:"path"`
+		Entries []VFSBrowserEntry `json:"entries"`
+	}
+	_ = json.Unmarshal(rootRaw, &rootResp)
+	if rootResp.Path != "/" || len(rootResp.Entries) != 2 {
+		t.Fatalf("期望 VFS 根包含 2 个挂载点，实际: %+v", rootResp)
+	}
+
+	// 2. 子目录枚举、媒体分类推断与 60s ctx 超时传递校验。
+	code, subRaw := doJSON(http.MethodGet, "/api/vfs/ls?path=/cloud", nil)
+	if code != http.StatusOK {
+		t.Fatalf("枚举 /cloud 失败: %d %s", code, string(subRaw))
+	}
+	if !observedHasDeadline || observedRemaining < 50*time.Second || observedRemaining > 61*time.Second {
+		t.Fatalf("期望 /api/vfs/ls 向底层传递约 60s ctx 超时，实际 hasDeadline=%v remaining=%v", observedHasDeadline, observedRemaining)
+	}
+	var subResp struct {
+		AccountID string            `json:"account_id"`
+		Entries   []VFSBrowserEntry `json:"entries"`
+	}
+	_ = json.Unmarshal(subRaw, &subResp)
+	if subResp.AccountID != accID {
+		t.Fatalf("期望解析出挂载所属 account_id=%s，实际=%s", accID, subResp.AccountID)
+	}
+	foundMovie := false
+	for _, e := range subResp.Entries {
+		if e.Name == "movie.mkv" && e.Category == "video" && !e.IsDir {
+			foundMovie = true
+		}
+	}
+	if !foundMovie {
+		t.Fatalf("未在 /cloud 枚举到 video 分类的 movie.mkv: %+v", subResp.Entries)
+	}
+
+	// 3. 空目录枚举（entries 必须为空数组 [] 而非 null）与 Crypt 挂载逻辑解密视图校验。
+	code, emptyRaw := doJSON(http.MethodGet, "/api/vfs/ls?path=/cloud/empty", nil)
+	if code != http.StatusOK || !strings.Contains(string(emptyRaw), `"entries":[]`) {
+		t.Fatalf("空目录枚举结果不符合预期: code=%d body=%s", code, string(emptyRaw))
+	}
+	code, cryptLsRaw := doJSON(http.MethodGet, "/api/vfs/ls?path=/secretbox", nil)
+	if code != http.StatusOK || !strings.Contains(string(cryptLsRaw), "机密合同.pdf") || strings.Contains(string(cryptLsRaw), cryptPass) {
+		t.Fatalf("Crypt 挂载目录未自动呈现解密后逻辑名或发生口令泄漏: code=%d body=%s", code, string(cryptLsRaw))
+	}
+
+	// 4. 云端与本地路径越界校验。
+	if badCode, _ := doJSON(http.MethodGet, "/api/vfs/ls?path="+url.QueryEscape("/cloud/../secretbox"), nil); badCode != http.StatusBadRequest {
+		t.Fatalf("VFS 越界路径期望 400，实际=%d", badCode)
+	}
+	if badCode, _ := doJSON(http.MethodGet, "/api/fs/local-list?path="+url.QueryEscape(tmp+`/../..`), nil); badCode != http.StatusBadRequest {
+		t.Fatalf("本地 .. 越界路径期望 400，实际=%d", badCode)
+	}
+	if badCode, _ := doJSON(http.MethodGet, "/api/fs/local-list?path=relative/dir", nil); badCode != http.StatusBadRequest {
+		t.Fatalf("本地相对路径期望 400，实际=%d", badCode)
+	}
+
+	// 5. 本地盘符/主目录根枚举、临时目录枚举与敏感数据文件（rockpan.db* / vault.key）黑名单过滤。
+	code, localRootsRaw := doJSON(http.MethodGet, "/api/fs/local-list", nil)
+	if code != http.StatusOK || !strings.Contains(string(localRootsRaw), `"is_root_list":true`) {
+		t.Fatalf("枚举本地快捷根与盘符失败: code=%d body=%s", code, string(localRootsRaw))
+	}
+
+	// 在 tmp 下放置敏感密钥文件与普通用户文件/子目录。
+	_ = os.WriteFile(filepath.Join(tmp, "rockpan.db-wal"), []byte("wal"), 0o600)
+	_ = os.WriteFile(filepath.Join(tmp, "vault.key"), []byte("raw-kek"), 0o600)
+	_ = os.WriteFile(filepath.Join(tmp, ".rockpan-machine.key"), []byte("mach-kek"), 0o600)
+	localSrcDir := filepath.Join(tmp, "user_workspace")
+	_ = os.MkdirAll(filepath.Join(localSrcDir, "Photos"), 0o755)
+	upFile1 := filepath.Join(localSrcDir, "report.pdf")
+	upFile2 := filepath.Join(localSrcDir, "song.flac")
+	_ = os.WriteFile(upFile1, []byte("PDF-UPLOAD-1"), 0o644)
+	_ = os.WriteFile(upFile2, []byte("FLAC-UPLOAD-2"), 0o644)
+
+	// 枚举含 rockpan.db 与 vault.key 的 tmp 目录，验证敏感文件被彻底隐藏而 user_workspace 正常可见。
+	code, tmpListRaw := doJSON(http.MethodGet, "/api/fs/local-list?path="+url.QueryEscape(tmp)+"&include_files=1", nil)
+	if code != http.StatusOK {
+		t.Fatalf("枚举本地临时目录失败: %d %s", code, string(tmpListRaw))
+	}
+	tmpListStr := string(tmpListRaw)
+	for _, forbidden := range []string{"rockpan.db", "rockpan.db-wal", "vault.key", ".rockpan-machine.key"} {
+		if strings.Contains(tmpListStr, forbidden) {
+			t.Fatalf("严重违规：/api/fs/local-list 泄漏了敏感数据文件名 %q: %s", forbidden, tmpListStr)
+		}
+	}
+	if !strings.Contains(tmpListStr, "user_workspace") {
+		t.Fatalf("本地目录枚举未返回正常子目录 user_workspace: %s", tmpListStr)
+	}
+
+	// 直接请求敏感文件路径必须返回 403。
+	if fCode, _ := doJSON(http.MethodGet, "/api/fs/local-list?path="+url.QueryEscape(filepath.Join(tmp, "vault.key")), nil); fCode != http.StatusForbidden {
+		t.Fatalf("直接探测 vault.key 期望 403，实际=%d", fCode)
+	}
+
+	// include_files=0 仅返回文件夹，include_files=1 同时返回文件。
+	_, dirOnlyRaw := doJSON(http.MethodGet, "/api/fs/local-list?path="+url.QueryEscape(localSrcDir)+"&include_files=0", nil)
+	if strings.Contains(string(dirOnlyRaw), "report.pdf") || !strings.Contains(string(dirOnlyRaw), "Photos") {
+		t.Fatalf("include_files=0 应仅返回文件夹: %s", string(dirOnlyRaw))
+	}
+	_, withFilesRaw := doJSON(http.MethodGet, "/api/fs/local-list?path="+url.QueryEscape(localSrcDir)+"&include_files=1", nil)
+	if !strings.Contains(string(withFilesRaw), "report.pdf") || !strings.Contains(string(withFilesRaw), `"category":"audio"`) {
+		t.Fatalf("include_files=1 应返回文件与媒体分类: %s", string(withFilesRaw))
+	}
+
+	// 6. POST /api/xfer/batch 批量上传与批量下载（含单层目录展开 + 敏感文件上传阻断）。
+	if secUpCode, _ := doJSON(http.MethodPost, "/api/xfer/batch", map[string]any{
+		"direction":      "upload",
+		"local_paths":    []string{filepath.Join(tmp, "vault.key")},
+		"target_vfs_dir": "/cloud/uploads",
+	}); secUpCode != http.StatusForbidden {
+		t.Fatalf("尝试通过批量入队上传 vault.key 期望 403 拦截，实际=%d", secUpCode)
+	}
+
+	upCode, upBatchRaw := doJSON(http.MethodPost, "/api/xfer/batch", map[string]any{
+		"direction":      "upload",
+		"local_paths":    []string{upFile1, upFile2},
+		"target_vfs_dir": "/cloud/uploads",
+	})
+	if upCode != http.StatusOK {
+		t.Fatalf("批量上传入队失败: %d %s", upCode, string(upBatchRaw))
+	}
+	var upBatchResp struct {
+		EnqueuedCount int `json:"enqueued_count"`
+	}
+	_ = json.Unmarshal(upBatchRaw, &upBatchResp)
+	if upBatchResp.EnqueuedCount != 2 {
+		t.Fatalf("期望批量上传入队 2 个文件，实际=%d", upBatchResp.EnqueuedCount)
+	}
+
+	dlTargetDir := filepath.Join(tmp, "downloads_out")
+	dlCode, dlBatchRaw := doJSON(http.MethodPost, "/api/xfer/batch", map[string]any{
+		"direction":        "download",
+		"vfs_paths":        []string{"/cloud/movie.mkv", "/cloud/pack"},
+		"target_local_dir": dlTargetDir,
+	})
+	if dlCode != http.StatusOK {
+		t.Fatalf("批量下载（单文件+单层目录）入队失败: %d %s", dlCode, string(dlBatchRaw))
+	}
+	var dlBatchResp struct {
+		EnqueuedCount int `json:"enqueued_count"`
+	}
+	_ = json.Unmarshal(dlBatchRaw, &dlBatchResp)
+	if dlBatchResp.EnqueuedCount != 3 {
+		t.Fatalf("期望批量下载入队 3 个文件（1 单文件 + 2 目录子文件），实际=%d", dlBatchResp.EnqueuedCount)
+	}
+
+	// 等待传输引擎完成全部 5 条任务，验证落盘内容一致。
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		tasks, _ := st.ListXferTasks(ctx, 20)
+		doneCnt := 0
+		for _, tk := range tasks {
+			if tk.Status == "done" {
+				doneCnt++
+			} else if tk.Status == "failed" {
+				t.Fatalf("批量传输任务执行失败: %+v", tk)
+			}
+		}
+		if doneCnt == 5 {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	gotB, err := os.ReadFile(filepath.Join(dlTargetDir, "pack", "b.pdf"))
+	if err != nil || string(gotB) != "PACK-B-PDF" {
+		t.Fatalf("单层目录批量下载落盘校验失败: err=%v content=%q", err, string(gotB))
 	}
 }
