@@ -87,3 +87,8 @@
 - 已完成：落地 `core/api/vfs_browser_handlers.go`（`GET /api/vfs/ls` 60s `ctx` 列表超时与 Crypt 透明逻辑视图、`GET /api/fs/local-list` 盘符/快捷目录枚举与 `rockpan.db*`/`vault.key` 黑名单拦截、`POST /api/xfer/batch` 多文件与单层目录批量上传/下载入队）及安全单测；新建 HIG `RpFileBrowserSheet.vue`（面包屑导航、关键字过滤、`Skeleton`/空态/错误态、单选目录与多选文件双模式）并接入 `TransfersBackupView.vue` 与 `AccountsMountsView.vue`，保持 Android `RpTabBar` 5 项不膨胀
 - 未完成：分享链接增强（二维码图片解码、剪切板智能感知、递归多选批量转存/拉取）待 `S4-02` 推进
 - 坑：① `RpFileBrowserSheet` 作为二级抽屉叠在新建传输/备份 `RpSheet` 之上时，必须在 `keydown` 捕获阶段拦截 `Escape` 并 `stopImmediatePropagation()`，否则按一次 `Esc` 会把底层表单抽屉一并误关丢失已填内容；② 本地目录枚举除过滤 `rockpan.db*`/`vault.key` 文件名外，还需对符号链接做 `filepath.EvalSymlinks` 校验防止软链绕过黑名单
+
+## S4-02 分享二维码截图粘贴识别与全局拖拽投放区（Drop Zone） ✅ 2026-12-08
+- 已完成：经用户确认引入纯 Go 二维码解码库 `github.com/makiuchi-d/gozxing v0.1.1`（MIT OR Apache-2.0）并登记至 `THIRD-PARTY-NOTICES.md`；落地 `core/share/qrcode.go`（`≤10MiB` 输入限流、`image.DecodeConfig` `≤4096×4096` 解压炸弹前置拦截、PNG/JPEG/GIF 与暗色反色二维码解码及九盘 `DetectShareLink` 闭环）与 `POST /api/share/decode-qr` 纯内存流式接口；新建 HIG `RpDropZone.vue` 并接入 `App.vue` 全局智能粘贴（`Ctrl+V`）与拖拽分流及 `CryptShareView.vue` 页内选图识别
+- 未完成：传输引擎实时速率、磁盘空间预检、慢连接看门狗与边下边播调度待 `S4-03` 推进
+- 坑：① `gozxing` 的 `HybridBinarizer`（8×8 局部块平滑）在 `280px` 非整倍模块尺寸或紧贴黑边裁掉静区的数字截图上可能漏检定位框，须级联 `GlobalHistgramBinarizer` + `PURE_BARCODE` + 24px 白色静区补边兜底；② 部分桌面应用复制富文本时同时写入 `text/plain` 与位图，全局 `paste` 在输入框聚焦且含非空纯文本时必须放行，且 `/api/share/decode-qr` 须用 `r.MultipartReader()` 替代 `ParseMultipartForm` 保持纯内存零落盘

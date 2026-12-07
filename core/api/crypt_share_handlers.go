@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -427,6 +428,109 @@ func (s *Server) handleSaveShareSettings(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"direct_link_opt_in": req.DirectLinkOptIn})
+}
+
+func (s *Server) handleDecodeShareQR(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	_, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	// 允许最多 10MiB 图片外加 256KiB multipart 边界头开销，全程纯内存流式读取不写临时盘。
+	r.Body = http.MaxBytesReader(w, r.Body, share.MaxQRImageBytes+256*1024)
+
+	var (
+		imgReader        io.Reader
+		explicitPasscode = strings.TrimSpace(r.URL.Query().Get("passcode"))
+		contentType      = strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	)
+
+	if strings.HasPrefix(contentType, "multipart/form-data") {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "解析 multipart 二维码图片表单失败")
+			return
+		}
+		var imgBytes []byte
+		for partCount := 0; partCount < 8; partCount++ {
+			part, pErr := mr.NextPart()
+			if errors.Is(pErr, io.EOF) {
+				break
+			}
+			if pErr != nil {
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(pErr, &maxBytesErr) {
+					writeJSONError(w, http.StatusRequestEntityTooLarge, "二维码图片大小超过 10 MiB 安全上限")
+					return
+				}
+				writeJSONError(w, http.StatusBadRequest, "读取上传的二维码图片分段失败")
+				return
+			}
+			formName := strings.TrimSpace(part.FormName())
+			if formName == "passcode" {
+				pwBytes, _ := io.ReadAll(io.LimitReader(part, 64))
+				if pw := strings.TrimSpace(string(pwBytes)); pw != "" {
+					explicitPasscode = pw
+				}
+				_ = part.Close()
+				continue
+			}
+			if imgBytes == nil && (formName == "file" || formName == "image" || part.FileName() != "") {
+				data, rdErr := io.ReadAll(io.LimitReader(part, share.MaxQRImageBytes+1))
+				_ = part.Close()
+				if rdErr != nil {
+					var maxBytesErr *http.MaxBytesError
+					if errors.As(rdErr, &maxBytesErr) {
+						writeJSONError(w, http.StatusRequestEntityTooLarge, "二维码图片大小超过 10 MiB 安全上限")
+						return
+					}
+					writeJSONError(w, http.StatusBadRequest, "读取二维码图片内容失败")
+					return
+				}
+				imgBytes = data
+				continue
+			}
+			_ = part.Close()
+		}
+		if len(imgBytes) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "未在表单中找到有效的二维码图片字段 (file)")
+			return
+		}
+		imgReader = bytes.NewReader(imgBytes)
+	} else {
+		imgReader = r.Body
+	}
+
+	decoded, err := share.DecodeShareQR(imgReader, explicitPasscode)
+	s.RecordAuditEvent("", "share", "decode_qr", "/", time.Since(start), err, "")
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "二维码图片大小超过 10 MiB 安全上限")
+			return
+		}
+		status := http.StatusBadRequest
+		msg := err.Error()
+		var re *errs.RockError
+		if errors.As(err, &re) {
+			if re.Message != "" {
+				msg = re.Message
+			}
+			switch re.Code {
+			case "image_too_large":
+				status = http.StatusRequestEntityTooLarge
+			case "qr_not_found", "no_url", "unknown_domain", "missing_share_id", "invalid_url":
+				status = http.StatusUnprocessableEntity
+			default:
+				status = http.StatusBadRequest
+			}
+		} else if errors.Is(err, errs.ErrNotFound) {
+			status = http.StatusUnprocessableEntity
+		}
+		writeJSONError(w, status, msg)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, decoded)
 }
 
 func (s *Server) handleParseShare(w http.ResponseWriter, r *http.Request) {

@@ -2,6 +2,10 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api, type AccountItem, type MountItem, type PreflightResponse } from './api/client'
 import RpBanner from './components/RpBanner.vue'
+import RpDropZone, {
+  containsSupportedShareLink,
+  type ShareTriggerPayload
+} from './components/RpDropZone.vue'
 import RpSidebar, { type NavKey } from './components/RpSidebar.vue'
 import RpTabBar from './components/RpTabBar.vue'
 import AccountsMountsView from './views/AccountsMountsView.vue'
@@ -19,6 +23,13 @@ const accounts = ref<AccountItem[]>([])
 const mounts = ref<MountItem[]>([])
 const freeLetters = ref<string[]>([])
 const activeTransfersCount = ref(0)
+
+export interface IncomingShareIntent extends ShareTriggerPayload {
+  seq: number
+}
+
+const incomingShare = ref<IncomingShareIntent | null>(null)
+let incomingShareSeq = 0
 
 const banner = reactive<{
   tone: 'info' | 'success' | 'warn' | 'error'
@@ -88,6 +99,97 @@ function selectNav(k: NavKey) {
   mainScrolled.value = false
 }
 
+function triggerIncomingShare(payload: ShareTriggerPayload) {
+  incomingShareSeq += 1
+  incomingShare.value = {
+    seq: incomingShareSeq,
+    ...payload
+  }
+  selectNav('cryptshare')
+}
+
+function handleConsumeIncomingShare(seq: number) {
+  if (incomingShare.value && incomingShare.value.seq === seq) {
+    incomingShare.value = null
+  }
+}
+
+function handleDropUploaded() {
+  selectNav('transfers')
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  const el = (target instanceof HTMLElement ? target : document.activeElement) as HTMLElement | null
+  if (!el) return false
+  const tag = el.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    return true
+  }
+  return Boolean(el.isContentEditable)
+}
+
+async function handleGlobalPaste(ev: ClipboardEvent) {
+  const cb = ev.clipboardData
+  if (!cb) return
+
+  const inEditable = isEditableTarget(ev.target)
+  const plainText = cb.getData('text/plain') || ''
+
+  // 输入框内常规粘贴文字（含富文本附带位图快照的场景）绝不拦截，保证原生编辑零干扰
+  if (inEditable && plainText.trim().length > 0) {
+    return
+  }
+
+  let imageFile: File | null = null
+  const items = Array.from(cb.items || [])
+  for (const item of items) {
+    if (item.kind === 'file' && /^image\/(png|jpe?g|gif)$/i.test(item.type)) {
+      const f = item.getAsFile()
+      if (f && f.size > 0) {
+        imageFile = f
+        break
+      }
+    }
+  }
+
+  if (imageFile) {
+    ev.preventDefault()
+    showBanner('info', '正在本机内存识别剪贴板二维码图片…')
+    try {
+      const res = await api.decodeShareQR(imageFile)
+      triggerIncomingShare({
+        rawText: res.raw_text,
+        passcode: res.detected.passcode || '',
+        displayName: res.detected.display_name,
+        source: 'paste'
+      })
+    } catch (err) {
+      if (!inEditable && containsSupportedShareLink(plainText)) {
+        triggerIncomingShare({
+          rawText: plainText.trim(),
+          passcode: '',
+          source: 'paste'
+        })
+        return
+      }
+      showBanner(
+        'warn',
+        err instanceof Error ? err.message : '未在剪贴板图片中识别到受支持的网盘分享二维码'
+      )
+    }
+    return
+  }
+
+  if (!inEditable && containsSupportedShareLink(plainText)) {
+    ev.preventDefault()
+    triggerIncomingShare({
+      rawText: plainText.trim(),
+      passcode: '',
+      source: 'paste'
+    })
+  }
+}
+
 async function loadAll() {
   loading.value = true
   try {
@@ -109,6 +211,7 @@ async function loadAll() {
 
 onMounted(() => {
   window.addEventListener('resize', handleWindowResize)
+  window.addEventListener('paste', handleGlobalPaste)
   if (new URLSearchParams(window.location.search).has('pair_uri')) {
     activeNav.value = 'settings'
   }
@@ -117,6 +220,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('resize', handleWindowResize)
+  window.removeEventListener('paste', handleGlobalPaste)
 })
 </script>
 
@@ -183,6 +287,8 @@ onUnmounted(() => {
             :accounts="accounts"
             :mounts="mounts"
             :free-letters="freeLetters"
+            :incoming-share="incomingShare"
+            @consume-incoming-share="handleConsumeIncomingShare"
             @reload="loadAll"
             @notify="showBanner"
           />
@@ -203,6 +309,14 @@ onUnmounted(() => {
         @select="selectNav"
       />
     </div>
+
+    <RpDropZone
+      :accounts="accounts"
+      :mounts="mounts"
+      @share-detected="triggerIncomingShare"
+      @uploaded="handleDropUploaded"
+      @notify="showBanner"
+    />
   </div>
 </template>
 

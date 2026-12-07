@@ -12,6 +12,7 @@ Every third-party library linked or bundled across the Go core, Vue 3 UI, and An
 | `github.com/OpenListTeam/OpenList/v4` | `v4.2.10` (fork `lcq3327/OpenList@rockpan`, upstream base `7c26f1012c2951441233dce4ef309753fc76165d`) | AGPL-3.0 | Same License | Upstream cloud storage driver implementations (mounted read-only via submodule + 2 hooks + `rockpanfacade`; see `NOTICE` & `patches/SUMMARY.md`) |
 | `github.com/OpenListTeam/wopan-sdk-go` | `v0.1.5` | MIT | Compatible | China Unicom WoPan protocol SDK |
 | `github.com/go-resty/resty/v2` | `v2.17.2` | MIT | Compatible | HTTP client used by upstream drivers |
+| `github.com/makiuchi-d/gozxing` | `v0.1.1` | MIT OR Apache-2.0 | Compatible | Pure-Go local in-memory QR code image decoding for share screenshots (zero cgo, D-016) |
 | `github.com/skip2/go-qrcode` | `v0.0.0-20200617195104-da1b6568686e` | MIT | Compatible | Local in-memory QR PNG encoding for scan login & LAN pairing |
 | `github.com/webview/webview_go` | `v0.0.0-20240831120633-6173450d4dd6` | MIT | Compatible | Embedded desktop WebView wrapper (Windows WebView2 / Linux WebKitGTK) |
 | `github.com/winfsp/cgofuse` | `v1.6.1-0.20260126094232-f2c4fccdb286` | MIT | Compatible | Cross-platform user-mode file system bindings (WinFsp & FUSE) |

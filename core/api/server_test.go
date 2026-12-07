@@ -4,8 +4,14 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -32,6 +38,7 @@ import (
 	"github.com/lcq3327/rockpan/core/vault"
 	"github.com/lcq3327/rockpan/core/vfs"
 	"github.com/lcq3327/rockpan/core/xfer"
+	qrcodegen "github.com/skip2/go-qrcode"
 )
 
 func TestAPISecurityAndZeroPlaintextCredentialLeak(t *testing.T) {
@@ -1694,5 +1701,163 @@ func TestVFSBrowserLocalListAndBatchXferEndpoints(t *testing.T) {
 	gotB, err := os.ReadFile(filepath.Join(dlTargetDir, "pack", "b.pdf"))
 	if err != nil || string(gotB) != "PACK-B-PDF" {
 		t.Fatalf("单层目录批量下载落盘校验失败: err=%v content=%q", err, string(gotB))
+	}
+}
+
+func TestDecodeShareQREndpointNineProvidersAndBombGuard(t *testing.T) {
+	ctx := context.Background()
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+
+	// 1. 未携带会话鉴权必须 401 拒绝。
+	unauthReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/share/decode-qr", bytes.NewReader([]byte("test")))
+	unauthResp, err := cli.Do(unauthReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("未鉴权请求期望 401，实际=%d", unauthResp.StatusCode)
+	}
+
+	postRawImage := func(contentType string, payload []byte) (int, []byte) {
+		req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/share/decode-qr", bytes.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		req.Header.Set("Content-Type", contentType)
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	postMultipartImage := func(filename string, imgBytes []byte, explicitPass string) (int, []byte) {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		if explicitPass != "" {
+			_ = mw.WriteField("passcode", explicitPass)
+		}
+		fw, cErr := mw.CreateFormFile("file", filename)
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		_, _ = fw.Write(imgBytes)
+		_ = mw.Close()
+
+		req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/share/decode-qr", &body)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// 2. 九大网盘分享二维码 PNG 经 /api/share/decode-qr 100% 还原盘种、URL 与提取码（覆盖 multipart 与原始 image/png 两种传输形态）。
+	nineCases := []struct {
+		useMultipart bool
+		qrContent    string
+		wantProvider string
+		wantCleanURL string
+		wantShareID  string
+		wantPass     string
+	}{
+		{true, "夸克分享 https://pan.quark.cn/s/qkApi01 提取码：q1w2", "Quark", "https://pan.quark.cn/s/qkApi01", "qkApi01", "q1w2"},
+		{false, "https://drive.uc.cn/s/ucApi02?pwd=u3c4", "UC", "https://drive.uc.cn/s/ucApi02", "ucApi02", "u3c4"},
+		{true, "https://www.alipan.com/s/aliApi03 提取码: a5l6", "AliyundriveOpen", "https://www.alipan.com/s/aliApi03", "aliApi03", "a5l6"},
+		{false, "https://pan.xunlei.com/s/xlApi04?pwd=x7l8", "Thunder", "https://pan.xunlei.com/s/xlApi04", "xlApi04", "x7l8"},
+		{true, "https://pan.baidu.com/s/1bdApi05 提取码：b9d0", "BaiduNetdisk", "https://pan.baidu.com/s/1bdApi05", "1bdApi05", "b9d0"},
+		{false, "https://cloud.189.cn/t/tyApi06 访问码：t1y2", "189CloudPC", "https://cloud.189.cn/t/tyApi06", "tyApi06", "t1y2"},
+		{true, "https://caiyun.139.com/w/i/ydApi07 口令: y3d4", "139Yun", "https://caiyun.139.com/w/i/ydApi07", "ydApi07", "y3d4"},
+		{false, "https://pan.wo.cn/s/woApi08?code=w5o6", "WoPan", "https://pan.wo.cn/s/woApi08", "woApi08", "w5o6"},
+		{true, "https://drive.google.com/drive/folders/1gdApi09", "GoogleDrive", "https://drive.google.com/drive/folders/1gdApi09", "1gdApi09", ""},
+	}
+
+	for _, tc := range nineCases {
+		pngBytes, encErr := qrcodegen.Encode(tc.qrContent, qrcodegen.Medium, 280)
+		if encErr != nil {
+			t.Fatal(encErr)
+		}
+		var code int
+		var raw []byte
+		if tc.useMultipart {
+			code, raw = postMultipartImage("share.png", pngBytes, "")
+		} else {
+			code, raw = postRawImage("image/png", pngBytes)
+		}
+		if code != http.StatusOK {
+			t.Fatalf("解码 %s 二维码失败: code=%d body=%s", tc.wantProvider, code, string(raw))
+		}
+		var got share.DecodedShareQR
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Detected.Provider != tc.wantProvider ||
+			got.Detected.CleanURL != tc.wantCleanURL ||
+			got.Detected.ShareID != tc.wantShareID ||
+			got.Detected.Passcode != tc.wantPass {
+			t.Fatalf("%s 还原结果不符: got=%+v", tc.wantProvider, got.Detected)
+		}
+	}
+
+	// 3. 超大伪造图片头（60000x60000 解压炸弹）必须被前置 400 拦截。
+	var bombBuf bytes.Buffer
+	bombBuf.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], 60000)
+	binary.BigEndian.PutUint32(ihdr[4:8], 60000)
+	ihdr[8] = 8
+	ihdr[9] = 6
+	_ = binary.Write(&bombBuf, binary.BigEndian, uint32(len(ihdr)))
+	bombBuf.WriteString("IHDR")
+	bombBuf.Write(ihdr)
+	crc := crc32.NewIEEE()
+	_, _ = crc.Write([]byte("IHDR"))
+	_, _ = crc.Write(ihdr)
+	_ = binary.Write(&bombBuf, binary.BigEndian, crc.Sum32())
+
+	bombCode, _ := postRawImage("image/png", bombBuf.Bytes())
+	if bombCode != http.StatusBadRequest {
+		t.Fatalf("伪造超大尺寸 PNG 头期望 400 拦截，实际=%d", bombCode)
+	}
+
+	// 4. 超过 10 MiB 请求体必须被 413 拦截。
+	hugePayload := bytes.Repeat([]byte{0x41}, share.MaxQRImageBytes+512*1024)
+	hugeCode, _ := postRawImage("image/png", hugePayload)
+	if hugeCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("超过 10 MiB 请求体期望 413 拦截，实际=%d", hugeCode)
+	}
+
+	// 5. 不含二维码的普通图片应返回 422。
+	blank := image.NewRGBA(image.Rect(0, 0, 80, 80))
+	for y := 0; y < 80; y++ {
+		for x := 0; x < 80; x++ {
+			blank.Set(x, y, color.RGBA{R: 200, G: 210, B: 220, A: 255})
+		}
+	}
+	var blankPNG bytes.Buffer
+	_ = png.Encode(&blankPNG, blank)
+	blankCode, _ := postMultipartImage("blank.png", blankPNG.Bytes(), "")
+	if blankCode != http.StatusUnprocessableEntity {
+		t.Fatalf("无二维码普通图片期望 422，实际=%d", blankCode)
 	}
 }

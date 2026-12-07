@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
   Copy,
   Download,
@@ -7,6 +7,7 @@ import {
   FileText,
   HardDrive,
   Lock,
+  QrCode,
   RefreshCw,
   Share2,
   ShieldAlert,
@@ -30,15 +31,26 @@ const props = defineProps<{
   accounts: AccountItem[]
   mounts: MountItem[]
   freeLetters: string[]
+  incomingShare?: {
+    seq: number
+    rawText: string
+    passcode: string
+    displayName?: string
+    source: 'paste' | 'drop'
+  } | null
 }>()
 
 const emit = defineEmits<{
   reload: []
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
+  consumeIncomingShare: [seq: number]
 }>()
 
 const busy = ref(false)
 const loadingSettings = ref(false)
+const settingsInitialized = ref(false)
+const qrFileInputEl = ref<HTMLInputElement | null>(null)
+let lastConsumedSeq = 0
 const directLinkOptIn = ref(false)
 const tempMounts = ref<TempShareMountItem[]>([])
 
@@ -95,12 +107,71 @@ async function loadShareSettings() {
     emit('notify', 'error', err instanceof Error ? err.message : '读取分享配置失败')
   } finally {
     loadingSettings.value = false
+    settingsInitialized.value = true
   }
 }
 
-onMounted(() => {
-  loadShareSettings()
+async function processIncomingShareIfNeeded() {
+  const incoming = props.incomingShare
+  if (!incoming || !settingsInitialized.value) return
+  if (incoming.seq <= lastConsumedSeq) return
+  lastConsumedSeq = incoming.seq
+  emit('consumeIncomingShare', incoming.seq)
+
+  shareForm.rawText = incoming.rawText
+  if (incoming.passcode) {
+    shareForm.passcode = incoming.passcode
+  } else {
+    shareForm.passcode = ''
+  }
+  await handleParseShare()
+}
+
+watch(
+  () => props.incomingShare?.seq,
+  () => {
+    void processIncomingShareIfNeeded()
+  }
+)
+
+onMounted(async () => {
+  await loadShareSettings()
+  await processIncomingShareIfNeeded()
 })
+
+function triggerPickQRImage() {
+  qrFileInputEl.value?.click()
+}
+
+async function handleQRFilePicked(ev: Event) {
+  const input = ev.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (input) {
+    input.value = ''
+  }
+  if (!file) return
+
+  if (file.size > 10 * 1024 * 1024) {
+    emit('notify', 'warn', '二维码图片大小不能超过 10 MiB')
+    return
+  }
+
+  busy.value = true
+  try {
+    const res = await api.decodeShareQR(file, shareForm.passcode.trim() || undefined)
+    shareForm.rawText = res.raw_text
+    if (res.detected.passcode) {
+      shareForm.passcode = res.detected.passcode
+    }
+    parsedDetected.value = res.detected
+    busy.value = false
+    await handleParseShare()
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '识别分享二维码图片失败')
+  } finally {
+    busy.value = false
+  }
+}
 
 function openCryptConfig(m: MountItem) {
   cryptForm.mountId = m.id
@@ -486,7 +557,9 @@ function formatRemainDays(expiresAt: number): string {
     <section class="rp-card">
       <div class="rp-form-grid">
         <div class="rp-form-grid__full">
-          <label class="rp-label" for="sh-raw">粘贴分享链接或整段口令文案</label>
+          <label class="rp-label" for="sh-raw">
+            粘贴分享链接、口令文案或按 Ctrl+V 粘贴二维码截图（支持任意页面拖拽识别）
+          </label>
           <input
             id="sh-raw"
             v-model="shareForm.rawText"
@@ -517,6 +590,14 @@ function formatRemainDays(expiresAt: number): string {
       </div>
 
       <div class="rp-card__actions">
+        <input
+          ref="qrFileInputEl"
+          type="file"
+          accept="image/png,image/jpeg,image/gif"
+          class="rp-sr-only"
+          aria-label="上传分享二维码图片文件"
+          @change="handleQRFilePicked"
+        />
         <button
           type="button"
           class="rp-btn rp-btn--primary"
@@ -525,6 +606,16 @@ function formatRemainDays(expiresAt: number): string {
         >
           <Share2 :size="15" :stroke-width="1.5" />
           <span>解析分享文件树</span>
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--secondary"
+          :disabled="busy"
+          aria-label="选择本地或相册中的分享二维码图片进行识别"
+          @click="triggerPickQRImage"
+        >
+          <QrCode :size="15" :stroke-width="1.5" />
+          <span>识别二维码图片</span>
         </button>
 
         <template v-if="parsedSupported && parsedSessionId">
@@ -1038,5 +1129,17 @@ function formatRemainDays(expiresAt: number): string {
   font-family: var(--font-mono);
   font-size: var(--text-footnote);
   resize: vertical;
+}
+
+.rp-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 </style>

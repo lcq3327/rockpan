@@ -358,6 +358,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleGetShareSettings(w, r)
 	case path == "/api/share/settings" && r.Method == http.MethodPost:
 		s.handleSaveShareSettings(w, r)
+	case path == "/api/share/decode-qr" && r.Method == http.MethodPost:
+		s.handleDecodeShareQR(w, r)
 	case path == "/api/share/parse" && r.Method == http.MethodPost:
 		s.handleParseShare(w, r)
 	case path == "/api/share/save" && r.Method == http.MethodPost:

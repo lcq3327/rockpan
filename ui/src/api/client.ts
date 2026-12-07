@@ -170,6 +170,14 @@ export interface ShareParseResponse {
   entries: ShareNodeItem[]
 }
 
+export interface DecodedShareQRResponse {
+  raw_text: string
+  format: string
+  width: number
+  height: number
+  detected: DetectedShare
+}
+
 export interface ExportBundle {
   url: string
   file_name: string
@@ -302,7 +310,8 @@ declare global {
 async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers)
   headers.set('X-RockPan-Client', 'webview')
-  if (init?.body && !headers.has('Content-Type')) {
+  const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData
+  if (init?.body && !isFormData && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
   const resp = await fetch(path, {
@@ -652,6 +661,18 @@ export const api = {
     return requestJSON('/api/share/settings', {
       method: 'POST',
       body: JSON.stringify(body)
+    })
+  },
+  decodeShareQR(file: Blob, passcode?: string): Promise<DecodedShareQRResponse> {
+    const form = new FormData()
+    const fileName = file instanceof File && file.name ? file.name : 'qrcode.png'
+    form.append('file', file, fileName)
+    if (passcode && passcode.trim()) {
+      form.append('passcode', passcode.trim())
+    }
+    return requestJSON<DecodedShareQRResponse>('/api/share/decode-qr', {
+      method: 'POST',
+      body: form
     })
   },
   parseShare(body: {
