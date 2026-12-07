@@ -33,6 +33,7 @@ import (
 	_ "github.com/lcq3327/rockpan/core/platform/windows"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/version"
 	"github.com/lcq3327/rockpan/core/vfs"
 	"github.com/lcq3327/rockpan/core/xfer"
 	uiassets "github.com/lcq3327/rockpan/ui"
@@ -61,12 +62,19 @@ func main() {
 		gwAddr      string
 		smokeTest   bool
 		loginHelper bool
+		showVer     bool
 	)
 	flag.StringVar(&dataDir, "data-dir", defaultData, "本地加密数据库与暂存目录")
 	flag.StringVar(&gwAddr, "gw-addr", gw.DefaultListenAddr, "本机 WebDAV 网关监听地址")
 	flag.BoolVar(&smokeTest, "smoke-test", false, "无窗口自检全栈启动、内嵌 UI 与鉴权 API 后立即退出")
 	flag.BoolVar(&loginHelper, "login-helper", false, "内部子进程模式：运行独立隔离的官方扫码登录 WebView2 窗口")
+	flag.BoolVar(&showVer, "version", false, "打印版本与源码提交信息后退出")
 	flag.Parse()
+
+	if showVer {
+		fmt.Println(version.String())
+		return
+	}
 
 	if loginHelper {
 		if err := runLoginHelperWindow(); err != nil {

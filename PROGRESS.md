@@ -8,8 +8,8 @@
 
 ## 当前状态
 
-- 阶段：切片 3 进行中（S3-01～S3-03 已完成，仅剩收官打包卡 S3-04）
-- 已完成卡片：26（M0-01～03, S1-00～14, S2-01～06, S3-01～03）
+- 阶段：切片 1～3 已全量交付收官（九大网盘 + Windows/Linux/Android 三端 + 五档场景引擎 + AGPL-3.0 合规发布包全绿）
+- 已完成卡片：27（M0-01～03, S1-00～14, S2-01～06, S3-01～04）
 - 进行中：无
 - 阻塞：无
 
@@ -160,3 +160,8 @@
 - 已完成：新建 `android/` 标准 Gradle Kotlin 壳工程（`KeystoreManager.kt` 硬件 `AndroidKeyStore` 根密钥封装、`RockPanDocumentsProvider.kt` 完整 SAF 文件树读写与 >4GB 流管道、`CoreKeepAliveService.kt` 常驻通知 + 30s 断线自愈、`MainActivity.kt` 触感反馈与深链唤起）；落地 `core/api/android_pair_handlers.go`（可信局域网配对二维码签发与 Vault 加密导入、国产 ROM 保活指引）；实现移动端 iOS HIG `RpTabBar.vue`（5 项底部栏、无手势横线装饰）与可折叠 `Large Title` 响应式布局
 - 未完成：三端 AGPL-3.0 合规打包器 `tools/release`、补丁摘要生成与 CI 构建矩阵由切片 3 收官卡 `S3-04` 承接
 - 坑：① `core/platform/android` 已导入 `core/api` 拉起内嵌会话服务，`core/api` 绝不可反向 import `core/platform/android`，需保持单向依赖避免循环引用；② Android 相机扫 `rockpan://pair` 唤起 `/__launch/<code>?pair_uri=...` 时，服务端 302 跳转 `/` 必须显式透传 `pair_uri` 查询参数否则种完会话 Cookie 后深链载荷会丢失
+
+## S3-04 三端 AGPL-3.0 合规打包器 tools/release、补丁摘要生成与 CI 构建矩阵（切片 3 收官） ✅ 2026-12-07
+- 已完成：落地 `core/version` 统一版本注入（接入 `rockpan`/`rockpan-core`/`rockpan-cli`/诊断包）、`THIRD-PARTY-NOTICES.md`、`docs/BUILD.md`、纯标准库 `tools/release`（自动从 `third_party/openlist` 导出 `patches/SUMMARY.md` 并硬守 `drivers/` 零修改，基于 `debug/buildinfo` 生成 `sbom.json`，实跑产出并双向校验 `dist/RockPan-v0.3.0-{windows-amd64,linux-amd64-headless,linux-arm64-headless}.zip` 全套 7 项 AGPL-3.0 合规文件）与 `.github/workflows/ci-release.yml` 三端 CI 矩阵
+- 未完成：V1 全部三个纵向切片已闭环；Linux 桌面版（WebKitGTK + 托盘 + deb/AppImage）按 D-008 留作 V1.x 按需演进
+- 坑：① Go 标准库 `debug/buildinfo.ReadFile` 可直接跨平台解析 PE/ELF/c-shared `.so` 内嵌模块表生成 `sbom.json`，但一旦传入 `-buildvcs=false` 会丢失 VCS 溯源键值，必须在打包审计器中显式拦截；② Android APK 外壳为 ZIP 容器而非裸 ELF，CI 打包 Android 合规包时须通过 `--sbom-binary` 指向 `jniLibs/arm64-v8a/librockpan.so` 提取真实 Go 模块依赖树

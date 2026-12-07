@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +18,7 @@ import (
 	"github.com/lcq3327/rockpan/core/platform"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/version"
 	"github.com/lcq3327/rockpan/core/vfs"
 )
 
@@ -318,12 +318,16 @@ func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
 		"xfer_summary.json",
 		"recent_logs.jsonl",
 	}
+	verInfo := version.Current()
 	manifestDoc := map[string]any{
 		"schema_version":   "1.0",
 		"app":              "RockPan",
-		"go_version":       runtime.Version(),
-		"os":               runtime.GOOS,
-		"arch":             runtime.GOARCH,
+		"app_version":      verInfo.Version,
+		"git_commit":       verInfo.Commit,
+		"build_time":       verInfo.BuildTime,
+		"go_version":       verInfo.GoVersion,
+		"os":               verInfo.OS,
+		"arch":             verInfo.Arch,
 		"generated_at":     nowUTC.Format(time.RFC3339),
 		"redaction_policy": "strict-zero-credential-vault-redact",
 		"excluded_tables":  []string{"credential", "vault_meta", "pref(crypt)"},

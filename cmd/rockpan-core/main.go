@@ -38,6 +38,7 @@ import (
 	_ "github.com/lcq3327/rockpan/core/platform/windows"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/version"
 	"github.com/lcq3327/rockpan/core/vfs"
 	"github.com/lcq3327/rockpan/core/xfer"
 	uiassets "github.com/lcq3327/rockpan/ui"
@@ -92,6 +93,7 @@ func resolveDefaultDataDir() string {
 
 func main() {
 	var cfg HeadlessConfig
+	var showVer bool
 	flag.StringVar(&cfg.DataDir, "data-dir", resolveDefaultDataDir(), "本地加密数据库、平台密钥与暂存目录")
 	flag.StringVar(&cfg.GWAddr, "gw-addr", gw.DefaultListenAddr, "WebDAV 与流中继网关监听地址（默认仅绑定本机回环 127.0.0.1:8730）")
 	flag.StringVar(&cfg.APIAddr, "api-addr", defaultHeadlessAPIAddr, "本机控制与管理 API 监听地址（仅限 127.0.0.1 回环）")
@@ -101,7 +103,13 @@ func main() {
 	flag.BoolVar(&cfg.MountRO, "mount-ro", false, "是否以只读模式挂载 --mount 指定的目标路径")
 	flag.BoolVar(&cfg.CleanupStale, "cleanup-stale", true, "Linux 启动时自动扫描 /proc/mounts 并清理异常退出残留的 FUSE 挂载点")
 	flag.BoolVar(&cfg.SmokeTest, "smoke-test", false, "执行全栈无头自检（Store/Vault/WebDAV/API）后立即干净退出")
+	flag.BoolVar(&showVer, "version", false, "打印版本与源码提交信息后退出")
 	flag.Parse()
+
+	if showVer {
+		fmt.Println(version.String())
+		return
+	}
 
 	// 凭据严禁经命令行参数明文暴露给 ps，仅从环境变量读取可选自定义网关鉴权串（未设置时自动随机生成）。
 	cfg.BasicAuthKey = strings.TrimSpace(os.Getenv("ROCKPAN_WEBDAV_KEY"))

@@ -30,6 +30,7 @@ import (
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/version"
 )
 
 func registerAdapters() {
@@ -127,9 +128,16 @@ func main() {
 	}
 
 	var dataDir string
+	var showVer bool
 	flag.StringVar(&dataDir, "data-dir", defaultData, "本地加密数据库与运行目录")
+	flag.BoolVar(&showVer, "version", false, "打印版本与源码提交信息后退出")
 	flag.Usage = printUsage
 	flag.Parse()
+
+	if showVer {
+		fmt.Println(version.String())
+		return
+	}
 
 	args := flag.Args()
 	if len(args) == 0 {
@@ -142,6 +150,8 @@ func main() {
 	masterPwd := os.Getenv("ROCKPAN_MASTER_PASSWORD")
 
 	switch args[0] {
+	case "version":
+		fmt.Println(version.String())
 	case "account":
 		if err := handleAccountCmd(ctx, dataDir, masterPwd, args[1:]); err != nil {
 			fmt.Fprintf(os.Stderr, "错误 [%s]: %v\n", errs.Class(err), err)

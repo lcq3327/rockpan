@@ -1,0 +1,786 @@
+// Package main 实现 RockPan 三端 AGPL-3.0 合规打包与完备性审计工具（tools/release），仅依赖 Go 标准库。
+// 功能：
+// 1. 从 third_party/openlist 子模块相对上游锁定基底生成 patches/SUMMARY.md，并硬校验上游 drivers/ 零修改；
+// 2. 通过 debug/buildinfo 解析编译产物内嵌模块表生成结构化 sbom.json（拒绝被 -buildvcs=false 抹除溯源信息的构建）；
+// 3. 组装包含二进制、LICENSE、NOTICE、THIRD-PARTY-NOTICES.md、SOURCE.txt、README.txt、patches/*、sbom.json、SHA256SUMS.txt 的发布包；
+// 4. 对产出的每个 .zip 执行逐文件解包与 SHA-256 双向校验，缺失任一 AGPL-3.0 合规文件即报错退出。
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	"debug/buildinfo"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	upstreamBaseTag    = "v4.2.10"
+	upstreamBaseCommit = "7c26f1012c2951441233dce4ef309753fc76165d"
+	upstreamRepoURL    = "https://github.com/OpenListTeam/OpenList"
+	forkRepoURL        = "https://github.com/lcq3327/OpenList"
+	mainSourceRepoURL  = "https://github.com/lcq3327/rockpan"
+)
+
+// MandatoryComplianceFiles 列出每个发布归档根目录必须齐全的 AGPL-3.0 合规文件。
+var MandatoryComplianceFiles = []string{
+	"LICENSE",
+	"NOTICE",
+	"THIRD-PARTY-NOTICES.md",
+	"SOURCE.txt",
+	"README.txt",
+	"sbom.json",
+	"SHA256SUMS.txt",
+}
+
+// SBOMDocument 描述发布包内附带的软件物料清单（SBOM）。
+type SBOMDocument struct {
+	BOMFormat    string            `json:"bom_format"`
+	GeneratedAt  string            `json:"generated_at"`
+	Artifact     string            `json:"artifact"`
+	AppVersion   string            `json:"app_version"`
+	GitCommit    string            `json:"git_commit"`
+	License      string            `json:"license"`
+	GoVersion    string            `json:"go_version"`
+	MainModule   string            `json:"main_module"`
+	VCSSettings  map[string]string `json:"vcs_settings,omitempty"`
+	Dependencies []SBOMModule      `json:"dependencies"`
+}
+
+// SBOMModule 表示单个编译进产物的 Go 模块及校验和。
+type SBOMModule struct {
+	Path       string `json:"path"`
+	Version    string `json:"version"`
+	Sum        string `json:"sum,omitempty"`
+	ReplacedBy string `json:"replaced_by,omitempty"`
+}
+
+// BundleSpec 描述单个目标平台的合规打包输入。
+type BundleSpec struct {
+	RepoRoot     string
+	PlatformSlug string            // 例如 "windows-amd64"、"linux-amd64-headless"、"android-universal"
+	Version      string            // 例如 "v0.3.0"
+	GitCommit    string            // 主仓 commit
+	BuildTimeUTC string            // RFC3339
+	Binaries     map[string]string // 归档内文件名 -> 本地待打包文件路径
+	SBOMSource   string            // 用于提取 debug/buildinfo 的 Go 二进制或 .so 路径
+	OutZipPath   string
+}
+
+func main() {
+	var (
+		rootFlag       = flag.String("root", ".", "仓库根目录路径")
+		versionFlag    = flag.String("version", "v0.3.0", "发布版本号（如 v0.3.0）")
+		outDirFlag     = flag.String("out-dir", "dist", "合规发布包输出目录")
+		syncPatchFlag  = flag.Bool("sync-patch-summary", false, "从 third_party/openlist 生成/更新 patches/SUMMARY.md")
+		buildLocalFlag = flag.Bool("build-local-bundles", false, "在本机编译并打包 Windows 桌面端与 Linux amd64/arm64 无头端全套合规包")
+		pkgBinFlag     = flag.String("package-binary", "", "将已编译好的单个产物打包为合规 .zip（配合 --platform 与可选 --sbom-binary）")
+		pkgExtraFlag   = flag.String("extra-binary", "", "可选附加二进制路径（如 rockpan-cli）")
+		platformFlag   = flag.String("platform", "", "目标平台标识（如 windows-amd64 / linux-amd64-headless / android-universal）")
+		sbomBinFlag    = flag.String("sbom-binary", "", "当主产物为 APK 时，指定用于提取 Go BuildInfo 的 librockpan.so 路径")
+		verifyZipFlag  = flag.String("verify-zip", "", "对指定 .zip 发布包执行独立 AGPL-3.0 合规完备性与 SHA256 审计")
+	)
+	flag.Parse()
+
+	absRoot, err := filepath.Abs(*rootFlag)
+	if err != nil {
+		fatalf("解析仓库根目录失败: %v", err)
+	}
+
+	if *verifyZipFlag != "" {
+		if err := VerifyCompliantBundleZip(*verifyZipFlag); err != nil {
+			fatalf("合规包审计失败 (%s): %v", *verifyZipFlag, err)
+		}
+		fmt.Printf("✅ AGPL-3.0 合规审计通过: %s\n", *verifyZipFlag)
+		return
+	}
+
+	if !*syncPatchFlag && !*buildLocalFlag && *pkgBinFlag == "" {
+		fatalf("请至少指定一项操作：--sync-patch-summary、--build-local-bundles、--package-binary 或 --verify-zip")
+	}
+
+	if *syncPatchFlag {
+		summaryPath, err := SyncPatchSummary(absRoot)
+		if err != nil {
+			fatalf("生成补丁摘要失败: %v", err)
+		}
+		fmt.Printf("✅ 已同步上游改动摘要: %s\n", summaryPath)
+	}
+
+	commit := detectGitCommit(absRoot)
+	builtUTC := time.Now().UTC().Format(time.RFC3339)
+	outDir := *outDirFlag
+	if !filepath.IsAbs(outDir) {
+		outDir = filepath.Join(absRoot, outDir)
+	}
+	if (*buildLocalFlag || *pkgBinFlag != "") && os.MkdirAll(outDir, 0o755) != nil {
+		fatalf("创建输出目录失败: %s", outDir)
+	}
+
+	var producedZips []string
+
+	if *pkgBinFlag != "" {
+		if strings.TrimSpace(*platformFlag) == "" {
+			fatalf("使用 --package-binary 时必须指定 --platform")
+		}
+		bins := map[string]string{
+			filepath.Base(*pkgBinFlag): *pkgBinFlag,
+		}
+		if strings.TrimSpace(*pkgExtraFlag) != "" {
+			bins[filepath.Base(*pkgExtraFlag)] = *pkgExtraFlag
+		}
+		sbomSrc := *sbomBinFlag
+		if strings.TrimSpace(sbomSrc) == "" {
+			sbomSrc = *pkgBinFlag
+		}
+		zipName := fmt.Sprintf("RockPan-%s-%s.zip", *versionFlag, *platformFlag)
+		zipPath := filepath.Join(outDir, zipName)
+		spec := BundleSpec{
+			RepoRoot:     absRoot,
+			PlatformSlug: *platformFlag,
+			Version:      *versionFlag,
+			GitCommit:    commit,
+			BuildTimeUTC: builtUTC,
+			Binaries:     bins,
+			SBOMSource:   sbomSrc,
+			OutZipPath:   zipPath,
+		}
+		if err := BuildCompliantBundle(spec); err != nil {
+			fatalf("打包 %s 失败: %v", zipName, err)
+		}
+		if err := VerifyCompliantBundleZip(zipPath); err != nil {
+			fatalf("自检 %s 失败: %v", zipName, err)
+		}
+		producedZips = append(producedZips, zipPath)
+	}
+
+	if *buildLocalFlag {
+		zips, err := buildStandardLocalBundles(absRoot, outDir, *versionFlag, commit, builtUTC)
+		if err != nil {
+			fatalf("构建本地多平台合规包失败: %v", err)
+		}
+		producedZips = append(producedZips, zips...)
+	}
+
+	if len(producedZips) > 0 {
+		sumFile, err := writeTopLevelSums(outDir, producedZips)
+		if err != nil {
+			fatalf("生成顶层 SHA256SUMS.txt 失败: %v", err)
+		}
+		fmt.Println("| 产物归档 | 大小 (MiB) | AGPL-3.0 合规审计 |")
+		fmt.Println("|---|---|---|")
+		for _, zp := range producedZips {
+			st, _ := os.Stat(zp)
+			mib := float64(st.Size()) / (1024.0 * 1024.0)
+			fmt.Printf("| `%s` | %.2f MiB | ✅ 7 项义务文件与 SHA256 全部通过 |\n", filepath.Base(zp), mib)
+		}
+		fmt.Printf("顶层校验清单: %s\n", sumFile)
+	}
+}
+
+func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC string) ([]string, error) {
+	goBin := resolveGoBinary()
+	tmpBuild, err := os.MkdirTemp("", "rockpan-release-stage-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpBuild)
+
+	baseLD := fmt.Sprintf("-s -w -X github.com/lcq3327/rockpan/core/version.Version=%s -X github.com/lcq3327/rockpan/core/version.Commit=%s -X github.com/lcq3327/rockpan/core/version.BuildTime=%s",
+		ver, commit, builtUTC)
+
+	var builtZips []string
+
+	// 1. 当前宿主机为 Windows 时构建桌面端单文件 WebView2 包（含 RockPan.exe + rockpan-cli.exe）。
+	if runtime.GOOS == "windows" {
+		winExe := filepath.Join(tmpBuild, "RockPan.exe")
+		winCLI := filepath.Join(tmpBuild, "rockpan-cli.exe")
+		if out, err := runCmd(repoRoot, []string{"CGO_ENABLED=1"}, goBin, "build", "-trimpath", "-ldflags", "-H=windowsgui "+baseLD, "-o", winExe, "./cmd/rockpan"); err != nil {
+			return nil, fmt.Errorf("编译 Windows RockPan.exe 失败: %v\n%s", err, out)
+		}
+		if out, err := runCmd(repoRoot, []string{"CGO_ENABLED=0"}, goBin, "build", "-trimpath", "-ldflags", baseLD, "-o", winCLI, "./cmd/rockpan-cli"); err != nil {
+			return nil, fmt.Errorf("编译 Windows rockpan-cli.exe 失败: %v\n%s", err, out)
+		}
+
+		// 发布前执行无窗口全栈冒烟验证（@release 铁律）。
+		smokeDir := filepath.Join(tmpBuild, "smoke-data")
+		if out, err := runCmd(repoRoot, nil, winExe, "--smoke-test", "--gw-addr", "127.0.0.1:0", "--data-dir", smokeDir); err != nil {
+			return nil, fmt.Errorf("Windows RockPan.exe --smoke-test 失败: %v\n%s", err, out)
+		}
+
+		winZip := filepath.Join(outDir, fmt.Sprintf("RockPan-%s-windows-amd64.zip", ver))
+		spec := BundleSpec{
+			RepoRoot:     repoRoot,
+			PlatformSlug: "windows-amd64",
+			Version:      ver,
+			GitCommit:    commit,
+			BuildTimeUTC: builtUTC,
+			Binaries: map[string]string{
+				"RockPan.exe":     winExe,
+				"rockpan-cli.exe": winCLI,
+			},
+			SBOMSource: winExe,
+			OutZipPath: winZip,
+		}
+		if err := BuildCompliantBundle(spec); err != nil {
+			return nil, err
+		}
+		if err := VerifyCompliantBundleZip(winZip); err != nil {
+			return nil, err
+		}
+		builtZips = append(builtZips, winZip)
+	}
+
+	// 2. 构建 Linux amd64 与 arm64 纯静态无头核心发布包（NAS / Docker / systemd 通用）。
+	for _, arch := range []string{"amd64", "arm64"} {
+		coreBin := filepath.Join(tmpBuild, "rockpan-core-linux-"+arch)
+		cliBin := filepath.Join(tmpBuild, "rockpan-cli-linux-"+arch)
+		env := []string{"CGO_ENABLED=0", "GOOS=linux", "GOARCH=" + arch}
+
+		if out, err := runCmd(repoRoot, env, goBin, "build", "-trimpath", "-ldflags", baseLD, "-o", coreBin, "./cmd/rockpan-core"); err != nil {
+			return nil, fmt.Errorf("交叉编译 linux/%s rockpan-core 失败: %v\n%s", arch, err, out)
+		}
+		if out, err := runCmd(repoRoot, env, goBin, "build", "-trimpath", "-ldflags", baseLD, "-o", cliBin, "./cmd/rockpan-cli"); err != nil {
+			return nil, fmt.Errorf("交叉编译 linux/%s rockpan-cli 失败: %v\n%s", arch, err, out)
+		}
+
+		slug := "linux-" + arch + "-headless"
+		linZip := filepath.Join(outDir, fmt.Sprintf("RockPan-%s-%s.zip", ver, slug))
+		spec := BundleSpec{
+			RepoRoot:     repoRoot,
+			PlatformSlug: slug,
+			Version:      ver,
+			GitCommit:    commit,
+			BuildTimeUTC: builtUTC,
+			Binaries: map[string]string{
+				"rockpan-core": coreBin,
+				"rockpan-cli":  cliBin,
+			},
+			SBOMSource: coreBin,
+			OutZipPath: linZip,
+		}
+		if err := BuildCompliantBundle(spec); err != nil {
+			return nil, err
+		}
+		if err := VerifyCompliantBundleZip(linZip); err != nil {
+			return nil, err
+		}
+		builtZips = append(builtZips, linZip)
+	}
+
+	return builtZips, nil
+}
+
+// SyncPatchSummary 从 third_party/openlist 子模块相对锁定基底提交导出 patches/SUMMARY.md，并校验未修改上游驱动源码。
+func SyncPatchSummary(repoRoot string) (string, error) {
+	tpDir := filepath.Join(repoRoot, "third_party", "openlist")
+	if _, err := os.Stat(tpDir); err != nil {
+		return "", fmt.Errorf("未找到 third_party/openlist 子模块目录: %w", err)
+	}
+
+	forkHead, err := runCmd(tpDir, nil, "git", "rev-parse", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("读取 fork HEAD 失败: %w", err)
+	}
+	nameStatusOut, err := runCmd(tpDir, nil, "git", "diff", "--name-status", upstreamBaseCommit+"..HEAD")
+	if err != nil {
+		return "", fmt.Errorf("读取 fork diff --name-status 失败: %w", err)
+	}
+	shortStatOut, err := runCmd(tpDir, nil, "git", "diff", "--shortstat", upstreamBaseCommit+"..HEAD")
+	if err != nil {
+		return "", fmt.Errorf("读取 fork diff --shortstat 失败: %w", err)
+	}
+	logOut, err := runCmd(tpDir, nil, "git", "log", "--oneline", upstreamBaseCommit+"..HEAD")
+	if err != nil {
+		return "", fmt.Errorf("读取 fork git log 失败: %w", err)
+	}
+
+	entries, err := ParseAndGuardUpstreamDiff(nameStatusOut)
+	if err != nil {
+		return "", err
+	}
+
+	patchFile := filepath.Join(repoRoot, "patches", "openlist-rockpan.patch")
+	patchSHA := "not-generated"
+	if data, pErr := os.ReadFile(patchFile); pErr == nil {
+		sum := sha256.Sum256(data)
+		patchSHA = hex.EncodeToString(sum[:])
+	}
+
+	var b strings.Builder
+	b.WriteString("# OpenList Fork 相对上游改动摘要（AGPL-3.0 §5 修改记录）\n\n")
+	b.WriteString("> 本文件由 `go run ./tools/release --sync-patch-summary` 从 `third_party/openlist` 分支 diff 自动生成。\n\n")
+	b.WriteString("## 1. 溯源基线\n\n")
+	b.WriteString(fmt.Sprintf("- **上游仓库**：%s\n", upstreamRepoURL))
+	b.WriteString(fmt.Sprintf("- **锁定稳定版本**：`%s`（commit `%s`）\n", upstreamBaseTag, upstreamBaseCommit))
+	b.WriteString(fmt.Sprintf("- **公开 Fork 仓库**：%s（分支 `rockpan`，当前 HEAD `%s`）\n", forkRepoURL, strings.TrimSpace(forkHead)))
+	b.WriteString(fmt.Sprintf("- **完整补丁文件**：`patches/openlist-rockpan.patch`（SHA256: `%s`）\n", patchSHA))
+	b.WriteString(fmt.Sprintf("- **变更规模统计**：`%s`\n\n", strings.TrimSpace(shortStatOut)))
+
+	b.WriteString("## 2. 增量提交记录\n\n")
+	b.WriteString("```text\n")
+	b.WriteString(strings.TrimSpace(logOut) + "\n")
+	b.WriteString("```\n\n")
+
+	b.WriteString("## 3. 逐文件改动清单（严守驱动层源码零修改铁律）\n\n")
+	b.WriteString("| 状态 | 文件路径 | 变更类别 |\n")
+	b.WriteString("|---|---|---|\n")
+	for _, e := range entries {
+		kind := "导出门面层 (Facade)"
+		if strings.HasPrefix(e.Path, "internal/op/") {
+			kind = "凭据与设置拦截钩子 (Hook)"
+		}
+		b.WriteString(fmt.Sprintf("| `%s` | `%s` | %s |\n", e.Status, e.Path, kind))
+	}
+
+	outPath := filepath.Join(repoRoot, "patches", "SUMMARY.md")
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(outPath, []byte(b.String()), 0o644); err != nil {
+		return "", err
+	}
+	return outPath, nil
+}
+
+// DiffFileEntry 表示一条 git diff --name-status 记录。
+type DiffFileEntry struct {
+	Status string
+	Path   string
+}
+
+// ParseAndGuardUpstreamDiff 解析 git diff --name-status 并强制断言 drivers/ 目录未被修改（AGENTS.md 铁律 1）。
+func ParseAndGuardUpstreamDiff(nameStatus string) ([]DiffFileEntry, error) {
+	var out []DiffFileEntry
+	for _, raw := range strings.Split(strings.TrimSpace(nameStatus), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		st := fields[0]
+		p := strings.ReplaceAll(fields[len(fields)-1], "\\", "/")
+		if strings.HasPrefix(p, "drivers/") {
+			return nil, fmt.Errorf("违反铁律 1：检测到 fork 修改了上游驱动实现文件 %q（仅允许 internal/op hook 与 rockpanfacade 门面）", p)
+		}
+		out = append(out, DiffFileEntry{Status: st, Path: p})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+// ExtractBinarySBOM 使用标准库 debug/buildinfo 提取二进制内嵌依赖清单。
+func ExtractBinarySBOM(binPath, artifactName, appVersion, gitCommit, generatedUTC string) (SBOMDocument, error) {
+	info, err := buildinfo.ReadFile(binPath)
+	if err != nil {
+		return SBOMDocument{}, fmt.Errorf("无法读取二进制 Go BuildInfo (%s): %w", binPath, err)
+	}
+
+	settings := make(map[string]string, len(info.Settings))
+	for _, s := range info.Settings {
+		if s.Key == "-buildvcs" && s.Value == "false" {
+			return SBOMDocument{}, errors.New("检测到 -buildvcs=false，违反可追溯性规范")
+		}
+		if strings.HasPrefix(s.Key, "vcs.") || s.Key == "CGO_ENABLED" || s.Key == "GOOS" || s.Key == "GOARCH" {
+			settings[s.Key] = s.Value
+		}
+	}
+
+	deps := make([]SBOMModule, 0, len(info.Deps))
+	for _, d := range info.Deps {
+		m := SBOMModule{
+			Path:    d.Path,
+			Version: d.Version,
+			Sum:     d.Sum,
+		}
+		if d.Replace != nil {
+			if d.Replace.Version != "" {
+				m.ReplacedBy = d.Replace.Path + "@" + d.Replace.Version
+			} else {
+				m.ReplacedBy = d.Replace.Path
+			}
+		}
+		deps = append(deps, m)
+	}
+	sort.Slice(deps, func(i, j int) bool { return deps[i].Path < deps[j].Path })
+
+	mainPath := info.Main.Path
+	if mainPath == "" {
+		mainPath = "github.com/lcq3327/rockpan"
+	}
+
+	return SBOMDocument{
+		BOMFormat:    "rockpan-go-sbom-v1",
+		GeneratedAt:  generatedUTC,
+		Artifact:     artifactName,
+		AppVersion:   appVersion,
+		GitCommit:    gitCommit,
+		License:      "AGPL-3.0-only",
+		GoVersion:    info.GoVersion,
+		MainModule:   mainPath,
+		VCSSettings:  settings,
+		Dependencies: deps,
+	}, nil
+}
+
+// BuildCompliantBundle 将目标平台二进制与全套 AGPL-3.0 合规文档打包为确定性 .zip 发布归档。
+func BuildCompliantBundle(spec BundleSpec) error {
+	if len(spec.Binaries) == 0 {
+		return errors.New("release: 至少需要提供一个待打包二进制文件")
+	}
+	if strings.TrimSpace(spec.Version) == "" {
+		spec.Version = "dev"
+	}
+	if strings.TrimSpace(spec.GitCommit) == "" {
+		spec.GitCommit = "unknown"
+	}
+	if strings.TrimSpace(spec.BuildTimeUTC) == "" {
+		spec.BuildTimeUTC = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	filesInArchive := make(map[string][]byte)
+
+	// 1. 读取仓库根部固定合规文件。
+	for _, docName := range []string{"LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"} {
+		raw, err := os.ReadFile(filepath.Join(spec.RepoRoot, docName))
+		if err != nil {
+			return fmt.Errorf("缺少仓库根目录必需合规文件 %s: %w", docName, err)
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return fmt.Errorf("合规文件 %s 内容为空", docName)
+		}
+		filesInArchive[docName] = raw
+	}
+
+	// 2. 附带 patches/ 下的上游差异补丁与改动摘要（履行 AGPL-3.0 §5(a) 修改说明义务）。
+	var patchHashHex = "none"
+	patchPath := filepath.Join(spec.RepoRoot, "patches", "openlist-rockpan.patch")
+	if pBytes, err := os.ReadFile(patchPath); err == nil {
+		filesInArchive["patches/openlist-rockpan.patch"] = pBytes
+		h := sha256.Sum256(pBytes)
+		patchHashHex = hex.EncodeToString(h[:])
+	}
+	summaryPath := filepath.Join(spec.RepoRoot, "patches", "SUMMARY.md")
+	if sBytes, err := os.ReadFile(summaryPath); err == nil {
+		filesInArchive["patches/SUMMARY.md"] = sBytes
+	}
+
+	// 3. 读取目标二进制产物。
+	var primaryArtifactName string
+	binNames := make([]string, 0, len(spec.Binaries))
+	for name := range spec.Binaries {
+		binNames = append(binNames, name)
+	}
+	sort.Strings(binNames)
+	for _, arcName := range binNames {
+		if primaryArtifactName == "" {
+			primaryArtifactName = arcName
+		}
+		b, err := os.ReadFile(spec.Binaries[arcName])
+		if err != nil {
+			return fmt.Errorf("读取二进制产物 %s 失败: %w", spec.Binaries[arcName], err)
+		}
+		filesInArchive[arcName] = b
+	}
+
+	// 4. 提取内嵌 SBOM -> sbom.json。
+	sbomSrc := spec.SBOMSource
+	if sbomSrc == "" {
+		sbomSrc = spec.Binaries[primaryArtifactName]
+	}
+	sbomDoc, err := ExtractBinarySBOM(sbomSrc, primaryArtifactName, spec.Version, spec.GitCommit, spec.BuildTimeUTC)
+	if err != nil {
+		return err
+	}
+	sbomJSON, err := json.MarshalIndent(sbomDoc, "", "  ")
+	if err != nil {
+		return err
+	}
+	filesInArchive["sbom.json"] = append(sbomJSON, '\n')
+
+	// 5. 生成 SOURCE.txt 与 README.txt。
+	filesInArchive["SOURCE.txt"] = []byte(buildSourceTxt(spec.Version, spec.GitCommit, spec.PlatformSlug, patchHashHex))
+	filesInArchive["README.txt"] = []byte(buildReadmeTxt(spec.Version, spec.PlatformSlug, binNames))
+
+	// 6. 对归档内除 SHA256SUMS.txt 外的全部文件按路径字典序计算 SHA-256。
+	sortedPaths := make([]string, 0, len(filesInArchive))
+	for p := range filesInArchive {
+		sortedPaths = append(sortedPaths, p)
+	}
+	sort.Strings(sortedPaths)
+
+	var sumLines strings.Builder
+	for _, p := range sortedPaths {
+		sum := sha256.Sum256(filesInArchive[p])
+		sumLines.WriteString(fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), p))
+	}
+	filesInArchive["SHA256SUMS.txt"] = []byte(sumLines.String())
+	sortedPaths = append(sortedPaths, "SHA256SUMS.txt")
+	sort.Strings(sortedPaths)
+
+	// 7. 写出 .zip 文件（对无扩展名 Unix 可执行文件设置 0755 权限位）。
+	if err := os.MkdirAll(filepath.Dir(spec.OutZipPath), 0o755); err != nil {
+		return err
+	}
+	outFile, err := os.Create(spec.OutZipPath)
+	if err != nil {
+		return err
+	}
+	zw := zip.NewWriter(outFile)
+	modTime := time.Now().UTC()
+	if t, pErr := time.Parse(time.RFC3339, spec.BuildTimeUTC); pErr == nil {
+		modTime = t
+	}
+
+	for _, relPath := range sortedPaths {
+		hdr := &zip.FileHeader{
+			Name:     relPath,
+			Method:   zip.Deflate,
+			Modified: modTime,
+		}
+		if _, isBin := spec.Binaries[relPath]; isBin && !strings.HasSuffix(strings.ToLower(relPath), ".apk") {
+			hdr.SetMode(0o755)
+		} else {
+			hdr.SetMode(0o644)
+		}
+		w, cErr := zw.CreateHeader(hdr)
+		if cErr != nil {
+			_ = zw.Close()
+			_ = outFile.Close()
+			return cErr
+		}
+		if _, wErr := w.Write(filesInArchive[relPath]); wErr != nil {
+			_ = zw.Close()
+			_ = outFile.Close()
+			return wErr
+		}
+	}
+	if err := zw.Close(); err != nil {
+		_ = outFile.Close()
+		return err
+	}
+	return outFile.Close()
+}
+
+// VerifyCompliantBundleZip 解包检查指定发布 .zip：验证七项合规文件齐全、非空，且全部文件字节与 SHA256SUMS.txt 100% 匹配。
+func VerifyCompliantBundleZip(zipPath string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	entries := make(map[string][]byte, len(zr.File))
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		rc, oErr := f.Open()
+		if oErr != nil {
+			return oErr
+		}
+		data, rErr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rErr != nil {
+			return rErr
+		}
+		entries[f.Name] = data
+	}
+
+	for _, reqName := range MandatoryComplianceFiles {
+		content, ok := entries[reqName]
+		if !ok {
+			return fmt.Errorf("缺失 AGPL-3.0 强制要求文件: %s", reqName)
+		}
+		if len(bytes.TrimSpace(content)) == 0 {
+			return fmt.Errorf("合规文件 %s 内容为空", reqName)
+		}
+	}
+
+	if !strings.Contains(string(entries["LICENSE"]), "GNU AFFERO GENERAL PUBLIC LICENSE") {
+		return errors.New("LICENSE 文件未包含 GNU AGPL-3.0 正文标题")
+	}
+	if !strings.Contains(string(entries["NOTICE"]), upstreamBaseCommit) {
+		return errors.New("NOTICE 文件未声明上游锁定提交哈希")
+	}
+	if !strings.Contains(string(entries["SOURCE.txt"]), mainSourceRepoURL) {
+		return errors.New("SOURCE.txt 未包含完整对应源码获取地址")
+	}
+
+	var sbom SBOMDocument
+	if err := json.Unmarshal(entries["sbom.json"], &sbom); err != nil || sbom.MainModule == "" {
+		return fmt.Errorf("sbom.json 格式非法或缺少主模块信息: %v", err)
+	}
+
+	// 逐条核验 SHA256SUMS.txt 并确保归档内不存在未登记的幽灵文件。
+	recordedHashes := make(map[string]string)
+	for _, rawLine := range strings.Split(strings.TrimSpace(string(entries["SHA256SUMS.txt"])), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "  ", 2)
+		if len(parts) != 2 {
+			return fmt.Errorf("SHA256SUMS.txt 格式错误: %q", line)
+		}
+		recordedHashes[strings.TrimSpace(parts[1])] = strings.ToLower(strings.TrimSpace(parts[0]))
+	}
+
+	binaryCount := 0
+	for name, content := range entries {
+		if name == "SHA256SUMS.txt" {
+			continue
+		}
+		wantHex, exists := recordedHashes[name]
+		if !exists {
+			return fmt.Errorf("归档内文件 %s 未登记在 SHA256SUMS.txt 中", name)
+		}
+		got := sha256.Sum256(content)
+		gotHex := hex.EncodeToString(got[:])
+		if gotHex != wantHex {
+			return fmt.Errorf("文件 %s 的 SHA-256 校验失败: got=%s want=%s", name, gotHex, wantHex)
+		}
+		if !isDocOrPatchPath(name) {
+			binaryCount++
+		}
+	}
+	for recordedName := range recordedHashes {
+		if _, ok := entries[recordedName]; !ok {
+			return fmt.Errorf("SHA256SUMS.txt 中记录的文件 %s 在归档中不存在", recordedName)
+		}
+	}
+	if binaryCount == 0 {
+		return errors.New("发布归档内未包含任何可执行产物文件")
+	}
+	return nil
+}
+
+func isDocOrPatchPath(name string) bool {
+	if strings.HasPrefix(name, "patches/") {
+		return true
+	}
+	for _, m := range MandatoryComplianceFiles {
+		if name == m {
+			return true
+		}
+	}
+	return false
+}
+
+func buildSourceTxt(version, commit, platformSlug, patchSHA256 string) string {
+	return fmt.Sprintf(`RockPan %s (%s) — 完整对应源码获取声明（GNU AGPL-3.0 §6 / §13）
+
+1. 许可证声明
+   本程序是自由软件，依据 GNU Affero General Public License v3.0 (AGPL-3.0) 授权发布。
+   许可证全文已随本压缩包提供于同级目录 LICENSE 文件。
+
+2. 完整对应源码（Corresponding Source）获取地址
+   - RockPan 主仓库：%s
+   - 对应源码版本/提交：%s (commit: %s)
+   - 上游驱动 Fork 仓库：%s (分支: rockpan)
+   - 上游 OpenList 锁定基线：%s (%s, commit: %s)
+
+3. 上游增量修改补丁
+   - 随包附带补丁：patches/openlist-rockpan.patch
+   - 补丁 SHA256：%s
+   - 改动逐文件摘要：patches/SUMMARY.md 与 NOTICE
+
+4. 独立构建与安装说明
+   详见源码仓库 docs/BUILD.md（包含 Windows WebView2/WinFsp、Linux 静态/FUSE、Android NDK 完整编译命令）。
+`, version, platformSlug, mainSourceRepoURL, version, commit, forkRepoURL, upstreamRepoURL, upstreamBaseTag, upstreamBaseCommit, patchSHA256)
+}
+
+func buildReadmeTxt(version, platformSlug string, binaries []string) string {
+	return fmt.Sprintf(`RockPan %s (%s) — 快速使用说明
+
+包含可执行组件：%s
+
+【快速启动】
+- Windows 桌面版：直接双击运行 RockPan.exe（默认仅监听本机 127.0.0.1:8730，无需管理员权限）。
+- Linux 无头版：执行 ./rockpan-core --data-dir ~/.local/share/rockpan（或挂载 FUSE：--mount /mnt/rockpan）。
+- 命令行辅助工具：运行 rockpan-cli --help 查看加密建号与诊断子命令。
+
+【隐私与安全承诺】
+- 所有网盘登录凭据均在本机经 Argon2id + 系统硬件密钥（DPAPI / Keystore / 0600 Keyfile）+ AES-256-GCM(AAD) 加密存储，SQLite 零明文落盘。
+- 默认禁用一切第三方在线刷新接口，国内网盘保持直连，海外网盘支持单账号独立代理。
+
+【开源合规】
+本软件遵循 GNU AGPL-3.0 协议分发。您拥有运行、研究、修改及再分发本软件的完整自由；
+完整对应源码地址、上游修改说明及依赖物料清单请分别查阅同目录下的 SOURCE.txt、NOTICE、THIRD-PARTY-NOTICES.md 与 sbom.json。
+`, version, platformSlug, strings.Join(binaries, ", "))
+}
+
+func writeTopLevelSums(outDir string, zipPaths []string) (string, error) {
+	sorted := append([]string(nil), zipPaths...)
+	sort.Strings(sorted)
+	var b strings.Builder
+	for _, zp := range sorted {
+		raw, err := os.ReadFile(zp)
+		if err != nil {
+			return "", err
+		}
+		sum := sha256.Sum256(raw)
+		b.WriteString(fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), filepath.Base(zp)))
+	}
+	sumPath := filepath.Join(outDir, "SHA256SUMS.txt")
+	if err := os.WriteFile(sumPath, []byte(b.String()), 0o644); err != nil {
+		return "", err
+	}
+	return sumPath, nil
+}
+
+func detectGitCommit(repoRoot string) string {
+	out, err := runCmd(repoRoot, nil, "git", "rev-parse", "--short=12", "HEAD")
+	if err != nil || strings.TrimSpace(out) == "" {
+		return "unknown"
+	}
+	return strings.TrimSpace(out)
+}
+
+func resolveGoBinary() string {
+	if p, err := exec.LookPath("go"); err == nil {
+		return p
+	}
+	exe := "go"
+	if runtime.GOOS == "windows" {
+		exe = "go.exe"
+	}
+	cand := filepath.Join(runtime.GOROOT(), "bin", exe)
+	if _, err := os.Stat(cand); err == nil {
+		return cand
+	}
+	return "go"
+}
+
+func runCmd(dir string, envExtra []string, name string, args ...string) (string, error) {
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	if len(envExtra) > 0 {
+		cmd.Env = append(os.Environ(), envExtra...)
+	}
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	return strings.TrimRight(buf.String(), "\r\n"), err
+}
+
+func fatalf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "release error: "+format+"\n", args...)
+	os.Exit(1)
+}

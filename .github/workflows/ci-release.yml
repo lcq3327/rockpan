@@ -1,0 +1,248 @@
+name: CI & AGPL-3.0 Release Matrix
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-gate:
+    name: Six-Gate Verify & Race Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout with OpenList submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js & pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install Linux cgo headers for WebView/FUSE compile check
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libfuse-dev fuse3
+
+      - name: Install UI dependencies & build embedded dist
+        run: |
+          pnpm --dir ui install --frozen-lockfile
+          pnpm --dir ui run build
+
+      - name: Run full RockPan verify gate & release tests
+        run: |
+          go test ./tools/release/... ./tools/verify/... -race -count=1
+          go run ./tools/verify
+
+  build-windows-desktop:
+    name: Build Windows Desktop (WebView2 + WinFsp Ready)
+    needs: verify-gate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build UI & AGPL-3.0 Windows compliant bundle
+        shell: pwsh
+        run: |
+          pnpm --dir ui install --frozen-lockfile
+          pnpm --dir ui run build
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.3.0-ci" }
+          go run ./tools/release --sync-patch-summary --build-local-bundles --version $ver --out-dir dist
+          Remove-Item dist/*linux* -Force -ErrorAction SilentlyContinue
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-windows-amd64
+          path: dist/RockPan-*-windows-amd64.zip
+
+  build-linux-headless:
+    name: Build Linux Headless (${{ matrix.arch }})
+    needs: verify-gate
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build static headless core & package AGPL-3.0 bundle
+        run: |
+          pnpm --dir ui install --frozen-lockfile
+          pnpm --dir ui run build
+          VER="${GITHUB_REF_NAME:-v0.3.0-ci}"
+          COMMIT="$(git rev-parse --short=12 HEAD)"
+          BUILT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          LD="-s -w -X github.com/lcq3327/rockpan/core/version.Version=${VER} -X github.com/lcq3327/rockpan/core/version.Commit=${COMMIT} -X github.com/lcq3327/rockpan/core/version.BuildTime=${BUILT}"
+
+          mkdir -p build dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} go build -trimpath -ldflags "${LD}" -o build/rockpan-core ./cmd/rockpan-core
+          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} go build -trimpath -ldflags "${LD}" -o build/rockpan-cli ./cmd/rockpan-cli
+
+          go run ./tools/release \
+            --sync-patch-summary \
+            --version "${VER}" \
+            --platform "linux-${{ matrix.arch }}-headless" \
+            --package-binary build/rockpan-core \
+            --extra-binary build/rockpan-cli \
+            --out-dir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-linux-${{ matrix.arch }}
+          path: dist/RockPan-*-linux-${{ matrix.arch }}-headless.zip
+
+  build-android-apk:
+    name: Build Android c-shared JNI & SAF APK
+    needs: verify-gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Android SDK & NDK r26
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK 26.3.11579264 & Build librockpan.so (arm64-v8a / armeabi-v7a / x86_64)
+        run: |
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          pnpm --dir ui install --frozen-lockfile
+          pnpm --dir ui run build
+
+          NDK_BIN="${ANDROID_SDK_ROOT}/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a \
+                   android/app/src/main/jniLibs/armeabi-v7a \
+                   android/app/src/main/jniLibs/x86_64
+
+          CC="${NDK_BIN}/aarch64-linux-android26-clang" CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
+            go build -buildmode=c-shared -trimpath -ldflags "-s -w" \
+            -o android/app/src/main/jniLibs/arm64-v8a/librockpan.so ./cmd/rockpan-android
+
+          CC="${NDK_BIN}/armv7a-linux-androideabi26-clang" CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 \
+            go build -buildmode=c-shared -trimpath -ldflags "-s -w" \
+            -o android/app/src/main/jniLibs/armeabi-v7a/librockpan.so ./cmd/rockpan-android
+
+          CC="${NDK_BIN}/x86_64-linux-android26-clang" CGO_ENABLED=1 GOOS=android GOARCH=amd64 \
+            go build -buildmode=c-shared -trimpath -ldflags "-s -w" \
+            -o android/app/src/main/jniLibs/x86_64/librockpan.so ./cmd/rockpan-android
+
+      - name: Assemble Android APK & Package AGPL-3.0 Bundle
+        uses: gradle/actions/setup-gradle@v4
+      - run: |
+          gradle -p android assembleDebug
+          cp android/app/build/outputs/apk/debug/app-debug.apk build-rockpan-android.apk
+          VER="${GITHUB_REF_NAME:-v0.3.0-ci}"
+          go run ./tools/release \
+            --sync-patch-summary \
+            --version "${VER}" \
+            --platform "android-universal" \
+            --package-binary build-rockpan-android.apk \
+            --sbom-binary android/app/src/main/jniLibs/arm64-v8a/librockpan.so \
+            --out-dir dist
+          rm -f build-rockpan-android.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-android-universal
+          path: dist/RockPan-*-android-universal.zip
+
+  publish-release:
+    name: Publish Verified AGPL-3.0 Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows-desktop, build-linux-headless, build-android-apk]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-bundles
+          merge-multiple: true
+
+      - name: Re-audit every release archive & generate top-level SHA256SUMS.txt
+        run: |
+          for z in release-bundles/*.zip; do
+            go run ./tools/release --verify-zip "$z"
+          done
+          (cd release-bundles && sha256sum *.zip > SHA256SUMS.txt)
+          go run ./tools/release --sync-patch-summary
+
+      - name: Create GitHub Release with patch summary
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: patches/SUMMARY.md
+          files: |
+            release-bundles/*.zip
+            release-bundles/SHA256SUMS.txt
