@@ -123,6 +123,16 @@
      - **百度网盘（`BaiduNetdisk`）与谷歌云盘（`GoogleDrive`）**：在保持全局默认禁用第三方在线 API（D-010）的前提下，允许用户在向导中显式勾选知情同意后按账号启用 OpenList 官方公共授权通道（`api.oplist.org`）完成免开发者账号扫码/网页授权并自动捕获 `refresh_token`（百度仍强制锁死 `DownloadAPI = "official"`）；同时对自建应用支持百度原生 `device/code` 页内二维码与本机回环 OAuth。
 - 理由：手工抓 Token 与注册开放平台应用对日常自用门槛过高；内嵌官方扫码页与页内原生二维码兼顾了零手工粘贴体验、官方风控兼容性与本机 `vault` 加密闭环。
 
+### D-016 切片 4（V1.1）下载与交互增强边界：本机 HMAC 流桥接、二维码解码选型与 HIG 容器约束
+- 日期：2026-12-07
+- 决定：
+  1. **应用内文件浏览与移动端导航上限**：新增只读 VFS 目录浏览与本地安全路径选择（消灭传输/备份手敲路径），但严格遵守 `.agents/rules/ui-tokens.md` 的 **Android `RpTabBar` ≤ 5 项硬约束**——通过可复用浏览 Sheet（`RpFileBrowserSheet`）及挂载/传输页内下钻入口承载，不在移动端底部栏增加第 6 个 Tab。
+  2. **分享二维码截图解码选型**：采用纯 Go、零 cgo 的 `github.com/makiuchi-d/gozxing`（已核实为 **MIT OR Apache-2.0** 双许可证，与 AGPL-3.0 完全兼容且不破坏三端交叉编译）；在 `S4-02` 实际修改 `go.mod` 前须按 `GEMINI.md` 经用户确认并同步写入 `THIRD-PARTY-NOTICES.md`。
+  3. **外部下载器与播放器联动走本机网关 HMAC 流**：针对夸克/UC/百度/阿里原始直链绑定动态 `Cookie`/`Referer`/`User-Agent` 导致外部下载器易报 `403` 的痛点，一键推送 Aria2/Motrix JSON-RPC 与唤起本地播放器（PotPlayer/VLC/MPV/Android `ACTION_VIEW`）默认投递 `core/gw` 签发的 `127.0.0.1` 6 小时 HMAC 免密流 URL（`SignStreamURL`），由 RockPan 内核统一代持鉴权头、限流退避与令牌自动续期。
+  4. **HIG 材质与交互红线**：顶栏「灵动状态胶囊」必须挂载于顶部导航栏容器内（遵守 `backdrop-filter` 仅限 Sidebar/导航栏/Sheet/右键菜单四处的规则）；传输行严格保持单行 ≤ 3 类信息锚点，详细分片与速率信息收归宽屏右侧 `RpInspector`（Android 端为底部 `RpSheet`）；桌面端禁用滚轮/按键拟物音效（§20.6）；严守 D-010 不做任何非官方限速破解、不做全网资源搜索聚合、不注入系统抓包根证书。
+- 理由：在吸收 `GeZi-downloader` 与 RE 系下载工具高频交互优点的同时，守住 RockPan 零信任安全边界、三端编译一致性与 Apple HIG 视觉克制性。
+- 影响：切片 4 任务卡按 `S4-01`～`S4-05` 正交拆解（见 `docs/slice-4-plan.md`），全部 5 张卡保持零破坏性数据库 schema 变更。
+
 ---
 
 ## 新增格式

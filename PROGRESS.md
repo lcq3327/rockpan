@@ -3,13 +3,15 @@
 > 规则：**每完成一张卡，在文件末尾追加一节**，只写三行——已完成 / 未完成 / 踩的坑。
 > 第三行最重要，它是下一轮 agent 最需要的知识。
 > 不要在这里贴代码，不要写长文。超过 200 行时把旧内容归档到 `docs/progress-archive.md`。
+> 早期归档（`M0-01`～`S1-14`）：见 `docs/progress-archive.md`。
 
 ---
 
 ## 当前状态
 
-- 阶段：切片 1～3 已全量交付收官（九大网盘 + Windows/Linux/Android 三端 + 五档场景引擎 + AGPL-3.0 合规发布包全绿）
-- 已完成卡片：27（M0-01～03, S1-00～14, S2-01～06, S3-01～04）
+- 阶段：切片 1～3（V1 核心 27 张卡）已全量收官；切片 4（V1.1 体验与下载增强，`S4-01`～`S4-05`）已完成架构拆卡待逐卡开发
+- 已完成卡片：28（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00）
+- 待开发卡片：`S4-01`、`S4-02`、`S4-03`、`S4-04`、`S4-05`（见 `docs/slice-4-plan.md`）
 - 进行中：无
 - 阻塞：无
 
@@ -25,96 +27,6 @@
 ```
 
 ---
-
-## M0-01 规划评审与仓库骨架初始化 ✅ 2026-12-06
-- 已完成：两份规划文档与种子包落入仓库（文档在 `docs/`）；补齐 `LICENSE`（AGPL-3.0）与 `NOTICE`；新增 D-008～D-011；AGENTS 铁律 1/8 与 driver-boundary 规则改为 fork 策略；M0-03 重写为“fork + hook + facade 可行性调研”；workflows 迁移为 skills（card/verify/standup）
-- 未完成：设计方案与执行规划正文尚未按 D-008～D-011 和评审勘误修订；`tools/verify` 未写；rules 的 `trigger: glob` 格式未实测
-- 坑：Go 禁止跨模块 import `internal/`，“复制上游驱动到主仓”的旧模式编译不过；GitHub 上公开仓库的 fork 不能设为私有
-
-## M0-02 拉取上游 OpenList fork 并锁定版本 ✅ 2026-12-06
-- 已完成：创建公开 fork `lcq3327/OpenList` 及 `rockpan` 分支，锁定最新稳定版 `v4.2.10`（commit `7c26f1012c2951441233dce4ef309753fc76165d`），以 submodule 接入 `third_party/openlist` 并写入 `docs/UPSTREAM.md`
-- 未完成：上游驱动与 `internal/` 的耦合面及在线 Token API 列表待 M0-03 摸底
-- 坑：上游存在 `beta`、`beta-media` 等预发布 tag，查询最新稳定版必须按 GitHub Releases `latest`（`prerelease=false`）过滤而非直接按时间排 tag
-
-## M0-03 上游驱动依赖调研 ✅ 2026-12-06
-- 已完成：核查 9 盘对应的 16 个上游驱动包 + `drivers/base` 的传递依赖闭包、凭据持久化与在线 Token 端点，产出 `docs/dependency-report.md` 与 `scripts/analyze-deps.ps1`
-- 未完成：本机尚未安装 Go 1.26.4+，未跑真实 `go build`（待安装工具链后在 M0-04 首步补跑 `-TryGoBuild`）；D-010 与 `AGENTS.md` Go 版本待确认更新
-- 坑：仅需 2 处 hook（`saveDriverStorage` 与 `GetSettingItemByKey`），但最大隐患有三处：① 上游 `go.mod` 要求 `go 1.26.4`；② `aliyundrive_open` 与 `quark_open` 用 `logrus.Infof` 明文打印 `RefreshToken`（必须重定向脱敏）；③ `QuarkTV`/`UCTV` 硬编码走明文 `http://api.extscreen.com` 换 token 且 `QuarkOpen` 无本地刷新实现
-
-## S1-00 锁定规约基线并拆出切片 1 五盘任务卡 ✅ 2026-12-06
-- 已完成：更新 `AGENTS.md`（Go 1.26.4+、元数据/数据流超时分层）与 `DECISIONS.md`（锁定 D-010，新增 D-012 五盘范围+账号独立代理、D-013 双层错误与本机鉴权）；新建 `docs/slice-1-plan.md` 与 `docs/cards/S1-01.md`～`S1-12.md` 共 12 张正交任务卡
-- 未完成：Windows 系统 `PATH` 中暂未读到 `go.exe`（跑 `S1-01` 前需确认 Go `bin` 目录在 `PATH` 中并重启 IDE）
-- 坑：`GoogleDrive` 内部的 `refreshToken()` 不接收 `ctx` 直接调全局 `base.RestyClient`，因此必须在 `rockpanfacade` 底层 `RoundTripper` 做“优先读 `ctx` 代理、同时为 Google 域名设兜底代理”双层路由，才能做到 Google 走代理且国内四盘直连
-
-## S1-01 Go 模块初始化与跨平台门禁 tools/verify ✅ 2026-12-06
-- 已完成：用 `E:\Dev\go\bin\go.exe`（`go1.27.4`）跑通上游 17 个目标驱动包 `-mod=readonly` 编译验证；新建主仓 `go.mod` 与纯标准库 `tools/verify`（含 6 项门禁及单测），更新 `.agents/skills/verify/SKILL.md`
-- 未完成：本机尚未安装 MinGW `gcc`（当前 `tools/verify` 自动降级无 `-race` 跑单测，建议后续装 `gcc` 或把 `E:\Dev\go` 加入沙盒允许路径；fork 改造由 `S1-02` 承接）
-- 坑：① 凭据扫描正则若写 `\btoken` 会漏掉 camelCase 变量名（如 `apiToken`、`refreshToken`），须匹配标识符后缀；② `git status --porcelain` 首行未暂存状态以空格开头（`" M "`），命令包装不可调 `strings.TrimSpace` 否则会吞掉路径首字符；③ 子进程 `PATH` 未刷新时通过 `runtime.GOROOT()` 兜底定位 `go.exe` 可保证子命令稳定执行
-
-## S1-04 统一错误模型 core/errs 与脱敏日志 core/logx ✅ 2026-12-06
-- 已完成：实现 `core/errs`（双层错误哨兵、`RockError`、`CountsForBreaker` 排除 404、`HTTPStatus`）与 `core/logx`（`slog` JSON 固定六字段、`SafePath` 层级深度脱敏、`LogrusBridgeWriter` 拦截上游明文 token），单测全绿
-- 未完成：与 `rockpanfacade` 的 `logrus` 绑定将在 `S1-07` 接入
-- 坑：Windows 传入反斜杠路径时 `path.Clean` 不会自动归一 `\`，必须在 `SafePath` 入口先统一替换为 `/` 再计算目录深度与 basename
-
-## S1-05 凭据保险箱 core/vault ✅ 2026-12-06
-- 已完成：实现 `core/vault`（Argon2id `m=64MB,t=3,p=4` + Windows 原生 DPAPI 双因子封装 32B DEK、AES-256-GCM 绑定 `account_id` AAD 凭据块加解密、`O(1)` 改密），四组核心单测（含跨账号密文篡改拒绝与本机 DPAPI 实测）全绿
-- 未完成：与 SQLite `vault_meta`/`credential` 表的连接将在 `S1-06`/`S1-07` 打通
-- 坑：`CryptUnprotectData` 由系统分配的明文缓冲在 `LocalFree` 前应先 `clear` 覆写清零，避免明文 DEK 残留在进程堆页中
-
-## S1-06 SQLite 存储层 core/store ✅ 2026-12-06
-- 已完成：基于纯 Go `modernc.org/sqlite` 实现 `core/store`（含 `001_init.sql` 嵌入幂等迁移、WAL 与外键约束、`vault_meta`/`account`/`credential`/`mount`/`probe_log`/`pref` 原子仓储），通过重复迁移、级联删除与 10 协程并发写测试
-- 未完成：`xfer_task` / `xfer_chunk` 传输断点表留到后续分片传输扩展卡按迁移号 `002_` 追加
-- 坑：`database/sql` 连接池新开连接默认不继承 `PRAGMA foreign_keys = ON`，客户端单进程本地库固定 `SetMaxOpenConns(1)` 既能保证连接级 PRAGMA 恒定生效，也能在根源上消除并发写 `SQLITE_BUSY`
-
-## S1-02 Fork 落地 2 处 Hook 与 rockpanfacade 导出包 ✅ 2026-12-06
-- 已完成：在 `third_party/openlist` 的 `rockpan` 分支提交 `69fb7723`（仅增改 `internal/op/{storage,setting}.go` 共 22 行 + 新增 `rockpanfacade/*`，0 行删除），导出 `patches/openlist-rockpan.patch` 并接入主仓 `go.mod` `replace`
-- 未完成：远端 `git push origin rockpan` 待用户在终端用 `gh auth login` 鉴权后推送（本地 submodule 与 `go.mod` `replace` 已完整闭环，不阻塞后续全部开发）
-- 坑：① Resty 客户端拥有独立于 `logrus` 的内置 Logger，重试失败请求时默认向 stderr 打印含 query 参数的完整 URL，必须在 `InitRuntime` 中同时调用 `SetLogger` + `SetDisableWarn(true)` 接管；② 修改上游文件必须保持 LF 行尾（`core.autocrlf=false`），否则整文件行尾变化会污染补丁与未来 `git merge`
-
-## S1-07 驱动隔离守护 core/guard 与 core/driver 适配骨架 ✅ 2026-12-06
-- 已完成：实现 `core/guard`（忽略 404 的三态熔断器、数据流 30s `IdleTimeoutReadCloser`、QPS 令牌桶、同协程 `recover()`）与 `core/driver`（`PolicyTransport` 拦截 `api.oplist.org`/`api.extscreen.com`/云元数据并支持账号独立代理、旋转凭据自动经 `vault` 加密落库、`FakeDriver`）
-- 未完成：五盘具体错误码映射与配置清洗在 `S1-08`～`S1-10` 逐盘注册
-- 坑：默认 `http.Transport` 若保留 `http.ProxyFromEnvironment`，宿主机系统代理变量会意外劫持国内四盘流量并触发风控，因此直连传输器必须显式设 `Proxy: nil`，仅对显式配置 `account.proxy` 的账号启用代理传输器
-
-## S1-03 Windows 挂载双方案探针实测与选型定稿 ✅ 2026-12-06
-- 已完成：实现 `cmd/probe-mount` 实测宿主机环境与四项硬指标（Office 两段式保存 `1.62ms`、5GiB 末尾 Range `68.75ms`、1 万文件 `PROPFIND` `118.6ms`、视频拖动 `0.30ms`），产出 `docs/mount-probe-report.md` 并在 `DECISIONS.md` 锁定 D-014
-- 未完成：正式网关与 `net use` 盘符生命周期封装在 `S1-11` 落地
-- 坑：`golang.org/x/net/webdav` 在 `PROPFIND Depth:1` 时若子文件扩展名不在系统 MIME 表且未实现 `ContentTyper`/`ETager`，会对每个子文件逐一调 `OpenFile` 读前 512B 嗅探类型（引发灾难性 N+1 下载请求），`S1-11` 必须实现静态 `ContentTyper`/`ETager` + 惰性 `OpenFile`
-
-## S1-08 移动云盘(139Yun)与联通云盘(WoPan)适配及 rockpan-cli ✅ 2026-12-06
-- 已完成：实现 `core/driver/yun139`（覆盖 139 邮箱短信二次验证 `sms_required`、个人/家庭/群组配置补全）与 `core/driver/wopan`（联通网页端单点互踢 `401` 精准映射、`access_token` 16 字节长度校验），落地 `cmd/rockpan-cli`（stdin 加密建号、列目录与 `link-probe`）
-- 未完成：天翼主备双驱动在 `S1-09` 接入，百度与 Google 在 `S1-10` 接入
-- 坑：联通 `wopan-sdk-go` 用 `access_token[:16]` 作为请求体 AES 密钥，空或短于 16 字节的 `access_token` 在无 `refresh_token` 时会报 `crypto/aes: invalid key size`，必须在 `SanitizeAddition` 前置拦截并映射为 `ErrNeedRelogin`
-
-## S1-09 天翼云盘（189CloudPC 主 + 189Cloud 备）双驱动适配与故障降级 ✅ 2026-12-06
-- 已完成：实现 `core/driver/cloud189`（默认 `no_use_ocr=true` 阻断未知外部 OCR、覆盖新设备短信二次验证/图形验证码/扫码过期错误映射）与 `FallbackDriver`（主驱动故障或熔断时自动切备驱动读并支持半开探测恢复），扩展 `rockpan-cli account update --merge-json-stdin`
-- 未完成：百度网盘与谷歌云盘适配及独立代理验证在 `S1-10` 落地
-- 坑：`189CloudPC` 的 `CheckStatus: true` 依赖登录成功后生成的 `device_id` 与 `user_finger` 写回存储配置，增量填入 `sms_code` 时必须先解密原凭据合并字段再重加密保存，不可整块覆盖丢失设备指纹
-
-## S1-10 百度网盘（BaiduNetdisk）与谷歌云盘（GoogleDrive）适配 + 账号级独立代理验证 ✅ 2026-12-06
-- 已完成：实现 `core/driver/baidu`（硬锁 `download_api="official"`、默认封禁 `api.oplist.org`、`LinkPreferProxy`）与 `core/driver/gdrive`（自建 OAuth2 PKCE、`LinkMustProxy`、5s `CheckProxy`、原生 Google Docs 映射 `ErrNotSupported`），扩展 `rockpan-cli` 的 `oauth` 回环授权与 `proxy-check`
-- 未完成：VFS 目录缓存/写暂存、本机鉴权 WebDAV 网关与 Windows `net use` 盘符挂载由 `S1-11` 承接
-- 坑：上游 `GoogleDrive.Init()` 调用的 `refreshToken()` 不接受 `ctx` 直接走全局 Resty 客户端，必须靠 `AdapterSpec.FallbackDomains`（`googleapis.com`、`google.com`）与 `PolicyTransport` 直连端 `Proxy: nil` 配合，才能在宿主机含系统代理环境变量时做到 Google 100% 走代理且国内盘 0 次误走代理
-
-## S1-11 VFS 缓存/写入暂存、本机鉴权网关 core/gw 与 Windows 盘符挂载闭环 ✅ 2026-12-06
-- 已完成：实现 `core/vfs`（挂载表、按 profile 的目录 TTL 缓存、全角+U+2060 非法字符无损转义、`.part` 暂存与 0B 占位兼容）、`core/gw`（`127.0.0.1:8730` 随机凭据 BasicAuth、防 DNS Rebinding Host 校验、零 N+1 DAV Class 2、1MiB 流式 Range 中继与 HMAC 直连流）与 `core/platform/windows`（只读预检 + `WNetAddConnection2W` 实盘挂载/卸载闭环，`Get-ChildItem W:\` 实测通过）
-- 未完成：HIG 极简 UI 与 Windows WebView2 单文件桌面壳由 `S1-12` 承接
-- 坑：① Windows 下已离线但设了持久化记忆的 SMB/网络盘符在 `GetLogicalDrives()` 位掩码中为 0，直接挂载会报 `ERROR_DEVICE_ALREADY_REMEMBERED(1202)`，空闲盘符枚举必须同时排除 `HKCU\Network\<Letter>`；② Windows 内核 WebDAV 重定向器 `mrxdav.sys` 在根目录枚举时会向 `os.ReadDir` 额外暴露 `.` 与 `..` 条目，上层遍历时需显式过滤
-
-## S1-12 HIG 令牌最小集 + Windows WebView2 极简桌面壳 cmd/rockpan 端到端闭环 ✅ 2026-12-06
-- 已完成：落地 `ui/`（`tokens.json` 自动生成浅/暗双态 `tokens.css`、0 字面色值/字号、4 个 HIG 组件与体检/五盘向导/挂载管理/设置视图）、`core/api`（`127.0.0.1` 随机启动码 + `HttpOnly SameSite=Strict` 会话 + `Host`/`Origin` 防护桥接）与单文件桌面程序 `build/RockPan.exe`（`webview_go` WebView2 内嵌）
-- 未完成：切片 1 全部卡片已闭环；夸克/UC/阿里云盘/迅雷四盘、WinFsp >4GB 原生盘符后端与 Linux 无头 FUSE 留到切片 2 推进
-- 坑：① pnpm v12 已废弃 `package.json` 内的 `pnpm.onlyBuiltDependencies` 字段，必须在 `pnpm-workspace.yaml` 用 `allowBuilds: { esbuild: true }` 放行构建脚本；② Go `//go:embed` 不允许跨 `..` 上级目录引用，在 `ui/embed.go` 导出 `DistFS()` 再由 `cmd/rockpan` 引入可避免复制构建产物
-
-## S1-13 五盘扫码/内嵌一键登录与自动挂盘（手动填 Token 降为折叠备选） ✅ 2026-12-06
-- 已完成：参考鸽子下载交互落地五盘一键扫码登录（天翼页内直出客户端二维码轮询、移动/联通/百度/谷歌独立隔离 WebView2 子窗口自动抓令牌关窗 + 扫码完自动挂载空闲盘符），手动填 Token 折叠为备选方案
-- 未完成：切片 1 交互闭环完成，进入真实日常挂载体验验证
-- 坑：Win32 下 `webview_go` 单进程主线程无法嵌套启动第二个 `w.Run()` 消息循环，且 WebView2 的 `--proxy-server` 启动参数仅在独立浏览器实例生效；采用 `RockPan.exe --login-helper` 子进程 + 独立临时 `WEBVIEW2_USER_DATA_FOLDER` + stdin JSON 传参可同时解决双窗口冲突、多账号 Cookie 串号与单账号代理隔离
-
-## S1-14 修复四盘扫码子窗口冲突并补齐手机验证码与复制认证链接多通道登录 ✅ 2026-12-06
-- 已完成：根治 `webview_go` 硬编码 `%APPDATA%\<exe名>` 导致的子窗口 `ERROR_INVALID_STATE` 空指针崩溃与 `-H=windowsgui` 无控制台句柄继承失败；新增联通/移动/天翼手机短信验证码直登、五盘一键复制认证链接/系统浏览器打开/认证链接二维码及手动粘贴回调链接或令牌换码挂盘四通道登录
-- 未完成：切片 1 多通道登录体验已闭环，后续按规划推进切片 2 新驱动与 WinFsp 大文件写支持
-- 坑：`webview_go` 的 `win32_edge_engine::embed` 完全忽略 `WEBVIEW2_USER_DATA_FOLDER` 环境变量而强制拼接 `GetModuleFileNameW` 文件名作为数据目录，子进程若与主进程同名且参数不同必触发 `ERROR_INVALID_STATE`；必须在父进程用同卷零拷贝硬链接 `.rockpan-scan-<随机ID>.exe` 派生并在 `Wait()` 后双清理硬链接与临时目录，同时显式绑定 `Stdout/Stderr = io.Discard`
 
 ## S2-01 夸克网盘(Quark)与 UC 网盘(UC)驱动适配及页内原生扫码登录 ✅ 2026-12-06
 - 已完成：制定 `docs/slice-2-plan.md` 与 `docs/DRIVERS.md`；零修改 `third_party` 接入上游 `drivers/quark_uc`（`Quark` 与 `UC`），强制 `LinkMustProxy` 防下载直链泄漏 `Cookie`，实现 `uop.quark.cn` / `api.open.uc.cn` 页内二维码直登并打通桌面七盘一键挂盘
@@ -163,5 +75,10 @@
 
 ## S3-04 三端 AGPL-3.0 合规打包器 tools/release、补丁摘要生成与 CI 构建矩阵（切片 3 收官） ✅ 2026-12-07
 - 已完成：落地 `core/version` 统一版本注入（接入 `rockpan`/`rockpan-core`/`rockpan-cli`/诊断包）、`THIRD-PARTY-NOTICES.md`、`docs/BUILD.md`、纯标准库 `tools/release`（自动从 `third_party/openlist` 导出 `patches/SUMMARY.md` 并硬守 `drivers/` 零修改，基于 `debug/buildinfo` 生成 `sbom.json`，实跑产出并双向校验 `dist/RockPan-v0.3.0-{windows-amd64,linux-amd64-headless,linux-arm64-headless}.zip` 全套 7 项 AGPL-3.0 合规文件）与 `.github/workflows/ci-release.yml` 三端 CI 矩阵
-- 未完成：V1 全部三个纵向切片已闭环；Linux 桌面版（WebKitGTK + 托盘 + deb/AppImage）按 D-008 留作 V1.x 按需演进
+- 未完成：V1 全部三个纵向切片已闭环；转入切片 4（V1.1 体验与下载增强）推进
 - 坑：① Go 标准库 `debug/buildinfo.ReadFile` 可直接跨平台解析 PE/ELF/c-shared `.so` 内嵌模块表生成 `sbom.json`，但一旦传入 `-buildvcs=false` 会丢失 VCS 溯源键值，必须在打包审计器中显式拦截；② Android APK 外壳为 ZIP 容器而非裸 ELF，CI 打包 Android 合规包时须通过 `--sbom-binary` 指向 `jniLibs/arm64-v8a/librockpan.so` 提取真实 Go 模块依赖树
+
+## S4-00 切片 4（V1.1）架构边界锁定与五张正交任务卡拆解 ✅ 2026-12-07
+- 已完成：对标 `GeZi-downloader` 与 RE 系下载工具锁定决策 `D-016`（页内 VFS/本地安全路径浏览、纯 Go `gozxing` MIT/Apache-2.0 二维码解码预审、本机 `SignStreamURL` HMAC 免密流桥接外部 Aria2/Motrix/播放器防 403、HIG 容器边界），产出 `docs/slice-4-plan.md` 与 `docs/cards/S4-01.md`～`S4-05.md`，并将 `M0-01`～`S1-14` 归档至 `docs/progress-archive.md`
+- 未完成：`S4-01`～`S4-05` 待在独立新建对话中按 `/card <卡号>` 逐卡实施（其中 `S4-02` 动手改 `go.mod` 前须经用户确认新增 `gozxing` 依赖）
+- 坑：① `.agents/rules/ui-tokens.md` 硬约束 Android `RpTabBar` ≤ 5 项且 `backdrop-filter` 仅允许用于 Sidebar/导航栏/Sheet/右键菜单四处，故云端文件浏览器须走 Sheet/下钻入口而非新增第 6 个底部 Tab，顶栏灵动胶囊须挂载于顶部导航栏容器内；② 网盘原始直链常强校验动态 `Cookie`/`UA`，推给外部下载器必须投递 `127.0.0.1` HMAC 免密中继流而非裸上游 URL
