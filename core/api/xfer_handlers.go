@@ -10,7 +10,20 @@ import (
 
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/store"
+	"github.com/lcq3327/rockpan/core/xfer"
 )
+
+// XferTaskDTO 聚合持久化任务状态与内存实时遥测（零数据库 schema 变更）。
+type XferTaskDTO struct {
+	store.XferTask
+	SpeedBPS       int64 `json:"speed_bps"`
+	ETASec         int64 `json:"eta_sec"`
+	Reconnects     int   `json:"reconnects"`
+	SequentialPlay bool  `json:"sequential_play"`
+	Playable       bool  `json:"playable"`
+	PlayableBytes  int64 `json:"playable_bytes"`
+	TailPrefetched bool  `json:"tail_prefetched"`
+}
 
 func (s *Server) handleListXferTasks(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -24,7 +37,31 @@ func (s *Server) handleListXferTasks(w http.ResponseWriter, r *http.Request) {
 	if tasks == nil {
 		tasks = []store.XferTask{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+
+	var telMap map[string]xfer.TaskTelemetry
+	var summary xfer.EngineSummary
+	if s.cfg.Xfer != nil {
+		telMap, summary = s.cfg.Xfer.SnapshotTelemetry(tasks)
+	}
+
+	dtos := make([]XferTaskDTO, len(tasks))
+	for i, t := range tasks {
+		tel := telMap[t.ID]
+		dtos[i] = XferTaskDTO{
+			XferTask:       t,
+			SpeedBPS:       tel.SpeedBPS,
+			ETASec:         tel.ETASec,
+			Reconnects:     tel.Reconnects,
+			SequentialPlay: tel.SequentialPlay,
+			Playable:       tel.Playable,
+			PlayableBytes:  tel.PlayableBytes,
+			TailPrefetched: tel.TailPrefetched,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tasks":   dtos,
+		"summary": summary,
+	})
 }
 
 func (s *Server) handleCreateXferTask(w http.ResponseWriter, r *http.Request) {
@@ -36,28 +73,39 @@ func (s *Server) handleCreateXferTask(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	var req struct {
-		AccountID string `json:"account_id"`
-		Direction string `json:"direction"`
-		LocalPath string `json:"local_path"`
-		VFSPath   string `json:"vfs_path"`
+		AccountID      string `json:"account_id"`
+		Direction      string `json:"direction"`
+		LocalPath      string `json:"local_path"`
+		VFSPath        string `json:"vfs_path"`
+		SequentialPlay bool   `json:"sequential_play"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "参数格式非法")
 		return
 	}
 
-	task, err := s.cfg.Xfer.Enqueue(
-		ctx,
-		strings.TrimSpace(req.AccountID),
-		strings.TrimSpace(req.Direction),
-		strings.TrimSpace(req.LocalPath),
-		strings.TrimSpace(req.VFSPath),
-	)
+	task, err := s.cfg.Xfer.EnqueueWithOptions(ctx, xfer.EnqueueOptions{
+		AccountID:      strings.TrimSpace(req.AccountID),
+		Direction:      strings.TrimSpace(req.Direction),
+		LocalPath:      strings.TrimSpace(req.LocalPath),
+		VFSPath:        strings.TrimSpace(req.VFSPath),
+		SequentialPlay: req.SequentialPlay,
+	})
 	if err != nil {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, task)
+	tel := s.cfg.Xfer.TaskTelemetry(task.ID, task.DoneBytes, task.TotalBytes)
+	writeJSON(w, http.StatusOK, XferTaskDTO{
+		XferTask:       task,
+		SpeedBPS:       tel.SpeedBPS,
+		ETASec:         tel.ETASec,
+		Reconnects:     tel.Reconnects,
+		SequentialPlay: tel.SequentialPlay,
+		Playable:       tel.Playable,
+		PlayableBytes:  tel.PlayableBytes,
+		TailPrefetched: tel.TailPrefetched,
+	})
 }
 
 func (s *Server) handlePauseXferTask(w http.ResponseWriter, r *http.Request, taskID string) {
@@ -91,12 +139,25 @@ func (s *Server) handleResumeXferTask(w http.ResponseWriter, r *http.Request, ta
 }
 
 func (s *Server) handleDeleteXferTask(w http.ResponseWriter, r *http.Request, taskID string) {
+	deleteTemp := true
+	if rawDT := strings.TrimSpace(r.URL.Query().Get("delete_temp")); rawDT != "" {
+		switch strings.ToLower(rawDT) {
+		case "0", "false":
+			deleteTemp = false
+		case "1", "true":
+			deleteTemp = true
+		default:
+			writeJSONError(w, http.StatusBadRequest, "delete_temp 参数必须为 0 或 1")
+			return
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
 	var err error
 	if s.cfg.Xfer != nil {
-		err = s.cfg.Xfer.Delete(ctx, taskID)
+		err = s.cfg.Xfer.DeleteTask(ctx, taskID, deleteTemp)
 	} else {
 		err = s.cfg.Store.DeleteXferTask(ctx, taskID)
 	}
@@ -104,7 +165,10 @@ func (s *Server) handleDeleteXferTask(w http.ResponseWriter, r *http.Request, ta
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"delete_temp": deleteTemp,
+	})
 }
 
 func (s *Server) handleClearDoneXferTasks(w http.ResponseWriter, r *http.Request) {

@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 1～3（V1 核心 27 张卡）已全量收官；切片 4（V1.1 体验与下载增强，`S4-01`～`S4-05`）已完成架构拆卡待逐卡开发
-- 已完成卡片：28（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00）
-- 待开发卡片：`S4-01`、`S4-02`、`S4-03`、`S4-04`、`S4-05`（见 `docs/slice-4-plan.md`）
+- 阶段：切片 1～3（V1 核心 27 张卡）已全量收官；切片 4（V1.1 体验与下载增强）已完成 `S4-00`～`S4-03`，待推进 `S4-04`～`S4-05`
+- 已完成卡片：31（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～03）
+- 待开发卡片：`S4-04`、`S4-05`（见 `docs/slice-4-plan.md`）
 - 进行中：无
 - 阻塞：无
 
@@ -92,3 +92,8 @@
 - 已完成：经用户确认引入纯 Go 二维码解码库 `github.com/makiuchi-d/gozxing v0.1.1`（MIT OR Apache-2.0）并登记至 `THIRD-PARTY-NOTICES.md`；落地 `core/share/qrcode.go`（`≤10MiB` 输入限流、`image.DecodeConfig` `≤4096×4096` 解压炸弹前置拦截、PNG/JPEG/GIF 与暗色反色二维码解码及九盘 `DetectShareLink` 闭环）与 `POST /api/share/decode-qr` 纯内存流式接口；新建 HIG `RpDropZone.vue` 并接入 `App.vue` 全局智能粘贴（`Ctrl+V`）与拖拽分流及 `CryptShareView.vue` 页内选图识别
 - 未完成：传输引擎实时速率、磁盘空间预检、慢连接看门狗与边下边播调度待 `S4-03` 推进
 - 坑：① `gozxing` 的 `HybridBinarizer`（8×8 局部块平滑）在 `280px` 非整倍模块尺寸或紧贴黑边裁掉静区的数字截图上可能漏检定位框，须级联 `GlobalHistgramBinarizer` + `PURE_BARCODE` + 24px 白色静区补边兜底；② 部分桌面应用复制富文本时同时写入 `text/plain` 与位图，全局 `paste` 在输入框聚焦且含非空纯文本时必须放行，且 `/api/share/decode-qr` 须用 `r.MultipartReader()` 替代 `ParseMultipartForm` 保持纯内存零落盘
+
+## S4-03 传输引擎实时速率、磁盘空间预检、慢连接看门狗与边下边播调度 ✅ 2026-12-08
+- 已完成：零新依赖、零 schema 变更落地 `core/xfer/metrics.go`（20 桶 5s 滑动窗口速率、`ETA` 与引擎级上下行汇总）、`core/xfer/diskspace_{windows,unix}.go`（`GetDiskFreeSpaceEx` / `unix.Statfs` 预留 32MiB 下载前空间拦截）、`core/xfer/engine.go`（Range 慢连接看门狗自动换连续传、`sequential_play` 尾部 1MiB 稀疏预取 + 首部顺序就绪 `playable` 及 `DeleteTask` 双态 `.part` 控制）与 `core/api/xfer_handlers.go` 遥测/汇总/`?delete_temp=0|1` 接口
+- 未完成：本机网关 HMAC 流一键推送 Aria2/Motrix RPC 与外部播放器调起待 `S4-04` 推进
+- 坑：① 开启 `sequential_play` 先稀疏写 `.part` 尾部 1MiB 后文件 `st.Size()` 会立即跳至总大小，暂停恢复时绝不能再用 `os.Stat` 尺寸作为 `Range` 续传起点，必须从内存 `seqOffset` 恢复并统一用 `WriteAt` 替代 `O_APPEND`；② `DeleteTask` 取消运行中任务后必须等待 `runningEntry.doneCh` 关闭本地 `.part` 句柄再执行 `os.Remove`，否则 Windows 文件锁会导致 `?delete_temp=1` 删除失败

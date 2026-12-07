@@ -3,16 +3,20 @@ package xfer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/driver/fakedriver"
+	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vfs"
 )
@@ -249,5 +253,550 @@ func TestStreamIdleTimeoutInterruptsStalledTransfer(t *testing.T) {
 	failed := waitForStatus(t, st, task.ID, "failed", 4*time.Second)
 	if failed.ErrMsg == "" {
 		t.Fatalf("空闲超时失败任务应记录明确错误说明: %+v", failed)
+	}
+}
+
+func setupCustomEngineEnv(t *testing.T, customDrv driver.FSDriver, cfgMod func(*Config)) (*store.Store, *vfs.VFS, *Engine, string) {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "xfer_custom.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	accID := "acc-test-s403"
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            accID,
+		Driver:        "139Yun",
+		Label:         "S403测试盘",
+		PrimaryDriver: "139Yun",
+	}, store.Credential{
+		AccountID: accID,
+		Cipher:    []byte{1, 2, 3},
+		Nonce:     []byte("123456789012"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	v := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "staging")})
+	drv := customDrv
+	if drv == nil {
+		drv = fakedriver.New(accID, "139Yun", nil)
+	}
+	if err := v.Mount(store.Mount{
+		ID:        "mnt-s403",
+		AccountID: accID,
+		VFSPath:   "/pan",
+		Profile:   "stream",
+	}, drv); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{
+		Store:         st,
+		VFS:           v,
+		MaxConcurrent: 2,
+		IdleTimeout:   5 * time.Second,
+		ChunkSize:     256 * 1024,
+	}
+	if cfgMod != nil {
+		cfgMod(&cfg)
+	}
+	eng := NewEngine(cfg)
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(eng.Close)
+	return st, v, eng, accID
+}
+
+func makePatternBytes(size int) []byte {
+	b := make([]byte, size)
+	for i := range b {
+		b[i] = byte((i*31 + (i >> 8)*17) % 251)
+	}
+	return b
+}
+
+func TestSpeedWindowAndETACalculation(t *testing.T) {
+	var w speedWindow
+	base := time.Unix(1700000000, 0)
+	w.reset(base)
+
+	// 1 秒内累计写入 2 MiB，窗口速率应约为 2 MiB/s
+	w.add(base.Add(200*time.Millisecond), 1024*1024)
+	w.add(base.Add(800*time.Millisecond), 1024*1024)
+	spd := w.speedBPS(base.Add(1 * time.Second))
+	if spd < 1800*1024 || spd > 2300*1024 {
+		t.Fatalf("滑动窗口速率估算异常: got=%d", spd)
+	}
+
+	// 超过 5 秒窗口期后旧桶自动过期归零
+	if expired := w.speedBPS(base.Add(7 * time.Second)); expired != 0 {
+		t.Fatalf("超出 5s 窗口期后速率应归零，实际=%d", expired)
+	}
+
+	if eta := computeETA(1024*1024, 5*1024*1024, 1024*1024); eta != 4 {
+		t.Fatalf("ETA 计算异常: got=%d want=4", eta)
+	}
+	if etaDone := computeETA(500, 500, 100); etaDone != 0 {
+		t.Fatalf("已完成任务 ETA 应为 0，实际=%d", etaDone)
+	}
+}
+
+type slowFirstConnDriver struct {
+	*fakedriver.FakeDriver
+	raw    []byte
+	mu     sync.Mutex
+	calls  int
+	starts []int64
+}
+
+type throttledReader struct {
+	ctx   context.Context
+	data  []byte
+	pos   int
+	step  int
+	delay time.Duration
+}
+
+func (tr *throttledReader) Read(p []byte) (int, error) {
+	if tr.pos >= len(tr.data) {
+		return 0, io.EOF
+	}
+	select {
+	case <-tr.ctx.Done():
+		return 0, tr.ctx.Err()
+	case <-time.After(tr.delay):
+	}
+	n := tr.step
+	if n > len(p) {
+		n = len(p)
+	}
+	if tr.pos+n > len(tr.data) {
+		n = len(tr.data) - tr.pos
+	}
+	copy(p, tr.data[tr.pos:tr.pos+n])
+	tr.pos += n
+	return n, nil
+}
+
+func (d *slowFirstConnDriver) ResolveLink(_ context.Context, _ string, _ http.Header) (*driver.ResolvedLink, error) {
+	return &driver.ResolvedLink{
+		Policy:        driver.LinkMustProxy,
+		ContentLength: int64(len(d.raw)),
+		Header:        make(http.Header),
+		OpenRange: func(ctx context.Context, start, _ int64) (io.ReadCloser, error) {
+			d.mu.Lock()
+			d.calls++
+			callNo := d.calls
+			d.starts = append(d.starts, start)
+			d.mu.Unlock()
+
+			if start >= int64(len(d.raw)) {
+				return io.NopCloser(bytes.NewReader(nil)), nil
+			}
+			// 第 1 次连接故意降速至 ~32 KiB/s（1 KiB / 30ms），低于看门狗阈值触发主动换连；
+			// 换连后的第 2 次请求立即全速返回剩余字节。
+			if callNo == 1 {
+				return io.NopCloser(&throttledReader{
+					ctx:   ctx,
+					data:  d.raw[start:],
+					step:  1024,
+					delay: 30 * time.Millisecond,
+				}), nil
+			}
+			return io.NopCloser(bytes.NewReader(d.raw[start:])), nil
+		},
+	}, nil
+}
+
+func TestSlowWatchdogReconnectPreservesSHA256(t *testing.T) {
+	ctx := context.Background()
+	raw := makePatternBytes(1024 * 1024)
+	wantHash := sha256.Sum256(raw)
+
+	base := fakedriver.New("acc-test-s403", "139Yun", nil)
+	_ = base.Put(ctx, "/", "slow_video.bin", bytes.NewReader(raw), int64(len(raw)), time.Now())
+	drv := &slowFirstConnDriver{FakeDriver: base, raw: raw}
+
+	st, _, eng, accID := setupCustomEngineEnv(t, drv, func(c *Config) {
+		c.IdleTimeout = 5 * time.Second
+		c.Watchdog = WatchdogConfig{
+			GracePeriod:   30 * time.Millisecond,
+			SlowWindow:    100 * time.Millisecond,
+			MinSpeedBPS:   256 * 1024, // 256 KiB/s
+			MaxReconnects: 3,
+		}
+	})
+
+	dst := filepath.Join(t.TempDir(), "slow_video.bin")
+	task, err := eng.Enqueue(ctx, accID, "download", dst, "/pan/slow_video.bin")
+	if err != nil {
+		t.Fatalf("Enqueue 失败: %v", err)
+	}
+
+	waitForStatus(t, st, task.ID, "done", 6*time.Second)
+
+	tel := eng.TaskTelemetry(task.ID, int64(len(raw)), int64(len(raw)))
+	if tel.Reconnects < 1 {
+		t.Fatalf("期望慢连接看门狗触发至少 1 次主动换连，实际 reconnects=%d", tel.Reconnects)
+	}
+
+	drv.mu.Lock()
+	calls := drv.calls
+	starts := append([]int64(nil), drv.starts...)
+	drv.mu.Unlock()
+	if calls < 2 || len(starts) < 2 || starts[1] <= 0 {
+		t.Fatalf("期望第 2 次 Range 请求从已落盘偏移续传，实际 starts=%v", starts)
+	}
+
+	gotBytes, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(gotBytes) != wantHash {
+		t.Fatalf("看门狗换连合并后的文件 SHA256 校验失败: len=%d want=%d", len(gotBytes), len(raw))
+	}
+}
+
+func TestDiskSpacePrecheckBlocksFullDisk(t *testing.T) {
+	ctx := context.Background()
+	raw := makePatternBytes(512 * 1024)
+	base := fakedriver.New("acc-test-s403", "139Yun", nil)
+	_ = base.Put(ctx, "/", "big.bin", bytes.NewReader(raw), int64(len(raw)), time.Now())
+
+	var avail atomic.Uint64
+	avail.Store(10 * 1024 * 1024) // 仅剩 10 MiB，低于默认 32 MiB 安全余量 + 文件大小
+
+	st, _, eng, accID := setupCustomEngineEnv(t, base, func(c *Config) {
+		c.DiskSpaceReserve = 32 * 1024 * 1024
+		c.FreeSpaceFn = func(string) (uint64, error) {
+			return avail.Load(), nil
+		}
+	})
+
+	dst1 := filepath.Join(t.TempDir(), "blocked_enqueue.bin")
+	_, err := eng.Enqueue(ctx, accID, "download", dst1, "/pan/big.bin")
+	if !errors.Is(err, errs.ErrQuotaExceeded) {
+		t.Fatalf("入队前可用空间不足应直接拦截并返回 ErrQuotaExceeded，实际 err=%v", err)
+	}
+
+	// 场景 B：入队时空间充足，但调度执行前磁盘被写满，执行阶段应二次拦截失败。
+	avail.Store(200 * 1024 * 1024)
+	dst2 := filepath.Join(t.TempDir(), "blocked_exec.bin")
+	task2, err := eng.Enqueue(ctx, accID, "download", dst2, "/pan/big.bin")
+	if err != nil {
+		t.Fatalf("空间充足时入队失败: %v", err)
+	}
+	_ = eng.Pause(ctx, task2.ID)
+	waitForStatus(t, st, task2.ID, "paused", 3*time.Second)
+
+	avail.Store(1024) // 执行前空间骤降
+	if err := eng.Resume(ctx, task2.ID); err != nil {
+		t.Fatal(err)
+	}
+	failed := waitForStatus(t, st, task2.ID, "failed", 4*time.Second)
+	if failed.ErrMsg == "" {
+		t.Fatalf("执行前满盘拦截应写入错误信息: %+v", failed)
+	}
+}
+
+type seqPlayRangeReq struct {
+	start  int64
+	length int64
+}
+
+type seqPlaySpyDriver struct {
+	*fakedriver.FakeDriver
+	raw           []byte
+	headGateBytes int64
+	releaseGate   chan struct{}
+	headReached   chan struct{}
+	headOnce      sync.Once
+	failTailRange bool
+
+	mu   sync.Mutex
+	reqs []seqPlayRangeReq
+}
+
+func (d *seqPlaySpyDriver) ResolveLink(_ context.Context, _ string, _ http.Header) (*driver.ResolvedLink, error) {
+	return &driver.ResolvedLink{
+		Policy:        driver.LinkMustProxy,
+		ContentLength: int64(len(d.raw)),
+		Header:        make(http.Header),
+		OpenRange: func(ctx context.Context, start, length int64) (io.ReadCloser, error) {
+			d.mu.Lock()
+			d.reqs = append(d.reqs, seqPlayRangeReq{start: start, length: length})
+			d.mu.Unlock()
+
+			if d.failTailRange && start > 0 {
+				return nil, errs.Wrap(errs.ErrNotSupported, "139Yun", "range", nil)
+			}
+
+			end := int64(len(d.raw))
+			if length > 0 && start+length < end {
+				end = start + length
+			}
+			slice := d.raw[start:end]
+
+			if start == 0 && d.releaseGate != nil && d.headGateBytes > 0 && int64(len(slice)) > d.headGateBytes {
+				return &gatedHeadReader{
+					ctx:         ctx,
+					head:        slice[:d.headGateBytes],
+					rest:        slice[d.headGateBytes:],
+					releaseGate: d.releaseGate,
+					onGate: func() {
+						d.headOnce.Do(func() {
+							if d.headReached != nil {
+								close(d.headReached)
+							}
+						})
+					},
+				}, nil
+			}
+			return io.NopCloser(bytes.NewReader(slice)), nil
+		},
+	}, nil
+}
+
+type gatedHeadReader struct {
+	ctx         context.Context
+	head        []byte
+	rest        []byte
+	headSent    bool
+	releaseGate chan struct{}
+	onGate      func()
+}
+
+func (g *gatedHeadReader) Read(p []byte) (int, error) {
+	if len(g.head) > 0 {
+		n := copy(p, g.head)
+		g.head = g.head[n:]
+		return n, nil
+	}
+	if !g.headSent {
+		g.headSent = true
+		if g.onGate != nil {
+			g.onGate()
+		}
+		select {
+		case <-g.releaseGate:
+		case <-g.ctx.Done():
+			return 0, g.ctx.Err()
+		}
+	}
+	if len(g.rest) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, g.rest)
+	g.rest = g.rest[n:]
+	return n, nil
+}
+
+func (g *gatedHeadReader) Close() error { return nil }
+
+func TestSequentialPlayTailPrefetchAndPlayableReady(t *testing.T) {
+	ctx := context.Background()
+	const fileSize = 2*1024*1024 + 512*1024 // 2.5 MiB
+	const tailLen = 1024 * 1024             // 1 MiB
+	raw := makePatternBytes(fileSize)
+	wantHash := sha256.Sum256(raw)
+
+	base := fakedriver.New("acc-test-s403", "139Yun", nil)
+	_ = base.Put(ctx, "/", "movie.mp4", bytes.NewReader(raw), int64(len(raw)), time.Now())
+
+	releaseGate := make(chan struct{})
+	headReached := make(chan struct{})
+	spy := &seqPlaySpyDriver{
+		FakeDriver:    base,
+		raw:           raw,
+		headGateBytes: 256 * 1024, // 256 KiB >= 5% of 2.5 MiB (128 KiB)
+		releaseGate:   releaseGate,
+		headReached:   headReached,
+	}
+
+	st, _, eng, accID := setupCustomEngineEnv(t, spy, func(c *Config) {
+		c.Watchdog = WatchdogConfig{Disabled: true}
+		c.TailPrefetchBytes = tailLen
+	})
+
+	dst := filepath.Join(t.TempDir(), "movie.mp4")
+	task, err := eng.EnqueueWithOptions(ctx, EnqueueOptions{
+		AccountID:      accID,
+		Direction:      "download",
+		LocalPath:      dst,
+		VFSPath:        "/pan/movie.mp4",
+		SequentialPlay: true,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueWithOptions 失败: %v", err)
+	}
+
+	select {
+	case <-headReached:
+	case <-time.After(4 * time.Second):
+		t.Fatal("等待首部顺序写入达到 256 KiB 门控超时")
+	}
+
+	// 轮询直到运行态标记 playable == true（此时下载尚未完成）。
+	var liveTel TaskTelemetry
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		liveTel = eng.TaskTelemetry(task.ID, 256*1024, fileSize)
+		if liveTel.Playable {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !liveTel.Playable || !liveTel.TailPrefetched || !liveTel.SequentialPlay || liveTel.PlayableBytes < 256*1024 {
+		close(releaseGate)
+		t.Fatalf("边下边播就绪状态异常: %+v", liveTel)
+	}
+	if liveTel.SpeedBPS <= 0 || eng.Summary().TotalDownloadBPS <= 0 {
+		close(releaseGate)
+		t.Fatalf("活跃下载任务实时速率或总吞吐应大于 0: tel=%+v sum=%+v", liveTel, eng.Summary())
+	}
+
+	curRow, _ := st.GetXferTask(ctx, task.ID)
+	if curRow.Status == "done" {
+		close(releaseGate)
+		t.Fatalf("期望在任务未完成前即达到 playable == true，当前已是 done")
+	}
+
+	// 核查 `.part` 尾部 1 MiB 已预先落盘且与源文件尾部字节完全一致。
+	partFile, err := os.Open(dst + ".part")
+	if err != nil {
+		close(releaseGate)
+		t.Fatal(err)
+	}
+	gotTail := make([]byte, tailLen)
+	_, err = partFile.ReadAt(gotTail, fileSize-tailLen)
+	_ = partFile.Close()
+	if err != nil || !bytes.Equal(gotTail, raw[fileSize-tailLen:]) {
+		close(releaseGate)
+		t.Fatalf("边下边播尾部 1 MiB 稀疏预拉取内容不一致: err=%v", err)
+	}
+
+	spy.mu.Lock()
+	reqs := append([]seqPlayRangeReq(nil), spy.reqs...)
+	spy.mu.Unlock()
+	if len(reqs) < 2 || reqs[0].start != fileSize-tailLen || reqs[0].length != tailLen || reqs[1].start != 0 {
+		close(releaseGate)
+		t.Fatalf("边下边播请求顺序应先尾后首: %+v", reqs)
+	}
+
+	// 放行剩余主体下载，等待完成并校验最终 SHA256。
+	close(releaseGate)
+	waitForStatus(t, st, task.ID, "done", 5*time.Second)
+
+	finalBytes, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(finalBytes) != wantHash {
+		t.Fatalf("边下边播完整落盘 SHA256 不一致: len=%d want=%d", len(finalBytes), fileSize)
+	}
+
+	// 子场景：服务端拒绝尾部 Range 时安全降级为从 0 开始的纯顺序流并保证完整 SHA256 一致。
+	_ = base.Put(ctx, "/", "fallback.mp4", bytes.NewReader(raw), int64(len(raw)), time.Now())
+	spyFallback := &seqPlaySpyDriver{
+		FakeDriver:    base,
+		raw:           raw,
+		failTailRange: true,
+	}
+	st2, _, eng2, accID2 := setupCustomEngineEnv(t, spyFallback, func(c *Config) {
+		c.Watchdog = WatchdogConfig{Disabled: true}
+		c.TailPrefetchBytes = tailLen
+	})
+	dst2 := filepath.Join(t.TempDir(), "fallback.mp4")
+	tk2, err := eng2.EnqueueWithOptions(ctx, EnqueueOptions{
+		AccountID:      accID2,
+		Direction:      "download",
+		LocalPath:      dst2,
+		VFSPath:        "/pan/fallback.mp4",
+		SequentialPlay: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForStatus(t, st2, tk2.ID, "done", 5*time.Second)
+	got2, err := os.ReadFile(dst2)
+	if err != nil || sha256.Sum256(got2) != wantHash {
+		t.Fatalf("Range 降级纯顺序流落盘 SHA256 不一致: err=%v len=%d", err, len(got2))
+	}
+}
+
+func TestDeleteTaskTempFileControl(t *testing.T) {
+	ctx := context.Background()
+	raw := makePatternBytes(512 * 1024)
+	base := fakedriver.New("acc-test-s403", "139Yun", nil)
+	_ = base.Put(ctx, "/", "keep_or_del.bin", bytes.NewReader(raw), int64(len(raw)), time.Now())
+
+	gate1 := make(chan struct{})
+	reached1 := make(chan struct{})
+	drv1 := &seqPlaySpyDriver{
+		FakeDriver:    base,
+		raw:           raw,
+		headGateBytes: 64 * 1024,
+		releaseGate:   gate1,
+		headReached:   reached1,
+	}
+	st, _, eng, accID := setupCustomEngineEnv(t, drv1, func(c *Config) {
+		c.Watchdog = WatchdogConfig{Disabled: true}
+	})
+
+	dst1 := filepath.Join(t.TempDir(), "keep.bin")
+	tk1, err := eng.Enqueue(ctx, accID, "download", dst1, "/pan/keep_or_del.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-reached1:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待下载 1 写入部分字节超时")
+	}
+	if err := eng.DeleteTask(ctx, tk1.ID, false); err != nil {
+		t.Fatalf("DeleteTask(deleteTemp=false) 失败: %v", err)
+	}
+	if _, err := os.Stat(dst1 + ".part"); err != nil {
+		t.Fatalf("delete_temp=false 时应保留本地 .part 断点文件: err=%v", err)
+	}
+	if _, err := st.GetXferTask(ctx, tk1.ID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("删除任务后数据库记录应不存在，实际 err=%v", err)
+	}
+
+	gate2 := make(chan struct{})
+	reached2 := make(chan struct{})
+	drv2 := &seqPlaySpyDriver{
+		FakeDriver:    base,
+		raw:           raw,
+		headGateBytes: 64 * 1024,
+		releaseGate:   gate2,
+		headReached:   reached2,
+	}
+	st2, _, eng2, accID2 := setupCustomEngineEnv(t, drv2, func(c *Config) {
+		c.Watchdog = WatchdogConfig{Disabled: true}
+	})
+	dst2 := filepath.Join(t.TempDir(), "remove.bin")
+	tk2, err := eng2.Enqueue(ctx, accID2, "download", dst2, "/pan/keep_or_del.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-reached2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待下载 2 写入部分字节超时")
+	}
+	if err := eng2.DeleteTask(ctx, tk2.ID, true); err != nil {
+		t.Fatalf("DeleteTask(deleteTemp=true) 失败: %v", err)
+	}
+	if _, err := os.Stat(dst2 + ".part"); !os.IsNotExist(err) {
+		t.Fatalf("delete_temp=true 时应一并清除本地 .part 临时文件，实际 err=%v", err)
+	}
+	if _, err := st2.GetXferTask(ctx, tk2.ID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("删除任务后数据库记录应不存在，实际 err=%v", err)
 	}
 }

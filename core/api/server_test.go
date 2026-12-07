@@ -18,6 +18,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -1859,5 +1861,309 @@ func TestDecodeShareQREndpointNineProvidersAndBombGuard(t *testing.T) {
 	blankCode, _ := postMultipartImage("blank.png", blankPNG.Bytes(), "")
 	if blankCode != http.StatusUnprocessableEntity {
 		t.Fatalf("无二维码普通图片期望 422，实际=%d", blankCode)
+	}
+}
+
+type apiGateState struct {
+	releaseGate chan struct{}
+	headReached chan struct{}
+	once        sync.Once
+}
+
+type apiSeqPlayDriver struct {
+	*fakedriver.FakeDriver
+	raw           []byte
+	headGateBytes int64
+
+	mu   sync.Mutex
+	gate *apiGateState
+}
+
+func (d *apiSeqPlayDriver) setGate(releaseGate, headReached chan struct{}) {
+	d.mu.Lock()
+	d.gate = &apiGateState{releaseGate: releaseGate, headReached: headReached}
+	d.mu.Unlock()
+}
+
+func (d *apiSeqPlayDriver) ResolveLink(_ context.Context, _ string, _ http.Header) (*driver.ResolvedLink, error) {
+	return &driver.ResolvedLink{
+		Policy:        driver.LinkMustProxy,
+		ContentLength: int64(len(d.raw)),
+		Header:        make(http.Header),
+		OpenRange: func(ctx context.Context, start, length int64) (io.ReadCloser, error) {
+			end := int64(len(d.raw))
+			if length > 0 && start+length < end {
+				end = start + length
+			}
+			slice := d.raw[start:end]
+			d.mu.Lock()
+			gs := d.gate
+			d.mu.Unlock()
+			if start == 0 && gs != nil && gs.releaseGate != nil && d.headGateBytes > 0 && int64(len(slice)) > d.headGateBytes {
+				return &apiGatedReader{
+					ctx:         ctx,
+					head:        slice[:d.headGateBytes],
+					rest:        slice[d.headGateBytes:],
+					releaseGate: gs.releaseGate,
+					onGate: func() {
+						gs.once.Do(func() {
+							if gs.headReached != nil {
+								close(gs.headReached)
+							}
+						})
+					},
+				}, nil
+			}
+			return io.NopCloser(bytes.NewReader(slice)), nil
+		},
+	}, nil
+}
+
+type apiGatedReader struct {
+	ctx         context.Context
+	head        []byte
+	rest        []byte
+	headSent    bool
+	releaseGate chan struct{}
+	onGate      func()
+}
+
+func (g *apiGatedReader) Read(p []byte) (int, error) {
+	if len(g.head) > 0 {
+		n := copy(p, g.head)
+		g.head = g.head[n:]
+		return n, nil
+	}
+	if !g.headSent {
+		g.headSent = true
+		if g.onGate != nil {
+			g.onGate()
+		}
+		select {
+		case <-g.releaseGate:
+		case <-g.ctx.Done():
+			return 0, g.ctx.Err()
+		}
+	}
+	if len(g.rest) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, g.rest)
+	g.rest = g.rest[n:]
+	return n, nil
+}
+
+func (g *apiGatedReader) Close() error { return nil }
+
+func TestXferTelemetryDiskSpaceSequentialPlayAndDeleteTempAPI(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "api_s403.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	accID := "acc-s403-api"
+	_ = st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            accID,
+		Driver:        "139Yun",
+		Label:         "S403API盘",
+		PrimaryDriver: "139Yun",
+	}, store.Credential{
+		AccountID: accID,
+		Cipher:    []byte{1},
+		Nonce:     []byte("123456789012"),
+	})
+
+	const fileSize = 2*1024*1024 + 512*1024 // 2.5 MiB
+	videoData := make([]byte, fileSize)
+	for i := range videoData {
+		videoData[i] = byte(i % 251)
+	}
+	baseFake := fakedriver.New(accID, "139Yun", nil)
+	_ = baseFake.Put(ctx, "/", "clip.mp4", bytes.NewReader(videoData), int64(len(videoData)), time.Now())
+
+	releaseGate := make(chan struct{})
+	headReached := make(chan struct{})
+	spyDrv := &apiSeqPlayDriver{
+		FakeDriver:    baseFake,
+		raw:           videoData,
+		headGateBytes: 256 * 1024,
+	}
+	spyDrv.setGate(releaseGate, headReached)
+
+	v := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "staging")})
+	if err := v.Mount(store.Mount{
+		ID:        "mnt-s403-api",
+		AccountID: accID,
+		VFSPath:   "/media",
+		Profile:   vfs.ProfileStream,
+	}, spyDrv); err != nil {
+		t.Fatal(err)
+	}
+
+	var availBytes atomic.Uint64
+	availBytes.Store(512 * 1024 * 1024)
+
+	eng := xfer.NewEngine(xfer.Config{
+		Store:             st,
+		VFS:               v,
+		MaxConcurrent:     2,
+		IdleTimeout:       5 * time.Second,
+		DiskSpaceReserve:  32 * 1024 * 1024,
+		TailPrefetchBytes: 1024 * 1024,
+		Watchdog:          xfer.WatchdogConfig{Disabled: true},
+		FreeSpaceFn: func(string) (uint64, error) {
+			return availBytes.Load(), nil
+		},
+	})
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		VFS:        v,
+		Xfer:       eng,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{}
+	doJSON := func(method, path string, payload any) (int, []byte) {
+		var rdr io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// 1. 发起 sequential_play 下载任务。
+	dst1 := filepath.Join(tmp, "out", "clip1.mp4")
+	code, createRaw := doJSON(http.MethodPost, "/api/xfer/tasks", map[string]any{
+		"account_id":      accID,
+		"direction":       "download",
+		"local_path":      dst1,
+		"vfs_path":        "/media/clip.mp4",
+		"sequential_play": true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("创建 sequential_play 下载失败: code=%d body=%s", code, string(createRaw))
+	}
+	var created XferTaskDTO
+	_ = json.Unmarshal(createRaw, &created)
+	if !created.SequentialPlay {
+		t.Fatalf("POST /api/xfer/tasks 应回显 sequential_play=true: %s", string(createRaw))
+	}
+
+	select {
+	case <-headReached:
+	case <-time.After(4 * time.Second):
+		t.Fatal("等待首部达到门控超时")
+	}
+
+	// 2. 查询 /api/xfer/tasks 校验实时速率、playable 与全局 summary 字段。
+	var listResp struct {
+		Tasks   []XferTaskDTO      `json:"tasks"`
+		Summary xfer.EngineSummary `json:"summary"`
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		lCode, listRaw := doJSON(http.MethodGet, "/api/xfer/tasks", nil)
+		if lCode != http.StatusOK {
+			t.Fatalf("GET /api/xfer/tasks 失败: %d %s", lCode, string(listRaw))
+		}
+		_ = json.Unmarshal(listRaw, &listResp)
+		if len(listResp.Tasks) == 1 && listResp.Tasks[0].Playable {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if len(listResp.Tasks) != 1 {
+		close(releaseGate)
+		t.Fatalf("期望 1 条任务，实际=%d", len(listResp.Tasks))
+	}
+	tk := listResp.Tasks[0]
+	if !tk.Playable || !tk.TailPrefetched || tk.PlayableBytes < 256*1024 || tk.SpeedBPS <= 0 {
+		close(releaseGate)
+		t.Fatalf("GET /api/xfer/tasks 遥测字段异常: %+v", tk)
+	}
+	if listResp.Summary.TotalDownloadBPS <= 0 || listResp.Summary.ActiveDownloads != 1 {
+		close(releaseGate)
+		t.Fatalf("GET /api/xfer/tasks summary 汇总异常: %+v", listResp.Summary)
+	}
+
+	// 3. DELETE ?delete_temp=0 删除任务记录但保留本地 .part 断点文件。
+	delKeepCode, delKeepRaw := doJSON(http.MethodDelete, "/api/xfer/tasks/"+created.ID+"?delete_temp=0", nil)
+	if delKeepCode != http.StatusOK || !strings.Contains(string(delKeepRaw), `"delete_temp":false`) {
+		close(releaseGate)
+		t.Fatalf("DELETE ?delete_temp=0 失败: %d %s", delKeepCode, string(delKeepRaw))
+	}
+	if _, err := os.Stat(dst1 + ".part"); err != nil {
+		close(releaseGate)
+		t.Fatalf("delete_temp=0 时必须保留本地 .part 文件: err=%v", err)
+	}
+	close(releaseGate)
+
+	// 4. 新建任务并在写入后调用 DELETE ?delete_temp=1 彻底删除 .part。
+	gate2 := make(chan struct{})
+	reached2 := make(chan struct{})
+	spyDrv.setGate(gate2, reached2)
+
+	dst2 := filepath.Join(tmp, "out", "clip2.mp4")
+	code2, createRaw2 := doJSON(http.MethodPost, "/api/xfer/tasks", map[string]any{
+		"account_id": accID,
+		"direction":  "download",
+		"local_path": dst2,
+		"vfs_path":   "/media/clip.mp4",
+	})
+	if code2 != http.StatusOK {
+		t.Fatalf("创建任务 2 失败: %d %s", code2, string(createRaw2))
+	}
+	var created2 XferTaskDTO
+	_ = json.Unmarshal(createRaw2, &created2)
+	select {
+	case <-reached2:
+	case <-time.After(4 * time.Second):
+		t.Fatal("等待任务 2 达到门控超时")
+	}
+	delPurgeCode, delPurgeRaw := doJSON(http.MethodDelete, "/api/xfer/tasks/"+created2.ID+"?delete_temp=1", nil)
+	if delPurgeCode != http.StatusOK || !strings.Contains(string(delPurgeRaw), `"delete_temp":true`) {
+		close(gate2)
+		t.Fatalf("DELETE ?delete_temp=1 失败: %d %s", delPurgeCode, string(delPurgeRaw))
+	}
+	if _, err := os.Stat(dst2 + ".part"); !os.IsNotExist(err) {
+		t.Fatalf("delete_temp=1 时应彻底删除本地 .part 文件: err=%v", err)
+	}
+
+	// 5. 本地磁盘空间不足时 POST /api/xfer/tasks 应返回 507 Insufficient Storage。
+	availBytes.Store(4 * 1024 * 1024)
+	fullCode, fullRaw := doJSON(http.MethodPost, "/api/xfer/tasks", map[string]any{
+		"account_id": accID,
+		"direction":  "download",
+		"local_path": filepath.Join(tmp, "out", "clip3.mp4"),
+		"vfs_path":   "/media/clip.mp4",
+	})
+	if fullCode != http.StatusInsufficientStorage {
+		t.Fatalf("满盘预检期望 507，实际 code=%d body=%s", fullCode, string(fullRaw))
 	}
 }
