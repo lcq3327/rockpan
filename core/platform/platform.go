@@ -14,6 +14,7 @@ const (
 	BackendAuto   = "auto"
 	BackendWinFsp = "winfsp"
 	BackendFUSE   = "fuse"
+	BackendSAF    = "saf"
 	BackendWebDAV = "webdav"
 )
 

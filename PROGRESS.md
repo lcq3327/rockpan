@@ -8,8 +8,8 @@
 
 ## 当前状态
 
-- 阶段：切片 3 进行中（切片 1～2 已全量收官，S3-01 已完成）
-- 已完成卡片：24（M0-01～03, S1-00～14, S2-01～06, S3-01）
+- 阶段：切片 3 进行中（切片 1～2 已全量收官，S3-01～S3-02 已完成）
+- 已完成卡片：25（M0-01～03, S1-00～14, S2-01～06, S3-01～02）
 - 进行中：无
 - 阻塞：无
 
@@ -150,3 +150,8 @@
 - 已完成：落地 `core/vfs/profile.go` 五档参数表（`stream`/`backup`/`transfer` 0 缓存/`docs`/`obsidian`）与运行期免重挂热切换 `UpdateMountProfile`，接入 `core/xfer` 动态分片/并发/重试预算；补齐 `core/gw` 的 `obsidian` 强制 `proxy` 保 `ETag`、`If-None-Match`、`PROPPATCH(501)` 与 2,500 小文件无 N+1 压测；实现 `/api/mounts/{id}/profile`、`/api/diagnostics/export` 零明文凭据 `.zip` 导出与桌面 HIG 场景选择器
 - 未完成：Android 核心 JNI 桥 `cmd/rockpan-android`、`core/platform/android` 与 Keystore 封装器待 `S3-02` 推进
 - 坑：① Go 标准库内置 MIME 表不含 `.md`/`.canvas`/`.yaml`，Windows 下 `mime.TypeByExtension` 遇到未注册扩展名会逐次查询 `HKCR` 注册表拖慢大目录 `PROPFIND`，必须在 `core/gw` 启动时预注册常见笔记与文档扩展名（2,500 文件生产态降至 `373ms`）；② 前端接口鉴权强制校验 `X-RockPan-Client: webview`，导出诊断包 `.zip` 不能用裸 `<a href>` 跳转，必须经同源 `fetch` 携带自定义头取 `Blob` 再触发下载
+
+## S3-02 Android 核心 JNI 紧凑 JSON 桥 cmd/rockpan-android、core/platform/android 与 Keystore 封装器 ✅ 2026-12-07
+- 已完成：落地 `core/vault/{keystore_bridge.go,seal_android.go}`（BLAKE2b 域分离 + AES-256-GCM 绑定 AAD 硬件密钥桥并严拒未初始化裸奔，修正 `seal_linux.go` 为 `linux && !android`）、`core/platform/android`（SAF `Platform`、小米/华为/荣耀/OPPO/vivo/三星分步保活向导、可信私网/Tailscale 配对校验与紧凑 JSON 调度器）及 `cmd/rockpan-android`（`-buildmode=c-shared` 导出层与 `jni_android.go` 原生绑定）
+- 未完成：Android Kotlin 壳工程（`DocumentsProvider`、前台常驻服务、扫码配对）与移动端 iOS HIG TabBar 响应式布局由 `S3-03` 承接
+- 坑：① Go 工具链编译 `GOOS=android` 时隐式同时满足 `linux` 编译标签，`seal_linux.go` 必须显式加 `&& !android` 否则与 `seal_android.go` 发生符号重定义；② 后台恢复挂载协程在 `Stop()` 关闭 SQLite 前必须经 `WaitGroup` 取消等待退出，且单测中 `t.TempDir()` 须先于 `t.Cleanup(rt.Stop)` 注册（LIFO 逆序），否则 Windows 下删除临时目录时数据库文件句柄尚未释放

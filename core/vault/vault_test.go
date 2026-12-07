@@ -196,3 +196,64 @@ func TestVaultEnvelopeTamperAndModeMismatch(t *testing.T) {
 		t.Fatalf("篡改密文后应返回 ErrWrongMasterPassword，实际: %v", err)
 	}
 }
+
+func TestAndroidKeystoreSealerBridgeAndWipe(t *testing.T) {
+	ClearAndroidHardwareKEK()
+	t.Cleanup(ClearAndroidHardwareKEK)
+
+	sealer := NewAndroidKeystoreSealer()
+	// 1. 未注入 AndroidKeyStore 根密钥时绝不允许降级裸奔。
+	if IsAndroidKeystoreReady() {
+		t.Fatalf("初始状态不应标记为就绪")
+	}
+	if _, err := New(sealer).InitNew(""); err == nil {
+		t.Fatalf("未注入 Keystore 硬件密钥时 InitNew 必须拒绝")
+	}
+
+	// 2. 过短种子必须拒绝。
+	if err := SetAndroidHardwareKEK([]byte("short-seed")); err == nil {
+		t.Fatalf("不足 32 字节的根种子应被拒绝")
+	}
+
+	// 3. 注入模拟 AndroidKeyStore 解封出的 32B 硬件密钥，测试无主密码与主密码双因子往返。
+	hwSeed := bytes.Repeat([]byte{0x5a}, 32)
+	if err := SetAndroidHardwareKEK(hwSeed); err != nil {
+		t.Fatalf("SetAndroidHardwareKEK 失败: %v", err)
+	}
+	if !IsAndroidKeystoreReady() {
+		t.Fatalf("注入后 IsAndroidKeystoreReady 应为 true")
+	}
+
+	v1 := New(sealer)
+	env, err := v1.InitNew("Android-DualFactor-2026!")
+	if err != nil {
+		t.Fatalf("Android Keystore 双因子 InitNew 失败: %v", err)
+	}
+	credPlain := []byte(`{"cookie":"__pus=abc; __puus=xyz"}`)
+	cBlob, nonce, err := v1.SealCredential("acc-quark-android", credPlain)
+	if err != nil {
+		t.Fatalf("SealCredential 失败: %v", err)
+	}
+
+	vReload := New(sealer)
+	if err := vReload.Unlock(env, "Android-DualFactor-2026!"); err != nil {
+		t.Fatalf("Android Keystore 双因子 Unlock 失败: %v", err)
+	}
+	got, err := vReload.OpenCredential("acc-quark-android", cBlob, nonce)
+	if err != nil || !bytes.Equal(got, credPlain) {
+		t.Fatalf("解密账号凭据不匹配: err=%v", err)
+	}
+
+	// 4. 更换硬件根密钥（模拟将数据库拖到另一台安卓设备）后，即使主密码正确也必须拒绝解封！
+	otherDeviceSeed := bytes.Repeat([]byte{0xa5}, 32)
+	_ = SetAndroidHardwareKEK(otherDeviceSeed)
+	if err := New(sealer).Unlock(env, "Android-DualFactor-2026!"); !errors.Is(err, ErrWrongMasterPassword) {
+		t.Fatalf("跨设备硬件密钥不匹配必须拒绝解封，实际: %v", err)
+	}
+
+	// 5. ClearAndroidHardwareKEK 后立即擦除并回到拒绝态。
+	ClearAndroidHardwareKEK()
+	if IsAndroidKeystoreReady() {
+		t.Fatalf("ClearAndroidHardwareKEK 后应回到未就绪态")
+	}
+}
