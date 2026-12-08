@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 1～5 已全量收官（V1.2 完成）
-- 已完成卡片：37（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03）
-- 待开发卡片：0
+- 阶段：切片 1～5 已收官，切片 6（V2.0 消费级重塑）规划卡 `S6-00` 已定稿
+- 已完成卡片：38（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00）
+- 待开发卡片：5（S6-01～S6-05）
 - 进行中：无
 - 阻塞：无
 
@@ -127,3 +127,8 @@
 - 已完成：零新依赖、零 schema 变更激活 `xfer_chunk` 落地 `core/xfer/chunk_download.go` 与 `engine.go`（≥16 MiB 非 `sequential_play` 先探 1 字节确认真 `206` 后并发拉取并用 `WriteAt` 共写同一 `.part`、分片完成原子落盘跳过、慢连接看门狗重连与 `eco ×0.5`/`normal ×1.0`/`turbo ×3.0` 单任务超载倍率持久化）；扩展 `core/api/{xfer_handlers,vfs_browser_handlers,server}.go` 提供倍率切换与 VFS `mkdir`/`rename`/`move`/`copy`（跨盘 `ResolveLink -> Put` 30s 空闲超时流管道）/默认关闭+输入准确目标名二次确认+审计环记录的 `delete`；升级 `TransfersBackupView.vue`、`SettingsView.vue`、`RpFileBrowserSheet.vue`（含 `status-dot` 类型修复与 `Esc` 分层关闭）并通过全量验收
 - 未完成：切片 5（V1.2）全部卡片（`S5-00`～`S5-03`）已收官，无遗留开发卡
 - 坑：① 并发多线程分片下载中各分片按乱序完成，绝不能在节流进度刷盘时调用基于连续偏移的 `MarkXferChunkDone(completedBytes)`，必须先在内存保留 `completedBytes` 与在途 `inFlightBytes` 仅更新 `UpdateXferProgress`，仅在单分片完整写满后通过 `SaveXferChunks` 原子标记该 `chunk_idx` 为 `done=1`；② `RpRow` 的 `status-dot` 仅支持 `'ok' | 'error' | 'degraded' | 'idle'`，开关警告态应传 `'degraded'` 而非 `'warn'`
+
+## S6-00 切片 6（V2.0）消费级重塑架构定稿（D-018）与五张任务卡拆解 ✅ 2026-12-09
+- 已完成：锁定决策 `D-018`（100% 复用已过 `-race` 的 Go 底层读写内核、五大主力盘优先梯队、`.env.release` 构建期 `-ldflags` 注入私有 OAuth、WebView2 原生 `CookieManager` 捕获、访达式三栏「一盘一实体」与 4-Tab 移动端、静默体检及单盘「私密保险箱」），并新建含 ASCII 线框图与登录流程的 `docs/slice-6-plan.md` 与 `docs/cards/S6-00.md`～`S6-05.md`
+- 未完成：`S6-01`～`S6-05` 待按序逐卡在新对话中执行（可发送 `/card S6-01` 启动；`S6-02` 若引入第三方 MIT WebView2 COM 库、`S6-05` 删除废弃 `.vue` 前均需先经用户确认）
+- 坑：根目录 `.gitignore` 已将 `.env.*` 全部忽略，若将公开环境变量模板命名为根目录 `.env.release.example` 会无法被 `git add`，因此公开示例模板固定放 `deploy/oauth-release.env.example` 而本地真实私有配置放根目录 `.env.release`
