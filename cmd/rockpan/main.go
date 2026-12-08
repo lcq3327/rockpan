@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/api"
@@ -130,6 +131,9 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 		}
 	} else if err != nil {
 		return err
+	} else if vm.HasMasterPwd && masterKey == "" {
+		// D-017：启用主密码且未注入环境变量时，以锁定态拉起回环 UI 等待用户输口令解锁。
+		logger.Info("vault locked at startup; waiting for master password unlock")
 	} else {
 		if unlockErr := v.Unlock(vault.Envelope{
 			HasMasterPwd: vm.HasMasterPwd,
@@ -157,7 +161,6 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 		Store: st,
 		VFS:   vfsInst,
 	})
-	_ = xferEng.Start(bootCtx)
 	gwSrv, err := gw.NewServer(gw.Config{
 		ListenAddr: gwAddr,
 		VFS:        vfsInst,
@@ -185,7 +188,52 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 		return err
 	}
 
-	apiSrv, err := api.NewServer(api.Config{
+	appCtx, appCancel := context.WithCancel(context.Background())
+	var (
+		apiSrv        *api.Server
+		probeSched    *driver.ProbeScheduler
+		xferStartOnce sync.Once
+		runtimeMu     sync.Mutex
+		bgWg          sync.WaitGroup
+	)
+	startUnlockedRuntime := func() {
+		if smokeTest {
+			return
+		}
+		runtimeMu.Lock()
+		defer runtimeMu.Unlock()
+		if !v.IsUnlocked() || appCtx.Err() != nil {
+			return
+		}
+		xferStartOnce.Do(func() {
+			_ = xferEng.Start(appCtx)
+		})
+		bgWg.Add(1)
+		go func() {
+			defer bgWg.Done()
+			autoCtx, cancel := context.WithTimeout(appCtx, 60*time.Second)
+			defer cancel()
+			apiSrv.RestoreLANGateway(autoCtx)
+			mounts, listErr := st.ListMounts(autoCtx)
+			if listErr == nil {
+				for _, m := range mounts {
+					if autoCtx.Err() != nil {
+						break
+					}
+					if m.AutoMount {
+						_ = apiSrv.ActivateMount(autoCtx, m)
+					}
+				}
+			}
+			apiSrv.RestoreTempShareMounts(autoCtx)
+			apiSrv.RestorePairedPeerMounts(autoCtx)
+		}()
+		if probeSched != nil {
+			probeSched.Start(appCtx)
+		}
+	}
+
+	apiSrv, err = api.NewServer(api.Config{
 		ListenAddr:   "127.0.0.1:0",
 		Store:        st,
 		Vault:        v,
@@ -196,15 +244,40 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 		StreamSigner: gwSrv,
 		Platform:     plat,
 		StaticFS:     distFS,
+		OnVaultUnlocked: func(_ context.Context) {
+			startUnlockedRuntime()
+		},
+		OnVaultLocked: func(_ context.Context) {
+			if probeSched != nil {
+				probeSched.Stop()
+			}
+		},
 	})
 	if err != nil {
+		appCancel()
 		return err
 	}
+	probeSched = driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
+		Store:          st,
+		Vault:          v,
+		Manager:        drvMgr,
+		Logger:         logger,
+		ProbeFunc:      apiSrv.ProbeAccount,
+		OnAccountEvent: apiSrv.HandleProbeEvent,
+	})
+	apiSrv.SetProbeScheduler(probeSched)
+
 	if err := apiSrv.Start(); err != nil {
+		appCancel()
 		return err
 	}
 
 	defer func() {
+		appCancel()
+		if probeSched != nil {
+			probeSched.Stop()
+		}
+		bgWg.Wait()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		xferEng.Close()
@@ -215,23 +288,9 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 		_ = gwSrv.Close(shutCtx)
 	}()
 
-	// 后台恢复已开启 AutoMount 的挂载配置、临时分享挂载、局域网共享与已配对节点。
-	if !smokeTest {
-		go func() {
-			autoCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			apiSrv.RestoreLANGateway(autoCtx)
-			mounts, listErr := st.ListMounts(autoCtx)
-			if listErr == nil {
-				for _, m := range mounts {
-					if m.AutoMount {
-						_ = apiSrv.ActivateMount(autoCtx, m)
-					}
-				}
-			}
-			apiSrv.RestoreTempShareMounts(autoCtx)
-			apiSrv.RestorePairedPeerMounts(autoCtx)
-		}()
+	// 仅在保险箱已解锁时启动自动挂载恢复与后台温和探针；锁定态则等待前端解锁后激活。
+	if !smokeTest && v.IsUnlocked() {
+		startUnlockedRuntime()
 	}
 
 	if smokeTest {

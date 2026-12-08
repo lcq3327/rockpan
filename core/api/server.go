@@ -65,6 +65,9 @@ type Config struct {
 	WoPanRoundTripper  http.RoundTripper
 	OAuthHTTPClient    *http.Client
 	ExtraDiagLogsFn    func() []string
+	ProbeScheduler     *driver.ProbeScheduler
+	OnVaultUnlocked    func(ctx context.Context)
+	OnVaultLocked      func(ctx context.Context)
 }
 
 // Server 提供受随机会话保护的本机 UI 桥接服务。
@@ -74,6 +77,8 @@ type Server struct {
 	authKey       string
 	partStreamKey []byte
 	diagLogs      *diagLogRing
+	vaultOpMu     sync.Mutex
+	probeSched    *driver.ProbeScheduler
 	statusNotes   sync.Map
 	scanSessions  sync.Map
 	smsSessions   sync.Map
@@ -123,6 +128,7 @@ func NewServer(cfg Config) (*Server, error) {
 		authKey:       ak,
 		partStreamKey: pk,
 		diagLogs:      newDiagLogRing(diagLogRingCapacity),
+		probeSched:    cfg.ProbeScheduler,
 	}
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
@@ -146,6 +152,9 @@ func (s *Server) Start() error {
 
 // Close 优雅停止服务。
 func (s *Server) Close(ctx context.Context) error {
+	if s.probeSched != nil {
+		s.probeSched.Stop()
+	}
 	if s.httpSrv == nil {
 		return nil
 	}
@@ -274,7 +283,34 @@ func (s *Server) checkAPIAuth(r *http.Request) bool {
 
 func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+	if s.isVaultLocked() {
+		switch {
+		case path == "/api/vault/status" && r.Method == http.MethodGet:
+			s.handleVaultStatus(w, r)
+		case path == "/api/vault/unlock" && r.Method == http.MethodPost:
+			s.handleVaultUnlock(w, r)
+		default:
+			writeJSON(w, http.StatusLocked, map[string]any{
+				"error":  "保险箱已锁定，请先输入主密码解锁",
+				"code":   "vault_locked",
+				"locked": true,
+			})
+		}
+		return
+	}
 	switch {
+	case path == "/api/vault/status" && r.Method == http.MethodGet:
+		s.handleVaultStatus(w, r)
+	case path == "/api/vault/unlock" && r.Method == http.MethodPost:
+		s.handleVaultUnlock(w, r)
+	case path == "/api/vault/master-password" && r.Method == http.MethodPost:
+		s.handleVaultMasterPassword(w, r)
+	case path == "/api/vault/lock" && r.Method == http.MethodPost:
+		s.handleVaultLock(w, r)
+	case path == "/api/probes/summary" && r.Method == http.MethodGet:
+		s.handleProbesSummary(w, r)
+	case path == "/api/probes/run" && r.Method == http.MethodPost:
+		s.handleProbesRun(w, r)
 	case path == "/api/preflight" && r.Method == http.MethodGet:
 		s.handlePreflight(w, r)
 	case path == "/api/accounts" && r.Method == http.MethodGet:
@@ -698,6 +734,9 @@ func (s *Server) handlePatchAccount(w http.ResponseWriter, r *http.Request, accI
 	if s.cfg.DriverMgr != nil {
 		_ = s.cfg.DriverMgr.CloseAccount(ctx, accID)
 	}
+	if s.probeSched != nil {
+		s.probeSched.ResetAccount(accID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -723,6 +762,9 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request, acc
 	if err := s.cfg.Store.DeleteAccount(ctx, accID); err != nil {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
+	}
+	if s.probeSched != nil {
+		s.probeSched.ResetAccount(accID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

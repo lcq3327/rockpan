@@ -35,6 +35,7 @@ import (
 	webdavdrv "github.com/lcq3327/rockpan/core/driver/webdav"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
+	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/gw"
 	"github.com/lcq3327/rockpan/core/share"
 	"github.com/lcq3327/rockpan/core/store"
@@ -3080,3 +3081,349 @@ func TestLANGatewayToggleSourceCodeAndPairedPeerVFSMount(t *testing.T) {
 		t.Fatalf("关闭后局域网状态应为 false: %+v", offDTO)
 	}
 }
+
+func TestVaultLockedModeUnlockAndMasterPasswordLifecycle(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "vault-lock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sealer, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 初始无主密码建库，存一条加密账号凭据，再开启主密码 "PassPhase1!"。
+	v1 := vault.New(sealer)
+	env0, err := v1.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env0.HasMasterPwd,
+		WrappedDEK:   env0.WrappedDEK,
+		Nonce:        env0.Nonce,
+		Salt:         env0.Salt,
+	})
+	credSecret := `{"refresh_token":"stay_valid_after_rekey_777"}`
+	cBlob, cNonce, err := v1.SealCredential("acc-rekey", []byte(credSecret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:     "acc-rekey",
+		Driver: "BaiduNetdisk",
+		Label:  "主密码跨重封装测试盘",
+		Status: "ok",
+	}, store.Credential{
+		AccountID: "acc-rekey",
+		Cipher:    cBlob,
+		Nonce:     cNonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	env1, err := v1.ChangeMasterPassword(env0, "", "PassPhase1!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env1.HasMasterPwd,
+		WrappedDEK:   env1.WrappedDEK,
+		Nonce:        env1.Nonce,
+		Salt:         env1.Salt,
+	})
+
+	// 2. 模拟桌面端重启：构造未解锁的新 Vault（Locked Mode）挂上 Server。
+	v2 := vault.New(sealer)
+	vfsInst := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "stage")})
+	staticFS := fstest.MapFS{
+		"index.html": {Data: []byte("<!doctype html><title>RockPan</title>")},
+	}
+
+	var unlockedCalls atomic.Int32
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      v2,
+		VFS:        vfsInst,
+		StaticFS:   staticFS,
+		OnVaultUnlocked: func(_ context.Context) {
+			unlockedCalls.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(ctx) })
+
+	cli := &http.Client{}
+	doJSON := func(method, path string, body any) (int, []byte) {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// 锁定态下静态首页、/api/vault/status 必须正常可访；敏感接口统一返回 423 Locked。
+	uiReq, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/", nil)
+	uiReq.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+	uiResp, err := cli.Do(uiReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("锁定态下前端静态页期望 200，实际=%d", uiResp.StatusCode)
+	}
+
+	stCode, stRaw := doJSON(http.MethodGet, "/api/vault/status", nil)
+	if stCode != http.StatusOK {
+		t.Fatalf("GET /api/vault/status 期望 200，实际=%d body=%s", stCode, string(stRaw))
+	}
+	var stDTO VaultStatusDTO
+	_ = json.Unmarshal(stRaw, &stDTO)
+	if !stDTO.Initialized || !stDTO.HasMasterPassword || !stDTO.Locked || stDTO.Unlocked {
+		t.Fatalf("锁定态状态响应异常: %+v", stDTO)
+	}
+
+	for _, lockedPath := range []string{"/api/accounts", "/api/mounts", "/api/probes/summary"} {
+		c, raw := doJSON(http.MethodGet, lockedPath, nil)
+		if c != http.StatusLocked {
+			t.Fatalf("锁定态访问 %s 期望 423 Locked，实际=%d body=%s", lockedPath, c, string(raw))
+		}
+	}
+
+	// 3. 错密码解锁返回 403，回调不得触发，依然维持 423。
+	badCode, _ := doJSON(http.MethodPost, "/api/vault/unlock", map[string]any{"password": "WrongPassword!"})
+	if badCode != http.StatusForbidden {
+		t.Fatalf("错误主密码解锁期望 403，实际=%d", badCode)
+	}
+	if unlockedCalls.Load() != 0 {
+		t.Fatalf("错密码时不得触发 OnVaultUnlocked")
+	}
+
+	// 4. 正确密码解锁返回 200、触发恢复回调、放行 /api/accounts。
+	okCode, okRaw := doJSON(http.MethodPost, "/api/vault/unlock", map[string]any{"password": "PassPhase1!"})
+	if okCode != http.StatusOK {
+		t.Fatalf("正确密码解锁失败: code=%d body=%s", okCode, string(okRaw))
+	}
+	if unlockedCalls.Load() != 1 {
+		t.Fatalf("解锁成功期望触发 1 次 OnVaultUnlocked，实际=%d", unlockedCalls.Load())
+	}
+	accCode, _ := doJSON(http.MethodGet, "/api/accounts", nil)
+	if accCode != http.StatusOK {
+		t.Fatalf("解锁后访问 /api/accounts 期望 200，实际=%d", accCode)
+	}
+
+	// 5. 修改主密码：旧密码校验失败 403；旧密码正确则 O(1) 重封装为 "PassPhase2!"。
+	badChgCode, _ := doJSON(http.MethodPost, "/api/vault/master-password", map[string]any{
+		"action":           "change",
+		"current_password": "NotOldPassword!",
+		"new_password":     "PassPhase2!",
+	})
+	if badChgCode != http.StatusForbidden {
+		t.Fatalf("错误旧密码改密期望 403，实际=%d", badChgCode)
+	}
+	chgCode, chgRaw := doJSON(http.MethodPost, "/api/vault/master-password", map[string]any{
+		"action":           "change",
+		"current_password": "PassPhase1!",
+		"new_password":     "PassPhase2!",
+	})
+	if chgCode != http.StatusOK {
+		t.Fatalf("修改主密码失败: code=%d body=%s", chgCode, string(chgRaw))
+	}
+
+	// 6. 主动锁定并验证旧密码失效、新密码解封、原账号密文仍可无损解密。
+	lockCode, _ := doJSON(http.MethodPost, "/api/vault/lock", nil)
+	if lockCode != http.StatusOK {
+		t.Fatalf("手动锁定失败: code=%d", lockCode)
+	}
+	if codeAfterLock, _ := doJSON(http.MethodGet, "/api/accounts", nil); codeAfterLock != http.StatusLocked {
+		t.Fatalf("手动锁定后 /api/accounts 期望 423，实际=%d", codeAfterLock)
+	}
+	if oldUnlock, _ := doJSON(http.MethodPost, "/api/vault/unlock", map[string]any{"password": "PassPhase1!"}); oldUnlock != http.StatusForbidden {
+		t.Fatalf("改密后旧密码应失效(403)，实际=%d", oldUnlock)
+	}
+	if newUnlock, _ := doJSON(http.MethodPost, "/api/vault/unlock", map[string]any{"password": "PassPhase2!"}); newUnlock != http.StatusOK {
+		t.Fatalf("改密后新密码解锁失败: code=%d", newUnlock)
+	}
+
+	credRow, err := st.GetCredential(ctx, "acc-rekey")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := v2.OpenCredential("acc-rekey", credRow.Cipher, credRow.Nonce)
+	if err != nil || string(opened) != credSecret {
+		t.Fatalf("O(1) 改密重封装后原账号凭据解密失败: err=%v got=%q", err, string(opened))
+	}
+
+	// 7. 关闭主密码后验证新建 Vault 空口令可直接解锁。
+	disCode, disRaw := doJSON(http.MethodPost, "/api/vault/master-password", map[string]any{
+		"action":           "disable",
+		"current_password": "PassPhase2!",
+	})
+	if disCode != http.StatusOK {
+		t.Fatalf("关闭主密码失败: code=%d body=%s", disCode, string(disRaw))
+	}
+	var disDTO VaultStatusDTO
+	_ = json.Unmarshal(disRaw, &disDTO)
+	if disDTO.HasMasterPassword {
+		t.Fatalf("关闭主密码后 has_master_password 应为 false: %+v", disDTO)
+	}
+
+	vmFinal, err := st.GetVaultMeta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v3 := vault.New(sealer)
+	if err := v3.Unlock(vault.Envelope{
+		HasMasterPwd: vmFinal.HasMasterPwd,
+		WrappedDEK:   vmFinal.WrappedDEK,
+		Nonce:        vmFinal.Nonce,
+		Salt:         vmFinal.Salt,
+	}, ""); err != nil {
+		t.Fatalf("关闭主密码后无口令解锁应成功: %v", err)
+	}
+}
+
+func TestProbesSummaryAndRunEndpoints(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "probes-api.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sealer, _ := vault.NewMemorySealer()
+	v := vault.New(sealer)
+	env, _ := v.InitNew("")
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	cBlob, cNonce, _ := v.SealCredential("acc-probe-1", []byte(`{"cookie":"mock"}`))
+	_ = st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-probe-1",
+		Driver:        "Quark",
+		Label:         "探针测试夸克",
+		PrimaryDriver: "Quark",
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: "acc-probe-1",
+		Cipher:    cBlob,
+		Nonce:     cNonce,
+	})
+
+	var failMode atomic.Bool
+	failMode.Store(true)
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      v,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched := driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
+		Store:          st,
+		Vault:          v,
+		DisableStagger: true,
+		ProbeFunc: func(_ context.Context, _ store.Account) (bool, error) {
+			if failMode.Load() {
+				return false, errs.Wrap(errs.ErrNeedRelogin, "Quark", "list", nil)
+			}
+			return false, nil
+		},
+		OnAccountEvent: srv.HandleProbeEvent,
+	})
+	srv.SetProbeScheduler(sched)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(ctx) })
+
+	cli := &http.Client{}
+	doJSON := func(method, path string, body any) (int, []byte) {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// 连续手动巡检 3 次失败后，摘要必须出现 1 条告警（need_relogin）及 3 条人话建议。
+	for i := 0; i < 3; i++ {
+		code, raw := doJSON(http.MethodPost, "/api/probes/run", map[string]any{})
+		if code != http.StatusOK {
+			t.Fatalf("POST /api/probes/run 第 %d 次失败: code=%d body=%s", i+1, code, string(raw))
+		}
+	}
+
+	sumCode, sumRaw := doJSON(http.MethodGet, "/api/probes/summary", nil)
+	if sumCode != http.StatusOK {
+		t.Fatalf("GET /api/probes/summary 失败: code=%d body=%s", sumCode, string(sumRaw))
+	}
+	var sumDTO ProbesSummaryDTO
+	_ = json.Unmarshal(sumRaw, &sumDTO)
+	if sumDTO.AlertCount != 1 || sumDTO.NeedReloginCount != 1 || len(sumDTO.Alerts) != 1 || len(sumDTO.Alerts[0].Advice.Reasons) != 3 {
+		t.Fatalf("探针连续 3 次失败后摘要未命中告警: %+v", sumDTO)
+	}
+	logs, lErr := st.ListRecentProbes(ctx, "acc-probe-1", 10)
+	if lErr != nil || len(logs) != 3 || logs[0].OK {
+		t.Fatalf("probe_log 期望落库 3 条失败记录: len=%d err=%v logs=%+v", len(logs), lErr, logs)
+	}
+
+	// 账号列表同步变更为 need_relogin。
+	_, accRaw := doJSON(http.MethodGet, "/api/accounts", nil)
+	if !strings.Contains(string(accRaw), `"need_relogin"`) {
+		t.Fatalf("期望账号列表状态变为 need_relogin: %s", string(accRaw))
+	}
+
+	// 恢复成功后再次单账号巡检：告警清零，账号状态回到 ok。
+	failMode.Store(false)
+	recCode, recRaw := doJSON(http.MethodPost, "/api/probes/run", map[string]any{"account_id": "acc-probe-1"})
+	if recCode != http.StatusOK {
+		t.Fatalf("恢复后单账号巡检失败: code=%d body=%s", recCode, string(recRaw))
+	}
+	var recDTO ProbesSummaryDTO
+	_ = json.Unmarshal(recRaw, &recDTO)
+	if recDTO.AlertCount != 0 || recDTO.NeedReloginCount != 0 || len(recDTO.Items) != 1 || recDTO.Items[0].AccountStatus != "ok" {
+		t.Fatalf("恢复后探针告警未清零: %+v", recDTO)
+	}
+}
+

@@ -3,12 +3,15 @@ import { computed, onMounted, ref } from 'vue'
 import {
   Activity,
   Copy,
+  KeyRound,
   Link2,
+  Lock,
   Play,
   QrCode,
   RefreshCw,
   Save,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   Wifi
 } from 'lucide-vue-next'
@@ -18,23 +21,27 @@ import {
   type ExternalRPCPresetItem,
   type LANGatewayStatus,
   type PairedPeerItem,
-  type PairQRCreateResponse
+  type PairQRCreateResponse,
+  type VaultStatusResponse
 } from '../api/client'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpRow from '../components/RpRow.vue'
+import RpSegmented, { type SegmentedOption } from '../components/RpSegmented.vue'
 import RpSheet from '../components/RpSheet.vue'
 import RpSwitch from '../components/RpSwitch.vue'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 
-defineProps<{
+const props = defineProps<{
   theme: ThemeMode
   gatewayAddr: string
+  vaultStatus?: VaultStatusResponse | null
 }>()
 
 const emit = defineEmits<{
   'update:theme': [mode: ThemeMode]
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
+  vaultChanged: [status: VaultStatusResponse]
 }>()
 
 const lanCandidates = ref<string[]>([])
@@ -77,6 +84,92 @@ const extPresets = ref<ExternalRPCPresetItem[]>([
 ])
 const extOS = ref('windows')
 const extBusy = ref(false)
+
+// 主密码双因子保险箱管理 (D-017)
+const localVaultStatus = ref<VaultStatusResponse | null>(null)
+const effectiveVaultStatus = computed(() => props.vaultStatus ?? localVaultStatus.value)
+const hasMasterPwd = computed(() => Boolean(effectiveVaultStatus.value?.has_master_password))
+const vaultActionTab = ref<'change' | 'disable'>('change')
+const vaultSegOptions: SegmentedOption[] = [
+  { value: 'change', label: '修改主密码' },
+  { value: 'disable', label: '关闭主密码' }
+]
+const vaultCurPwd = ref('')
+const vaultNewPwd = ref('')
+const vaultConfirmPwd = ref('')
+const vaultBusy = ref(false)
+
+async function loadVaultStatus() {
+  try {
+    const st = await api.getVaultStatus()
+    localVaultStatus.value = st
+    emit('vaultChanged', st)
+  } catch {
+    // 保持其余设置区块正常显示
+  }
+}
+
+async function handleSubmitMasterPassword() {
+  const action: 'enable' | 'change' | 'disable' = !hasMasterPwd.value
+    ? 'enable'
+    : vaultActionTab.value
+
+  if ((action === 'change' || action === 'disable') && !vaultCurPwd.value) {
+    emit('notify', 'warn', '请输入当前主密码以验证身份')
+    return
+  }
+  if (action === 'enable' || action === 'change') {
+    if (vaultNewPwd.value.length < 8) {
+      emit('notify', 'warn', '主密码长度至少为 8 位')
+      return
+    }
+    if (vaultNewPwd.value !== vaultConfirmPwd.value) {
+      emit('notify', 'warn', '两次输入的新主密码不一致')
+      return
+    }
+  }
+
+  vaultBusy.value = true
+  try {
+    const st = await api.updateMasterPassword({
+      action,
+      current_password: vaultCurPwd.value || undefined,
+      new_password: action === 'disable' ? undefined : vaultNewPwd.value
+    })
+    vaultCurPwd.value = ''
+    vaultNewPwd.value = ''
+    vaultConfirmPwd.value = ''
+    localVaultStatus.value = st
+    emit('vaultChanged', st)
+    if (action === 'enable') {
+      emit('notify', 'success', '已开启主密码双因子保护，下次启动将进入锁定解锁屏')
+    } else if (action === 'change') {
+      emit('notify', 'success', '主密码已更新并完成 O(1) 密钥信封重封装')
+    } else {
+      emit('notify', 'info', '已关闭主密码双因子保护，恢复平台硬件密钥自动解锁')
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '更新主密码配置失败')
+  } finally {
+    vaultBusy.value = false
+  }
+}
+
+async function handleLockVaultNow() {
+  vaultBusy.value = true
+  try {
+    const st = await api.lockVault()
+    vaultCurPwd.value = ''
+    vaultNewPwd.value = ''
+    vaultConfirmPwd.value = ''
+    localVaultStatus.value = st
+    emit('vaultChanged', st)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '锁定保险箱失败')
+  } finally {
+    vaultBusy.value = false
+  }
+}
 
 async function loadPairingState() {
   try {
@@ -263,7 +356,7 @@ async function handleTestExternalRPC() {
 }
 
 onMounted(async () => {
-  await Promise.all([loadPairingState(), loadExternalBridgeSettings()])
+  await Promise.all([loadVaultStatus(), loadPairingState(), loadExternalBridgeSettings()])
   // 支持 Android 系统相机扫码唤起 rockpan://pair 深链后经 URL Hash/Query 自动带入
   const params = new URLSearchParams(window.location.search)
   const incomingPair = params.get('pair_uri')
@@ -298,6 +391,118 @@ onMounted(async () => {
           </select>
         </template>
       </RpRow>
+    </RpInsetList>
+
+    <!-- D-017：Vault 主密码双因子保险箱开关、O(1) 改密与立即锁定 -->
+    <RpInsetList
+      title="主密码双因子保险箱 (D-017)"
+      footer="开启后，每次启动 RockPan 需先输入主密码解封 DEK 后才激活自动挂载；修改主密码仅 O(1) 重封装 DEK，不重写账号凭据，主密码永不落盘。"
+    >
+      <RpRow
+        :title="hasMasterPwd ? '主密码双因子保护：已开启' : '主密码双因子保护：未开启'"
+        :subtitle="
+          hasMasterPwd
+            ? '重启或手动锁定后需输入主密码解锁；也支持通过环境变量 ROCKPAN_MASTER_PASSWORD 无头自动解封'
+            : '当前仅使用本机平台硬件密钥（DPAPI / Keystore / Keyfile）自动解锁，建议为高敏感网盘开启主密码'
+        "
+        :status-dot="hasMasterPwd ? 'ok' : 'idle'"
+      >
+        <template #icon>
+          <ShieldCheck :size="18" :stroke-width="1.6" />
+        </template>
+        <template v-if="hasMasterPwd" #trailing>
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="vaultBusy"
+            aria-label="立即锁定保险箱"
+            @click="handleLockVaultNow"
+          >
+            <Lock :size="15" :stroke-width="1.5" />
+            <span>立即锁定</span>
+          </button>
+        </template>
+      </RpRow>
+
+      <form class="rp-pair-panel" @submit.prevent="handleSubmitMasterPassword">
+        <div v-if="hasMasterPwd" class="rp-vault-seg-wrap">
+          <RpSegmented
+            :model-value="vaultActionTab"
+            :options="vaultSegOptions"
+            aria-label="选择主密码操作类型"
+            :disabled="vaultBusy"
+            @update:model-value="(val) => (vaultActionTab = val as 'change' | 'disable')"
+          />
+        </div>
+
+        <div class="rp-pair-panel__row">
+          <div v-if="hasMasterPwd" class="rp-pair-panel__field">
+            <label class="rp-label" for="vault-cur-pwd">当前主密码</label>
+            <input
+              id="vault-cur-pwd"
+              v-model="vaultCurPwd"
+              type="password"
+              class="rp-input"
+              autocomplete="current-password"
+              placeholder="请输入当前主密码"
+              :disabled="vaultBusy"
+            />
+          </div>
+
+          <template v-if="!hasMasterPwd || vaultActionTab === 'change'">
+            <div class="rp-pair-panel__field">
+              <label class="rp-label" for="vault-new-pwd">
+                {{ hasMasterPwd ? '新主密码（≥8 位）' : '设置主密码（≥8 位）' }}
+              </label>
+              <input
+                id="vault-new-pwd"
+                v-model="vaultNewPwd"
+                type="password"
+                class="rp-input"
+                autocomplete="new-password"
+                placeholder="至少 8 位字符（建议字母+数字+符号）"
+                :disabled="vaultBusy"
+              />
+            </div>
+            <div class="rp-pair-panel__field">
+              <label class="rp-label" for="vault-confirm-pwd">确认主密码</label>
+              <input
+                id="vault-confirm-pwd"
+                v-model="vaultConfirmPwd"
+                type="password"
+                class="rp-input"
+                autocomplete="new-password"
+                placeholder="再次输入以确认"
+                :disabled="vaultBusy"
+              />
+            </div>
+          </template>
+        </div>
+
+        <p v-if="hasMasterPwd && vaultActionTab === 'disable'" class="rp-hint rp-vault-warn">
+          关闭主密码后，本机将退回仅靠操作系统当前登录凭据自动解锁模式。
+        </p>
+
+        <div class="rp-pair-panel__actions">
+          <button
+            type="submit"
+            class="rp-btn"
+            :class="hasMasterPwd && vaultActionTab === 'disable' ? 'rp-btn--ghost' : 'rp-btn--primary'"
+            :disabled="vaultBusy"
+          >
+            <KeyRound :size="15" :stroke-width="1.5" />
+            <span>
+              {{
+                !hasMasterPwd
+                  ? '开启主密码保护'
+                  : vaultActionTab === 'change'
+                    ? '保存新主密码'
+                    : '确认关闭主密码'
+              }}
+            </span>
+          </button>
+        </div>
+      </form>
     </RpInsetList>
 
     <!-- D-016：本机网关 HMAC 免密流 → 外部下载器 RPC 与桌面播放器联动 -->
@@ -879,5 +1084,15 @@ onMounted(async () => {
   font-size: var(--text-footnote);
   color: var(--color-label-secondary);
   cursor: pointer;
+}
+
+.rp-vault-seg-wrap {
+  display: flex;
+  align-items: center;
+}
+
+.rp-vault-warn {
+  margin: 0;
+  color: var(--color-orange);
 }
 </style>

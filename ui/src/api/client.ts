@@ -381,6 +381,58 @@ export interface ExternalOpenPlayerResponse {
   message: string
 }
 
+export interface VaultStatusResponse {
+  initialized: boolean
+  has_master_password: boolean
+  unlocked: boolean
+  locked: boolean
+  updated_at: number
+}
+
+export interface ProbeAdviceItem {
+  title: string
+  reasons?: string[]
+  action: 'relogin' | 'retry' | 'check_proxy' | 'backup_active' | 'none'
+}
+
+export interface ProbeAccountSnapshot {
+  account_id: string
+  driver: string
+  label: string
+  primary_driver: string
+  backup_driver: string
+  account_status: string
+  consecutive_failures: number
+  alert_active: boolean
+  backup_active: boolean
+  last_probe_ts: number
+  last_ok: boolean
+  last_latency_ms: number
+  last_err_code: string
+  advice: ProbeAdviceItem
+}
+
+export interface ProbesSummaryResponse {
+  total_accounts: number
+  alert_count: number
+  degraded_count: number
+  need_relogin_count: number
+  items: ProbeAccountSnapshot[]
+  alerts: ProbeAccountSnapshot[]
+}
+
+export class APIError extends Error {
+  status: number
+  code?: string
+
+  constructor(message: string, status: number, code?: string) {
+    super(message)
+    this.name = 'APIError'
+    this.status = status
+    this.code = code
+  }
+}
+
 export interface AndroidHostBridge {
   hapticTick?: () => void
   openKeepAliveSettings?: (intentAction: string, vendorComponent?: string) => boolean
@@ -423,12 +475,46 @@ async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   const payload = await resp.json().catch(() => ({}))
   if (!resp.ok) {
     const msg = typeof payload?.error === 'string' ? payload.error : `请求失败 (${resp.status})`
-    throw new Error(msg)
+    const code = typeof payload?.code === 'string' ? payload.code : undefined
+    throw new APIError(msg, resp.status, code)
   }
   return payload as T
 }
 
 export const api = {
+  getVaultStatus(): Promise<VaultStatusResponse> {
+    return requestJSON<VaultStatusResponse>('/api/vault/status')
+  },
+  unlockVault(password: string): Promise<VaultStatusResponse> {
+    return requestJSON<VaultStatusResponse>('/api/vault/unlock', {
+      method: 'POST',
+      body: JSON.stringify({ password })
+    })
+  },
+  updateMasterPassword(body: {
+    action: 'enable' | 'change' | 'disable'
+    current_password?: string
+    new_password?: string
+  }): Promise<VaultStatusResponse> {
+    return requestJSON<VaultStatusResponse>('/api/vault/master-password', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  lockVault(): Promise<VaultStatusResponse> {
+    return requestJSON<VaultStatusResponse>('/api/vault/lock', {
+      method: 'POST'
+    })
+  },
+  getProbesSummary(): Promise<ProbesSummaryResponse> {
+    return requestJSON<ProbesSummaryResponse>('/api/probes/summary')
+  },
+  runProbes(accountId?: string): Promise<ProbesSummaryResponse> {
+    return requestJSON<ProbesSummaryResponse>('/api/probes/run', {
+      method: 'POST',
+      body: JSON.stringify(accountId ? { account_id: accountId } : {})
+    })
+  },
   getPreflight(): Promise<PreflightResponse> {
     return requestJSON<PreflightResponse>('/api/preflight')
   },

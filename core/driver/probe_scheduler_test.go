@@ -1,0 +1,291 @@
+package driver_test
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/store"
+	"github.com/lcq3327/rockpan/core/vault"
+)
+
+func setupProbeTestStoreAndVault(t *testing.T) (*store.Store, *vault.Vault) {
+	t.Helper()
+	tmp := t.TempDir()
+	ctx := context.Background()
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "probe.db"))
+	if err != nil {
+		t.Fatalf("store.Open 失败: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = st.Close()
+	})
+
+	sealer, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatalf("NewMemorySealer 失败: %v", err)
+	}
+	v := vault.New(sealer)
+	if _, err := v.InitNew(""); err != nil {
+		t.Fatalf("InitNew 失败: %v", err)
+	}
+	return st, v
+}
+
+func seedProbeAccount(t *testing.T, st *store.Store, v *vault.Vault, acc store.Account) {
+	t.Helper()
+	ctx := context.Background()
+	cipherBlob, nonce, err := v.SealCredential(acc.ID, []byte(`{"token":"mock_secret"}`))
+	if err != nil {
+		t.Fatalf("SealCredential 失败: %v", err)
+	}
+	if err := st.SaveAccountWithCredential(ctx, acc, store.Credential{
+		AccountID: acc.ID,
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	}); err != nil {
+		t.Fatalf("SaveAccountWithCredential 失败: %v", err)
+	}
+}
+
+func TestProbeSchedulerThresholdsAndRecovery(t *testing.T) {
+	st, v := setupProbeTestStoreAndVault(t)
+	ctx := context.Background()
+
+	seedProbeAccount(t, st, v, store.Account{
+		ID:            "acc-ok",
+		Driver:        "BaiduNetdisk",
+		Label:         "健康百度盘",
+		PrimaryDriver: "BaiduNetdisk",
+		Status:        "ok",
+	})
+	seedProbeAccount(t, st, v, store.Account{
+		ID:            "acc-relogin",
+		Driver:        "Quark",
+		Label:         "掉线夸克盘",
+		PrimaryDriver: "Quark",
+		Status:        "ok",
+	})
+	seedProbeAccount(t, st, v, store.Account{
+		ID:            "acc-net",
+		Driver:        "GoogleDrive",
+		Label:         "波动谷歌盘",
+		PrimaryDriver: "GoogleDrive",
+		Status:        "ok",
+	})
+
+	var mu sync.Mutex
+	results := map[string]error{
+		"acc-ok":      nil,
+		"acc-relogin": errs.Wrap(errs.ErrNeedRelogin, "Quark", "list", nil),
+		"acc-net":     errs.Wrap(errs.ErrNetwork, "GoogleDrive", "list", nil),
+	}
+
+	var events []driver.ProbeAccountSnapshot
+	sched := driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
+		Store:          st,
+		Vault:          v,
+		DisableStagger: true,
+		FailThreshold:  3,
+		ProbeFunc: func(_ context.Context, acc store.Account) (bool, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return false, results[acc.ID]
+		},
+		OnAccountEvent: func(snap driver.ProbeAccountSnapshot) {
+			mu.Lock()
+			events = append(events, snap)
+			mu.Unlock()
+		},
+	})
+
+	// 第 1、2 次失败不应立即触发告警，状态仍保持 ok。
+	for round := 1; round <= 2; round++ {
+		snaps, err := sched.RunNow(ctx)
+		if err != nil {
+			t.Fatalf("第 %d 轮 RunNow 失败: %v", round, err)
+		}
+		if len(snaps) != 3 {
+			t.Fatalf("第 %d 轮快照数量期望 3，实际=%d", round, len(snaps))
+		}
+		for _, sn := range snaps {
+			if sn.AlertActive {
+				t.Fatalf("第 %d 轮不应提前触发告警: %+v", round, sn)
+			}
+			if sn.AccountID != "acc-ok" && sn.ConsecutiveErr != round {
+				t.Fatalf("账号 %s 连续失败次数期望 %d，实际=%d", sn.AccountID, round, sn.ConsecutiveErr)
+			}
+		}
+	}
+
+	// 第 3 次失败触发告警，且按错误类更新账号状态及生成 3 条人话建议。
+	snaps3, err := sched.RunNow(ctx)
+	if err != nil {
+		t.Fatalf("第 3 轮 RunNow 失败: %v", err)
+	}
+	byID := make(map[string]driver.ProbeAccountSnapshot, len(snaps3))
+	for _, sn := range snaps3 {
+		byID[sn.AccountID] = sn
+	}
+
+	if byID["acc-ok"].AlertActive || byID["acc-ok"].AccountStatus != "ok" {
+		t.Fatalf("健康账号状态异常: %+v", byID["acc-ok"])
+	}
+	if !byID["acc-relogin"].AlertActive || byID["acc-relogin"].AccountStatus != "need_relogin" || len(byID["acc-relogin"].Advice.Reasons) != 3 {
+		t.Fatalf("掉线账号未触发 need_relogin 或 3 条建议: %+v", byID["acc-relogin"])
+	}
+	if !byID["acc-net"].AlertActive || byID["acc-net"].AccountStatus != "degraded" || byID["acc-net"].Advice.Action != "check_proxy" || len(byID["acc-net"].Advice.Reasons) != 3 {
+		t.Fatalf("GoogleDrive 网络故障未触发 degraded/check_proxy: %+v", byID["acc-net"])
+	}
+
+	logs, err := st.ListRecentProbes(ctx, "acc-relogin", 10)
+	if err != nil || len(logs) != 3 || logs[0].OK || logs[0].ErrCode != "need_relogin" {
+		t.Fatalf("probe_log 落库结果不符合预期: len=%d err=%v logs=%+v", len(logs), err, logs)
+	}
+	okLogs, err := st.ListRecentProbes(ctx, "acc-ok", 10)
+	if err != nil || len(okLogs) != 3 || !okLogs[0].OK || okLogs[0].ErrCode != "" {
+		t.Fatalf("健康账号 probe_log 不符预期: len=%d err=%v logs=%+v", len(okLogs), err, okLogs)
+	}
+
+	// 模拟第 4 轮探活恢复成功：连续失败清零、告警消除、账号状态自动回到 ok。
+	mu.Lock()
+	results["acc-relogin"] = nil
+	results["acc-net"] = nil
+	mu.Unlock()
+
+	snaps4, err := sched.RunNow(ctx)
+	if err != nil {
+		t.Fatalf("第 4 轮 RunNow 失败: %v", err)
+	}
+	for _, sn := range snaps4 {
+		if sn.AlertActive || sn.ConsecutiveErr != 0 || sn.AccountStatus != "ok" {
+			t.Fatalf("恢复后账号 %s 应重置告警并回 ok: %+v", sn.AccountID, sn)
+		}
+	}
+	accDB, err := st.GetAccount(ctx, "acc-relogin")
+	if err != nil || accDB.Status != "ok" {
+		t.Fatalf("数据库账号状态应已恢复 ok: acc=%+v err=%v", accDB, err)
+	}
+}
+
+func TestProbeSchedulerCloud189BackupDegradedAndRecovery(t *testing.T) {
+	st, v := setupProbeTestStoreAndVault(t)
+	ctx := context.Background()
+
+	seedProbeAccount(t, st, v, store.Account{
+		ID:            "acc-189",
+		Driver:        "189CloudPC",
+		Label:         "天翼主备测试",
+		PrimaryDriver: "189CloudPC",
+		BackupDriver:  "189Cloud",
+		Status:        "ok",
+	})
+
+	var backupFlag atomic.Bool
+	backupFlag.Store(true)
+
+	sched := driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
+		Store:          st,
+		Vault:          v,
+		DisableStagger: true,
+		ProbeFunc: func(_ context.Context, _ store.Account) (bool, error) {
+			return backupFlag.Load(), nil
+		},
+	})
+
+	snap, err := sched.RunAccount(ctx, "acc-189")
+	if err != nil {
+		t.Fatalf("RunAccount 失败: %v", err)
+	}
+	if !snap.BackupActive || !snap.AlertActive || snap.AccountStatus != "degraded" || snap.LastErrCode != driver.ProbeErrBackupDegraded || len(snap.Advice.Reasons) != 3 {
+		t.Fatalf("天翼切备状态异常: %+v", snap)
+	}
+
+	logs, err := st.ListRecentProbes(ctx, "acc-189", 5)
+	if err != nil || len(logs) != 1 || !logs[0].OK || logs[0].ErrCode != driver.ProbeErrBackupDegraded {
+		t.Fatalf("天翼切备 probe_log 记录异常: %+v err=%v", logs, err)
+	}
+
+	// 主驱动恢复后自动恢复为 ok。
+	backupFlag.Store(false)
+	snap2, err := sched.RunAccount(ctx, "acc-189")
+	if err != nil {
+		t.Fatalf("主驱动恢复后 RunAccount 失败: %v", err)
+	}
+	if snap2.BackupActive || snap2.AlertActive || snap2.AccountStatus != "ok" {
+		t.Fatalf("主驱动恢复后状态应回 ok: %+v", snap2)
+	}
+}
+
+func TestProbeSchedulerSkipsLockedVaultAndStopsCleanly(t *testing.T) {
+	st, v := setupProbeTestStoreAndVault(t)
+	ctx := context.Background()
+
+	seedProbeAccount(t, st, v, store.Account{
+		ID:            "acc-lock",
+		Driver:        "139Yun",
+		Label:         "锁定跳过测试",
+		PrimaryDriver: "139Yun",
+		Status:        "ok",
+	})
+
+	var probeCalls atomic.Int32
+	sched := driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
+		Store:          st,
+		Vault:          v,
+		InitialDelay:   15 * time.Millisecond,
+		Interval:       25 * time.Millisecond,
+		DisableStagger: true,
+		ProbeFunc: func(_ context.Context, _ store.Account) (bool, error) {
+			probeCalls.Add(1)
+			return false, nil
+		},
+	})
+	t.Cleanup(sched.Stop)
+
+	v.Lock()
+	if _, err := sched.RunNow(ctx); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("锁定态调用 RunNow 期望返回 ErrVaultLocked，实际=%v", err)
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("锁定态不应触发任何外部探活调用，实际=%d", probeCalls.Load())
+	}
+
+	// 后台循环在锁定态下持续跳过；解锁后立即在下一跳执行。
+	sched.Start(ctx)
+	time.Sleep(50 * time.Millisecond)
+	if probeCalls.Load() != 0 {
+		t.Fatalf("后台协程锁定态下不应执行探活，实际=%d", probeCalls.Load())
+	}
+
+	vm, err := st.GetVaultMeta(ctx)
+	if err == nil {
+		_ = v.Unlock(vault.Envelope{
+			HasMasterPwd: vm.HasMasterPwd,
+			WrappedDEK:   vm.WrappedDEK,
+			Nonce:        vm.Nonce,
+			Salt:         vm.Salt,
+		}, "")
+	} else {
+		_, _ = v.InitNew("")
+	}
+
+	deadline := time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if probeCalls.Load() >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if probeCalls.Load() < 1 {
+		t.Fatalf("解锁后后台探针应在周期内执行，实际调用次数=%d", probeCalls.Load())
+	}
+	sched.Stop()
+}

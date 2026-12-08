@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref } from 'vue'
 import {
+  Activity,
   Check,
   Copy,
   Download,
@@ -22,6 +23,8 @@ import {
   type AccountItem,
   type MountItem,
   type OAuthLinkSession,
+  type ProbeAccountSnapshot,
+  type ProbesSummaryResponse,
   type ScanLoginStatus
 } from '../api/client'
 import RpFileBrowserSheet, {
@@ -39,12 +42,14 @@ const props = defineProps<{
   freeLetters: string[]
   loading: boolean
   selectedMountId?: string | null
+  probes?: ProbeAccountSnapshot[]
 }>()
 
 const emit = defineEmits<{
   reload: []
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
   selectMount: [mount: MountItem]
+  probesUpdated: [summary: ProbesSummaryResponse]
 }>()
 
 type LoginTab = 'scan' | 'sms' | 'link' | 'token'
@@ -724,6 +729,54 @@ function statusDotForAccount(status: string): 'ok' | 'degraded' | 'error' | 'idl
   return 'idle'
 }
 
+const probeRunning = ref(false)
+const probingAccountId = ref('')
+
+const probeByAccount = computed(() => {
+  const m = new Map<string, ProbeAccountSnapshot>()
+  for (const p of props.probes ?? []) {
+    m.set(p.account_id, p)
+  }
+  return m
+})
+
+function probeSubtitleSuffix(acc: AccountItem): string {
+  const p = probeByAccount.value.get(acc.id)
+  if (!p || p.last_probe_ts <= 0) return ''
+  if (p.backup_active) return ' · 主驱动降级，备驱动运行中'
+  if (p.last_ok) return ` · 最近探活健康 (${p.last_latency_ms}ms)`
+  return ` · 最近探活异常 (连续 ${p.consecutive_failures} 次)`
+}
+
+async function handleRunProbes(accountId?: string) {
+  probeRunning.value = true
+  probingAccountId.value = accountId || ''
+  try {
+    const res = await api.runProbes(accountId)
+    emit('probesUpdated', res)
+    emit('reload')
+    if (accountId) {
+      const target = res.items.find((it) => it.account_id === accountId)
+      if (target && !target.last_ok) {
+        emit('notify', 'warn', `${target.label || target.driver} 探活异常：${target.advice?.title || target.last_err_code}`)
+      } else if (target?.backup_active) {
+        emit('notify', 'warn', `${target.label || target.driver} 当前处于备驱动降级运行`)
+      } else {
+        emit('notify', 'success', '单账号健康巡检通过')
+      }
+    } else if (res.alert_count > 0) {
+      emit('notify', 'warn', `巡检完成：发现 ${res.alert_count} 个账号需要关注`)
+    } else {
+      emit('notify', 'success', `巡检完成：${res.total_accounts} 个账号全部健康`)
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '执行健康巡检失败')
+  } finally {
+    probeRunning.value = false
+    probingAccountId.value = ''
+  }
+}
+
 async function handleSubmitSmsPatch() {
   if (!smsTargetAccount.value || !smsCodeInput.value.trim()) return
   busy.value = true
@@ -930,6 +983,17 @@ async function handleExportDiagnostics() {
       </div>
       <div class="rp-view__actions">
         <button
+          v-if="accounts.length > 0"
+          type="button"
+          class="rp-btn rp-btn--secondary"
+          :disabled="probeRunning"
+          aria-label="一键巡检全部已绑定网盘账号健康状态"
+          @click="handleRunProbes()"
+        >
+          <Activity :size="16" :stroke-width="1.5" />
+          <span>{{ probeRunning && !probingAccountId ? '正在巡检…' : '一键巡检' }}</span>
+        </button>
+        <button
           type="button"
           class="rp-btn rp-btn--ghost"
           :disabled="exportingDiag"
@@ -1098,10 +1162,33 @@ async function handleExportDiagnostics() {
         v-for="acc in accounts"
         :key="acc.id"
         :title="acc.label"
-        :subtitle="`${acc.primary_driver}${acc.backup_driver ? ' → 备 ' + acc.backup_driver : ''}${acc.proxy ? ' · 独立代理 ' + acc.proxy : ' · 本机直连'}${acc.status_msg ? ' · ' + acc.status_msg : ''}`"
+        :subtitle="`${acc.primary_driver}${acc.backup_driver ? ' → 备 ' + acc.backup_driver : ''}${acc.proxy ? ' · 独立代理 ' + acc.proxy : ' · 本机直连'}${probeSubtitleSuffix(acc)}${acc.status_msg ? ' · ' + acc.status_msg : ''}`"
         :status-dot="statusDotForAccount(acc.status)"
       >
+        <template #extra>
+          <div
+            v-if="probeByAccount.get(acc.id)?.alert_active && probeByAccount.get(acc.id)?.advice?.reasons?.length"
+            class="rp-acc-advice"
+          >
+            <div class="rp-acc-advice__title">{{ probeByAccount.get(acc.id)?.advice.title }}</div>
+            <ul class="rp-acc-advice__list">
+              <li v-for="(r, idx) in probeByAccount.get(acc.id)?.advice.reasons" :key="idx">
+                {{ r }}
+              </li>
+            </ul>
+          </div>
+        </template>
         <template #trailing>
+          <button
+            type="button"
+            class="rp-btn rp-btn--ghost"
+            :disabled="probeRunning"
+            :aria-label="`立即巡检账号 ${acc.label}`"
+            @click="handleRunProbes(acc.id)"
+          >
+            <Activity :size="15" :stroke-width="1.5" />
+            <span>{{ probeRunning && probingAccountId === acc.id ? '巡检中…' : '巡检' }}</span>
+          </button>
           <button
             v-if="acc.driver === '189CloudPC' || acc.driver === '139Yun'"
             type="button"
@@ -2051,5 +2138,30 @@ async function handleExportDiagnostics() {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
+}
+
+.rp-acc-advice {
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-orange-tint);
+}
+
+.rp-acc-advice__title {
+  font-size: var(--text-footnote);
+  font-weight: 700;
+  color: var(--color-label-primary);
+  margin-bottom: var(--space-1);
+}
+
+.rp-acc-advice__list {
+  margin: 0;
+  padding-left: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
 }
 </style>

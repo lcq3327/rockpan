@@ -2,21 +2,29 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   FolderOpen,
+  Lock,
   Maximize2,
   Minimize2,
   Pause,
   Pin,
   Play,
+  RefreshCw,
   Send,
-  Trash2
+  ShieldAlert,
+  Trash2,
+  Unlock
 } from 'lucide-vue-next'
 import {
   api,
+  APIError,
   type AccountItem,
   type DesktopHostState,
   type MountItem,
   type PreflightResponse,
+  type ProbeAccountSnapshot,
+  type ProbesSummaryResponse,
   type ProfileSpecItem,
+  type VaultStatusResponse,
   type XferEngineSummary,
   type XferTaskItem
 } from './api/client'
@@ -52,6 +60,18 @@ const activeTransfersCount = ref(0)
 const xferRefreshTick = ref(0)
 let lastTelemetryAt = 0
 let telemetryTimer: number | null = null
+
+// Vault 主密码锁定态与后台健康探针预警状态 (D-017)
+const vaultStatus = ref<VaultStatusResponse | null>(null)
+const vaultLocked = computed(() => Boolean(vaultStatus.value?.locked))
+const unlockPassInput = ref('')
+const unlockBusy = ref(false)
+const unlockErrMsg = ref('')
+
+const probeSummary = ref<ProbesSummaryResponse | null>(null)
+const probeRunning = ref(false)
+const probeAlerts = computed<ProbeAccountSnapshot[]>(() => probeSummary.value?.alerts ?? [])
+let probePollTimer: number | null = null
 
 export interface IncomingShareIntent extends ShareTriggerPayload {
   seq: number
@@ -302,6 +322,7 @@ function handleTelemetryUpdate(payload: {
 }
 
 async function refreshTelemetry(force = false) {
+  if (vaultLocked.value) return
   if (!force && Date.now() - lastTelemetryAt < 1400) return
   try {
     const res = await api.listXferTasks()
@@ -309,8 +330,8 @@ async function refreshTelemetry(force = false) {
       tasks: res.tasks,
       summary: res.summary ?? null
     })
-  } catch {
-    // 后台遥测轮询静默容错，避免干扰当前页面操作
+  } catch (err) {
+    syncLockedOn423(err)
   }
 }
 
@@ -494,6 +515,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 async function handleGlobalPaste(ev: ClipboardEvent) {
+  if (vaultLocked.value) return
   const cb = ev.clipboardData
   if (!cb) return
 
@@ -555,7 +577,62 @@ async function handleGlobalPaste(ev: ClipboardEvent) {
   }
 }
 
+function clearUnlockedState() {
+  accounts.value = []
+  mounts.value = []
+  liveTasks.value = []
+  xferSummary.value = null
+  activeTransfersCount.value = 0
+  probeSummary.value = null
+  inspectorSelection.value = null
+}
+
+function syncLockedOn423(err: unknown): boolean {
+  if (err instanceof APIError && err.status === 423) {
+    vaultStatus.value = {
+      initialized: true,
+      has_master_password: true,
+      unlocked: false,
+      locked: true,
+      updated_at: Date.now()
+    }
+    clearUnlockedState()
+    return true
+  }
+  return false
+}
+
+async function loadProbesSummary() {
+  if (vaultLocked.value) return
+  try {
+    probeSummary.value = await api.getProbesSummary()
+  } catch (err) {
+    syncLockedOn423(err)
+  }
+}
+
+async function handleRunProbesFromBanner() {
+  probeRunning.value = true
+  try {
+    const res = await api.runProbes()
+    probeSummary.value = res
+    await loadAll()
+    if (res.alert_count === 0) {
+      showBanner('success', '全账号巡检通过，异常告警已解除')
+    } else {
+      showBanner('warn', `巡检完成：仍有 ${res.alert_count} 个账号存在异常`)
+    }
+  } catch (err) {
+    if (!syncLockedOn423(err)) {
+      showBanner('error', err instanceof Error ? err.message : '执行健康巡检失败')
+    }
+  } finally {
+    probeRunning.value = false
+  }
+}
+
 async function loadAll() {
+  if (vaultLocked.value) return
   loading.value = true
   try {
     const [pf, accRes, mntRes] = await Promise.all([
@@ -568,10 +645,63 @@ async function loadAll() {
     mounts.value = mntRes.mounts
     freeLetters.value = mntRes.free_letters
     profiles.value = mntRes.profiles ?? []
+    void loadProbesSummary()
   } catch (err) {
-    showBanner('error', err instanceof Error ? err.message : '加载核心状态失败')
+    if (!syncLockedOn423(err)) {
+      showBanner('error', err instanceof Error ? err.message : '加载核心状态失败')
+    }
   } finally {
     loading.value = false
+  }
+}
+
+async function bootstrapVaultState() {
+  try {
+    vaultStatus.value = await api.getVaultStatus()
+  } catch {
+    // 回落到常规 loadAll 报错展示
+  }
+  if (!vaultLocked.value) {
+    await Promise.all([loadAll(), refreshTelemetry(true), loadProbesSummary()])
+  }
+}
+
+async function handleUnlockSubmit() {
+  if (unlockBusy.value) return
+  unlockErrMsg.value = ''
+  unlockBusy.value = true
+  try {
+    const st = await api.unlockVault(unlockPassInput.value)
+    unlockPassInput.value = ''
+    vaultStatus.value = st
+    await Promise.all([loadAll(), refreshTelemetry(true), loadProbesSummary()])
+    showBanner('success', '保险箱已解锁，正在后台恢复自动挂载')
+  } catch (err) {
+    unlockErrMsg.value = err instanceof Error ? err.message : '主密码验证失败，请重试'
+  } finally {
+    unlockBusy.value = false
+  }
+}
+
+async function handleLockVault() {
+  try {
+    const st = await api.lockVault()
+    vaultStatus.value = st
+    unlockPassInput.value = ''
+    unlockErrMsg.value = ''
+    clearUnlockedState()
+    if (miniMode.value) {
+      await toggleMiniMode(false)
+    }
+  } catch (err) {
+    showBanner('error', err instanceof Error ? err.message : '锁定保险箱失败')
+  }
+}
+
+function handleVaultChanged(next: VaultStatusResponse) {
+  vaultStatus.value = next
+  if (next.locked) {
+    clearUnlockedState()
   }
 }
 
@@ -587,11 +717,17 @@ onMounted(() => {
   if (new URLSearchParams(window.location.search).has('pair_uri')) {
     activeNav.value = 'settings'
   }
-  void loadAll()
-  void refreshTelemetry(true)
+  void bootstrapVaultState()
   telemetryTimer = window.setInterval(() => {
-    void refreshTelemetry(false)
+    if (!vaultLocked.value) {
+      void refreshTelemetry(false)
+    }
   }, 1800)
+  probePollTimer = window.setInterval(() => {
+    if (!vaultLocked.value) {
+      void loadProbesSummary()
+    }
+  }, 60000)
 })
 
 onUnmounted(() => {
@@ -602,12 +738,56 @@ onUnmounted(() => {
     window.clearInterval(telemetryTimer)
     telemetryTimer = null
   }
+  if (probePollTimer !== null) {
+    window.clearInterval(probePollTimer)
+    probePollTimer = null
+  }
 })
 </script>
 
 <template>
+  <!-- Vault 主密码双因子锁定遮罩 (D-017) -->
+  <div v-if="vaultLocked" class="rp-lock-screen" role="main" aria-label="保险箱解锁">
+    <form class="rp-lock-card" @submit.prevent="handleUnlockSubmit">
+      <div class="rp-lock-card__badge" aria-hidden="true">
+        <Lock :size="26" :stroke-width="1.6" />
+      </div>
+      <h1 class="rp-lock-card__title">RockPan 保险箱已锁定</h1>
+      <p class="rp-lock-card__desc">
+        您已开启主密码双因子保护。请输入主密码解封本机加密密钥，解锁后将自动恢复已勾选的网盘挂载与后台探针。
+      </p>
+
+      <div class="rp-lock-card__field">
+        <label class="rp-label" for="vault-unlock-pwd">主密码</label>
+        <input
+          id="vault-unlock-pwd"
+          v-model="unlockPassInput"
+          type="password"
+          class="rp-input"
+          autocomplete="current-password"
+          placeholder="请输入保险箱主密码"
+          :disabled="unlockBusy"
+          autofocus
+        />
+      </div>
+
+      <p v-if="unlockErrMsg" class="rp-lock-card__err" role="alert">
+        {{ unlockErrMsg }}
+      </p>
+
+      <button
+        type="submit"
+        class="rp-btn rp-btn--primary rp-lock-card__submit"
+        :disabled="unlockBusy || !unlockPassInput"
+      >
+        <Unlock :size="16" :stroke-width="1.6" />
+        <span>{{ unlockBusy ? '正在验证并解封…' : '解锁保险箱' }}</span>
+      </button>
+    </form>
+  </div>
+
   <!-- 桌面迷你网速悬浮窗模式 -->
-  <div v-if="miniMode" class="rp-mini-shell">
+  <div v-else-if="miniMode" class="rp-mini-shell">
     <header class="rp-mini-bar">
       <div class="rp-mini-bar__title">
         <span class="rp-mini-dot" :class="activeTransfersCount > 0 ? 'rp-mini-dot--active' : ''" />
@@ -679,6 +859,16 @@ onUnmounted(() => {
         </div>
 
         <div class="rp-toolbar__right">
+          <button
+            v-if="vaultStatus?.has_master_password"
+            type="button"
+            class="rp-toolbar__icon-btn"
+            aria-label="立即锁定保险箱"
+            title="锁定保险箱（清零内存密钥并卸载盘符）"
+            @click="handleLockVault"
+          >
+            <Lock :size="16" :stroke-width="1.6" />
+          </button>
           <template v-if="desktopBridgeReady">
             <button
               type="button"
@@ -736,6 +926,61 @@ onUnmounted(() => {
               :message="banner.message"
               @dismiss="banner.message = ''"
             />
+
+            <!-- 后台健康探针连续失败 / 切备预警卡片 -->
+            <section
+              v-if="probeAlerts.length > 0"
+              class="rp-probe-alert"
+              role="alert"
+              aria-live="polite"
+            >
+              <div class="rp-probe-alert__head">
+                <div class="rp-probe-alert__title-wrap">
+                  <ShieldAlert :size="18" :stroke-width="1.6" class="rp-probe-alert__icon" />
+                  <span class="rp-probe-alert__title">
+                    账号健康预警（{{ probeAlerts.length }} 个网盘连接异常）
+                  </span>
+                </div>
+                <div class="rp-probe-alert__actions">
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--secondary"
+                    :disabled="probeRunning"
+                    @click="handleRunProbesFromBanner"
+                  >
+                    <RefreshCw :size="15" :stroke-width="1.5" />
+                    <span>{{ probeRunning ? '巡检中…' : '一键重试巡检' }}</span>
+                  </button>
+                  <button
+                    v-if="activeNav !== 'mounts'"
+                    type="button"
+                    class="rp-btn rp-btn--ghost"
+                    @click="selectNav('mounts')"
+                  >
+                    前往账号处理
+                  </button>
+                </div>
+              </div>
+              <div class="rp-probe-alert__list">
+                <div
+                  v-for="item in probeAlerts"
+                  :key="item.account_id"
+                  class="rp-probe-alert__item"
+                >
+                  <div class="rp-probe-alert__item-top">
+                    <span class="rp-probe-alert__acc">{{ item.label || item.driver }}</span>
+                    <span class="rp-badge rp-badge--warn">
+                      {{ item.advice?.title }}
+                    </span>
+                  </div>
+                  <ul v-if="item.advice?.reasons?.length" class="rp-probe-alert__reasons">
+                    <li v-for="(reason, rIdx) in item.advice.reasons" :key="rIdx">
+                      {{ reason }}
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            </section>
             <PreflightView
               v-if="activeNav === 'preflight'"
               :report="preflight"
@@ -750,9 +995,11 @@ onUnmounted(() => {
               :free-letters="freeLetters"
               :loading="loading"
               :selected-mount-id="inspectedMount?.id ?? null"
+              :probes="probeSummary?.items ?? []"
               @reload="loadAll"
               @notify="showBanner"
               @select-mount="handleSelectMount"
+              @probes-updated="(s) => (probeSummary = s)"
             />
             <TransfersBackupView
               v-else-if="activeNav === 'transfers'"
@@ -780,7 +1027,9 @@ onUnmounted(() => {
               v-else
               v-model:theme="theme"
               :gateway-addr="preflight?.gateway_addr ?? '127.0.0.1:8730'"
+              :vault-status="vaultStatus"
               @notify="showBanner"
+              @vault-changed="handleVaultChanged"
             />
           </div>
         </main>
@@ -1399,5 +1648,155 @@ onUnmounted(() => {
   .rp-large-title-bar {
     transition: none;
   }
+}
+
+.rp-lock-screen {
+  min-height: 100vh;
+  width: 100vw;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-6);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-lock-card {
+  width: 100%;
+  max-width: 26rem;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-8) var(--space-6);
+  border-radius: var(--radius-lg);
+  background-color: var(--color-bg-tertiary);
+  box-shadow: var(--shadow-sheet);
+}
+
+.rp-lock-card__badge {
+  width: 3.5rem;
+  height: 3.5rem;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent);
+}
+
+.rp-lock-card__title {
+  margin: 0;
+  text-align: center;
+  font-size: var(--text-title-2);
+  font-weight: 700;
+  color: var(--color-label-primary);
+}
+
+.rp-lock-card__desc {
+  margin: 0;
+  text-align: center;
+  font-size: var(--text-subheadline);
+  color: var(--color-label-secondary);
+}
+
+.rp-lock-card__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.rp-lock-card__err {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-red-tint);
+  color: var(--color-red);
+  font-size: var(--text-footnote);
+  font-weight: 500;
+}
+
+.rp-lock-card__submit {
+  width: 100%;
+}
+
+.rp-probe-alert {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-orange-tint);
+}
+
+.rp-probe-alert__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.rp-probe-alert__title-wrap {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-probe-alert__icon {
+  color: var(--color-orange);
+  flex-shrink: 0;
+}
+
+.rp-probe-alert__title {
+  font-size: var(--text-headline);
+  font-weight: 700;
+  color: var(--color-label-primary);
+}
+
+.rp-probe-alert__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-probe-alert__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rp-probe-alert__item {
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg-tertiary);
+  box-shadow: var(--shadow-card);
+}
+
+.rp-probe-alert__item-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.rp-probe-alert__acc {
+  font-size: var(--text-subheadline);
+  font-weight: 700;
+  color: var(--color-label-primary);
+}
+
+.rp-probe-alert__reasons {
+  margin: 0;
+  padding-left: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
 }
 </style>
