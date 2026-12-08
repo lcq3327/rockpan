@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 1～4 已全量收官，切片 5（V1.2）规划卡 `S5-00` 已定稿
-- 已完成卡片：36（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～02）
-- 待开发卡片：1（S5-03）
+- 阶段：切片 1～5 已全量收官（V1.2 完成）
+- 已完成卡片：37（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03）
+- 待开发卡片：0
 - 进行中：无
 - 阻塞：无
 
@@ -122,3 +122,8 @@
 - 已完成：改造 `cmd/rockpan/main.go` 与 `core/api/{server,vault_probe_handlers}.go` 实现 `has_master_pwd=1` 无环境变量时以锁定态拉起本机回环 UI（敏感 `/api/*` 拦截返回 `423 Locked`、解锁后唤醒自动挂载/局域网与配对恢复/后台探针、`Vault.ChangeMasterPassword` O(1) 改密与 `WipeBytes` 清零）；新建 `core/driver/probe_scheduler.go` 激活 `probe_log` 实现温和错峰探活（延迟 2m / 每 6h）与连续 3 次失败/天翼切备“三条人话”预警；在 `App.vue`、`SettingsView.vue`、`AccountsMountsView.vue` 落地全屏 HIG 解锁遮罩、主密码双因子开关改密、顶栏锁定与一键巡检告警视图
 - 未完成：单大文件多线程分片下载（`xfer_chunk`）与云端轻维护（新建/改名/移动/跨盘复制/防误删护栏）待 `S5-03` 收官切片 5
 - 坑：① 探针调度器在 `core/driver` 包内通过局部 `IsDegraded() bool` 接口检测天翼主备包装器降级状态，避免 `core/driver` 反向 import `core/driver/cloud189` 引发循环依赖；② `handlePatchAccount` 重新登录或账号移除后必须调用 `ProbeScheduler.ResetAccount` 清理内存连续失败计数，防止旧 `probe_log` 失败记录在重登后继续触发误报
+
+## S5-03 单大文件多线程分片下载（激活 xfer_chunk + 倍率）与云端轻维护（新建/改名/跨盘复制） ✅ 2026-12-08
+- 已完成：零新依赖、零 schema 变更激活 `xfer_chunk` 落地 `core/xfer/chunk_download.go` 与 `engine.go`（≥16 MiB 非 `sequential_play` 先探 1 字节确认真 `206` 后并发拉取并用 `WriteAt` 共写同一 `.part`、分片完成原子落盘跳过、慢连接看门狗重连与 `eco ×0.5`/`normal ×1.0`/`turbo ×3.0` 单任务超载倍率持久化）；扩展 `core/api/{xfer_handlers,vfs_browser_handlers,server}.go` 提供倍率切换与 VFS `mkdir`/`rename`/`move`/`copy`（跨盘 `ResolveLink -> Put` 30s 空闲超时流管道）/默认关闭+输入准确目标名二次确认+审计环记录的 `delete`；升级 `TransfersBackupView.vue`、`SettingsView.vue`、`RpFileBrowserSheet.vue`（含 `status-dot` 类型修复与 `Esc` 分层关闭）并通过全量验收
+- 未完成：切片 5（V1.2）全部卡片（`S5-00`～`S5-03`）已收官，无遗留开发卡
+- 坑：① 并发多线程分片下载中各分片按乱序完成，绝不能在节流进度刷盘时调用基于连续偏移的 `MarkXferChunkDone(completedBytes)`，必须先在内存保留 `completedBytes` 与在途 `inFlightBytes` 仅更新 `UpdateXferProgress`，仅在单分片完整写满后通过 `SaveXferChunks` 原子标记该 `chunk_idx` 为 `done=1`；② `RpRow` 的 `status-dot` 仅支持 `'ok' | 'error' | 'degraded' | 'idle'`，开关警告态应传 `'degraded'` 而非 `'warn'`

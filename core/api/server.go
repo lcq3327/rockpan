@@ -384,8 +384,26 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleDeletePairedPeer(w, r, id)
 	case path == "/api/vfs/ls" && r.Method == http.MethodGet:
 		s.handleVFSList(w, r)
+	case path == "/api/vfs/settings" && r.Method == http.MethodGet:
+		s.handleGetVFSSettings(w, r)
+	case path == "/api/vfs/settings" && r.Method == http.MethodPost:
+		s.handleSetVFSSettings(w, r)
+	case path == "/api/vfs/mkdir" && r.Method == http.MethodPost:
+		s.handleVFSMkdir(w, r)
+	case path == "/api/vfs/rename" && r.Method == http.MethodPost:
+		s.handleVFSRename(w, r)
+	case path == "/api/vfs/move" && r.Method == http.MethodPost:
+		s.handleVFSMove(w, r)
+	case path == "/api/vfs/copy" && r.Method == http.MethodPost:
+		s.handleVFSCopy(w, r)
+	case path == "/api/vfs/delete" && r.Method == http.MethodPost:
+		s.handleVFSDelete(w, r)
 	case path == "/api/fs/local-list" && r.Method == http.MethodGet:
 		s.handleLocalFSList(w, r)
+	case path == "/api/xfer/speed-tier" && r.Method == http.MethodGet:
+		s.handleGetXferSpeedTier(w, r)
+	case path == "/api/xfer/speed-tier" && r.Method == http.MethodPost:
+		s.handleSetXferSpeedTier(w, r)
 	case path == "/api/xfer/tasks" && r.Method == http.MethodGet:
 		s.handleListXferTasks(w, r)
 	case path == "/api/xfer/tasks" && r.Method == http.MethodPost:

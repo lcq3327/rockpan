@@ -23,6 +23,9 @@ type XferTaskDTO struct {
 	Playable       bool  `json:"playable"`
 	PlayableBytes  int64 `json:"playable_bytes"`
 	TailPrefetched bool  `json:"tail_prefetched"`
+	ActiveChunks   int   `json:"active_chunks"`
+	DoneChunks     int   `json:"done_chunks"`
+	TotalChunks    int   `json:"total_chunks"`
 }
 
 func (s *Server) handleListXferTasks(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +50,10 @@ func (s *Server) handleListXferTasks(w http.ResponseWriter, r *http.Request) {
 	dtos := make([]XferTaskDTO, len(tasks))
 	for i, t := range tasks {
 		tel := telMap[t.ID]
+		var totC, doneC, actC int
+		if s.cfg.Xfer != nil {
+			totC, doneC, actC = s.cfg.Xfer.TaskChunkStats(t.ID)
+		}
 		dtos[i] = XferTaskDTO{
 			XferTask:       t,
 			SpeedBPS:       tel.SpeedBPS,
@@ -56,11 +63,28 @@ func (s *Server) handleListXferTasks(w http.ResponseWriter, r *http.Request) {
 			Playable:       tel.Playable,
 			PlayableBytes:  tel.PlayableBytes,
 			TailPrefetched: tel.TailPrefetched,
+			ActiveChunks:   actC,
+			DoneChunks:     doneC,
+			TotalChunks:    totC,
+		}
+	}
+	speedTier := xfer.SpeedTierNormal
+	activeChunkWorkers := 0
+	if s.cfg.Xfer != nil {
+		speedTier = s.cfg.Xfer.GetSpeedTier()
+		activeChunkWorkers = s.cfg.Xfer.TotalActiveChunkWorkers()
+	} else if s.cfg.Store != nil {
+		if saved, pErr := s.cfg.Store.GetPref(ctx, xfer.PrefXferSpeedTier); pErr == nil {
+			if norm, ok := xfer.NormalizeSpeedTier(saved); ok {
+				speedTier = norm
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tasks":   dtos,
-		"summary": summary,
+		"tasks":                dtos,
+		"summary":              summary,
+		"speed_tier":           speedTier,
+		"active_chunk_workers": activeChunkWorkers,
 	})
 }
 
@@ -180,6 +204,71 @@ func (s *Server) handleClearDoneXferTasks(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleGetXferSpeedTier(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	tier := xfer.SpeedTierNormal
+	activeWorkers := 0
+	if s.cfg.Xfer != nil {
+		tier = s.cfg.Xfer.GetSpeedTier()
+		activeWorkers = s.cfg.Xfer.TotalActiveChunkWorkers()
+	} else if s.cfg.Store != nil {
+		if saved, err := s.cfg.Store.GetPref(ctx, xfer.PrefXferSpeedTier); err == nil {
+			if norm, ok := xfer.NormalizeSpeedTier(saved); ok {
+				tier = norm
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tier":                 tier,
+		"multiplier":           xfer.SpeedTierMultiplier(tier),
+		"active_chunk_workers": activeWorkers,
+		"options":              xfer.AllSpeedTierOptions(),
+	})
+}
+
+func (s *Server) handleSetXferSpeedTier(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	var req struct {
+		Tier string `json:"tier"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "速度倍率参数格式非法")
+		return
+	}
+	norm, ok := xfer.NormalizeSpeedTier(req.Tier)
+	if !ok || strings.TrimSpace(req.Tier) == "" {
+		writeJSONError(w, http.StatusBadRequest, "不支持的速度倍率档位（仅允许 eco / normal / turbo）")
+		return
+	}
+
+	activeWorkers := 0
+	if s.cfg.Xfer != nil {
+		var err error
+		norm, err = s.cfg.Xfer.SetSpeedTier(ctx, norm)
+		if err != nil {
+			writeJSONError(w, errs.HTTPStatus(err), err.Error())
+			return
+		}
+		activeWorkers = s.cfg.Xfer.TotalActiveChunkWorkers()
+	} else if s.cfg.Store != nil {
+		if err := s.cfg.Store.SetPref(ctx, xfer.PrefXferSpeedTier, norm); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	s.RecordAuditEvent("", "xfer", "set_speed_tier", "/", 0, nil, "tier="+norm)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tier":                 norm,
+		"multiplier":           xfer.SpeedTierMultiplier(norm),
+		"active_chunk_workers": activeWorkers,
+		"options":              xfer.AllSpeedTierOptions(),
+	})
 }
 
 func (s *Server) handleListBackupJobs(w http.ResponseWriter, r *http.Request) {

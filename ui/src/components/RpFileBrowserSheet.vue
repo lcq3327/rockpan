@@ -5,18 +5,23 @@ import {
   ArrowUp,
   Check,
   ChevronRight,
+  Copy,
   File,
   FileAudio,
   FileImage,
   FileText,
   FileVideo,
   Folder,
+  FolderInput,
+  FolderPlus,
   HardDrive,
   Home,
+  Pencil,
   Play,
   RefreshCw,
   Search,
   Send,
+  Trash2,
   X
 } from 'lucide-vue-next'
 import {
@@ -81,6 +86,18 @@ const selectedSet = ref<Set<string>>(new Set())
 const selectedAccountMap = ref<Record<string, string>>({})
 const bridgeBusy = ref(false)
 const bridgeBanner = ref<{ tone: 'info' | 'success' | 'error'; text: string } | null>(null)
+const allowVFSDelete = ref(false)
+const vfsMountRoots = ref<Array<{ label: string; path: string }>>([])
+
+type MaintMode = 'mkdir' | 'rename' | 'move' | 'copy' | 'delete'
+const maintOp = ref<{
+  mode: MaintMode
+  target?: UnifiedBrowserRow
+  inputValue: string
+  dstDir: string
+  confirmName: string
+} | null>(null)
+const maintBusy = ref(false)
 
 let fetchSeq = 0
 
@@ -175,7 +192,24 @@ async function fetchDirectory(targetPath: string) {
       parentPath.value = res.parent_path
       isRootList.value = res.path === '/'
       resolvedAccountId.value = res.account_id || ''
+      allowVFSDelete.value = Boolean(res.allow_delete)
       breadcrumbs.value = res.breadcrumbs
+      if (res.path === '/') {
+        vfsMountRoots.value = res.entries.map((e) => ({
+          label: e.mount_label || e.name,
+          path: e.vfs_path
+        }))
+      } else if (vfsMountRoots.value.length === 0) {
+        api
+          .listVFSDir('/')
+          .then((rootRes) => {
+            vfsMountRoots.value = rootRes.entries.map((e) => ({
+              label: e.mount_label || e.name,
+              path: e.vfs_path
+            }))
+          })
+          .catch(() => {})
+      }
       rows.value = res.entries.map((e) => ({
         name: e.name,
         path: e.vfs_path,
@@ -291,6 +325,120 @@ function clearSelection() {
 const showVFSExternalActions = computed(
   () => props.source === 'vfs' && currentPath.value !== '' && currentPath.value !== '/'
 )
+
+const currentMountRoot = computed(() => {
+  if (props.source !== 'vfs' || !currentPath.value || currentPath.value === '/') return ''
+  const idx = currentPath.value.indexOf('/', 1)
+  return idx > 1 ? currentPath.value.slice(0, idx) : currentPath.value
+})
+
+const maintQuickDirs = computed(() => {
+  if (!maintOp.value) return [] as Array<{ label: string; path: string }>
+  const list: Array<{ label: string; path: string }> = []
+  const seen = new Set<string>()
+  const push = (label: string, path: string) => {
+    if (!path || seen.has(path)) return
+    seen.add(path)
+    list.push({ label, path })
+  }
+  if (maintOp.value.mode === 'copy') {
+    for (const m of vfsMountRoots.value) {
+      push(m.label, m.path)
+    }
+  } else if (currentMountRoot.value) {
+    push('本盘根目录', currentMountRoot.value)
+  }
+  if (parentPath.value && parentPath.value !== '/') {
+    push('上级目录', parentPath.value)
+  }
+  for (const r of rows.value) {
+    if (r.isDir && r.path !== maintOp.value.target?.path) {
+      push(r.name, r.path)
+    }
+  }
+  return list
+})
+
+function openMaintMkdir() {
+  if (!showVFSExternalActions.value) return
+  maintOp.value = {
+    mode: 'mkdir',
+    inputValue: '',
+    dstDir: currentPath.value,
+    confirmName: ''
+  }
+}
+
+function openMaintRowAction(mode: Exclude<MaintMode, 'mkdir'>, row: UnifiedBrowserRow) {
+  if (mode === 'delete' && !allowVFSDelete.value) {
+    bridgeBanner.value = {
+      tone: 'error',
+      text: '云端删除默认关闭（防误删保护）——请先到「设置 → 云端文件维护保护」开启后再操作'
+    }
+    return
+  }
+  maintOp.value = {
+    mode,
+    target: row,
+    inputValue: mode === 'rename' ? row.name : '',
+    dstDir:
+      mode === 'copy'
+        ? vfsMountRoots.value.find((m) => m.path !== currentMountRoot.value)?.path ||
+          currentPath.value
+        : currentPath.value,
+    confirmName: ''
+  }
+}
+
+async function submitMaintAction() {
+  const op = maintOp.value
+  if (!op || maintBusy.value) return
+  maintBusy.value = true
+  bridgeBanner.value = null
+  try {
+    if (op.mode === 'mkdir') {
+      const name = op.inputValue.trim()
+      if (!name) throw new Error('请输入新文件夹名称')
+      await api.vfsMkdir(currentPath.value, name)
+      bridgeBanner.value = { tone: 'success', text: `已新建云端文件夹「${name}」` }
+    } else if (op.mode === 'rename' && op.target) {
+      const nextName = op.inputValue.trim()
+      if (!nextName) throw new Error('请输入新的名称')
+      await api.vfsRename(op.target.path, nextName)
+      bridgeBanner.value = { tone: 'success', text: `已重命名为「${nextName}」` }
+    } else if (op.mode === 'move' && op.target) {
+      const dst = op.dstDir.trim()
+      if (!dst) throw new Error('请输入目标同盘文件夹路径')
+      await api.vfsMove(op.target.path, dst)
+      bridgeBanner.value = { tone: 'success', text: `已将「${op.target.name}」移动至 ${dst}` }
+    } else if (op.mode === 'copy' && op.target) {
+      const dst = op.dstDir.trim()
+      if (!dst) throw new Error('请输入目标网盘文件夹路径')
+      const res = await api.vfsCopy({
+        src_path: op.target.path,
+        dst_dir: dst,
+        new_name: op.inputValue.trim() || undefined
+      })
+      bridgeBanner.value = {
+        tone: 'success',
+        text: `已流式复制至 ${res.dst_path}（${formatBytes(res.bytes_copied)}）`
+      }
+    } else if (op.mode === 'delete' && op.target) {
+      await api.vfsDelete(op.target.path, op.confirmName.trim())
+      selectedSet.value.delete(op.target.path)
+      bridgeBanner.value = { tone: 'info', text: `已永久删除云端条目「${op.target.name}」` }
+    }
+    maintOp.value = null
+    await fetchDirectory(currentPath.value)
+  } catch (err) {
+    bridgeBanner.value = {
+      tone: 'error',
+      text: err instanceof Error ? err.message : '云端文件维护操作失败'
+    }
+  } finally {
+    maintBusy.value = false
+  }
+}
 
 const selectedVFSFilePaths = computed(() => {
   const byPath = new Map(rows.value.map((r) => [r.path, r]))
@@ -427,6 +575,10 @@ function formatModTime(unixSec: number): string {
 function onKeydownCapture(e: KeyboardEvent) {
   if (props.open && e.key === 'Escape') {
     e.stopImmediatePropagation()
+    if (maintOp.value) {
+      maintOp.value = null
+      return
+    }
     emit('close')
   }
 }
@@ -441,6 +593,7 @@ watch(
       selectedSet.value = new Set()
       selectedAccountMap.value = {}
       bridgeBanner.value = null
+      maintOp.value = null
       const startPath = props.source === 'vfs' ? props.initialPath || '/' : props.initialPath || ''
       fetchDirectory(startPath)
     }
@@ -460,7 +613,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
         <div class="rp-fb-header__titles">
           <h3 class="rp-fb-header__title">{{ computedTitle }}</h3>
           <span class="rp-fb-header__badge">
-            {{ source === 'vfs' ? '只读云端视图' : '受保护本地选择器' }}
+            {{ source === 'vfs' ? '云端轻维护视图' : '受保护本地选择器' }}
           </span>
         </div>
         <button
@@ -558,7 +711,131 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
             清空 ({{ selectedCount }})
           </button>
         </div>
+        <button
+          v-if="showVFSExternalActions"
+          type="button"
+          class="rp-fb-mini-btn rp-fb-mkdir-btn"
+          :disabled="loading || maintBusy"
+          aria-label="在当前云端目录新建文件夹"
+          @click="openMaintMkdir"
+        >
+          <FolderPlus :size="14" :stroke-width="1.6" />
+          <span>新建文件夹</span>
+        </button>
       </div>
+
+      <!-- 云端轻维护交互卡片（新建 / 重命名 / 移动 / 跨盘流式复制 / 双重确认删除） -->
+      <form v-if="maintOp" class="rp-fb-maint" @submit.prevent="submitMaintAction">
+        <div class="rp-fb-maint__head">
+          <span class="rp-fb-maint__title">
+            <template v-if="maintOp.mode === 'mkdir'">在 {{ currentPath }} 新建文件夹</template>
+            <template v-else-if="maintOp.mode === 'rename'">
+              重命名「{{ maintOp.target?.name }}」
+            </template>
+            <template v-else-if="maintOp.mode === 'move'">
+              同盘移动「{{ maintOp.target?.name }}」
+            </template>
+            <template v-else-if="maintOp.mode === 'copy'">
+              流式复制「{{ maintOp.target?.name }}」（支持跨网盘）
+            </template>
+            <template v-else>确认删除云端条目「{{ maintOp.target?.name }}」</template>
+          </span>
+          <button
+            type="button"
+            class="rp-fb-icon-btn"
+            aria-label="关闭当前维护操作"
+            @click="maintOp = null"
+          >
+            <X :size="15" :stroke-width="1.5" />
+          </button>
+        </div>
+
+        <template v-if="maintOp.mode === 'mkdir' || maintOp.mode === 'rename'">
+          <input
+            v-model="maintOp.inputValue"
+            class="rp-input"
+            :placeholder="maintOp.mode === 'mkdir' ? '输入新文件夹名称' : '输入新名称'"
+            :disabled="maintBusy"
+          />
+        </template>
+
+        <template v-else-if="maintOp.mode === 'move' || maintOp.mode === 'copy'">
+          <input
+            v-model="maintOp.dstDir"
+            class="rp-input rp-fb-maint__mono"
+            :placeholder="
+              maintOp.mode === 'copy'
+                ? '目标挂载路径（如 /driveB/Backup，支持跨盘）'
+                : '同一挂载内目标文件夹路径'
+            "
+            :disabled="maintBusy"
+          />
+          <div v-if="maintQuickDirs.length > 0" class="rp-fb-maint__chips">
+            <button
+              v-for="qd in maintQuickDirs"
+              :key="qd.path"
+              type="button"
+              class="rp-fb-root-chip"
+              :class="{ 'rp-fb-root-chip--active': maintOp.dstDir === qd.path }"
+              @click="maintOp.dstDir = qd.path"
+            >
+              {{ qd.label }}
+            </button>
+          </div>
+          <input
+            v-if="maintOp.mode === 'copy'"
+            v-model="maintOp.inputValue"
+            class="rp-input"
+            placeholder="可选：目标新文件名（留空保持原名，同目录自动加副本后缀）"
+            :disabled="maintBusy"
+          />
+        </template>
+
+        <template v-else-if="maintOp.mode === 'delete'">
+          <p class="rp-fb-maint__warn">
+            危险操作：将从对应网盘永久移除「{{ maintOp.target?.name }}」。请在下方完整输入目标名称以解锁删除按钮：
+          </p>
+          <input
+            v-model="maintOp.confirmName"
+            class="rp-input rp-fb-maint__mono"
+            :placeholder="`请输入 ${maintOp.target?.name}`"
+            :disabled="maintBusy"
+          />
+        </template>
+
+        <div class="rp-fb-maint__btns">
+          <button
+            type="button"
+            class="rp-btn rp-btn--ghost"
+            :disabled="maintBusy"
+            @click="maintOp = null"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            class="rp-btn"
+            :class="maintOp.mode === 'delete' ? 'rp-btn--danger-solid' : 'rp-btn--primary'"
+            :disabled="
+              maintBusy ||
+              (maintOp.mode === 'delete' &&
+                maintOp.confirmName.trim() !== (maintOp.target?.name || ''))
+            "
+          >
+            {{
+              maintOp.mode === 'mkdir'
+                ? '创建'
+                : maintOp.mode === 'rename'
+                  ? '保存新名称'
+                  : maintOp.mode === 'move'
+                    ? '执行移动'
+                    : maintOp.mode === 'copy'
+                      ? '开始流式复制'
+                      : '确认永久删除'
+            }}
+          </button>
+        </div>
+      </form>
 
       <!-- 主列表区：覆盖 Skeleton 加载态 / 错误态 / 空目录态 / 条目列表 -->
       <div
@@ -690,11 +967,12 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
               />
             </button>
 
-            <div v-if="showVFSExternalActions && !row.isDir" class="rp-fb-row__actions">
+            <div v-if="showVFSExternalActions" class="rp-fb-row__actions">
               <button
+                v-if="!row.isDir"
                 type="button"
                 class="rp-fb-icon-btn"
-                :disabled="bridgeBusy"
+                :disabled="bridgeBusy || maintBusy"
                 :aria-label="`用外部播放器播放 ${row.name}`"
                 title="外部播放器播放 (HMAC 流)"
                 @click.stop="handleOpenRowInPlayer(row)"
@@ -702,14 +980,56 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
                 <Play :size="15" :stroke-width="1.5" />
               </button>
               <button
+                v-if="!row.isDir"
                 type="button"
                 class="rp-fb-icon-btn"
-                :disabled="bridgeBusy"
+                :disabled="bridgeBusy || maintBusy"
                 :aria-label="`推送 ${row.name} 至 Aria2 / Motrix`"
                 title="推送至 Aria2 / Motrix"
                 @click.stop="handlePushRowToRPC(row)"
               >
                 <Send :size="15" :stroke-width="1.5" />
+              </button>
+              <button
+                type="button"
+                class="rp-fb-icon-btn"
+                :disabled="bridgeBusy || maintBusy"
+                :aria-label="`重命名 ${row.name}`"
+                title="重命名"
+                @click.stop="openMaintRowAction('rename', row)"
+              >
+                <Pencil :size="15" :stroke-width="1.5" />
+              </button>
+              <button
+                type="button"
+                class="rp-fb-icon-btn"
+                :disabled="bridgeBusy || maintBusy"
+                :aria-label="`移动 ${row.name}`"
+                title="移动到（同盘）"
+                @click.stop="openMaintRowAction('move', row)"
+              >
+                <FolderInput :size="15" :stroke-width="1.5" />
+              </button>
+              <button
+                v-if="!row.isDir"
+                type="button"
+                class="rp-fb-icon-btn"
+                :disabled="bridgeBusy || maintBusy"
+                :aria-label="`流式复制 ${row.name}`"
+                title="复制到（支持跨网盘）"
+                @click.stop="openMaintRowAction('copy', row)"
+              >
+                <Copy :size="15" :stroke-width="1.5" />
+              </button>
+              <button
+                type="button"
+                class="rp-fb-icon-btn rp-fb-icon-btn--danger"
+                :disabled="bridgeBusy || maintBusy"
+                :aria-label="`删除 ${row.name}`"
+                :title="allowVFSDelete ? '删除（需输入名称确认）' : '云端删除默认关闭（请在设置页开启）'"
+                @click.stop="openMaintRowAction('delete', row)"
+              >
+                <Trash2 :size="15" :stroke-width="1.5" />
               </button>
             </div>
           </div>
@@ -1266,5 +1586,74 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
   .rp-fb-row {
     transition: none;
   }
+}
+
+.rp-fb-mkdir-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
+
+.rp-fb-icon-btn--danger:hover:not(:disabled) {
+  background-color: var(--color-red-tint);
+  color: var(--color-red);
+}
+
+.rp-fb-maint {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-fb-maint__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rp-fb-maint__title {
+  font-size: var(--text-subheadline);
+  font-weight: 600;
+  color: var(--color-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-fb-maint__mono {
+  font-family: var(--font-mono);
+  font-size: var(--text-footnote);
+}
+
+.rp-fb-maint__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.rp-fb-maint__warn {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-red-tint);
+  color: var(--color-red);
+  font-size: var(--text-caption);
+  font-weight: 500;
+}
+
+.rp-fb-maint__btns {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.rp-btn--danger-solid {
+  background-color: var(--color-red);
+  color: var(--color-accent-contrast);
 }
 </style>

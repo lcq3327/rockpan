@@ -15,11 +15,16 @@ import (
 	"time"
 
 	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/guard"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vfs"
 )
 
-const vfsBrowserListTimeout = 60 * time.Second
+const (
+	vfsBrowserListTimeout = 60 * time.Second
+	vfsMetaOpTimeout      = 30 * time.Second
+	prefVFSAllowDelete    = "vfs.allow_delete.v1"
+)
 
 // BrowserBreadcrumb 表示云端或本地路径面包屑节点。
 type BrowserBreadcrumb struct {
@@ -127,11 +132,12 @@ func (s *Server) handleVFSList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"path":        cleanP,
-		"parent_path": parentPath,
-		"account_id":  currentAccID,
-		"breadcrumbs": buildVFSBreadcrumbs(cleanP, mountMeta),
-		"entries":     items,
+		"path":         cleanP,
+		"parent_path":  parentPath,
+		"account_id":   currentAccID,
+		"allow_delete": s.isVFSDeleteAllowed(ctx),
+		"breadcrumbs":  buildVFSBreadcrumbs(cleanP, mountMeta),
+		"entries":      items,
 	})
 }
 
@@ -797,4 +803,517 @@ func inferMediaCategory(name string, isDir bool) string {
 	default:
 		return "other"
 	}
+}
+
+func (s *Server) isVFSDeleteAllowed(ctx context.Context) bool {
+	if s.cfg.Store == nil {
+		return false
+	}
+	v, err := s.cfg.Store.GetPref(ctx, prefVFSAllowDelete)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(v) == "1"
+}
+
+func isValidSingleSegmentName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return false
+	}
+	if strings.ContainsAny(trimmed, `/\`) || strings.ContainsRune(trimmed, 0) {
+		return false
+	}
+	return true
+}
+
+func appendCopySuffix(name string) string {
+	ext := stdpath.Ext(name)
+	if ext == "" || ext == name {
+		return name + " (副本)"
+	}
+	stem := strings.TrimSuffix(name, ext)
+	return stem + " (副本)" + ext
+}
+
+func (s *Server) handleGetVFSSettings(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"allow_delete": s.isVFSDeleteAllowed(ctx),
+	})
+}
+
+func (s *Server) handleSetVFSSettings(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Store == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "存储服务未初始化")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	var req struct {
+		AllowDelete bool `json:"allow_delete"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "云端安全设置参数格式非法")
+		return
+	}
+
+	val := "0"
+	if req.AllowDelete {
+		val = "1"
+	}
+	if err := s.cfg.Store.SetPref(ctx, prefVFSAllowDelete, val); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.RecordAuditEvent("", "vfs", "vfs_settings", "/", 0, nil, "allow_delete="+val)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"allow_delete": req.AllowDelete,
+	})
+}
+
+func (s *Server) handleVFSMkdir(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.VFS == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统尚未初始化")
+		return
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
+	defer cancel()
+
+	var req struct {
+		ParentPath string `json:"parent_path"`
+		Name       string `json:"name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "新建文件夹参数格式非法")
+		return
+	}
+	if hasDotDotSegment(req.ParentPath) {
+		writeJSONError(w, http.StatusBadRequest, "禁止云端路径越界访问 (..)")
+		return
+	}
+	parent := normalizeBrowserVFSPath(req.ParentPath)
+	if parent == "/" {
+		writeJSONError(w, http.StatusBadRequest, "不能直接在虚拟根 / 下新建文件夹，请先进入具体挂载网盘")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if !isValidSingleSegmentName(name) {
+		writeJSONError(w, http.StatusBadRequest, "文件夹名称不能为空且不能包含路径分隔符")
+		return
+	}
+
+	target := stdpath.Join(parent, name)
+	var accID string
+	if b, _, rErr := s.cfg.VFS.Resolve(target); rErr == nil {
+		accID = b.Mount.AccountID
+	}
+	err := s.cfg.VFS.MakeDir(ctx, target)
+	s.RecordAuditEvent(accID, "vfs", "vfs_mkdir", target, time.Since(start), err, "")
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"path": target,
+	})
+}
+
+func (s *Server) handleVFSRename(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.VFS == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统尚未初始化")
+		return
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
+	defer cancel()
+
+	var req struct {
+		Path    string `json:"path"`
+		NewName string `json:"new_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "重命名参数格式非法")
+		return
+	}
+	if hasDotDotSegment(req.Path) {
+		writeJSONError(w, http.StatusBadRequest, "禁止云端路径越界访问 (..)")
+		return
+	}
+	cleanSrc := normalizeBrowserVFSPath(req.Path)
+	if cleanSrc == "/" {
+		writeJSONError(w, http.StatusBadRequest, "不能重命名虚拟根目录")
+		return
+	}
+	binding, _, err := s.cfg.VFS.Resolve(cleanSrc)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if cleanSrc == binding.Mount.VFSPath {
+		writeJSONError(w, http.StatusForbidden, "不能直接重命名顶层挂载点")
+		return
+	}
+	if binding.Mount.ReadOnly {
+		writeJSONError(w, http.StatusForbidden, "该挂载点为只读模式，禁止重命名")
+		return
+	}
+
+	newName := strings.TrimSpace(req.NewName)
+	if !isValidSingleSegmentName(newName) {
+		writeJSONError(w, http.StatusBadRequest, "新名称不能为空且不能包含路径分隔符")
+		return
+	}
+
+	dstPath := stdpath.Join(stdpath.Dir(cleanSrc), newName)
+	if dstPath == cleanSrc {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": dstPath})
+		return
+	}
+	if _, statErr := s.cfg.VFS.Stat(ctx, dstPath); statErr == nil {
+		writeJSONError(w, http.StatusConflict, "目标位置已存在同名文件或文件夹")
+		return
+	}
+
+	err = s.cfg.VFS.MoveOrRename(ctx, cleanSrc, dstPath)
+	s.RecordAuditEvent(binding.Mount.AccountID, "vfs", "vfs_rename", dstPath, time.Since(start), err, "")
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"old_path": cleanSrc,
+		"path":     dstPath,
+	})
+}
+
+func (s *Server) handleVFSMove(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.VFS == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统尚未初始化")
+		return
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
+	defer cancel()
+
+	var req struct {
+		SrcPath string `json:"src_path"`
+		DstDir  string `json:"dst_dir"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "移动参数格式非法")
+		return
+	}
+	if hasDotDotSegment(req.SrcPath) || hasDotDotSegment(req.DstDir) {
+		writeJSONError(w, http.StatusBadRequest, "禁止云端路径越界访问 (..)")
+		return
+	}
+	cleanSrc := normalizeBrowserVFSPath(req.SrcPath)
+	cleanDstDir := normalizeBrowserVFSPath(req.DstDir)
+	if cleanSrc == "/" || cleanDstDir == "/" {
+		writeJSONError(w, http.StatusBadRequest, "请选择具体网盘内的源条目和目标文件夹")
+		return
+	}
+
+	srcBind, _, err := s.cfg.VFS.Resolve(cleanSrc)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	dstBind, _, err := s.cfg.VFS.Resolve(cleanDstDir)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if cleanSrc == srcBind.Mount.VFSPath {
+		writeJSONError(w, http.StatusForbidden, "不能移动顶层挂载点")
+		return
+	}
+	if srcBind.Mount.VFSPath != dstBind.Mount.VFSPath {
+		writeJSONError(w, http.StatusBadRequest, "移动操作仅限同一网盘挂载内，跨网盘请使用「复制」功能")
+		return
+	}
+	if srcBind.Mount.ReadOnly {
+		writeJSONError(w, http.StatusForbidden, "该挂载点为只读模式，禁止移动")
+		return
+	}
+
+	if cleanDstDir == cleanSrc || strings.HasPrefix(cleanDstDir, cleanSrc+"/") {
+		writeJSONError(w, http.StatusBadRequest, "不能把文件夹移动到其自身或子目录内")
+		return
+	}
+	if dstEnt, statErr := s.cfg.VFS.Stat(ctx, cleanDstDir); statErr != nil {
+		writeJSONError(w, errs.HTTPStatus(statErr), statErr.Error())
+		return
+	} else if !dstEnt.IsDir {
+		writeJSONError(w, http.StatusBadRequest, "目标路径不是文件夹")
+		return
+	}
+
+	dstPath := stdpath.Join(cleanDstDir, stdpath.Base(cleanSrc))
+	if dstPath == cleanSrc {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": dstPath})
+		return
+	}
+	if _, statErr := s.cfg.VFS.Stat(ctx, dstPath); statErr == nil {
+		writeJSONError(w, http.StatusConflict, "目标文件夹下已存在同名条目")
+		return
+	}
+
+	err = s.cfg.VFS.MoveOrRename(ctx, cleanSrc, dstPath)
+	s.RecordAuditEvent(srcBind.Mount.AccountID, "vfs", "vfs_move", dstPath, time.Since(start), err, "")
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"src_path": cleanSrc,
+		"path":     dstPath,
+	})
+}
+
+func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.VFS == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统尚未初始化")
+		return
+	}
+	start := time.Now()
+	metaCtx, metaCancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
+	defer metaCancel()
+
+	var req struct {
+		SrcPath string `json:"src_path"`
+		DstDir  string `json:"dst_dir"`
+		NewName string `json:"new_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "复制参数格式非法")
+		return
+	}
+	if hasDotDotSegment(req.SrcPath) || hasDotDotSegment(req.DstDir) {
+		writeJSONError(w, http.StatusBadRequest, "禁止云端路径越界访问 (..)")
+		return
+	}
+	cleanSrc := normalizeBrowserVFSPath(req.SrcPath)
+	cleanDstDir := normalizeBrowserVFSPath(req.DstDir)
+	if cleanSrc == "/" || cleanDstDir == "/" {
+		writeJSONError(w, http.StatusBadRequest, "请选择具体网盘内的源文件和目标文件夹")
+		return
+	}
+
+	srcBind, _, err := s.cfg.VFS.Resolve(cleanSrc)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if cleanSrc == srcBind.Mount.VFSPath {
+		writeJSONError(w, http.StatusBadRequest, "不支持直接复制顶层挂载点")
+		return
+	}
+	dstBind, _, err := s.cfg.VFS.Resolve(cleanDstDir)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if dstBind.Mount.ReadOnly {
+		writeJSONError(w, http.StatusForbidden, "目标网盘挂载点为只读模式，禁止写入")
+		return
+	}
+
+	srcEnt, err := s.cfg.VFS.Stat(metaCtx, cleanSrc)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if srcEnt.IsDir {
+		writeJSONError(w, http.StatusBadRequest, "云端轻维护当前仅支持单文件流式复制，目录请先导出再备份")
+		return
+	}
+
+	if dstDirEnt, err := s.cfg.VFS.Stat(metaCtx, cleanDstDir); err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	} else if !dstDirEnt.IsDir {
+		writeJSONError(w, http.StatusBadRequest, "目标路径不是文件夹")
+		return
+	}
+
+	leafName := strings.TrimSpace(req.NewName)
+	if leafName != "" {
+		if !isValidSingleSegmentName(leafName) {
+			writeJSONError(w, http.StatusBadRequest, "目标文件名不能为空且不能包含路径分隔符")
+			return
+		}
+	} else {
+		leafName = stdpath.Base(cleanSrc)
+	}
+
+	dstPath := stdpath.Join(cleanDstDir, leafName)
+	if dstPath == cleanSrc && strings.TrimSpace(req.NewName) == "" {
+		dstPath = stdpath.Join(cleanDstDir, appendCopySuffix(leafName))
+	}
+	if _, statErr := s.cfg.VFS.Stat(metaCtx, dstPath); statErr == nil {
+		writeJSONError(w, http.StatusConflict, "目标位置已存在同名文件")
+		return
+	}
+
+	lk, _, err := s.cfg.VFS.ResolveLink(metaCtx, cleanSrc, make(http.Header))
+	if err != nil {
+		s.RecordAuditEvent(dstBind.Mount.AccountID, "vfs", "vfs_copy", dstPath, time.Since(start), err, "")
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if lk.OpenRange == nil {
+		writeJSONError(w, http.StatusNotImplemented, "源文件链接不支持流式读取")
+		return
+	}
+
+	size := srcEnt.Size
+	if lk.ContentLength > 0 {
+		size = lk.ContentLength
+	}
+
+	// D-013：跨盘/同盘大文件复制走流式管道，绑定 30s 数据流空闲超时，禁止使用短总超时或全量落盘。
+	streamCtx, streamCancel := context.WithCancel(r.Context())
+	defer streamCancel()
+
+	rc, err := lk.OpenRange(streamCtx, 0, -1)
+	if err != nil {
+		s.RecordAuditEvent(dstBind.Mount.AccountID, "vfs", "vfs_copy", dstPath, time.Since(start), err, "")
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	idleRC := guard.NewIdleTimeoutReadCloser(rc, streamCancel, "vfs_copy", 30*time.Second)
+	defer idleRC.Close()
+
+	_, dstCloudPath, err := s.cfg.VFS.Resolve(dstPath)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+
+	var copyErr error
+	if size >= 0 {
+		copyErr = dstBind.Driver.Put(streamCtx, stdpath.Dir(dstCloudPath), stdpath.Base(dstCloudPath), idleRC, size, srcEnt.ModTime)
+		if copyErr == nil {
+			// Put 直写后刷新目标挂载点目录缓存，保证列表即时可见。
+			_, _ = s.cfg.VFS.UpdateMountProfile(dstBind.Mount.VFSPath, dstBind.Mount.Profile, dstBind.Mount.LinkMode)
+		} else if size == 0 && errors.Is(copyErr, errs.ErrNotSupported) {
+			wh, wErr := s.cfg.VFS.OpenWrite(streamCtx, dstPath)
+			if wErr != nil {
+				copyErr = wErr
+			} else {
+				copyErr = wh.Close()
+			}
+		}
+	} else {
+		wh, wErr := s.cfg.VFS.OpenWrite(streamCtx, dstPath)
+		if wErr != nil {
+			copyErr = wErr
+		} else {
+			written, cErr := io.Copy(wh, idleRC)
+			closeErr := wh.Close()
+			if cErr != nil {
+				copyErr = cErr
+			} else {
+				copyErr = closeErr
+				size = written
+			}
+		}
+	}
+
+	detail := "src_mount=" + srcBind.Mount.VFSPath + ",dst_mount=" + dstBind.Mount.VFSPath
+	s.RecordAuditEvent(dstBind.Mount.AccountID, "vfs", "vfs_copy", dstPath, time.Since(start), copyErr, detail)
+	if copyErr != nil {
+		writeJSONError(w, errs.HTTPStatus(copyErr), copyErr.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"src_path":     cleanSrc,
+		"dst_path":     dstPath,
+		"bytes_copied": size,
+	})
+}
+
+func (s *Server) handleVFSDelete(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.VFS == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统尚未初始化")
+		return
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
+	defer cancel()
+
+	var req struct {
+		Path        string `json:"path"`
+		ConfirmName string `json:"confirm_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "删除参数格式非法")
+		return
+	}
+
+	if !s.isVFSDeleteAllowed(ctx) {
+		s.RecordAuditEvent("", "vfs", "vfs_delete", req.Path, time.Since(start), errs.ErrPermission, "delete_disabled")
+		writeJSONError(w, http.StatusForbidden, "云端删除功能默认关闭，请先到「设置」开启云端删除保护开关")
+		return
+	}
+
+	if hasDotDotSegment(req.Path) {
+		writeJSONError(w, http.StatusBadRequest, "禁止云端路径越界访问 (..)")
+		return
+	}
+	cleanP := normalizeBrowserVFSPath(req.Path)
+	if cleanP == "/" {
+		writeJSONError(w, http.StatusForbidden, "不能删除虚拟根目录")
+		return
+	}
+	binding, _, err := s.cfg.VFS.Resolve(cleanP)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if cleanP == binding.Mount.VFSPath {
+		writeJSONError(w, http.StatusForbidden, "不能直接删除顶层网盘挂载点")
+		return
+	}
+	if binding.Mount.ReadOnly {
+		writeJSONError(w, http.StatusForbidden, "该挂载点为只读模式，禁止删除")
+		return
+	}
+
+	ent, err := s.cfg.VFS.Stat(ctx, cleanP)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	expectedName := ent.Name
+	if expectedName == "" {
+		expectedName = stdpath.Base(cleanP)
+	}
+	if strings.TrimSpace(req.ConfirmName) != expectedName {
+		s.RecordAuditEvent(binding.Mount.AccountID, "vfs", "vfs_delete", cleanP, time.Since(start), errs.ErrPermission, "confirm_name_mismatch")
+		writeJSONError(w, http.StatusBadRequest, "二次确认名称不匹配，请完整输入目标名称「"+expectedName+"」")
+		return
+	}
+
+	err = s.cfg.VFS.Remove(ctx, cleanP)
+	s.RecordAuditEvent(binding.Mount.AccountID, "vfs", "vfs_delete", cleanP, time.Since(start), err, "confirm_name_verified")
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"deleted_path": cleanP,
+	})
 }

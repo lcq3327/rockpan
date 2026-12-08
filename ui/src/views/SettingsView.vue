@@ -85,6 +85,10 @@ const extPresets = ref<ExternalRPCPresetItem[]>([
 const extOS = ref('windows')
 const extBusy = ref(false)
 
+// 云端轻维护删除二次门控开关 (D-017 默认关闭)
+const vfsAllowDelete = ref(false)
+const vfsSettingBusy = ref(false)
+
 // 主密码双因子保险箱管理 (D-017)
 const localVaultStatus = ref<VaultStatusResponse | null>(null)
 const effectiveVaultStatus = computed(() => props.vaultStatus ?? localVaultStatus.value)
@@ -355,8 +359,43 @@ async function handleTestExternalRPC() {
   }
 }
 
+async function loadVFSSettings() {
+  try {
+    const res = await api.getVFSSettings()
+    vfsAllowDelete.value = Boolean(res.allow_delete)
+  } catch {
+    // 保持默认关闭保护状态
+  }
+}
+
+async function handleToggleVFSDelete(nextVal: boolean) {
+  vfsSettingBusy.value = true
+  try {
+    const res = await api.setVFSSettings(nextVal)
+    vfsAllowDelete.value = Boolean(res.allow_delete)
+    if (res.allow_delete) {
+      emit(
+        'notify',
+        'warn',
+        '已允许在云端文件浏览器执行删除（删除前仍需完整输入目标名称确认，并记录审计日志）'
+      )
+    } else {
+      emit('notify', 'info', '已恢复关闭云端删除保护，仅保留新建/重命名/移动/复制')
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '保存云端删除保护开关失败')
+  } finally {
+    vfsSettingBusy.value = false
+  }
+}
+
 onMounted(async () => {
-  await Promise.all([loadVaultStatus(), loadPairingState(), loadExternalBridgeSettings()])
+  await Promise.all([
+    loadVaultStatus(),
+    loadPairingState(),
+    loadExternalBridgeSettings(),
+    loadVFSSettings()
+  ])
   // 支持 Android 系统相机扫码唤起 rockpan://pair 深链后经 URL Hash/Query 自动带入
   const params = new URLSearchParams(window.location.search)
   const incomingPair = params.get('pair_uri')
@@ -823,6 +862,30 @@ onMounted(async () => {
             <Trash2 :size="15" :stroke-width="1.5" />
             <span>移除</span>
           </button>
+        </template>
+      </RpRow>
+    </RpInsetList>
+
+    <RpInsetList title="云端文件维护保护 (D-017)">
+      <RpRow
+        title="允许在云端文件浏览器中删除文件或文件夹"
+        :subtitle="
+          vfsAllowDelete
+            ? '已开启（高风险）：执行删除前仍须完整输入目标名称二次确认，操作写入脱敏审计环'
+            : '默认关闭（防误删护栏）：仅允许在云端浏览器执行新建文件夹、重命名、移动与跨盘复制'
+        "
+        :status-dot="vfsAllowDelete ? 'degraded' : 'ok'"
+      >
+        <template #icon>
+          <Trash2 :size="18" :stroke-width="1.6" />
+        </template>
+        <template #trailing>
+          <RpSwitch
+            :model-value="vfsAllowDelete"
+            :disabled="vfsSettingBusy"
+            label="允许在云端文件浏览器中删除文件或文件夹"
+            @update:model-value="handleToggleVFSDelete"
+          />
         </template>
       </RpRow>
     </RpInsetList>

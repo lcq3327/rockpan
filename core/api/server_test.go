@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -3424,6 +3425,184 @@ func TestProbesSummaryAndRunEndpoints(t *testing.T) {
 	_ = json.Unmarshal(recRaw, &recDTO)
 	if recDTO.AlertCount != 0 || recDTO.NeedReloginCount != 0 || len(recDTO.Items) != 1 || recDTO.Items[0].AccountStatus != "ok" {
 		t.Fatalf("恢复后探针告警未清零: %+v", recDTO)
+	}
+}
+
+func TestXferSpeedTierAPIAndVFSLightMaintenance(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "s503-api.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sealer, _ := vault.NewMemorySealer()
+	vl := vault.New(sealer)
+	env, _ := vl.InitNew("")
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	v := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "stage")})
+	drvA := fakedriver.New("acc-a", "139Yun", nil)
+	drvB := fakedriver.New("acc-b", "WoPan", nil)
+	payload := bytes.Repeat([]byte("RockPan-Cross-Drive-Stream-Copy-0123456789!"), 4096)
+	if err := drvA.Put(ctx, "/", "report.bin", bytes.NewReader(payload), int64(len(payload)), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := v.Mount(store.Mount{ID: "mnt-a", AccountID: "acc-a", VFSPath: "/driveA", Profile: vfs.ProfileDocs}, drvA); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Mount(store.Mount{ID: "mnt-b", AccountID: "acc-b", VFSPath: "/driveB", Profile: vfs.ProfileStream}, drvB); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := xfer.NewEngine(xfer.Config{Store: st, VFS: v, MaxConcurrent: 4})
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(eng.Close)
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vl,
+		VFS:        v,
+		Xfer:       eng,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(ctx) })
+
+	cli := &http.Client{Timeout: 10 * time.Second}
+	doJSON := func(method, path string, body any) (int, []byte) {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, reqErr := cli.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// 1. 速度倍率查询、非法档位拦截、切换 turbo/eco 持久化校验。
+	gCode, gRaw := doJSON(http.MethodGet, "/api/xfer/speed-tier", nil)
+	if gCode != http.StatusOK || !strings.Contains(string(gRaw), `"tier":"normal"`) {
+		t.Fatalf("默认速度倍率应为 normal: code=%d body=%s", gCode, string(gRaw))
+	}
+	if badCode, _ := doJSON(http.MethodPost, "/api/xfer/speed-tier", map[string]any{"tier": "ultra"}); badCode != http.StatusBadRequest {
+		t.Fatalf("非法速度倍率期望 400，实际=%d", badCode)
+	}
+	tCode, tRaw := doJSON(http.MethodPost, "/api/xfer/speed-tier", map[string]any{"tier": "turbo"})
+	if tCode != http.StatusOK || !strings.Contains(string(tRaw), `"tier":"turbo"`) {
+		t.Fatalf("切换 turbo 倍率失败: code=%d body=%s", tCode, string(tRaw))
+	}
+	if savedPref, pErr := st.GetPref(ctx, xfer.PrefXferSpeedTier); pErr != nil || savedPref != xfer.SpeedTierTurbo {
+		t.Fatalf("速度倍率未持久化至 pref: err=%v val=%q", pErr, savedPref)
+	}
+	if eCode, _ := doJSON(http.MethodPost, "/api/xfer/speed-tier", map[string]any{"tier": "eco"}); eCode != http.StatusOK {
+		t.Fatalf("切换 eco 倍率失败: code=%d", eCode)
+	}
+
+	// 2. 新建目录、重命名与冲突拦截、同盘移动与跨盘移动拒绝。
+	if c, r := doJSON(http.MethodPost, "/api/vfs/mkdir", map[string]any{"parent_path": "/driveA", "name": "Projects"}); c != http.StatusOK {
+		t.Fatalf("mkdir 失败: code=%d body=%s", c, string(r))
+	}
+	if c, r := doJSON(http.MethodPost, "/api/vfs/mkdir", map[string]any{"parent_path": "/driveB", "name": "Mirror"}); c != http.StatusOK {
+		t.Fatalf("driveB mkdir 失败: code=%d body=%s", c, string(r))
+	}
+	if c, r := doJSON(http.MethodPost, "/api/vfs/rename", map[string]any{"path": "/driveA/report.bin", "new_name": "q4_report.bin"}); c != http.StatusOK {
+		t.Fatalf("rename 失败: code=%d body=%s", c, string(r))
+	}
+	if c, r := doJSON(http.MethodPost, "/api/vfs/move", map[string]any{"src_path": "/driveA/q4_report.bin", "dst_dir": "/driveA/Projects"}); c != http.StatusOK {
+		t.Fatalf("同盘 move 失败: code=%d body=%s", c, string(r))
+	}
+	if c, _ := doJSON(http.MethodPost, "/api/vfs/move", map[string]any{"src_path": "/driveA/Projects/q4_report.bin", "dst_dir": "/driveB/Mirror"}); c != http.StatusBadRequest {
+		t.Fatalf("跨挂载移动应返回 400，实际=%d", c)
+	}
+
+	// 3. 跨盘流式复制：/driveA/Projects/q4_report.bin -> /driveB/Mirror/q4_report.bin，校验源文件仍在且目标字节完全一致。
+	cpCode, cpRaw := doJSON(http.MethodPost, "/api/vfs/copy", map[string]any{
+		"src_path": "/driveA/Projects/q4_report.bin",
+		"dst_dir":  "/driveB/Mirror",
+	})
+	if cpCode != http.StatusOK {
+		t.Fatalf("跨盘流式复制失败: code=%d body=%s", cpCode, string(cpRaw))
+	}
+	if _, err := v.Stat(ctx, "/driveA/Projects/q4_report.bin"); err != nil {
+		t.Fatalf("复制后源文件应保持完整存在: %v", err)
+	}
+	lkB, _, err := v.ResolveLink(ctx, "/driveB/Mirror/q4_report.bin", nil)
+	if err != nil {
+		t.Fatalf("读取跨盘复制目标文件链接失败: %v", err)
+	}
+	rcB, err := lkB.OpenRange(ctx, 0, -1)
+	if err != nil {
+		t.Fatalf("读取跨盘复制目标流失败: %v", err)
+	}
+	gotCopyBytes, _ := io.ReadAll(rcB)
+	_ = rcB.Close()
+	if !bytes.Equal(gotCopyBytes, payload) {
+		t.Fatalf("跨盘流式复制字节校验不一致: got=%d want=%d", len(gotCopyBytes), len(payload))
+	}
+
+	// 同名重命名碰撞校验 409。
+	if c, _ := doJSON(http.MethodPost, "/api/vfs/mkdir", map[string]any{"parent_path": "/driveA", "name": "OtherDir"}); c != http.StatusOK {
+		t.Fatal("创建 OtherDir 失败")
+	}
+	if c, _ := doJSON(http.MethodPost, "/api/vfs/rename", map[string]any{"path": "/driveA/OtherDir", "new_name": "Projects"}); c != http.StatusConflict {
+		t.Fatalf("重命名冲突期望 409 Conflict，实际=%d", c)
+	}
+
+	// 4. 云端删除双门控保护：默认关闭返回 403 -> 开启开关后错名返回 400 -> 准确输入名称执行删除并写审计日志。
+	if c, _ := doJSON(http.MethodPost, "/api/vfs/delete", map[string]any{
+		"path":         "/driveB/Mirror/q4_report.bin",
+		"confirm_name": "q4_report.bin",
+	}); c != http.StatusForbidden {
+		t.Fatalf("默认未开启云端删除开关时期望 403，实际=%d", c)
+	}
+	if c, r := doJSON(http.MethodPost, "/api/vfs/settings", map[string]any{"allow_delete": true}); c != http.StatusOK {
+		t.Fatalf("开启云端删除开关失败: code=%d body=%s", c, string(r))
+	}
+	if c, _ := doJSON(http.MethodPost, "/api/vfs/delete", map[string]any{
+		"path":         "/driveB/Mirror/q4_report.bin",
+		"confirm_name": "wrong_name.bin",
+	}); c != http.StatusBadRequest {
+		t.Fatalf("确认名称不匹配期望 400，实际=%d", c)
+	}
+	if c, r := doJSON(http.MethodPost, "/api/vfs/delete", map[string]any{
+		"path":         "/driveB/Mirror/q4_report.bin",
+		"confirm_name": "q4_report.bin",
+	}); c != http.StatusOK {
+		t.Fatalf("名称校验通过后删除失败: code=%d body=%s", c, string(r))
+	}
+	if _, err := v.Stat(ctx, "/driveB/Mirror/q4_report.bin"); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("删除后目标文件应不存在，实际 err=%v", err)
+	}
+
+	// 校验诊断审计环记录了 vfs_delete 与 confirm_name_verified。
+	diagLines := strings.Join(srv.diagLogs.Snapshot(), "\n")
+	if !strings.Contains(diagLines, "vfs_delete") || !strings.Contains(diagLines, "confirm_name_verified") {
+		t.Fatalf("诊断审计日志未记录云端删除事件: %s", diagLines)
 	}
 }
 

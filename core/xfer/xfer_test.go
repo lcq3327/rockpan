@@ -800,3 +800,276 @@ func TestDeleteTaskTempFileControl(t *testing.T) {
 		t.Fatalf("删除任务后数据库记录应不存在，实际 err=%v", err)
 	}
 }
+
+type multiChunkSpyDriver struct {
+	*fakedriver.FakeDriver
+	raw         []byte
+	ignoreRange bool
+	chunkDelay  time.Duration
+	gateStart   int64
+	gateCh      chan struct{}
+
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+
+	mu   sync.Mutex
+	reqs []seqPlayRangeReq
+}
+
+func (d *multiChunkSpyDriver) ResolveLink(_ context.Context, _ string, _ http.Header) (*driver.ResolvedLink, error) {
+	return &driver.ResolvedLink{
+		Policy:        driver.LinkMustProxy,
+		ContentLength: int64(len(d.raw)),
+		Header:        make(http.Header),
+		OpenRange: func(ctx context.Context, start, length int64) (io.ReadCloser, error) {
+			d.mu.Lock()
+			d.reqs = append(d.reqs, seqPlayRangeReq{start: start, length: length})
+			d.mu.Unlock()
+
+			if d.ignoreRange {
+				return io.NopCloser(bytes.NewReader(d.raw)), nil
+			}
+
+			// 1 字节 Range 探测直接放行，不计入分片并发等待。
+			if length == 1 && start == int64(len(d.raw))-1 {
+				return io.NopCloser(bytes.NewReader(d.raw[start : start+1])), nil
+			}
+
+			cur := d.inFlight.Add(1)
+			for {
+				prev := d.maxInFlight.Load()
+				if cur <= prev || d.maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+
+			if d.gateCh != nil && start >= d.gateStart {
+				select {
+				case <-d.gateCh:
+				case <-ctx.Done():
+					d.inFlight.Add(-1)
+					return nil, ctx.Err()
+				}
+			}
+			if d.chunkDelay > 0 {
+				select {
+				case <-time.After(d.chunkDelay):
+				case <-ctx.Done():
+					d.inFlight.Add(-1)
+					return nil, ctx.Err()
+				}
+			}
+
+			end := int64(len(d.raw))
+			if length > 0 && start+length < end {
+				end = start + length
+			}
+			slice := d.raw[start:end]
+			return &inFlightTrackReader{
+				r:        bytes.NewReader(slice),
+				inFlight: &d.inFlight,
+			}, nil
+		},
+	}, nil
+}
+
+type inFlightTrackReader struct {
+	r        *bytes.Reader
+	inFlight *atomic.Int32
+	once     sync.Once
+}
+
+func (tr *inFlightTrackReader) Read(p []byte) (int, error) {
+	return tr.r.Read(p)
+}
+
+func (tr *inFlightTrackReader) Close() error {
+	tr.once.Do(func() {
+		tr.inFlight.Add(-1)
+	})
+	return nil
+}
+
+func TestMultiChunkConcurrentDownloadAndResume(t *testing.T) {
+	ctx := context.Background()
+	const fileSize = 1024 * 1024 // 1 MiB -> 8 chunks @ 128 KiB
+	const chunkSize = 128 * 1024
+	raw := makePatternBytes(fileSize)
+	wantHash := sha256.Sum256(raw)
+
+	base := fakedriver.New("acc-test-s403", "139Yun", nil)
+	_ = base.Put(ctx, "/", "large_archive.bin", bytes.NewReader(raw), int64(len(raw)), time.Now())
+
+	gateCh := make(chan struct{})
+	spy := &multiChunkSpyDriver{
+		FakeDriver: base,
+		raw:        raw,
+		chunkDelay: 40 * time.Millisecond,
+		gateStart:  3 * chunkSize, // 放行前 3 个分片并发跑完，阻塞后续分片等待暂停
+		gateCh:     gateCh,
+	}
+
+	st, _, eng, accID := setupCustomEngineEnv(t, spy, func(c *Config) {
+		c.MaxConcurrent = 4
+		c.ChunkSize = chunkSize
+		c.MultiChunkThreshold = 256 * 1024
+		c.Watchdog = WatchdogConfig{Disabled: true}
+	})
+
+	dst := filepath.Join(t.TempDir(), "large_archive.bin")
+	task, err := eng.Enqueue(ctx, accID, "download", dst, "/pan/large_archive.bin")
+	if err != nil {
+		t.Fatalf("Enqueue 失败: %v", err)
+	}
+
+	// 等待至少 2 个分片完成持久化，且确实存在并发在途分片请求。
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		chunks, lErr := st.ListXferChunks(ctx, task.ID)
+		if lErr == nil {
+			doneCnt := 0
+			for _, c := range chunks {
+				if c.Done {
+					doneCnt++
+				}
+			}
+			if doneCnt >= 2 && spy.maxInFlight.Load() >= 2 {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if spy.maxInFlight.Load() < 2 {
+		close(gateCh)
+		t.Fatalf("期望多线程分片并发数 >= 2，实际 maxInFlight=%d", spy.maxInFlight.Load())
+	}
+
+	if err := eng.Pause(ctx, task.ID); err != nil {
+		close(gateCh)
+		t.Fatalf("Pause 失败: %v", err)
+	}
+	waitForStatus(t, st, task.ID, "paused", 5*time.Second)
+
+	pausedChunks, err := st.ListXferChunks(ctx, task.ID)
+	if err != nil || len(pausedChunks) != 8 {
+		close(gateCh)
+		t.Fatalf("暂停后 xfer_chunk 数量异常: len=%d err=%v", len(pausedChunks), err)
+	}
+	doneOffsets := make(map[int64]bool)
+	for _, c := range pausedChunks {
+		if c.Done {
+			doneOffsets[c.OffsetBytes] = true
+		}
+	}
+	if len(doneOffsets) == 0 || len(doneOffsets) == len(pausedChunks) {
+		close(gateCh)
+		t.Fatalf("期望部分分片已完成而剩余未完成，实际 done=%d/%d", len(doneOffsets), len(pausedChunks))
+	}
+
+	// 清空第一阶段请求轨迹，放行阻塞门控并恢复任务，验证绝不重复拉取已完成分片。
+	spy.mu.Lock()
+	spy.reqs = nil
+	spy.mu.Unlock()
+	close(gateCh)
+
+	if err := eng.Resume(ctx, task.ID); err != nil {
+		t.Fatalf("Resume 失败: %v", err)
+	}
+	doneTask := waitForStatus(t, st, task.ID, "done", 6*time.Second)
+	if doneTask.DoneBytes != int64(fileSize) {
+		t.Fatalf("恢复完成字节数不匹配: got=%d want=%d", doneTask.DoneBytes, fileSize)
+	}
+
+	spy.mu.Lock()
+	resumedReqs := append([]seqPlayRangeReq(nil), spy.reqs...)
+	spy.mu.Unlock()
+	for _, rq := range resumedReqs {
+		if rq.length == 1 && rq.start == int64(fileSize-1) {
+			continue
+		}
+		if doneOffsets[rq.start] {
+			t.Fatalf("断点续传不应重拉已完成分片 offset=%d (reqs=%+v)", rq.start, resumedReqs)
+		}
+	}
+
+	if _, err := os.Stat(dst + ".part"); !os.IsNotExist(err) {
+		t.Fatalf("完成后应移除 .part 临时文件，实际 err=%v", err)
+	}
+	gotBytes, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(gotBytes) != wantHash {
+		t.Fatalf("多线程分片合并后文件 SHA256 校验不一致: len=%d want=%d", len(gotBytes), fileSize)
+	}
+}
+
+func TestMultiChunkSpeedTierConcurrencyAndFallback(t *testing.T) {
+	ctx := context.Background()
+	raw := makePatternBytes(640 * 1024)
+	wantHash := sha256.Sum256(raw)
+
+	base := fakedriver.New("acc-test-s403", "139Yun", nil)
+	_ = base.Put(ctx, "/", "no_range.bin", bytes.NewReader(raw), int64(len(raw)), time.Now())
+
+	// 1. 服务端忽略 Range 返回全量流时，probeRangeSupport 应识别并安全回退顺序流，保证 SHA256 一致。
+	noRangeSpy := &multiChunkSpyDriver{
+		FakeDriver:  base,
+		raw:         raw,
+		ignoreRange: true,
+	}
+	st, v, eng, accID := setupCustomEngineEnv(t, noRangeSpy, func(c *Config) {
+		c.MaxConcurrent = 4
+		c.ChunkSize = 128 * 1024
+		c.MultiChunkThreshold = 256 * 1024
+		c.Watchdog = WatchdogConfig{Disabled: true}
+	})
+
+	// 验证三档速度倍率切换、并发预算计算、非法值拦截与 SQLite pref 重启恢复。
+	if _, err := eng.SetSpeedTier(ctx, "invalid-tier"); err == nil {
+		t.Fatalf("非法速度倍率档位应被拦截返回错误")
+	}
+	if tier, err := eng.SetSpeedTier(ctx, SpeedTierEco); err != nil || tier != SpeedTierEco {
+		t.Fatalf("切换 eco 档失败: tier=%q err=%v", tier, err)
+	}
+	ecoConc := eng.ComputeChunkConcurrency("/pan/no_range.bin")
+
+	if tier, err := eng.SetSpeedTier(ctx, SpeedTierNormal); err != nil || tier != SpeedTierNormal {
+		t.Fatalf("切换 normal 档失败: tier=%q err=%v", tier, err)
+	}
+	normalConc := eng.ComputeChunkConcurrency("/pan/no_range.bin")
+
+	if tier, err := eng.SetSpeedTier(ctx, SpeedTierTurbo); err != nil || tier != SpeedTierTurbo {
+		t.Fatalf("切换 turbo 档失败: tier=%q err=%v", tier, err)
+	}
+	turboConc := eng.ComputeChunkConcurrency("/pan/no_range.bin")
+
+	if !(ecoConc < normalConc && normalConc < turboConc) {
+		t.Fatalf("倍率并发梯度异常: eco=%d normal=%d turbo=%d", ecoConc, normalConc, turboConc)
+	}
+
+	eng2 := NewEngine(Config{Store: st, VFS: v, MaxConcurrent: 4})
+	if err := eng2.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(eng2.Close)
+	if got := eng2.GetSpeedTier(); got != SpeedTierTurbo {
+		t.Fatalf("重启新引擎应从 pref 恢复 turbo 倍率，实际=%q", got)
+	}
+
+	dst := filepath.Join(t.TempDir(), "no_range.bin")
+	task, err := eng.Enqueue(ctx, accID, "download", dst, "/pan/no_range.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForStatus(t, st, task.ID, "done", 5*time.Second)
+
+	gotBytes, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(gotBytes) != wantHash {
+		t.Fatalf("Range 回退顺序流后 SHA256 不一致: len=%d want=%d", len(gotBytes), len(raw))
+	}
+}

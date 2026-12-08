@@ -5,8 +5,10 @@ import {
   ArrowUpFromLine,
   FolderOpen,
   FolderSync,
+  Gauge,
   Plus,
   RefreshCw,
+  ShieldAlert,
   Trash2,
   X
 } from 'lucide-vue-next'
@@ -16,6 +18,7 @@ import {
   type BackupJobItem,
   type MountItem,
   type XferEngineSummary,
+  type XferSpeedTier,
   type XferTaskItem
 } from '../api/client'
 import RpFileBrowserSheet, {
@@ -50,6 +53,15 @@ const tasks = ref<XferTaskItem[]>([])
 const backupJobs = ref<BackupJobItem[]>([])
 const loading = ref(false)
 const busy = ref(false)
+const speedTier = ref<XferSpeedTier>('normal')
+const activeChunkWorkers = ref(0)
+const tierBusy = ref(false)
+
+const speedTierOptions: SegmentedOption[] = [
+  { value: 'eco', label: '省流 ×0.5' },
+  { value: 'normal', label: '标准 ×1.0' },
+  { value: 'turbo', label: '超载 ×3.0' }
+]
 
 const showBackupSheet = ref(false)
 const showTaskSheet = ref(false)
@@ -139,6 +151,12 @@ async function loadData(silent = false) {
     const [tRes, bRes] = await Promise.all([api.listXferTasks(), api.listBackupJobs()])
     tasks.value = tRes.tasks
     backupJobs.value = bRes.jobs
+    if (tRes.speed_tier) {
+      speedTier.value = tRes.speed_tier
+    }
+    if (typeof tRes.active_chunk_workers === 'number') {
+      activeChunkWorkers.value = tRes.active_chunk_workers
+    }
     emit('activeCount', runningOrQueuedCount.value)
     emit('telemetry', {
       tasks: tRes.tasks,
@@ -175,6 +193,28 @@ onUnmounted(() => {
     pollTimer = null
   }
 })
+
+async function handleChangeSpeedTier(val: string) {
+  const next = val as XferSpeedTier
+  if (tierBusy.value || next === speedTier.value) return
+  tierBusy.value = true
+  try {
+    const res = await api.setXferSpeedTier(next)
+    speedTier.value = res.tier
+    activeChunkWorkers.value = res.active_chunk_workers
+    if (res.tier === 'turbo') {
+      emit('notify', 'warn', '已切换至超载 ×3.0（仅对单个活动大文件生效，请注意网盘限流风险）')
+    } else if (res.tier === 'eco') {
+      emit('notify', 'info', '已切换至省流 ×0.5，分片并发已降载')
+    } else {
+      emit('notify', 'success', '已恢复标准 ×1.0 分片并发调度')
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '切换分片并发倍率失败')
+  } finally {
+    tierBusy.value = false
+  }
+}
 
 function openNewBackup() {
   const firstAcc = props.mounts[0]?.account_id || props.accounts[0]?.id || ''
@@ -573,6 +613,7 @@ function taskSummaryLine(t: XferTaskItem): string {
     const eta = formatETA(t.eta_sec)
     const parts = [spd || `${pct} · 传输中`]
     if (eta) parts.push(eta)
+    if ((t.active_chunks ?? 0) > 1) parts.push(`${t.active_chunks} 路分片`)
     if (t.direction === 'download' && t.playable) parts.push('边下边播就绪')
     return parts.join(' · ')
   }
@@ -625,6 +666,37 @@ function taskSummaryLine(t: XferTaskItem): string {
         >
           <span>清理已完成</span>
         </button>
+      </div>
+    </div>
+
+    <!-- S5-03：多线程分片下载并发倍率切换与活跃并发实时指示 -->
+    <div v-if="activeSegment !== 'backup'" class="rp-speed-tier-card">
+      <div class="rp-speed-tier-card__row">
+        <div class="rp-speed-tier-card__info">
+          <div class="rp-speed-tier-card__title">
+            <Gauge :size="16" :stroke-width="1.6" class="rp-speed-tier-card__icon" />
+            <span>大文件多线程分片倍率</span>
+            <span class="rp-speed-tier-card__badge">
+              活跃分片并发：{{ activeChunkWorkers }} 路
+            </span>
+          </div>
+          <p class="rp-speed-tier-card__desc">
+            仅对 ≥16 MiB 非边下边播且支持 Range 的下载启用多线程分片共写，断点分片自动持久化至 xfer_chunk。
+          </p>
+        </div>
+        <RpSegmented
+          :model-value="speedTier"
+          :options="speedTierOptions"
+          :disabled="tierBusy"
+          aria-label="选择大文件多线程分片速度倍率"
+          @update:model-value="handleChangeSpeedTier"
+        />
+      </div>
+      <div v-if="speedTier === 'turbo'" class="rp-speed-tier-card__warn" role="status">
+        <ShieldAlert :size="15" :stroke-width="1.6" />
+        <span>
+          超载 ×3.0 风险提示：同时仅对 1 个大文件放宽 3 倍分片连接预算，部分网盘高并发可能触发临时限流或风控降速。
+        </span>
       </div>
     </div>
 
@@ -1345,5 +1417,71 @@ function taskSummaryLine(t: XferTaskItem): string {
   color: var(--color-green);
   font-size: var(--text-caption);
   font-weight: 600;
+}
+
+.rp-speed-tier-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-speed-tier-card__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.rp-speed-tier-card__info {
+  flex: 1;
+  min-width: 15rem;
+}
+
+.rp-speed-tier-card__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-subheadline);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-speed-tier-card__icon {
+  color: var(--color-accent);
+  flex-shrink: 0;
+}
+
+.rp-speed-tier-card__badge {
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.rp-speed-tier-card__desc {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-speed-tier-card__warn {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange);
+  font-size: var(--text-caption);
+  font-weight: 500;
 }
 </style>

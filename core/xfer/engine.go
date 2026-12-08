@@ -52,15 +52,17 @@ type WatchdogConfig struct {
 
 // Config 定义传输引擎参数。
 type Config struct {
-	Store             *store.Store
-	VFS               *vfs.VFS
-	MaxConcurrent     int
-	IdleTimeout       time.Duration
-	ChunkSize         int64
-	Watchdog          WatchdogConfig
-	DiskSpaceReserve  int64
-	TailPrefetchBytes int64
-	FreeSpaceFn       func(dir string) (uint64, error)
+	Store               *store.Store
+	VFS                 *vfs.VFS
+	MaxConcurrent       int
+	IdleTimeout         time.Duration
+	ChunkSize           int64
+	MultiChunkThreshold int64
+	SpeedTier           string
+	Watchdog            WatchdogConfig
+	DiskSpaceReserve    int64
+	TailPrefetchBytes   int64
+	FreeSpaceFn         func(dir string) (uint64, error)
 }
 
 // EnqueueOptions 定义单文件传输任务入队参数。
@@ -81,17 +83,18 @@ type runningEntry struct {
 
 // Engine 调度上传与断点下载工作协程池。
 type Engine struct {
-	st             *store.Store
-	vfs            *vfs.VFS
-	maxConc        int
-	fixedMaxConc   bool
-	idleTimeout    time.Duration
-	chunkSize      int64
-	fixedChunkSize bool
-	watchdog       WatchdogConfig
-	diskReserve    int64
-	tailPrefetch   int64
-	freeSpaceFn    func(dir string) (uint64, error)
+	st                  *store.Store
+	vfs                 *vfs.VFS
+	maxConc             int
+	fixedMaxConc        bool
+	idleTimeout         time.Duration
+	chunkSize           int64
+	fixedChunkSize      bool
+	multiChunkThreshold int64
+	watchdog            WatchdogConfig
+	diskReserve         int64
+	tailPrefetch        int64
+	freeSpaceFn         func(dir string) (uint64, error)
 
 	wakeCh chan struct{}
 	stopCh chan struct{}
@@ -100,6 +103,13 @@ type Engine struct {
 	mu      sync.Mutex
 	running map[string]*runningEntry
 	closed  bool
+
+	speedTierMu sync.RWMutex
+	speedTier   string
+	turboInUse  atomic.Bool
+
+	chunkStatMu sync.RWMutex
+	chunkStats  map[string]*taskChunkState
 
 	telMu     sync.RWMutex
 	telemetry map[string]*taskRuntime
@@ -148,23 +158,34 @@ func NewEngine(cfg Config) *Engine {
 	if freeFn == nil {
 		freeFn = availableDiskSpace
 	}
+	multiThresh := cfg.MultiChunkThreshold
+	if multiThresh <= 0 {
+		multiThresh = DefaultMultiChunkThreshold
+	}
+	initTier, ok := NormalizeSpeedTier(cfg.SpeedTier)
+	if !ok {
+		initTier = SpeedTierNormal
+	}
 
 	return &Engine{
-		st:             cfg.Store,
-		vfs:            cfg.VFS,
-		maxConc:        conc,
-		fixedMaxConc:   fixedConc,
-		idleTimeout:    idle,
-		chunkSize:      cSize,
-		fixedChunkSize: fixedChunk,
-		watchdog:       wd,
-		diskReserve:    reserve,
-		tailPrefetch:   tailBytes,
-		freeSpaceFn:    freeFn,
-		wakeCh:         make(chan struct{}, 1),
-		stopCh:         make(chan struct{}),
-		running:        make(map[string]*runningEntry),
-		telemetry:      make(map[string]*taskRuntime),
+		st:                  cfg.Store,
+		vfs:                 cfg.VFS,
+		maxConc:             conc,
+		fixedMaxConc:        fixedConc,
+		idleTimeout:         idle,
+		chunkSize:           cSize,
+		fixedChunkSize:      fixedChunk,
+		multiChunkThreshold: multiThresh,
+		watchdog:            wd,
+		diskReserve:         reserve,
+		tailPrefetch:        tailBytes,
+		freeSpaceFn:         freeFn,
+		wakeCh:              make(chan struct{}, 1),
+		stopCh:              make(chan struct{}),
+		running:             make(map[string]*runningEntry),
+		speedTier:           initTier,
+		chunkStats:          make(map[string]*taskChunkState),
+		telemetry:           make(map[string]*taskRuntime),
 	}
 }
 
@@ -196,6 +217,13 @@ func (e *Engine) ResolveTaskBudget(vfsPath string) (maxConn int, chunkBytes int6
 func (e *Engine) Start(ctx context.Context) error {
 	if e.st != nil {
 		_ = e.st.ResetInterruptedXferTasks(ctx)
+		if savedTier, err := e.st.GetPref(ctx, PrefXferSpeedTier); err == nil {
+			if norm, ok := NormalizeSpeedTier(savedTier); ok {
+				e.speedTierMu.Lock()
+				e.speedTier = norm
+				e.speedTierMu.Unlock()
+			}
+		}
 	}
 	for i := 0; i < e.maxConc; i++ {
 		e.wg.Add(1)
@@ -388,6 +416,7 @@ func (e *Engine) DeleteTask(ctx context.Context, taskID string, deleteTemp bool)
 		_ = os.Remove(t.LocalPath + ".part")
 	}
 	e.deleteRuntime(taskID)
+	e.deleteChunkStats(taskID)
 	return e.st.DeleteXferTask(ctx, taskID)
 }
 
@@ -548,6 +577,12 @@ func (e *Engine) executeDownload(ctx context.Context, task store.XferTask, entry
 	total := task.TotalBytes
 	if lk.ContentLength > 0 {
 		total = lk.ContentLength
+	}
+
+	if !seqPlay && total >= e.multiChunkThreshold && lk.OpenRange != nil && e.st != nil {
+		if usedMulti, mErr := e.tryMultiChunkDownload(ctx, task, entry, rt, lk, total, partPath); usedMulti {
+			return mErr
+		}
 	}
 
 	var writeOff int64

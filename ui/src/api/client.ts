@@ -122,6 +122,26 @@ export interface XferTaskItem {
   playable?: boolean
   playable_bytes?: number
   tail_prefetched?: boolean
+  active_chunks?: number
+  done_chunks?: number
+  total_chunks?: number
+}
+
+export type XferSpeedTier = 'eco' | 'normal' | 'turbo'
+
+export interface XferSpeedTierOptionItem {
+  value: XferSpeedTier
+  label: string
+  description: string
+  multiplier: number
+  risk_notice?: string
+}
+
+export interface XferSpeedTierResponse {
+  tier: XferSpeedTier
+  multiplier: number
+  active_chunk_workers: number
+  options: XferSpeedTierOptionItem[]
 }
 
 export interface XferEngineSummary {
@@ -297,6 +317,7 @@ export interface VFSDirListResponse {
   path: string
   parent_path: string
   account_id: string
+  allow_delete?: boolean
   breadcrumbs: BrowserBreadcrumbItem[]
   entries: VFSBrowserEntryItem[]
 }
@@ -738,8 +759,22 @@ export const api = {
       method: 'POST'
     })
   },
-  listXferTasks(): Promise<{ tasks: XferTaskItem[]; summary?: XferEngineSummary }> {
+  listXferTasks(): Promise<{
+    tasks: XferTaskItem[]
+    summary?: XferEngineSummary
+    speed_tier?: XferSpeedTier
+    active_chunk_workers?: number
+  }> {
     return requestJSON('/api/xfer/tasks')
+  },
+  getXferSpeedTier(): Promise<XferSpeedTierResponse> {
+    return requestJSON('/api/xfer/speed-tier')
+  },
+  setXferSpeedTier(tier: XferSpeedTier): Promise<XferSpeedTierResponse> {
+    return requestJSON('/api/xfer/speed-tier', {
+      method: 'POST',
+      body: JSON.stringify({ tier })
+    })
   },
   createXferTask(body: {
     account_id: string
@@ -756,6 +791,49 @@ export const api = {
   listVFSDir(path = '/'): Promise<VFSDirListResponse> {
     const q = new URLSearchParams({ path })
     return requestJSON(`/api/vfs/ls?${q.toString()}`)
+  },
+  getVFSSettings(): Promise<{ allow_delete: boolean }> {
+    return requestJSON('/api/vfs/settings')
+  },
+  setVFSSettings(allowDelete: boolean): Promise<{ allow_delete: boolean }> {
+    return requestJSON('/api/vfs/settings', {
+      method: 'POST',
+      body: JSON.stringify({ allow_delete: allowDelete })
+    })
+  },
+  vfsMkdir(parentPath: string, name: string): Promise<{ ok: boolean; path: string }> {
+    return requestJSON('/api/vfs/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({ parent_path: parentPath, name })
+    })
+  },
+  vfsRename(path: string, newName: string): Promise<{ ok: boolean; old_path?: string; path: string }> {
+    return requestJSON('/api/vfs/rename', {
+      method: 'POST',
+      body: JSON.stringify({ path, new_name: newName })
+    })
+  },
+  vfsMove(srcPath: string, dstDir: string): Promise<{ ok: boolean; src_path?: string; path: string }> {
+    return requestJSON('/api/vfs/move', {
+      method: 'POST',
+      body: JSON.stringify({ src_path: srcPath, dst_dir: dstDir })
+    })
+  },
+  vfsCopy(body: {
+    src_path: string
+    dst_dir: string
+    new_name?: string
+  }): Promise<{ ok: boolean; src_path: string; dst_path: string; bytes_copied: number }> {
+    return requestJSON('/api/vfs/copy', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  vfsDelete(path: string, confirmName: string): Promise<{ ok: boolean; deleted_path: string }> {
+    return requestJSON('/api/vfs/delete', {
+      method: 'POST',
+      body: JSON.stringify({ path, confirm_name: confirmName })
+    })
   },
   listLocalFS(params?: { path?: string; include_files?: boolean }): Promise<LocalFSListResponse> {
     const q = new URLSearchParams()
