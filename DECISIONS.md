@@ -163,6 +163,21 @@
 - 理由：彻底根治“继承自 OpenList/AList 的配置割裂、多 Tab 工程术语繁杂、纯 JS 抓不到 HttpOnly Cookie 以及文件浏览藏在二级弹窗”等消费级产品体验痛点，在不推翻稳定 Go 内核的前提下完成 V2.0 产品形态跃迁。
 - 影响：切片 6 任务卡按 `S6-01`～`S6-05` 拆解（见 `docs/slice-6-plan.md`），零破坏性数据库 schema 变更；若 `S6-02` 采用第三方 MIT WebView2 COM 库则开工前先征求用户确认。
 
+### D-019 设计基线升级至 v0.9 / 执行规划 v2.0、Apple 三端 HIG 补全与 V2.0/V2.1/V2.2 演进边界
+- 日期：2026-12-12
+- supersedes: v0.8/v1.1 外部草稿中的冲突假设（部分吸收、部分否决）
+- 决定：
+  1. **仓库真实基线与轻量化技术栈锁定**：`网盘统一客户端设计方案.md` 升级至 **v0.9**，`开发执行规划-Antigravity.md` 升级至 **v2.0**（均同步至 `docs/`），锚定 `D-001`～`D-018`、切片 1～5 已完工 38 张卡及切片 6（V2.0）重塑架构。坚持 **`github.com/webview/webview_go` + 本地回环随机端口 Token 服务 + 零外部 UI 框架自研 Vue3 组件 + 纯 CSS Tokens**，否决切换至 Wails 与 Tailwind/Reka UI。
+  2. **明确否决的安全与协议倒退项**：永久封禁明文 HTTP 的 `QuarkTV`/`UCTV`（不作备驱动）；WebDAV 网关必须保留 DAV Class 2 `LOCK`/`UNLOCK`（保障 Windows Office/WPS 保存，仅 `PROPPATCH` 返回 `501`）；采用 `Go 1.26.4+`、2 处 Hook + `rockpanfacade` 及 `docs/DRIVERS.md` 真实驱动注册名与直链策略。
+  3. **Apple 三端 HIG（macOS/iOS/iPadOS）与法务/无障碍补全（合入 `S6-04`/`S6-05`）**：解锁 Android 平板/折叠屏（≥768px）走 iPadOS 可折叠侧栏/双栏范式（不再按 `isAndroidHost` 一刀切锁死为手机 TabBar）；区分布局 Fill 色与 WCAG AA Accessible Text 色；补充 `prefers-contrast: more`、`prefers-reduced-transparency: reduce`、移动端 `17sp` 阶梯、字体子集化脚本、`tabular-nums`、长文件名中间省略、Android 15 顶部安全区、桌面 `Space` Quick Look 快览，以及在 `tools/verify` 接入 `@axe-core/cli` 门禁；对外 UI 文案严禁使用 Apple/Finder/访达/iCloud/macOS/iOS 等注册商标。
+  4. **高价值内核强化与消费级功能分期排期**：
+     - **立即合入 V2.0（切片 6，零 schema 变更）**：`obsidian` 档目录 TTL 收紧至 `0~15s`+写后即失效、优先原生内容 Hash 生成 ETag+PUT 回查刷新、`PROPFIND` `singleflight` 抗 429（`S6-03`）；同名文件冲突策略 `on_conflict`（`overwrite`/`skip`/`rename`/`ask`+应用到全部）与大目录虚拟滚动（`S6-03`/`S6-04`）。
+     - **排入 V2.1（切片 7，`003_backup_batch_index.sql` 迁移，9.5 人日）**：Android `DocumentsProvider` 升级 `openProxyFileDescriptor` + 2 MiB 分块 LRU Range 缓存（32 MiB 上限）；单向备份引擎 2.0（`backup_state` / Cron / `.gitignore` / Hash / `keep|mirror`）与 30/90 天 `probe_log`/`op_log` 自动清理；全局/单任务上下行限速 + Android 仅 Wi-Fi 开关；跨盘聚合搜索（硬隔离私密保险箱加密路径）；主密码加密配置迁移包 `.rpbak`。
+     - **保留 V2.2（切片 8，按需独立模块，10～12 人日）**：Linux 桌面端（Secret Service KEK + WebKitGTK 4.0/4.1 双构建 + GNOME 托盘降级 + FUSE 暂存写回队列 + CI Matrix）。
+  5. **研发治理升级**：强制执行“契约冻结卡（Contract Card）先行”、`git worktree` 物理隔离（≤3 并发）与测试分层（默认 `go test` 仅离线单测+`httptest`，真网盘测例标注 `//go:build integration`）。
+- 理由：在充分吸收外部评审对安全、协议、无障碍和移动端随机读的高价值洞察的同时，防止脱离现有代码基线引发架构撕裂、协议回归与法务风险。
+- 影响：同步更新 `AGENTS.md`、`.agents/rules/ui-tokens.md`、`docs/slice-6-plan.md` 及 `docs/cards/S6-03.md`～`S6-05.md`；V2.0 切片 6 总工期调整为 10.5 人日（剩余 5 实现卡 10 人日）。
+
 ---
 
 ## 新增格式

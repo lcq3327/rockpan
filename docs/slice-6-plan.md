@@ -1,7 +1,8 @@
-# 切片 6（V2.0）消费级重塑执行总览（访达式三栏 +「一盘一实体」+ 去 AList 化登录引擎）
+# 切片 6（V2.0）消费级重塑执行总览（三栏文件管家 +「一盘一实体」+ 去 AList 化登录引擎）
 
 - **前置里程碑**：切片 1～5（`M0-01`～`S5-03`，共 37 张卡）已全量收官，Go 内核（九盘读写、Vault 双因子、WinFsp/WebDAV/FUSE/SAF、多线程分片、边下边播、Crypt、Share、AGPL 打包）均已过 `-race` 验证。
-- **基线决策**：`D-001`～`D-018`（重点遵循 **D-018** 消费级重塑架构共识，100% 复用 Go 底层读写内核，零破坏性 schema 变更）。
+- **基线决策**：`D-001`～`D-019`（重点遵循 **D-018** 消费级重塑共识与 **D-019** Apple 三端 HIG/Obsidian 加固/冲突策略补充，同步[网盘统一客户端设计方案.md](../网盘统一客户端设计方案.md) v0.9，零破坏性 schema 变更）。
+- **法务提示**：文档内交互结构引用 macOS/iPadOS/iOS 范式，但**所有对外 UI 文案严禁出现 Apple、Finder/访达、iCloud、macOS、iOS 等商标**（统一使用“三栏文件管家 / 桌面文件工作区”）。
 
 ---
 
@@ -9,7 +10,7 @@
 
 | 维度 | V1.2 现状痛点 | V2.0 消费级重塑 |
 |---|---|---|
-| **打开第一眼** | 5 个运维配置页平铺，先看到环境体检/账号/挂载表单 | **访达式文件管家**：0 网盘直接展示 5 大主力盘一键欢迎页；有网盘直接看云端文件 |
+| **打开第一眼** | 5 个运维配置页平铺，先看到环境体检/账号/挂载表单 | **三栏文件管家**：0 网盘直接展示 5 大主力盘一键欢迎页；有网盘直接看云端文件 |
 | **网盘概念模型** | 账号、挂载盘符、`VFS Path`、加密、场景档分散在 4 个页面 | **「一盘一实体」**：登录即现于左栏；盘符/私密保险箱/场景/代理全收进该盘唯一设置抽屉；彻底屏蔽 `VFS Path` |
 | **五大主力盘登录** | 多 Tab 复杂表单、手动填 Client ID/复制链接、纯 JS 易漏 `HttpOnly` | **单步直达**：天翼/百度页内扫码，Google 自动侦测代理一键回跳（`.env.release` 私有注入），移动/联通升级 **WebView2 原生 COM Cookie/响应捕获** |
 | **环境体检与加密** | 「环境体检」占一级菜单；「透明加密」与「分享解析」混在一起 | 体检隐身至设置（仅挂盘缺 WinFsp/注册表异常时按需弹出）；分享独立，加密收归单盘 **「私密保险箱」**（整盘或指定子目录） |
@@ -18,7 +19,7 @@
 
 ## 2. 具象化交互原型与信息架构
 
-### 2.1 桌面端访达式三栏主界面（有网盘时）
+### 2.1 桌面端三栏主文件工作区（有网盘时；平板 ≥768px 自适应可折叠侧栏）
 
 ```text
 +-----------------------+-----------------------------------------------+-----------------------+
@@ -104,19 +105,19 @@
 
 ---
 
-## 4. 切片 6（V2.0）卡片总表（1 拆卡 + 5 实现卡）
+## 4. 切片 6（V2.0）卡片总表（1 拆卡 + 5 实现卡，总计 10.5d / 剩余 10d）
 
 | 卡号 | 角色 | 工期 | 标题 | 核心产出 | 依赖 | 审批提示 |
 |---|---|---|---|---|---|---|
-| **S6-00** | `@arch` | 0.5d | V2.0 消费级重塑架构定稿（D-018）与切片 6 拆卡 | `DECISIONS.md`, `docs/slice-6-plan.md`, `docs/cards/S6-0*.md`, `PROGRESS.md` | S5-03 | 无代码/依赖变更 |
+| **S6-00** | `@arch` | 0.5d | V2.0 消费级重塑架构定稿（D-018）与切片 6 拆卡 | `DECISIONS.md`, `docs/slice-6-plan.md`, `docs/cards/S6-0*.md`, `PROGRESS.md` | S5-03 | 已完成（`2ff8502`） |
 | **S6-01** | `@go` | 1.5d | 私有 OAuth 构建期注入 + 自动代理侦测 + 百度/Google 单步直登 | `core/auth/*`, `core/api/{auth_channels,qr_sessions,server*}.go`, `tools/release/main.go`, `deploy/oauth-*`, `docs/OAUTH_SETUP.md` | S6-00 | 零新依赖、零 schema 变更；密钥不入仓 |
 | **S6-02** | `@go`+`@ui` | 2d | WebView2 原生 Cookie/响应捕获引擎与消费级「添加网盘」单步向导 | `cmd/rockpan/{login_helper_windows,webview2_capture_*}.go`, `core/api/drive_connect_handlers.go`, `ui/src/components/AddDriveSheet.vue` | S6-01 | 若引第三方 MIT WebView2 COM 库须先经用户确认 |
-| **S6-03** | `@go` | 1.5d | 「一盘一实体」统一 API + 子目录「私密保险箱」+ 轻量文件预览接口 | `core/vfs/crypt*.go`, `core/api/{drive_entity_handlers,crypt_share_handlers,server*}.go` | S6-00 | 零新依赖、零 schema 变更 |
-| **S6-04** | `@ui` | 2d | 全新访达式三栏桌面壳 + 主文件工作区 + 单盘设置与 4-Tab 移动端 | `ui/src/{App.vue,api/client.ts}`, `Rp{Sidebar,TabBar,ContextMenu,FilePreviewModal,DriveSettingsSheet}.vue`, `DriveWorkspaceView.vue` | S6-02, S6-03 | 严守 `tokens.css` 0 字面色值/字号与 4-Tab 上限 |
-| **S6-05** | `@ui`+`@release` | 1.5d | 分享/传输重构 + 分组统一设置页（含开发者模式）与 `v2.0.0` 合规发版 | `ui/src/views/{ShareView,TransfersBackupView,SettingsView}.vue`, 清理废弃视图 | S6-04 | **删除废弃 `.vue` 前须先征得用户确认** |
+| **S6-03** | `@go` | **2d** | 「一盘一实体」统一 API + 子目录「私密保险箱」+ 安全预览 + Obsidian 立即加固 + `on_conflict` | `core/vfs/{crypt*,profile}.go`, `core/gw/{server*,davfs}.go`, `core/api/{drive_entity_handlers,crypt_share_handlers,vfs_browser_handlers,server*}.go` | S6-00 | 零新依赖、零 schema 变更；**保留 DAV `LOCK`/`UNLOCK`** |
+| **S6-04** | `@ui` | **2.5d** | 三端 HIG 桌面/平板/4-Tab 移动壳 + 虚拟滚动主工作区 + `Space` 快览 + 冲突弹窗 + 单盘设置抽屉 | `ui/design/tokens.json`, `ui/src/styles/*`, `ui/scripts/subset-fonts.py`, `ui/src/{App.vue,api/client.ts}`, `Rp{Sidebar,TabBar,ContextMenu,FilePreviewModal,DriveSettingsSheet,VirtualFileList}.vue`, `DriveWorkspaceView.vue` | S6-02, S6-03 | 严守 0 字面色值/字号、WCAG 4.5:1、零 Apple 商标 |
+| **S6-05** | `@ui`+`@release` | **2d** | 分享/传输重构 + 分组统一设置页（含开发者模式）+ `axe-core` 无障碍门禁与 `v2.0.0` 合规发版 | `ui/src/views/{ShareView,TransfersBackupView,SettingsView}.vue`, `tools/verify/main*`, `ui/package.json`, `.github/workflows/ci-release.yml`, 清理废弃视图 | S6-04 | **删除废弃 `.vue` 前须先征得用户确认** |
 
 ```text
-          ┌──▶ S6-01（OAuth 构建期注入 + 代理自动侦测）──▶ S6-02（WebView2 原生捕获 + 单步添加向导）──┐
-S6-00 ────┤                                                                                     ├──▶ S6-04（访达三栏壳 + 主文件区）──▶ S6-05（分享/设置收口 + v2.0.0）
-          └──▶ S6-03（一盘一实体统一 API + 子目录保险箱 + 轻量预览）────────────────────────────┘
+          ┌──▶ S6-01（OAuth 构建期注入 + 代理探测 1.5d）──▶ S6-02（WebView2 原生捕获 + 添加向导 2d）──┐
+S6-00 ────┤      [可与 S6-03 开独立 git worktree 并行]                                            ├──▶ S6-04（三端 HIG + 虚拟滚动 + 快览 2.5d）──▶ S6-05（设置收口 + axe-core + v2.0.0 2d）
+          └──▶ S6-03（一盘一实体 + 局部保险箱 + Obsidian 加固 + on_conflict 2d）────────────────┘
 ```

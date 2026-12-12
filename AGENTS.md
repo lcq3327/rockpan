@@ -11,8 +11,8 @@
 把 9 个国内网盘统一挂成本地文件系统（Windows 盘符 / Linux FUSE / Android SAF）。
 内核是 Go 单进程，界面是 Vue3 内嵌 WebView，视觉遵循 Apple HIG。
 
-设计依据：`docs/网盘统一客户端设计方案.md`（v0.7）。执行计划：`docs/开发执行规划.md`。
-**二者与 `DECISIONS.md` 冲突时，以 `DECISIONS.md` 为准**（D-008～D-013 已覆盖文档中的部分旧结论）。
+设计依据：`docs/网盘统一客户端设计方案.md`（v0.9）。执行计划：`docs/开发执行规划.md`（v2.0）。
+**二者与 `DECISIONS.md` 冲突时，以 `DECISIONS.md` 为准**（D-001～D-019 已锁定当前及 V2.0/V2.1 演进边界）。
 
 ## 1. 技术栈（不得擅自更换）
 
@@ -20,7 +20,7 @@
 |---|---|---|
 | 核心 | Go 1.26.4+ | 单一静态二进制；对齐上游 `OpenList/v4` `go.mod` 基线；Windows/Linux 启用 cgo（WebView 需要） |
 | 前端 | Vue 3 + TypeScript + Vite | Composition API + `<script setup>`，禁止 Options API |
-| 样式 | 自研 tokens + 少量 Tailwind 工具类 | 见 `.agents/rules/ui-tokens.md` |
+| 样式 | 自研纯 CSS Tokens + 零外部框架自研 Vue3 组件 | 见 `.agents/rules/ui-tokens.md` |
 | 桌面壳 | `github.com/webview/webview_go` | Windows 走 WebView2，Linux 走 WebKitGTK |
 | 安卓壳 | Kotlin + JNI（`-buildmode=c-shared`） | 核心编译为 `.so`，不重写业务逻辑 |
 | 存储 | SQLite（`modernc.org/sqlite`，纯 Go） | 禁止 cgo 版 sqlite3 |
@@ -41,6 +41,7 @@
 10. **不得自行升级 Go 版本、不得跨大版本升级依赖。**
 11. **标识符用英文，注释与 UI 文案用中文。** 注释解释"为什么"，不解释"是什么"。
 12. **提交信息用 Conventional Commits**，且必须带卡号。
+13. **测试分层与并发隔离（D-019）**：默认 `go test` 仅运行离线单测与 `httptest` 模拟桩，严禁访问真实网盘；真实网盘集成测试统一加 `//go:build integration` 标签。多卡并行必须在契约冻结卡合入后使用独立 `git worktree`（最多 3 并发），禁止白名单重叠。
 
 ## 3. 目录职责
 
