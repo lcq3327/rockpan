@@ -132,3 +132,8 @@
 - 已完成：锁定决策 `D-018`（100% 复用已过 `-race` 的 Go 底层读写内核、五大主力盘优先梯队、`.env.release` 构建期 `-ldflags` 注入私有 OAuth、WebView2 原生 `CookieManager` 捕获、访达式三栏「一盘一实体」与 4-Tab 移动端、静默体检及单盘「私密保险箱」），并新建含 ASCII 线框图与登录流程的 `docs/slice-6-plan.md` 与 `docs/cards/S6-00.md`～`S6-05.md`
 - 未完成：`S6-01`～`S6-05` 待按序逐卡在新对话中执行（可发送 `/card S6-01` 启动；`S6-02` 若引入第三方 MIT WebView2 COM 库、`S6-05` 删除废弃 `.vue` 前均需先经用户确认）
 - 坑：根目录 `.gitignore` 已将 `.env.*` 全部忽略，若将公开环境变量模板命名为根目录 `.env.release.example` 会无法被 `git add`，因此公开示例模板固定放 `deploy/oauth-release.env.example` 而本地真实私有配置放根目录 `.env.release`
+
+## S6-01 私有 OAuth 构建期注入 + 自动代理侦测 + 百度/Google 单步直登 ✅ 2026-12-13
+- 已完成：零新依赖、零 schema 变更落地 `core/auth/{oauth_defaults,proxy_detect,auth_test}.go`（`-ldflags -X` 注入变量默认全空、Cloudflare Worker HTTPS 与 D-010/SSRF 校验、`CurrentCapabilities` 0 字节 secret 暴露、250ms 并行代理探测 `<300ms` 含协议握手与环境变量账密剥离）；新建 `deploy/oauth-release.env.example`、`deploy/oauth-worker/worker.js` 与 `docs/OAUTH_SETUP.md`；扩展 `tools/release/main.go`（`--oauth-env` 与 `--build-android-so` 自动注入并遮罩输出且不入 `sbom.json`）；升级 `core/api/{server,qr_sessions,auth_channels,server_test}.go`（`GET /api/proxy/detect`、`GET /api/auth/capabilities`、百度注入直出设备码二维码、Google 自动探测代理+回环自动关窗及 Worker `/renew` 模式，未注入时平滑降级）
+- 未完成：WebView2 原生 Cookie/响应捕获引擎与单步添加网盘向导待 `S6-02` 承接
+- 坑：① `tools/verify` 对非测试 Go/JS 文件按 `(?i)\b[A-Za-z0-9_]*(token|cookie|password|secret|api_key)[A-Za-z0-9_]*\s*[:=]\s*"[^"\s$]{12,}"` 扫描硬编码风险，存放诸如 OAuth 端点 URL 的常量/变量名不可含 `token`/`secret` 等词缀且 JS 内建端点应使用单引号；② Worker 模式换码写入 `api_url_address=<worker>/renew` 时必须设 `use_online_api=true` 且由 `SanitizeAddition` 在已有非空 `api_url_address` 时跳过覆写 `api.oplist.org`，才能同时满足百度锁死 `download_api="official"` 与客户端零 `client_secret` 落盘

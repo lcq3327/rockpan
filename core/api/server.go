@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lcq3327/rockpan/core/auth"
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
@@ -66,8 +67,12 @@ type Config struct {
 	OAuthHTTPClient    *http.Client
 	ExtraDiagLogsFn    func() []string
 	ProbeScheduler     *driver.ProbeScheduler
-	OnVaultUnlocked    func(ctx context.Context)
-	OnVaultLocked      func(ctx context.Context)
+	OnVaultUnlocked     func(ctx context.Context)
+	OnVaultLocked       func(ctx context.Context)
+	ProxyDetectFn       func(ctx context.Context) auth.ProxyDetectResult
+	BaiduDeviceEndpoint string
+	BaiduTokenEndpoint  string
+	GoogleTokenEndpoint string
 }
 
 // Server 提供受随机会话保护的本机 UI 桥接服务。
@@ -345,6 +350,10 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleOAuthLinkExchange(w, r)
 	case path == "/api/open-url" && r.Method == http.MethodPost:
 		s.handleOpenURL(w, r)
+	case path == "/api/proxy/detect" && r.Method == http.MethodGet:
+		s.handleProxyDetect(w, r)
+	case path == "/api/auth/capabilities" && r.Method == http.MethodGet:
+		s.handleAuthCapabilities(w, r)
 	case path == "/api/mounts" && r.Method == http.MethodGet:
 		s.handleListMounts(w, r)
 	case path == "/api/mounts" && r.Method == http.MethodPost:
@@ -830,9 +839,28 @@ func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	provider := strings.ToLower(strings.TrimSpace(req.Provider))
-	if (provider != "baidu" && provider != "gdrive") || strings.TrimSpace(req.ClientID) == "" || strings.TrimSpace(req.ClientSec) == "" {
+	if provider != "baidu" && provider != "gdrive" {
+		writeJSONError(w, http.StatusBadRequest, "不支持的 OAuth 网盘类型")
+		return
+	}
+	if strings.TrimSpace(req.ClientID) == "" && strings.TrimSpace(req.ClientSec) == "" {
+		defaults := auth.CurrentOAuthDefaults()
+		if provider == "baidu" && defaults.Baidu.HasDirectCredentials() {
+			req.ClientID = defaults.Baidu.ClientID
+			req.ClientSec = defaults.Baidu.ClientSecret
+		} else if provider == "gdrive" && defaults.Google.HasDirectCredentials() {
+			req.ClientID = defaults.Google.ClientID
+			req.ClientSec = defaults.Google.ClientSecret
+		}
+	}
+	if strings.TrimSpace(req.ClientID) == "" || strings.TrimSpace(req.ClientSec) == "" {
 		writeJSONError(w, http.StatusBadRequest, "请填写完整的自建 OAuth Client ID 与密钥")
 		return
+	}
+	if provider == "gdrive" && strings.TrimSpace(req.Proxy) == "" {
+		if det := s.detectLocalProxies(oauthCtx); det.Found && strings.TrimSpace(det.Recommended) != "" {
+			req.Proxy = det.Recommended
+		}
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -925,9 +953,9 @@ func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 		addMap["access_token"] = res.AccessToken
 		addMap["refresh_token"] = res.RefreshToken
 	} else {
-		res, exErr := gdrive.ExchangeAuthCode(oauthCtx, req.Proxy, req.ClientID, req.ClientSec, code, redirectURI, verifier)
+		res, exErr := s.exchangeGoogleAuthCode(oauthCtx, req.Proxy, req.ClientID, req.ClientSec, code, redirectURI, verifier)
 		if exErr != nil {
-			writeJSONError(w, http.StatusBadGateway, exErr.Error())
+			writeJSONError(w, http.StatusBadGateway, vault.Redact(exErr.Error()))
 			return
 		}
 		addMap["access_token"] = res.AccessToken

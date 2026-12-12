@@ -25,6 +25,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/lcq3327/rockpan/core/auth"
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
 	"github.com/lcq3327/rockpan/core/driver/baidu"
@@ -3605,4 +3606,535 @@ func TestXferSpeedTierAPIAndVFSLightMaintenance(t *testing.T) {
 		t.Fatalf("诊断审计日志未记录云端删除事件: %s", diagLines)
 	}
 }
+
+func TestS601AuthCapabilitiesAndProxyDetectEndpoints(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "s601-caps.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sealer, _ := vault.NewMemorySealer()
+	v := vault.New(sealer)
+	env, _ := v.InitNew("")
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	proxyMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxyMock.Close()
+	t.Setenv("HTTPS_PROXY", proxyMock.URL)
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("ALL_PROXY", "")
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      v,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	cli := &http.Client{}
+	getAPI := func(path string) (int, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+path, nil)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, b
+	}
+
+	// 1. 未注入态 /api/auth/capabilities 返回 manual 能力，0 secret。
+	restoreEmpty := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{})
+	code1, body1 := getAPI("/api/auth/capabilities")
+	restoreEmpty()
+	if code1 != http.StatusOK {
+		t.Fatalf("未注入态 GET /api/auth/capabilities 失败: %d %s", code1, string(body1))
+	}
+	var capEmpty auth.AuthCapabilities
+	_ = json.Unmarshal(body1, &capEmpty)
+	if capEmpty.PrivateOAuthInjected || capEmpty.Baidu.Mode != "manual" || capEmpty.Google.Mode != "manual" {
+		t.Fatalf("未注入态能力返回异常: %+v", capEmpty)
+	}
+
+	// 2. 注入态 /api/auth/capabilities 仅返回布尔可用性与遮罩标签，0 字节 secret 与完整 ID。
+	bdID := "API_TEST_BD_CLIENT_ID_112233"
+	bdSec := "API_TEST_BD_SECRET_DO_NOT_LEAK_9988"
+	gdID := "API_TEST_GD_CLIENT_ID_445566"
+	gdSec := "API_TEST_GD_SECRET_DO_NOT_LEAK_7766"
+	restoreInj := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{
+		Baidu:  auth.OAuthAppConfig{ClientID: bdID, ClientSecret: bdSec},
+		Google: auth.OAuthAppConfig{ClientID: gdID, ClientSecret: gdSec},
+	})
+	code2, body2 := getAPI("/api/auth/capabilities")
+	restoreInj()
+	if code2 != http.StatusOK {
+		t.Fatalf("注入态 GET /api/auth/capabilities 失败: %d %s", code2, string(body2))
+	}
+	for _, sensitive := range []string{bdSec, gdSec, bdID, gdID} {
+		if strings.Contains(string(body2), sensitive) {
+			t.Fatalf("严重违规：/api/auth/capabilities 泄漏敏感串 %q: %s", sensitive, string(body2))
+		}
+	}
+	var capInj auth.AuthCapabilities
+	_ = json.Unmarshal(body2, &capInj)
+	if !capInj.PrivateOAuthInjected || capInj.Baidu.RecommendedChannel != "device_qr" || capInj.Google.RecommendedChannel != "local_oauth" {
+		t.Fatalf("注入态能力摘要异常: %+v", capInj)
+	}
+
+	// 3. GET /api/proxy/detect 在 <300ms 内识别本地代理。
+	t0 := time.Now()
+	pCode, pBody := getAPI("/api/proxy/detect")
+	if pCode != http.StatusOK || time.Since(t0) >= 300*time.Millisecond {
+		t.Fatalf("GET /api/proxy/detect 异常或超时: code=%d dur=%v body=%s", pCode, time.Since(t0), string(pBody))
+	}
+	var pRes auth.ProxyDetectResult
+	_ = json.Unmarshal(pBody, &pRes)
+	if !pRes.Found || pRes.Recommended != proxyMock.URL {
+		t.Fatalf("未正确探测到环境代理 %s: %+v", proxyMock.URL, pRes)
+	}
+}
+
+func TestS601BaiduPrivateOAuthAutoDeviceQRAndFallback(t *testing.T) {
+	baidu.Register()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "s601-baidu.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sealer, _ := vault.NewMemorySealer()
+	v := vault.New(sealer)
+	env, _ := v.InitNew("")
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	bdID := "BD_PRIV_CID_2026"
+	bdSec := "BD_PRIV_SECRET_NEVER_IN_HTTP_123456"
+	var pollHits atomic.Int32
+	bdMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/device/code":
+			if r.URL.Query().Get("client_id") != bdID {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"device_code":"dev_code_99","user_code":"ABCD-1234","verification_url":"https://openapi.baidu.com/device","interval":2}`))
+		case "/token":
+			if pollHits.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"error":"authorization_pending"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"access_token":"bd_priv_at_ok","refresh_token":"bd_priv_rt_secret_xyz"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer bdMock.Close()
+
+	srv, err := NewServer(Config{
+		ListenAddr:          "127.0.0.1:0",
+		Store:               st,
+		Vault:               v,
+		BaiduDeviceEndpoint: bdMock.URL + "/device/code",
+		BaiduTokenEndpoint:  bdMock.URL + "/token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	cli := &http.Client{}
+	callAPI := func(method, path, body string) (int, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		if method != http.MethodGet {
+			req.Header.Set("Origin", srv.BaseURL())
+		}
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, b
+	}
+
+	// 1. 未注入态且未授权公共 API 时，平滑降级返回 400 引导信息。
+	restoreEmpty := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{})
+	fallCode, _ := callAPI(http.MethodPost, "/api/scan-login/start", `{"driver":"BaiduNetdisk","auto_mount":false}`)
+	restoreEmpty()
+	if fallCode != http.StatusBadRequest {
+		t.Fatalf("未注入态免密钥扫码应平滑降级返回 400，实际=%d", fallCode)
+	}
+
+	// 2. 注入态下免填任何 client_id/client_secret 直接出设备扫码二维码。
+	restoreInj := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{
+		Baidu: auth.OAuthAppConfig{ClientID: bdID, ClientSecret: bdSec},
+	})
+	defer restoreInj()
+
+	startCode, startBody := callAPI(http.MethodPost, "/api/scan-login/start", `{"driver":"BaiduNetdisk","auto_mount":false}`)
+	if startCode != http.StatusOK {
+		t.Fatalf("注入态百度自动设备扫码启动失败: %d %s", startCode, string(startBody))
+	}
+	for _, sensitive := range []string{bdSec, bdID} {
+		if strings.Contains(string(startBody), sensitive) {
+			t.Fatalf("扫码响应不可包含凭据 %q: %s", sensitive, string(startBody))
+		}
+	}
+	var startResp struct {
+		SessionID        string `json:"session_id"`
+		Mode             string `json:"mode"`
+		QRDataURL        string `json:"qr_data_url"`
+		UsedPrivateOAuth bool   `json:"used_private_oauth"`
+	}
+	_ = json.Unmarshal(startBody, &startResp)
+	if startResp.Mode != "native_qr" || !startResp.UsedPrivateOAuth || !strings.HasPrefix(startResp.QRDataURL, "data:image/png;base64,") {
+		t.Fatalf("注入态百度扫码响应字段异常: %+v", startResp)
+	}
+
+	// 3. 首次轮询为 waiting，二次轮询确认并加密落盘。
+	_, st1Body := callAPI(http.MethodGet, "/api/scan-login/"+startResp.SessionID+"/status", "")
+	var st1 struct {
+		State string `json:"state"`
+	}
+	_ = json.Unmarshal(st1Body, &st1)
+	if st1.State != "waiting" {
+		t.Fatalf("首次轮询期望 waiting，实际=%+v", st1)
+	}
+
+	_, st2Body := callAPI(http.MethodGet, "/api/scan-login/"+startResp.SessionID+"/status", "")
+	var st2 struct {
+		State     string `json:"state"`
+		AccountID string `json:"account_id"`
+	}
+	_ = json.Unmarshal(st2Body, &st2)
+	if st2.State != "confirmed" || st2.AccountID == "" {
+		t.Fatalf("二次轮询期望 confirmed，实际=%+v", st2)
+	}
+
+	cred, err := st.GetCredential(ctx, st2.AccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(cred.Cipher, []byte("bd_priv_rt_secret_xyz")) || bytes.Contains(cred.Cipher, []byte(bdSec)) {
+		t.Fatalf("数据库密文不得包含明文凭据")
+	}
+	plain, err := v.OpenCredential(st2.AccountID, cred.Cipher, cred.Nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var add map[string]any
+	_ = json.Unmarshal(plain, &add)
+	if add["download_api"] != "official" || add["use_online_api"] != false || add["refresh_token"] != "bd_priv_rt_secret_xyz" {
+		t.Fatalf("百度加密入库凭据校验失败: %v", add)
+	}
+}
+
+func TestS601GooglePrivateOAuthAutoProxyLoopbackAndWorkerMode(t *testing.T) {
+	gdrive.Register()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "s601-gdrive.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sealer, _ := vault.NewMemorySealer()
+	v := vault.New(sealer)
+	env, _ := v.InitNew("")
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	gdID := "GD_PRIV_CID_2026"
+	gdSec := "GD_PRIV_SECRET_NEVER_EXPOSE_456"
+
+	var receivedVerifier string
+	gTokenMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		receivedVerifier = r.FormValue("code_verifier")
+		w.Header().Set("Content-Type", "application/json")
+		if r.FormValue("client_id") != gdID || r.FormValue("client_secret") != gdSec {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"access_token":"gd_direct_at","refresh_token":"gd_direct_rt_secret_111"}`))
+	}))
+	defer gTokenMock.Close()
+
+	// 本地模拟可用代理，并先测试无探测可用代理 + 未注入态。
+	var capturedAuthURL string
+	const fakeDetectedProxy = "http://127.0.0.1:7897"
+	var detectFound atomic.Bool
+	detectFound.Store(false)
+
+	srv, err := NewServer(Config{
+		ListenAddr:          "127.0.0.1:0",
+		Store:               st,
+		Vault:               v,
+		GoogleTokenEndpoint: gTokenMock.URL,
+		OAuthHTTPClient:     gTokenMock.Client(),
+		OpenURLFn: func(u string) error {
+			capturedAuthURL = u
+			return nil
+		},
+		ProxyDetectFn: func(_ context.Context) auth.ProxyDetectResult {
+			if !detectFound.Load() {
+				return auth.ProxyDetectResult{Found: false}
+			}
+			return auth.ProxyDetectResult{
+				Found:       true,
+				Recommended: fakeDetectedProxy,
+				LatencyMs:   3,
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	cli := &http.Client{}
+	callAPI := func(method, path, body string) (int, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		if method != http.MethodGet {
+			req.Header.Set("Origin", srv.BaseURL())
+		}
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, b
+	}
+
+	// 1. 未探测到代理且未手动填代理时，平滑拒绝并返回 400 提示。
+	restoreEmpty := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{})
+	noProxyCode, _ := callAPI(http.MethodPost, "/api/oauth-link/start", `{"driver":"GoogleDrive","auto_mount":false}`)
+	restoreEmpty()
+	if noProxyCode != http.StatusBadRequest {
+		t.Fatalf("无代理时 GoogleDrive 应返回 400，实际=%d", noProxyCode)
+	}
+
+	// 2. 开启代理探测 + 直连私有 OAuth 注入：免填代理与密钥，自动拉起回环监听并自动关窗。
+	detectFound.Store(true)
+	restoreDirect := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{
+		Google: auth.OAuthAppConfig{ClientID: gdID, ClientSecret: gdSec},
+	})
+	startCode, startBody := callAPI(http.MethodPost, "/api/oauth-link/start", `{"driver":"GoogleDrive","auto_mount":false,"open_browser":true}`)
+	restoreDirect()
+	if startCode != http.StatusOK {
+		t.Fatalf("注入态 Google 一键授权启动失败: %d %s", startCode, string(startBody))
+	}
+	if strings.Contains(string(startBody), gdSec) {
+		t.Fatalf("响应不得包含明文 client_secret: %s", string(startBody))
+	}
+	var startData struct {
+		SessionID         string `json:"session_id"`
+		Mode              string `json:"mode"`
+		RedirectURI       string `json:"redirect_uri"`
+		ProxyURL          string `json:"proxy_url"`
+		ProxyAutoDetected bool   `json:"proxy_auto_detected"`
+		UsedPrivateOAuth  bool   `json:"used_private_oauth"`
+	}
+	_ = json.Unmarshal(startBody, &startData)
+	if startData.Mode != "local_oauth" || !startData.ProxyAutoDetected || !startData.UsedPrivateOAuth || startData.ProxyURL != fakeDetectedProxy {
+		t.Fatalf("Google 自动侦测代理+私有 OAuth 响应异常: %+v", startData)
+	}
+	parsedAuth, _ := url.Parse(capturedAuthURL)
+	stateParam := parsedAuth.Query().Get("state")
+	if parsedAuth.Query().Get("code_challenge") == "" || stateParam == "" {
+		t.Fatalf("Google 授权链接缺少 PKCE challenge 或 state: %s", capturedAuthURL)
+	}
+
+	// 模拟浏览器完成授权后跳回本机回环回调端口。
+	cbResp, err := cli.Get(startData.RedirectURI + "?code=gd_auth_code_777&state=" + url.QueryEscape(stateParam))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cbBytes, _ := io.ReadAll(cbResp.Body)
+	_ = cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusOK || !strings.Contains(cbResp.Header.Get("Content-Type"), "text/html") || !strings.Contains(string(cbBytes), "window.close()") {
+		t.Fatalf("回环回调页面应自动返回关窗 HTML: status=%d ct=%s body=%s", cbResp.StatusCode, cbResp.Header.Get("Content-Type"), string(cbBytes))
+	}
+	if strings.Contains(string(cbBytes), gdSec) || receivedVerifier == "" {
+		t.Fatalf("回调页面不得泄密且必须携带 PKCE verifier: verifier=%q", receivedVerifier)
+	}
+
+	_, stBody := callAPI(http.MethodGet, "/api/oauth-link/"+startData.SessionID+"/status", "")
+	var stData struct {
+		State     string `json:"state"`
+		AccountID string `json:"account_id"`
+	}
+	_ = json.Unmarshal(stBody, &stData)
+	if stData.State != "confirmed" || stData.AccountID == "" {
+		t.Fatalf("Google 回环授权状态应为 confirmed: %+v", stData)
+	}
+	acc, err := st.GetAccount(ctx, stData.AccountID)
+	if err != nil || acc.Proxy != fakeDetectedProxy || acc.UseOnlineAPI {
+		t.Fatalf("Google 账号代理或在线 API 标记异常: acc=%+v err=%v", acc, err)
+	}
+
+	// 3. 测试 Cloudflare Worker 模式（零 client_secret，换码后保存到私有 Worker /renew 而非 api.oplist.org）。
+	workerSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/exchange" {
+			http.NotFound(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		if bytes.Contains(raw, []byte("client_secret")) {
+			http.Error(w, "forbidden secret in client payload", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"gd_wk_at","refresh_token":"gd_wk_rt_secret_222"}`))
+	}))
+	defer workerSrv.Close()
+
+	srvWorker, err := NewServer(Config{
+		ListenAddr:      "127.0.0.1:0",
+		Store:           st,
+		Vault:           v,
+		OAuthHTTPClient: workerSrv.Client(),
+		OpenURLFn:       func(_ string) error { return nil },
+		ProxyDetectFn: func(_ context.Context) auth.ProxyDetectResult {
+			return auth.ProxyDetectResult{Found: true, Recommended: fakeDetectedProxy}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvWorker.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srvWorker.Close(context.Background()) })
+
+	restoreWorker := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{
+		Google:    auth.OAuthAppConfig{ClientID: gdID, WorkerURL: workerSrv.URL},
+		WorkerURL: workerSrv.URL,
+	})
+	defer restoreWorker()
+
+	wReq, _ := http.NewRequest(http.MethodPost, srvWorker.BaseURL()+"/api/oauth-link/start", strings.NewReader(`{"driver":"GoogleDrive","auto_mount":false}`))
+	wReq.Header.Set("Authorization", "Bearer "+srvWorker.AuthKey())
+	wReq.Header.Set("X-RockPan-Client", "webview")
+	wReq.Header.Set("Origin", srvWorker.BaseURL())
+	wResp, err := cli.Do(wReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wStartBytes, _ := io.ReadAll(wResp.Body)
+	_ = wResp.Body.Close()
+	if wResp.StatusCode != http.StatusOK {
+		t.Fatalf("Worker 模式启动失败: %d %s", wResp.StatusCode, string(wStartBytes))
+	}
+	var wStart struct {
+		SessionID   string `json:"session_id"`
+		AuthURL     string `json:"auth_url"`
+		RedirectURI string `json:"redirect_uri"`
+	}
+	_ = json.Unmarshal(wStartBytes, &wStart)
+	pW, _ := url.Parse(wStart.AuthURL)
+
+	cbW, err := cli.Get(wStart.RedirectURI + "?code=gd_worker_code&state=" + url.QueryEscape(pW.Query().Get("state")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cbW.Body.Close()
+	if cbW.StatusCode != http.StatusOK {
+		t.Fatalf("Worker 模式回调换码失败: status=%d", cbW.StatusCode)
+	}
+
+	wsReq, _ := http.NewRequest(http.MethodGet, srvWorker.BaseURL()+"/api/oauth-link/"+wStart.SessionID+"/status", nil)
+	wsReq.Header.Set("Authorization", "Bearer "+srvWorker.AuthKey())
+	wsReq.Header.Set("X-RockPan-Client", "webview")
+	wsResp, _ := cli.Do(wsReq)
+	wsBytes, _ := io.ReadAll(wsResp.Body)
+	_ = wsResp.Body.Close()
+	var wDone struct {
+		State     string `json:"state"`
+		AccountID string `json:"account_id"`
+	}
+	_ = json.Unmarshal(wsBytes, &wDone)
+	if wDone.State != "confirmed" || wDone.AccountID == "" {
+		t.Fatalf("Worker 模式状态未确认: %+v", wDone)
+	}
+
+	wAcc, err := st.GetAccount(ctx, wDone.AccountID)
+	if err != nil || !wAcc.UseOnlineAPI {
+		t.Fatalf("Worker 模式账号应启用自定义续期地址: acc=%+v err=%v", wAcc, err)
+	}
+	wCred, err := st.GetCredential(ctx, wDone.AccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wPlain, err := v.OpenCredential(wDone.AccountID, wCred.Cipher, wCred.Nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wAdd map[string]any
+	_ = json.Unmarshal(wPlain, &wAdd)
+	wantRenew := workerSrv.URL + "/renew"
+	gotRenew, _ := wAdd["api_url_address"].(string)
+	if gotRenew != wantRenew || strings.Contains(gotRenew, "api.oplist.org") {
+		t.Fatalf("Worker 模式必须保存私有续期地址 %q，实际=%v", wantRenew, wAdd["api_url_address"])
+	}
+	if secVal, _ := wAdd["client_secret"].(string); secVal != "" {
+		t.Fatalf("Worker 模式不得向本地写入 client_secret")
+	}
+}
+
 

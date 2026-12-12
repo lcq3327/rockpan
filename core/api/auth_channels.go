@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/rockpanfacade"
+	"github.com/lcq3327/rockpan/core/auth"
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
 	"github.com/lcq3327/rockpan/core/driver/baidu"
@@ -24,6 +25,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/thunder"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
+	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/vault"
 	qrcode "github.com/skip2/go-qrcode"
 )
@@ -395,16 +397,19 @@ type oauthLinkSession struct {
 	pkceVerifier string
 	clientID     string
 	clientSecBuf []byte
+	workerURL    string
 
-	label        string
-	proxyURL     string
-	useOnlineAPI bool
-	enableBackup bool
-	autoMount    bool
-	letter       string
-	profile      string
-	yun139Type   string
-	expiresAt    time.Time
+	label             string
+	proxyURL          string
+	proxyAutoDetected bool
+	useOnlineAPI      bool
+	usedPrivateOAuth  bool
+	enableBackup      bool
+	autoMount         bool
+	letter            string
+	profile           string
+	yun139Type        string
+	expiresAt         time.Time
 
 	state         string // waiting | confirmed | expired | error
 	message       string
@@ -469,32 +474,60 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 	if req.Yun139Type == "" || req.Yun139Type == "personal" {
 		req.Yun139Type = "personal_new"
 	}
+	proxyAutoDetected := false
 	if drvName == gdrive.DriverName && strings.TrimSpace(req.Proxy) == "" {
-		writeJSONError(w, http.StatusBadRequest, "Google Drive 请先填写本机 HTTP/SOCKS5 代理地址")
-		return
+		if det := s.detectLocalProxies(r.Context()); det.Found && strings.TrimSpace(det.Recommended) != "" {
+			req.Proxy = det.Recommended
+			proxyAutoDetected = true
+		} else {
+			writeJSONError(w, http.StatusBadRequest, "未探测到可用的本机代理，请先启动代理软件或手动填写 HTTP/SOCKS5 代理地址")
+			return
+		}
 	}
 
 	sidSuffix, _ := randomHex(8)
 	sess := &oauthLinkSession{
-		id:           "olink-" + sidSuffix,
-		driverName:   drvName,
-		label:        strings.TrimSpace(req.Label),
-		proxyURL:     strings.TrimSpace(req.Proxy),
-		useOnlineAPI: req.UseOnlineAPI,
-		enableBackup: req.EnableBackup,
-		autoMount:    req.AutoMount,
-		letter:       strings.TrimSpace(req.Letter),
-		profile:      req.Profile,
-		yun139Type:   req.Yun139Type,
-		expiresAt:    time.Now().Add(8 * time.Minute),
-		state:        "waiting",
+		id:                "olink-" + sidSuffix,
+		driverName:        drvName,
+		label:             strings.TrimSpace(req.Label),
+		proxyURL:          strings.TrimSpace(req.Proxy),
+		proxyAutoDetected: proxyAutoDetected,
+		useOnlineAPI:      req.UseOnlineAPI,
+		enableBackup:      req.EnableBackup,
+		autoMount:         req.AutoMount,
+		letter:            strings.TrimSpace(req.Letter),
+		profile:           req.Profile,
+		yun139Type:        req.Yun139Type,
+		expiresAt:         time.Now().Add(8 * time.Minute),
+		state:             "waiting",
 	}
 
 	cid := strings.TrimSpace(req.ClientID)
 	csec := strings.TrimSpace(req.ClientSec)
+	workerURL := ""
+	usedPrivate := false
+	if (drvName == baidu.DriverName || drvName == gdrive.DriverName) && cid == "" && csec == "" && !req.UseOnlineAPI {
+		defaults := auth.CurrentOAuthDefaults()
+		var appCfg auth.OAuthAppConfig
+		if drvName == baidu.DriverName {
+			appCfg = defaults.Baidu
+		} else {
+			appCfg = defaults.Google
+		}
+		switch {
+		case appCfg.HasDirectCredentials():
+			cid = appCfg.ClientID
+			csec = appCfg.ClientSecret
+			usedPrivate = true
+		case appCfg.HasWorkerFlow():
+			cid = appCfg.ClientID
+			workerURL = appCfg.WorkerURL
+			usedPrivate = true
+		}
+	}
 
 	switch {
-	case (drvName == baidu.DriverName || drvName == gdrive.DriverName) && cid != "" && csec != "":
+	case (drvName == baidu.DriverName || drvName == gdrive.DriverName) && cid != "" && (csec != "" || workerURL != ""):
 		ln, lErr := net.Listen("tcp", "127.0.0.1:0")
 		if lErr != nil {
 			writeJSONError(w, http.StatusInternalServerError, "启动本地 OAuth 回调监听失败: "+lErr.Error())
@@ -508,7 +541,11 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 		sess.redirectURI = redirectURI
 		sess.stateNonce = stateNonce
 		sess.clientID = cid
-		sess.clientSecBuf = append([]byte(nil), csec...)
+		if csec != "" {
+			sess.clientSecBuf = append([]byte(nil), csec...)
+		}
+		sess.workerURL = workerURL
+		sess.usedPrivateOAuth = usedPrivate
 
 		if drvName == baidu.DriverName {
 			sess.authURL = baidu.BuildAuthorizeURL(cid, redirectURI, stateNonce)
@@ -540,12 +577,14 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 			defer exCancel()
 			if exErr := s.completeOAuthCodeExchange(exCtx, sess, code); exErr != nil {
 				cw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				cw.Header().Set("Cache-Control", "no-store")
 				cw.WriteHeader(http.StatusBadGateway)
-				_, _ = cw.Write([]byte("RockPan 换取令牌失败：" + exErr.Error()))
+				_, _ = cw.Write([]byte("RockPan 换取令牌失败：" + vault.Redact(exErr.Error())))
 				return
 			}
-			cw.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			_, _ = cw.Write([]byte("RockPan 授权成功并已完成加密挂盘！您可以关闭此浏览器标签页。"))
+			cw.Header().Set("Content-Type", "text/html; charset=utf-8")
+			cw.Header().Set("Cache-Control", "no-store")
+			_, _ = cw.Write([]byte(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>RockPan 授权成功</title></head><body><h2>RockPan 授权成功并已完成加密挂盘</h2><p>窗口将自动关闭；如浏览器未自动关闭，可手动关闭此标签页返回客户端。</p><script>window.close();</script></body></html>`))
 		})
 		cbSrv := &http.Server{Handler: cbMux, ReadHeaderTimeout: 10 * time.Second}
 		sess.cbSrv = cbSrv
@@ -576,13 +615,16 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session_id":   sess.id,
-		"mode":         sess.mode,
-		"auth_url":     sess.authURL,
-		"redirect_uri": sess.redirectURI,
-		"qr_data_url":  sess.qrDataURL,
-		"state":        sess.state,
-		"message":      sess.message,
+		"session_id":          sess.id,
+		"mode":                sess.mode,
+		"auth_url":            sess.authURL,
+		"redirect_uri":        sess.redirectURI,
+		"qr_data_url":         sess.qrDataURL,
+		"state":               sess.state,
+		"message":             sess.message,
+		"proxy_url":           sess.proxyURL,
+		"proxy_auto_detected": sess.proxyAutoDetected,
+		"used_private_oauth":  sess.usedPrivateOAuth,
 	})
 }
 
@@ -600,15 +642,18 @@ func (s *Server) handleOAuthLinkStatus(w http.ResponseWriter, _ *http.Request, s
 		sess.message = "认证链接会话已超时，请重新生成"
 	}
 	resp := map[string]any{
-		"session_id":     sess.id,
-		"mode":           sess.mode,
-		"auth_url":       sess.authURL,
-		"redirect_uri":   sess.redirectURI,
-		"qr_data_url":    sess.qrDataURL,
-		"state":          sess.state,
-		"message":        sess.message,
-		"account_id":     sess.accountID,
-		"mounted_letter": sess.mountedLetter,
+		"session_id":          sess.id,
+		"mode":                sess.mode,
+		"auth_url":            sess.authURL,
+		"redirect_uri":        sess.redirectURI,
+		"qr_data_url":         sess.qrDataURL,
+		"state":               sess.state,
+		"message":             sess.message,
+		"account_id":          sess.accountID,
+		"mounted_letter":      sess.mountedLetter,
+		"proxy_url":           sess.proxyURL,
+		"proxy_auto_detected": sess.proxyAutoDetected,
+		"used_private_oauth":  sess.usedPrivateOAuth,
 	}
 	sess.mu.Unlock()
 	writeJSON(w, http.StatusOK, resp)
@@ -726,36 +771,78 @@ func (s *Server) completeOAuthCodeExchange(ctx context.Context, sess *oauthLinkS
 	drvName := sess.driverName
 	cid := sess.clientID
 	csec := string(sess.clientSecBuf)
+	workerURL := sess.workerURL
 	redirectURI := sess.redirectURI
 	verifier := sess.pkceVerifier
 	proxyURL := sess.proxyURL
 	sess.mu.Unlock()
 
-	addMap := map[string]any{
-		"client_id":     cid,
-		"client_secret": csec,
-	}
-	if drvName == baidu.DriverName {
-		tok, err := baidu.ExchangeAuthCode(ctx, s.cfg.OAuthHTTPClient, cid, csec, code, redirectURI)
-		if err != nil {
-			return err
+	addMap := make(map[string]any)
+	useOnline := false
+
+	if workerURL != "" {
+		providerKey := "gdrive"
+		if drvName == baidu.DriverName {
+			providerKey = "baidu"
 		}
+		tok, err := auth.ExchangeCodeViaWorker(ctx, s.cfg.OAuthHTTPClient, workerURL, providerKey, code, redirectURI, verifier, proxyURL)
+		if err != nil {
+			redErr := vault.Redact(err.Error())
+			sess.mu.Lock()
+			sess.state = "error"
+			sess.message = redErr
+			sess.mu.Unlock()
+			return errors.New(redErr)
+		}
+		renewURL, rErr := auth.WorkerRenewEndpoint(workerURL)
+		if rErr != nil {
+			redErr := vault.Redact(rErr.Error())
+			sess.mu.Lock()
+			sess.state = "error"
+			sess.message = redErr
+			sess.mu.Unlock()
+			return errors.New(redErr)
+		}
+		useOnline = true
+		addMap["use_online_api"] = true
+		addMap["api_url_address"] = renewURL
 		addMap["access_token"] = tok.AccessToken
 		addMap["refresh_token"] = tok.RefreshToken
 	} else {
-		tok, err := gdrive.ExchangeAuthCode(ctx, proxyURL, cid, csec, code, redirectURI, verifier)
-		if err != nil {
-			return err
+		addMap["client_id"] = cid
+		addMap["client_secret"] = csec
+		if drvName == baidu.DriverName {
+			tok, err := baidu.ExchangeAuthCode(ctx, s.cfg.OAuthHTTPClient, cid, csec, code, redirectURI)
+			if err != nil {
+				redErr := vault.Redact(err.Error())
+				sess.mu.Lock()
+				sess.state = "error"
+				sess.message = redErr
+				sess.mu.Unlock()
+				return errors.New(redErr)
+			}
+			addMap["access_token"] = tok.AccessToken
+			addMap["refresh_token"] = tok.RefreshToken
+		} else {
+			tok, err := s.exchangeGoogleAuthCode(ctx, proxyURL, cid, csec, code, redirectURI, verifier)
+			if err != nil {
+				redErr := vault.Redact(err.Error())
+				sess.mu.Lock()
+				sess.state = "error"
+				sess.message = redErr
+				sess.mu.Unlock()
+				return errors.New(redErr)
+			}
+			addMap["access_token"] = tok.AccessToken
+			addMap["refresh_token"] = tok.RefreshToken
 		}
-		addMap["access_token"] = tok.AccessToken
-		addMap["refresh_token"] = tok.RefreshToken
 	}
 
 	accID, mounted, msg, err := s.sealAndMountAccount(ctx, sealAccountParams{
 		DriverName:   sess.driverName,
 		Label:        sess.label,
 		ProxyURL:     sess.proxyURL,
-		UseOnlineAPI: false,
+		UseOnlineAPI: useOnline,
 		EnableBackup: sess.enableBackup,
 		AutoMount:    sess.autoMount,
 		Letter:       sess.letter,
@@ -763,11 +850,12 @@ func (s *Server) completeOAuthCodeExchange(ctx context.Context, sess *oauthLinkS
 		Addition:     addMap,
 	})
 	if err != nil {
+		redErr := vault.Redact(err.Error())
 		sess.mu.Lock()
 		sess.state = "error"
-		sess.message = err.Error()
+		sess.message = redErr
 		sess.mu.Unlock()
-		return err
+		return errors.New(redErr)
 	}
 
 	sess.mu.Lock()
@@ -778,6 +866,95 @@ func (s *Server) completeOAuthCodeExchange(ctx context.Context, sess *oauthLinkS
 	sess.mu.Unlock()
 	go sess.closeCallbackServer()
 	return nil
+}
+
+const defaultGoogleExchangeURL = "https://oauth2.googleapis.com/token"
+
+func (s *Server) exchangeGoogleAuthCode(ctx context.Context, proxyURL, clientID, clientSecret, code, redirectURI, codeVerifier string) (*gdrive.OAuthTokens, error) {
+	endpoint := strings.TrimSpace(s.cfg.GoogleTokenEndpoint)
+	if endpoint == "" && s.cfg.OAuthHTTPClient == nil {
+		return gdrive.ExchangeAuthCode(ctx, proxyURL, clientID, clientSecret, code, redirectURI, codeVerifier)
+	}
+	if endpoint == "" {
+		endpoint = defaultGoogleExchangeURL
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	rCtx := driver.WithAccountRoute(reqCtx, driver.AccountRoute{
+		DriverName: gdrive.DriverName,
+		ProxyURL:   strings.TrimSpace(proxyURL),
+	})
+
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", strings.TrimSpace(code))
+	form.Set("client_id", strings.TrimSpace(clientID))
+	form.Set("client_secret", strings.TrimSpace(clientSecret))
+	form.Set("redirect_uri", strings.TrimSpace(redirectURI))
+	if codeVerifier != "" {
+		form.Set("code_verifier", codeVerifier)
+	}
+
+	cli := s.cfg.OAuthHTTPClient
+	if cli == nil {
+		cli = &http.Client{Transport: driver.NewPolicyTransport(nil)}
+	}
+	req, err := http.NewRequestWithContext(rCtx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, errs.Wrap(errs.ErrNetwork, gdrive.DriverName, "oauth_exchange", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, errs.Wrap(errs.ErrNetwork, gdrive.DriverName, "oauth_exchange", err)
+	}
+	defer resp.Body.Close()
+
+	var payload struct {
+		AccessToken      string `json:"access_token"`
+		RefreshToken     string `json:"refresh_token"`
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload); err != nil {
+		return nil, errs.Wrap(errs.ErrNetwork, gdrive.DriverName, "oauth_exchange", err)
+	}
+	if payload.Error != "" || payload.RefreshToken == "" {
+		return nil, errs.WrapWithDetail(
+			errs.ErrNeedRelogin,
+			gdrive.DriverName,
+			"oauth_exchange",
+			"oauth_exchange_failed",
+			vault.Redact(fmt.Sprintf("Google OAuth 换取令牌失败: %s (%s)", payload.Error, payload.ErrorDescription)),
+			nil,
+		)
+	}
+	return &gdrive.OAuthTokens{
+		AccessToken:  payload.AccessToken,
+		RefreshToken: payload.RefreshToken,
+	}, nil
+}
+
+func (s *Server) detectLocalProxies(ctx context.Context) auth.ProxyDetectResult {
+	if s.cfg.ProxyDetectFn != nil {
+		return s.cfg.ProxyDetectFn(ctx)
+	}
+	dCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+	defer cancel()
+	return auth.DetectLocalProxies(dCtx)
+}
+
+func (s *Server) handleProxyDetect(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 1*time.Second)
+	defer cancel()
+	writeJSON(w, http.StatusOK, s.detectLocalProxies(ctx))
+}
+
+func (s *Server) handleAuthCapabilities(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, auth.CurrentCapabilities())
 }
 
 // handleOpenURL 在用户默认系统浏览器打开受校验的 HTTPS 认证链接。

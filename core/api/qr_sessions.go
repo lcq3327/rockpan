@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lcq3327/rockpan/core/auth"
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
 	"github.com/lcq3327/rockpan/core/driver/baidu"
@@ -160,16 +161,45 @@ func (s *Server) handleScanLoginStart(w http.ResponseWriter, r *http.Request) {
 			sess.message = "请打开手机「夸克 App」扫一扫上方二维码"
 		}
 
-	case drvName == baidu.DriverName && req.Mode == "device_qr":
+	case drvName == baidu.DriverName && (req.Mode == "device_qr" || ((req.Mode == "" || req.Mode == "native_qr") && ((strings.TrimSpace(req.ClientID) != "" && strings.TrimSpace(req.ClientSec) != "") || (!req.UseOnlineAPI && auth.CurrentOAuthDefaults().Baidu.HasDirectCredentials())))):
+		cid := strings.TrimSpace(req.ClientID)
+		csec := strings.TrimSpace(req.ClientSec)
+		usedPrivate := false
+		if cid == "" && csec == "" && !req.UseOnlineAPI {
+			if bCfg := auth.CurrentOAuthDefaults().Baidu; bCfg.HasDirectCredentials() {
+				cid = bCfg.ClientID
+				csec = bCfg.ClientSecret
+				usedPrivate = true
+			}
+		}
 		sess.mode = "native_qr"
-		devSess, devErr := baidu.StartDeviceQR(ctx, req.ClientID, req.ClientSec, "", "")
+		devSess, devErr := baidu.StartDeviceQR(ctx, cid, csec, s.cfg.BaiduDeviceEndpoint, s.cfg.BaiduTokenEndpoint)
 		if devErr != nil {
-			writeJSONError(w, http.StatusBadGateway, devErr.Error())
+			writeJSONError(w, http.StatusBadGateway, vault.Redact(devErr.Error()))
 			return
 		}
 		sess.baiduQR = devSess
 		sess.qrDataURL = devSess.QRDataURL
+		sess.authURL = devSess.VerificationURL
 		sess.message = "请打开手机「百度网盘 App」扫描上方设备授权码"
+		if devSess.UserCode != "" {
+			sess.message = fmt.Sprintf("请打开手机「百度网盘 App」扫描上方设备授权码（确认码：%s）", devSess.UserCode)
+		}
+
+		s.scanSessions.Store(sess.id, sess)
+		resp := map[string]any{
+			"session_id":  sess.id,
+			"mode":        sess.mode,
+			"auth_url":    sess.authURL,
+			"qr_data_url": sess.qrDataURL,
+			"state":       sess.state,
+			"message":     sess.message,
+		}
+		if usedPrivate {
+			resp["used_private_oauth"] = true
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
 
 	case drvName == yun139.DriverName || drvName == wopan.DriverName || drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == cloud189.PrimaryDriverName || drvName == aliyundrive.DriverName || drvName == thunder.DriverName || drvName == thunder.ExpertDriverName || drvName == quarkuc.QuarkDriverName || drvName == quarkuc.UCDriverName:
 		if (drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == aliyundrive.DriverName) && !req.UseOnlineAPI {
@@ -177,8 +207,12 @@ func (s *Server) handleScanLoginStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if drvName == gdrive.DriverName && sess.proxyURL == "" {
-			writeJSONError(w, http.StatusBadRequest, "Google Drive 请先填写本机 HTTP/SOCKS5 代理地址")
-			return
+			if det := s.detectLocalProxies(ctx); det.Found && strings.TrimSpace(det.Recommended) != "" {
+				sess.proxyURL = det.Recommended
+			} else {
+				writeJSONError(w, http.StatusBadRequest, "Google Drive 请先填写本机 HTTP/SOCKS5 代理地址")
+				return
+			}
 		}
 		sess.mode = "webview_scan"
 		targetURL, title := resolveEmbeddedLoginTarget(drvName)
@@ -291,7 +325,7 @@ func (s *Server) handleScanLoginStatus(w http.ResponseWriter, r *http.Request, s
 					sess.mu.Lock()
 					if sess.state != "confirmed" {
 						sess.state = res.State
-						sess.message = res.Message
+						sess.message = vault.Redact(res.Message)
 					}
 					sess.mu.Unlock()
 				}
@@ -398,7 +432,7 @@ func (s *Server) finalizeScanSession(ctx context.Context, sess *scanSession, add
 
 	accID, mountedLetter, statusMsg, err := s.sealAndMountAccount(ctx, p)
 	if err != nil {
-		sess.setError(err.Error())
+		sess.setError(vault.Redact(err.Error()))
 		return
 	}
 

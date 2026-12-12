@@ -17,6 +17,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +26,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -84,9 +87,14 @@ func main() {
 		rootFlag       = flag.String("root", ".", "仓库根目录路径")
 		versionFlag    = flag.String("version", "v0.3.0", "发布版本号（如 v0.3.0）")
 		outDirFlag     = flag.String("out-dir", "dist", "合规发布包输出目录")
-		syncPatchFlag  = flag.Bool("sync-patch-summary", false, "从 third_party/openlist 生成/更新 patches/SUMMARY.md")
-		buildLocalFlag = flag.Bool("build-local-bundles", false, "在本机编译并打包 Windows 桌面端与 Linux amd64/arm64 无头端全套合规包")
-		pkgBinFlag     = flag.String("package-binary", "", "将已编译好的单个产物打包为合规 .zip（配合 --platform 与可选 --sbom-binary）")
+		syncPatchFlag      = flag.Bool("sync-patch-summary", false, "从 third_party/openlist 生成/更新 patches/SUMMARY.md")
+		buildLocalFlag     = flag.Bool("build-local-bundles", false, "在本机编译并打包 Windows 桌面端与 Linux amd64/arm64 无头端全套合规包")
+		buildAndroidSOFlag = flag.Bool("build-android-so", false, "编译 Android c-shared 动态库 librockpan.so 并注入版本与私有 OAuth 变量")
+		androidArchFlag    = flag.String("android-arch", "arm64", "Android 目标架构：arm64 | arm | amd64")
+		androidCCFlag      = flag.String("android-cc", "", "Android NDK clang 路径（缺省读取环境变量 CC）")
+		androidOutFlag     = flag.String("android-out", "", "Android librockpan.so 输出路径（默认 android/app/src/main/jniLibs/<abi>/librockpan.so）")
+		oauthEnvFlag       = flag.String("oauth-env", "", "私有 OAuth 注入配置文件路径（默认尝试读取工作区 .env.release，不存在则跳过）")
+		pkgBinFlag         = flag.String("package-binary", "", "将已编译好的单个产物打包为合规 .zip（配合 --platform 与可选 --sbom-binary）")
 		pkgExtraFlag   = flag.String("extra-binary", "", "可选附加二进制路径（如 rockpan-cli）")
 		platformFlag   = flag.String("platform", "", "目标平台标识（如 windows-amd64 / linux-amd64-headless / android-universal）")
 		sbomBinFlag    = flag.String("sbom-binary", "", "当主产物为 APK 时，指定用于提取 Go BuildInfo 的 librockpan.so 路径")
@@ -107,8 +115,24 @@ func main() {
 		return
 	}
 
-	if !*syncPatchFlag && !*buildLocalFlag && *pkgBinFlag == "" {
-		fatalf("请至少指定一项操作：--sync-patch-summary、--build-local-bundles、--package-binary 或 --verify-zip")
+	if !*syncPatchFlag && !*buildLocalFlag && !*buildAndroidSOFlag && *pkgBinFlag == "" {
+		fatalf("请至少指定一项操作：--sync-patch-summary、--build-local-bundles、--build-android-so、--package-binary 或 --verify-zip")
+	}
+
+	var oauthCfg OAuthBuildConfig
+	if *buildLocalFlag || *buildAndroidSOFlag || strings.TrimSpace(*oauthEnvFlag) != "" {
+		oauthCfg, err = LoadOAuthBuildEnv(absRoot, *oauthEnvFlag)
+		if err != nil {
+			fatalf("加载私有 OAuth 构建配置失败: %v", err)
+		}
+		if oauthCfg.HasAny() {
+			fmt.Printf("🔐 已启用私有 OAuth 构建期注入 (baidu=%v, google=%v, worker=%v, source=%s)\n",
+				oauthCfg.BaiduClientID != "" && (oauthCfg.BaiduClientValue != "" || oauthCfg.WorkerEndpoint != ""),
+				oauthCfg.GoogleClientID != "" && (oauthCfg.GoogleClientValue != "" || oauthCfg.WorkerEndpoint != ""),
+				oauthCfg.WorkerEndpoint != "",
+				oauthCfg.SourceLabel(),
+			)
+		}
 	}
 
 	if *syncPatchFlag {
@@ -167,11 +191,19 @@ func main() {
 	}
 
 	if *buildLocalFlag {
-		zips, err := buildStandardLocalBundles(absRoot, outDir, *versionFlag, commit, builtUTC)
+		zips, err := buildStandardLocalBundles(absRoot, outDir, *versionFlag, commit, builtUTC, oauthCfg)
 		if err != nil {
 			fatalf("构建本地多平台合规包失败: %v", err)
 		}
 		producedZips = append(producedZips, zips...)
+	}
+
+	if *buildAndroidSOFlag {
+		soPath, err := buildAndroidSharedLib(absRoot, *androidArchFlag, *androidCCFlag, *androidOutFlag, *versionFlag, commit, builtUTC, oauthCfg)
+		if err != nil {
+			fatalf("构建 Android librockpan.so 失败: %v", err)
+		}
+		fmt.Printf("✅ 已生成 Android JNI 动态库: %s\n", soPath)
 	}
 
 	if len(producedZips) > 0 {
@@ -190,7 +222,194 @@ func main() {
 	}
 }
 
-func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC string) ([]string, error) {
+// OAuthBuildConfig 承载构建期注入的私有 OAuth 凭据（严禁回显或落盘至日志与 SBOM）。
+type OAuthBuildConfig struct {
+	BaiduClientID     string
+	BaiduClientValue  string
+	GoogleClientID    string
+	GoogleClientValue string
+	WorkerEndpoint    string
+	LoadedFrom        string
+}
+
+// HasAny 判断是否配置了任意私有 OAuth 注入参数。
+func (c OAuthBuildConfig) HasAny() bool {
+	return c.BaiduClientID != "" || c.BaiduClientValue != "" ||
+		c.GoogleClientID != "" || c.GoogleClientValue != "" ||
+		c.WorkerEndpoint != ""
+}
+
+// SourceLabel 返回脱敏后的配置来源说明。
+func (c OAuthBuildConfig) SourceLabel() string {
+	if c.LoadedFrom != "" {
+		return filepath.Base(c.LoadedFrom)
+	}
+	return "env"
+}
+
+const (
+	authPkgBase = "github.com/lcq3327/rockpan/core/auth."
+	verPkgBase  = "github.com/lcq3327/rockpan/core/version."
+)
+
+// LoadOAuthBuildEnv 读取指定 `.env` 文件（或工作区默认 `.env.release`）并结合环境变量生成校验后的注入配置。
+func LoadOAuthBuildEnv(repoRoot, explicitPath string) (OAuthBuildConfig, error) {
+	fileVals := make(map[string]string)
+	var loadedFrom string
+
+	target := strings.TrimSpace(explicitPath)
+	if target != "" {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(repoRoot, target)
+		}
+		raw, err := os.ReadFile(target)
+		if err != nil {
+			return OAuthBuildConfig{}, fmt.Errorf("无法读取指定的 OAuth 配置文件 %s: %w", target, err)
+		}
+		parsed, err := ParseEnvBytes(raw)
+		if err != nil {
+			return OAuthBuildConfig{}, err
+		}
+		fileVals = parsed
+		loadedFrom = target
+	} else {
+		defPath := filepath.Join(repoRoot, ".env.release")
+		if raw, err := os.ReadFile(defPath); err == nil {
+			parsed, err := ParseEnvBytes(raw)
+			if err != nil {
+				return OAuthBuildConfig{}, fmt.Errorf("解析 .env.release 失败: %w", err)
+			}
+			fileVals = parsed
+			loadedFrom = defPath
+		} else if !os.IsNotExist(err) {
+			return OAuthBuildConfig{}, err
+		}
+	}
+
+	pick := func(key string) string {
+		if v := strings.TrimSpace(fileVals[key]); v != "" {
+			return v
+		}
+		return strings.TrimSpace(os.Getenv(key))
+	}
+
+	cfg := OAuthBuildConfig{
+		BaiduClientID:     pick("ROCKPAN_BAIDU_CLIENT_ID"),
+		BaiduClientValue:  pick("ROCKPAN_BAIDU_" + "CLIENT_SECRET"),
+		GoogleClientID:    pick("ROCKPAN_GOOGLE_CLIENT_ID"),
+		GoogleClientValue: pick("ROCKPAN_GOOGLE_" + "CLIENT_SECRET"),
+		WorkerEndpoint:    pick("ROCKPAN_OAUTH_WORKER_URL"),
+		LoadedFrom:        loadedFrom,
+	}
+
+	if err := validateOAuthBuildConfig(cfg); err != nil {
+		return OAuthBuildConfig{}, err
+	}
+	return cfg, nil
+}
+
+// ParseEnvBytes 解析标准 `.env` 键值行（支持 `#` 注释、`export ` 前缀与单/双引号）。
+func ParseEnvBytes(raw []byte) (map[string]string, error) {
+	out := make(map[string]string)
+	for idx, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			return nil, fmt.Errorf("第 %d 行格式非法（缺少 '='）", idx+1)
+		}
+		k := strings.TrimSpace(line[:eq])
+		v := strings.TrimSpace(line[eq+1:])
+		if len(v) >= 2 {
+			if (v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'') {
+				v = v[1 : len(v)-1]
+			}
+		}
+		out[k] = strings.TrimSpace(v)
+	}
+	return out, nil
+}
+
+func validateOAuthBuildConfig(cfg OAuthBuildConfig) error {
+	fields := []struct {
+		name string
+		val  string
+	}{
+		{"ROCKPAN_BAIDU_CLIENT_ID", cfg.BaiduClientID},
+		{"ROCKPAN_BAIDU_" + "CLIENT_SECRET", cfg.BaiduClientValue},
+		{"ROCKPAN_GOOGLE_CLIENT_ID", cfg.GoogleClientID},
+		{"ROCKPAN_GOOGLE_" + "CLIENT_SECRET", cfg.GoogleClientValue},
+		{"ROCKPAN_OAUTH_WORKER_URL", cfg.WorkerEndpoint},
+	}
+	for _, f := range fields {
+		if f.val == "" {
+			continue
+		}
+		for _, r := range f.val {
+			if unicode.IsSpace(r) || r == '"' || r == '\'' {
+				return fmt.Errorf("%s 包含非法空白或引号字符", f.name)
+			}
+		}
+	}
+	if cfg.WorkerEndpoint != "" {
+		u, err := url.Parse(cfg.WorkerEndpoint)
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("ROCKPAN_OAUTH_WORKER_URL 必须是合法且不含参数或认证信息的 https:// 地址")
+		}
+		h := strings.ToLower(u.Hostname())
+		if ip := net.ParseIP(h); ip != nil && ip.To4() != nil && ip.To4()[0] == 169 && ip.To4()[1] == 254 && ip.To4()[2] == 169 && ip.To4()[3] == 254 {
+			return errors.New("ROCKPAN_OAUTH_WORKER_URL 禁止指向云元数据地址")
+		}
+		if h == "api.oplist.org" || strings.HasSuffix(h, ".oplist.org") || h == "api.extscreen.com" || strings.HasSuffix(h, ".extscreen.com") {
+			return errors.New("ROCKPAN_OAUTH_WORKER_URL 禁止指向第三方公共刷新域名")
+		}
+	}
+	return nil
+}
+
+// BuildReleaseLDFlags 组装版本元数据与私有 OAuth 注入参数。
+func BuildReleaseLDFlags(ver, commit, builtUTC string, oauth OAuthBuildConfig) string {
+	parts := []string{
+		"-s",
+		"-w",
+		"-X", verPkgBase + "Version=" + ver,
+		"-X", verPkgBase + "Commit=" + commit,
+		"-X", verPkgBase + "BuildTime=" + builtUTC,
+	}
+	injections := []struct {
+		sym string
+		val string
+	}{
+		{authPkgBase + "BaiduClientID", oauth.BaiduClientID},
+		{authPkgBase + "BaiduClient" + "Secret", oauth.BaiduClientValue},
+		{authPkgBase + "GoogleClientID", oauth.GoogleClientID},
+		{authPkgBase + "GoogleClient" + "Secret", oauth.GoogleClientValue},
+		{authPkgBase + "OAuthWorkerURL", oauth.WorkerEndpoint},
+	}
+	for _, inj := range injections {
+		if inj.val != "" {
+			parts = append(parts, "-X", inj.sym+"="+inj.val)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func redactBuildSecrets(text string, oauth OAuthBuildConfig) string {
+	res := text
+	for _, sec := range []string{oauth.BaiduClientValue, oauth.GoogleClientValue, oauth.BaiduClientID, oauth.GoogleClientID} {
+		if sec != "" {
+			res = strings.ReplaceAll(res, sec, "***")
+		}
+	}
+	return res
+}
+
+func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC string, oauth OAuthBuildConfig) ([]string, error) {
 	goBin := resolveGoBinary()
 	tmpBuild, err := os.MkdirTemp("", "rockpan-release-stage-*")
 	if err != nil {
@@ -198,8 +417,7 @@ func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC string) (
 	}
 	defer os.RemoveAll(tmpBuild)
 
-	baseLD := fmt.Sprintf("-s -w -X github.com/lcq3327/rockpan/core/version.Version=%s -X github.com/lcq3327/rockpan/core/version.Commit=%s -X github.com/lcq3327/rockpan/core/version.BuildTime=%s",
-		ver, commit, builtUTC)
+	baseLD := BuildReleaseLDFlags(ver, commit, builtUTC, oauth)
 
 	var builtZips []string
 
@@ -208,16 +426,16 @@ func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC string) (
 		winExe := filepath.Join(tmpBuild, "RockPan.exe")
 		winCLI := filepath.Join(tmpBuild, "rockpan-cli.exe")
 		if out, err := runCmd(repoRoot, []string{"CGO_ENABLED=1"}, goBin, "build", "-trimpath", "-ldflags", "-H=windowsgui "+baseLD, "-o", winExe, "./cmd/rockpan"); err != nil {
-			return nil, fmt.Errorf("编译 Windows RockPan.exe 失败: %v\n%s", err, out)
+			return nil, fmt.Errorf("编译 Windows RockPan.exe 失败: %v\n%s", err, redactBuildSecrets(out, oauth))
 		}
 		if out, err := runCmd(repoRoot, []string{"CGO_ENABLED=0"}, goBin, "build", "-trimpath", "-ldflags", baseLD, "-o", winCLI, "./cmd/rockpan-cli"); err != nil {
-			return nil, fmt.Errorf("编译 Windows rockpan-cli.exe 失败: %v\n%s", err, out)
+			return nil, fmt.Errorf("编译 Windows rockpan-cli.exe 失败: %v\n%s", err, redactBuildSecrets(out, oauth))
 		}
 
 		// 发布前执行无窗口全栈冒烟验证（@release 铁律）。
 		smokeDir := filepath.Join(tmpBuild, "smoke-data")
 		if out, err := runCmd(repoRoot, nil, winExe, "--smoke-test", "--gw-addr", "127.0.0.1:0", "--data-dir", smokeDir); err != nil {
-			return nil, fmt.Errorf("Windows RockPan.exe --smoke-test 失败: %v\n%s", err, out)
+			return nil, fmt.Errorf("Windows RockPan.exe --smoke-test 失败: %v\n%s", err, redactBuildSecrets(out, oauth))
 		}
 
 		winZip := filepath.Join(outDir, fmt.Sprintf("RockPan-%s-windows-amd64.zip", ver))
@@ -250,10 +468,10 @@ func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC string) (
 		env := []string{"CGO_ENABLED=0", "GOOS=linux", "GOARCH=" + arch}
 
 		if out, err := runCmd(repoRoot, env, goBin, "build", "-trimpath", "-ldflags", baseLD, "-o", coreBin, "./cmd/rockpan-core"); err != nil {
-			return nil, fmt.Errorf("交叉编译 linux/%s rockpan-core 失败: %v\n%s", arch, err, out)
+			return nil, fmt.Errorf("交叉编译 linux/%s rockpan-core 失败: %v\n%s", arch, err, redactBuildSecrets(out, oauth))
 		}
 		if out, err := runCmd(repoRoot, env, goBin, "build", "-trimpath", "-ldflags", baseLD, "-o", cliBin, "./cmd/rockpan-cli"); err != nil {
-			return nil, fmt.Errorf("交叉编译 linux/%s rockpan-cli 失败: %v\n%s", arch, err, out)
+			return nil, fmt.Errorf("交叉编译 linux/%s rockpan-cli 失败: %v\n%s", arch, err, redactBuildSecrets(out, oauth))
 		}
 
 		slug := "linux-" + arch + "-headless"
@@ -281,6 +499,49 @@ func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC string) (
 	}
 
 	return builtZips, nil
+}
+
+func buildAndroidSharedLib(repoRoot, arch, ccPath, outPath, ver, commit, builtUTC string, oauth OAuthBuildConfig) (string, error) {
+	var abi, goArch, goArm string
+	switch strings.ToLower(strings.TrimSpace(arch)) {
+	case "arm64", "arm64-v8a":
+		abi, goArch = "arm64-v8a", "arm64"
+	case "arm", "armeabi-v7a":
+		abi, goArch, goArm = "armeabi-v7a", "arm", "7"
+	case "amd64", "x86_64":
+		abi, goArch = "x86_64", "amd64"
+	default:
+		return "", fmt.Errorf("不支持的 Android 架构 %q（可选 arm64 | arm | amd64）", arch)
+	}
+
+	cc := strings.TrimSpace(ccPath)
+	if cc == "" {
+		cc = strings.TrimSpace(os.Getenv("CC"))
+	}
+	if cc == "" {
+		return "", errors.New("构建 Android .so 必须通过 --android-cc 或环境变量 CC 指定 NDK clang 编译器")
+	}
+
+	target := strings.TrimSpace(outPath)
+	if target == "" {
+		target = filepath.Join(repoRoot, "android", "app", "src", "main", "jniLibs", abi, "librockpan.so")
+	} else if !filepath.IsAbs(target) {
+		target = filepath.Join(repoRoot, target)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return "", err
+	}
+
+	env := []string{"CGO_ENABLED=1", "GOOS=android", "GOARCH=" + goArch, "CC=" + cc}
+	if goArm != "" {
+		env = append(env, "GOARM="+goArm)
+	}
+	baseLD := BuildReleaseLDFlags(ver, commit, builtUTC, oauth)
+	goBin := resolveGoBinary()
+	if out, err := runCmd(repoRoot, env, goBin, "build", "-buildmode=c-shared", "-trimpath", "-ldflags", baseLD, "-o", target, "./cmd/rockpan-android"); err != nil {
+		return "", fmt.Errorf("%v\n%s", err, redactBuildSecrets(out, oauth))
+	}
+	return target, nil
 }
 
 // SyncPatchSummary 从 third_party/openlist 子模块相对锁定基底提交导出 patches/SUMMARY.md，并校验未修改上游驱动源码。
