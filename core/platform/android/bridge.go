@@ -90,6 +90,9 @@ type BridgeRequest struct {
 	StageFile   string       `json:"sf,omitempty"`
 	DeleteStage bool         `json:"ds,omitempty"`
 	QRText      string       `json:"qr,omitempty"`
+	HandleID    string       `json:"hid,omitempty"`
+	NetworkType string       `json:"net,omitempty"`
+	IsMetered   *bool        `json:"metered,omitempty"`
 	Hints       RuntimeHints `json:"hints,omitempty"`
 	AllGuides   bool         `json:"all,omitempty"`
 }
@@ -130,6 +133,7 @@ type Runtime struct {
 	gwSrv      *gw.Server
 	apiSrv     *api.Server
 	platMgr    *Manager
+	proxyFD    *ProxyFDManager
 	bgCancel   context.CancelFunc
 	bgWG       sync.WaitGroup
 }
@@ -335,6 +339,7 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 	rt.gwSrv = gwSrv
 	rt.apiSrv = apiSrv
 	rt.platMgr = platMgr
+	rt.proxyFD = NewProxyFDManager(vfsInst, ProxyFDConfig{})
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	rt.bgCancel = bgCancel
@@ -391,6 +396,9 @@ func (rt *Runtime) Stop() error {
 	if rt.xferEng != nil {
 		rt.xferEng.Close()
 	}
+	if rt.proxyFD != nil {
+		_ = rt.proxyFD.Close()
+	}
 	if rt.platMgr != nil {
 		_ = rt.platMgr.UnmountAll(shutCtx)
 	}
@@ -416,6 +424,7 @@ func (rt *Runtime) Stop() error {
 	rt.gwSrv = nil
 	rt.apiSrv = nil
 	rt.platMgr = nil
+	rt.proxyFD = nil
 	rt.bgCancel = nil
 	return nil
 }
@@ -467,6 +476,8 @@ func (rt *Runtime) CallJSON(rawReq string) string {
 	st := rt.st
 	gwSrv := rt.gwSrv
 	platMgr := rt.platMgr
+	proxyFD := rt.proxyFD
+	xferEng := rt.xferEng
 	vlt := rt.vlt
 	startedAt := rt.startedAt
 	snap := rt.endpointsSnapshotLocked()
@@ -585,6 +596,18 @@ func (rt *Runtime) CallJSON(rawReq string) string {
 			return marshalErr(err)
 		}
 		return marshalOK(doc)
+
+	case "proxy_open":
+		return handleProxyOpenBridge(proxyFD, req)
+
+	case "proxy_release":
+		return handleProxyReleaseBridge(proxyFD, req)
+
+	case "proxy_stats":
+		return handleProxyStatsBridge(proxyFD)
+
+	case "set_network":
+		return handleSetNetworkBridge(xferEng, req)
 
 	default:
 		return marshalErr(errs.WrapWithDetail(errs.ErrNotSupported, "android", "call", "unknown_op", fmt.Sprintf("未知桥接指令: %q", req.Op), nil))

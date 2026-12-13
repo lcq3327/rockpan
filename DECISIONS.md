@@ -178,6 +178,18 @@
 - 理由：在充分吸收外部评审对安全、协议、无障碍和移动端随机读的高价值洞察的同时，防止脱离现有代码基线引发架构撕裂、协议回归与法务风险。
 - 影响：同步更新 `AGENTS.md`、`.agents/rules/ui-tokens.md`、`docs/slice-6-plan.md` 及 `docs/cards/S6-03.md`～`S6-05.md`；V2.0 切片 6 总工期调整为 10.5 人日（剩余 5 实现卡 10 人日）。
 
+### D-020 切片 7（V2.1）深度增强契约边界：Android ProxyFD LRU、备份 2.0、限速/仅 Wi-Fi、搜索隐私硬隔离与 .rpbak 五域重封
+- 日期：2026-12-13
+- 状态：locked
+- 决定：
+  1. **Android `openProxyFileDescriptor` + 2 MiB/32 MiB LRU Range 缓存（`S7-01`）**：Android 壳（`minSdk = 26`）只读 `openDocument` 对已知长度文件启用 `StorageManager.openProxyFileDescriptor`；Go 侧 `core/platform/android/proxy_fd.go` 提供固定 **2 MiB 分块、32 MiB 全局 LRU 容量上限**与单块 `singleflight` 合并读，经独立本机 `127.0.0.1:0` 随机令牌鉴权二进制 Range 端点向 `ProxyFileDescriptorCallback.onRead` 流式交付（零 Base64 JSON 拷贝），未知长度流或不支持的调用平滑回退旧 reliable pipe。
+  2. **单向备份引擎 2.0 与 30/90 天日志自动清理（`S7-02`）**：执行用户已批准的 `003_backup_batch_index.sql` 迁移（扩展 `backup_job` 5 列 + 新增含 `fail_count`/`last_err` 的 `backup_state` + `op_log` + `probe_log(ts)` 清理索引）；内置纯 Go 5 字段 Cron 调度器（不依赖易漏事件的跨平台 `fsnotify`）、默认垃圾忽略模板 + 自定义 `.gitignore`、变更后 Hash 校验、`delete_policy: keep|mirror`（启用 `mirror` 需前端输入规则名称或确认串二次确认）、单文件 3 次重试失败明细及启动与每 24 小时自动清理 30 天前 `probe_log` 与 90 天前 `op_log`。
+  3. **全局/单任务令牌桶限速与 Android 仅 Wi-Fi 守卫（`S7-03`）**：复用已有 `golang.org/x/time/rate` 在 `core/xfer` 接入可热调上下行全局与单任务令牌桶限速（实际速率误差 < 15%，`0` 表示不限速）；Android `AndroidManifest.xml` 补 `ACCESS_NETWORK_STATE` 权限，`CoreKeepAliveService` 通过 `ConnectivityManager` 监听网络并经 `set_network` 桥接指令通知 Go 核心，在开启 `wifi_only` 后切入蜂窝计费网络自动挂起队列、连回 Wi-Fi 后自动恢复。
+  4. **跨盘聚合搜索与私密保险箱硬隔离（`S7-04`）**：冻结 `driver.Searcher` 可选原生关键词检索接口与 `vfs.VFS.IsEncryptedPath(vfsPath)` 硬守卫；`file_index_fts` 采用 `modernc.org/sqlite` 原生编译的 FTS5 `tokenize = 'trigram'`（零外部中文分词依赖，≥3 字走 FTS5 匹配、1～2 字无缝走 `LIKE` 子串兜底）。**任何写入 `file_index_fts` 的路径在入库前必须校验 `IsEncryptedPath == false`，整盘加密与局部 `/私密保险箱` 加密作用域均保持 0 条明文文件名/路径落入索引。**
+  5. **`.rpbak` 加密迁移包与五域 Vault 重封装（`S7-05`）**：迁移文件采用魔数 `RPBAK001` + `HeaderJSON` 绑定为 AEAD `AAD` + 强制 ≥12 位一次性迁移口令 + `Argon2id(m=64MB, t=3, p=4)` + `AES-256-GCM` 整体加密；导出时解封并打包全仓全部 **5 类 Vault 封存域**（`account` 账号凭据、`crypt` 单盘 `crypt:<mountID>` 保险箱口令、`external_rpc` 下载器密钥、`lan_gateway` 局域网 WebDAV 凭据、`paired_peer` 配对节点凭据），新设备导入验证解密后由目标机 Vault KEK 逐域重封装入库并立即调用 `vault.WipeBytes` 清零内存缓冲。
+- 理由：在保持切片 7 零新增第三方依赖（不改 `go.mod`）、零改动 `third_party/` 的前提下，提前在 `S7-00` 冻结数据库 Schema、Go 跨域接口、Android 桥接命令、`core/api/server.go` 路由与独占文件拆分，确保 `S7-01` ∥ `S7-02` ∥ `S7-03` 可在 3 个 `git worktree` 中以 0 文件冲突高效率并行实施。
+- 影响：新增 `003_backup_batch_index.sql`、`core/store/v21_types.go` 及 `core/api/{backup_v2_handlers,throttle_handlers,search_oplog_handlers,migration_handlers}.go`、`core/platform/android/{proxy_fd,network_bridge}.go`、`core/xfer/{throttle,backup_scheduler}.go`、`core/vault/migration.go` 冻结骨架与 `docs/slice-7-plan.md`、`docs/cards/S7-00.md`～`S7-05.md`。
+
 ---
 
 ## 新增格式

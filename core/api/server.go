@@ -415,6 +415,16 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleGetXferSpeedTier(w, r)
 	case path == "/api/xfer/speed-tier" && r.Method == http.MethodPost:
 		s.handleSetXferSpeedTier(w, r)
+	case path == "/api/xfer/limits" && r.Method == http.MethodGet:
+		s.handleGetXferLimits(w, r)
+	case path == "/api/xfer/limits" && r.Method == http.MethodPost:
+		s.handleSetXferLimits(w, r)
+	case path == "/api/xfer/network-policy" && r.Method == http.MethodGet:
+		s.handleGetNetworkPolicy(w, r)
+	case path == "/api/xfer/network-policy" && r.Method == http.MethodPost:
+		s.handleSetNetworkPolicy(w, r)
+	case path == "/api/xfer/network-state" && r.Method == http.MethodPost:
+		s.handleReportNetworkState(w, r)
 	case path == "/api/xfer/tasks" && r.Method == http.MethodGet:
 		s.handleListXferTasks(w, r)
 	case path == "/api/xfer/tasks" && r.Method == http.MethodPost:
@@ -427,6 +437,9 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/xfer/tasks/") && strings.HasSuffix(path, "/resume") && r.Method == http.MethodPost:
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/xfer/tasks/"), "/resume")
 		s.handleResumeXferTask(w, r, id)
+	case strings.HasPrefix(path, "/api/xfer/tasks/") && strings.HasSuffix(path, "/limit") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/xfer/tasks/"), "/limit")
+		s.handleSetXferTaskLimit(w, r, id)
 	case strings.HasPrefix(path, "/api/xfer/tasks/") && r.Method == http.MethodDelete:
 		id := strings.TrimPrefix(path, "/api/xfer/tasks/")
 		s.handleDeleteXferTask(w, r, id)
@@ -436,12 +449,33 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleListBackupJobs(w, r)
 	case path == "/api/backups" && r.Method == http.MethodPost:
 		s.handleSaveBackupJob(w, r)
+	case path == "/api/backups/preview-ignore" && r.Method == http.MethodPost:
+		s.handlePreviewBackupIgnore(w, r)
 	case strings.HasPrefix(path, "/api/backups/") && strings.HasSuffix(path, "/run") && r.Method == http.MethodPost:
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/backups/"), "/run")
 		s.handleRunBackupJob(w, r, id)
+	case strings.HasPrefix(path, "/api/backups/") && strings.HasSuffix(path, "/state") && r.Method == http.MethodGet:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/backups/"), "/state")
+		s.handleGetBackupState(w, r, id)
+	case strings.HasPrefix(path, "/api/backups/") && strings.HasSuffix(path, "/failures") && r.Method == http.MethodGet:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/backups/"), "/failures")
+		s.handleListBackupFailures(w, r, id)
 	case strings.HasPrefix(path, "/api/backups/") && r.Method == http.MethodDelete:
 		id := strings.TrimPrefix(path, "/api/backups/")
 		s.handleDeleteBackupJob(w, r, id)
+	case path == "/api/search" && r.Method == http.MethodGet:
+		s.handleCrossDriveSearch(w, r)
+	case path == "/api/search/reindex" && r.Method == http.MethodPost:
+		s.handleSearchReindex(w, r)
+	case path == "/api/op-logs" && r.Method == http.MethodGet:
+		s.handleListOpLogs(w, r)
+	case strings.HasPrefix(path, "/api/op-logs/") && strings.HasSuffix(path, "/retry") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/op-logs/"), "/retry")
+		s.handleRetryOpLog(w, r, id)
+	case path == "/api/migration/export" && r.Method == http.MethodPost:
+		s.handleMigrationExport(w, r)
+	case path == "/api/migration/import" && r.Method == http.MethodPost:
+		s.handleMigrationImport(w, r)
 	case strings.HasPrefix(path, "/api/crypt/mounts/") && r.Method == http.MethodPost:
 		id := strings.TrimPrefix(path, "/api/crypt/mounts/")
 		s.handleConfigureMountCrypt(w, r, id)

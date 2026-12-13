@@ -198,6 +198,24 @@ func (v *VFS) Resolve(vfsPath string) (MountBinding, string, error) {
 	return binding, cloudSub, nil
 }
 
+// IsEncryptedPath 判断虚拟路径是否处于已开启「私密保险箱（Crypt）」的加密作用域内；
+// 凡返回 true 的路径严格禁止明文写入 file_index_fts 全文索引表（D-020）。
+func (v *VFS) IsEncryptedPath(vfsPath string) bool {
+	cleanP := cleanVFSPath(vfsPath)
+	if cleanP == "/" {
+		return false
+	}
+	binding, cloudPath, err := v.Resolve(cleanP)
+	if err != nil {
+		return false
+	}
+	cd, ok := binding.Driver.(*CryptDriver)
+	if !ok || cd == nil {
+		return false
+	}
+	return cd.InScope(cloudPath)
+}
+
 // Stat 查询虚拟路径元数据（优先命中父目录列表缓存，避免重复请求网盘）。
 func (v *VFS) Stat(ctx context.Context, vfsPath string) (driver.Entry, error) {
 	cleanP := cleanVFSPath(vfsPath)

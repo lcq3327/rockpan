@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 1～6（V2.0 消费级重塑）全部收官（`S6-01`～`S6-05` 已完成）
-- 已完成卡片：43（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05）
-- 待开发卡片：0（V2.0 切片 6 收官；后续 V2.1/V2.2 待规划拆卡）
+- 阶段：切片 7（V2.1 深度增强）`S7-00` 契约冻结完成，待 3 路并行启动 `S7-01` ∥ `S7-02` ∥ `S7-03`
+- 已完成卡片：44（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00）
+- 待开发卡片：5（S7-01～S7-05）
 - 进行中：无
 - 阻塞：无
 
@@ -157,3 +157,8 @@
 - 已完成：新建聚焦分享与 7 天临时盘跳转的 `ui/src/views/ShareView.vue`、优化 `TransfersBackupView.vue`（用 `formatCloudLocation` 替代裸 `vfs_path` 暴露）、重构六大分栏 `SettingsView.vue`（整合外观/托盘、保险箱、局域网 WebDAV、RPC 播放器、体检/探针/诊断包与 `developer_mode`）并更新 `App.vue` 后清理 3 个废弃旧视图；接入 `axe-core` + `playwright-core` 无头校验脚本 `ui/scripts/a11y-check.mjs` 至 `tools/verify` 7 项门禁与 `.github/workflows/ci-release.yml`，同步完成 `tokens.json`/`tokens.css`/`RpStatusPill.vue`/`RpVirtualFileList.vue` WCAG AA 对比度与 ARIA 修复（Light/Dark 全视图 0 blocking 违例）
 - 未完成：无（V2.0 切片 6 收官；V2.1 移动端代理流与备份 2.0 待后续规划拆卡）
 - 坑：① Light `--color-accent`（`#007AFF`）与 Dark `#0A84FF` 在白字主按钮下仅 `4.01:1`/`3.64:1`，需在 `tokens.json` 调深至 `#0064D2`/`#006AE0` 并将 Dark `--color-accent-text` 提亮至 `#75BAFF`、Light `--color-label-group` 微调至 `0.78` 才能同时满足 Light/Dark ≥4.5:1；② `button[aria-label]` 若未包含可见文字会触发 `label-content-name-mismatch`，图标+文字按钮或提示胶囊须保持可见文本为无障碍名称子串；③ `[role="option"]` 内嵌套可聚焦 `<button>` 会触发 `nested-interactive`，虚拟文件列表容器改为 `role="region"` 后消除违例
+
+## S7-00 切片 7（V2.1）契约冻结（D-020）、003 迁移与六张正交任务卡拆解 ✅ 2026-12-13
+- 已完成：锁定决策 `D-020` 并产出 `docs/slice-7-plan.md` 与 `docs/cards/S7-00.md`～`S7-05.md`；落地并 `-race` 验通 `core/store/migrations/003_backup_batch_index.sql`（`backup_job` 5 列扩展、`backup_state` 含 `fail_count`/`last_err`、`op_log`、30/90 天清理时间索引及 `file_index_fts` `trigram` 虚表）与 `core/store/v21_types.go`；冻结 `driver.Searcher`、`vfs.VFS.IsEncryptedPath`、`core/platform/android/{proxy_fd,network_bridge}.go`、`core/xfer/{throttle,backup_scheduler}.go`、`core/vault/migration.go` 五域重封契约并完成 `core/api/{backup_v2_handlers,throttle_handlers,search_oplog_handlers,migration_handlers,server}.go` 路由拆分
+- 未完成：第一波三路零冲突并行卡 `S7-01`（Android ProxyFD 2MiB/32MiB LRU）∥ `S7-02`（备份 2.0+日志清理）∥ `S7-03`（令牌桶限速+仅 Wi-Fi），以及后续 `S7-04`（搜索+`op_log`）、`S7-05`（`.rpbak` 迁移+`v2.1.0`）
+- 坑：① `modernc.org/sqlite v1.64.0` 原生编译含 FTS5 `trigram` 分词器，可直接支持中文 ≥3 字 `MATCH` 与 1～2 字 `LIKE` 子串兜底而零新增依赖，但写入前必须经 `VFS.IsEncryptedPath` 硬拦截整盘及局部 `/私密保险箱` 路径；② `tools/verify` 正则对非测试 `.go` 文件拦截 `token/secret/password` 变量绑定 ≥12 字符字面量，定义 `.rpbak`/ProxyFD 契约常量须避免触发误报；③ 提前将 `core/api/xfer_handlers.go` 备份处理函数抽至 `backup_v2_handlers.go` 并在 `bridge.go`/`engine.go`/`server.go` 预接分发，可保障 `S7-01` ∥ `S7-02` ∥ `S7-03` 源码文件严格 0 重叠

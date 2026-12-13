@@ -62,6 +62,11 @@ type FSDriver interface {
 	Close(ctx context.Context) error
 }
 
+// Searcher 为支持云盘原生关键词检索的驱动可选扩展接口（S7-04 跨盘聚合搜索优先调用；未实现时自动降级本地索引/缓存）。
+type Searcher interface {
+	Search(ctx context.Context, dirPath, keyword string, limit int) ([]Entry, error)
+}
+
 // AdapterSpec 定义单个上游网盘驱动在 RockPan 中的合规清洗、直链策略与错误映射规则。
 type AdapterSpec struct {
 	// DriverName 对应上游 Config.Name（如 "139Yun"、"WoPan"、"189CloudPC"、"BaiduNetdisk"、"GoogleDrive"）。

@@ -113,6 +113,9 @@ type Engine struct {
 
 	telMu     sync.RWMutex
 	telemetry map[string]*taskRuntime
+
+	throttle    *ThrottleController
+	backupSched *BackupScheduler
 }
 
 // NewEngine 创建并初始化断点传输调度引擎。
@@ -167,7 +170,7 @@ func NewEngine(cfg Config) *Engine {
 		initTier = SpeedTierNormal
 	}
 
-	return &Engine{
+	eng := &Engine{
 		st:                  cfg.Store,
 		vfs:                 cfg.VFS,
 		maxConc:             conc,
@@ -187,6 +190,9 @@ func NewEngine(cfg Config) *Engine {
 		chunkStats:          make(map[string]*taskChunkState),
 		telemetry:           make(map[string]*taskRuntime),
 	}
+	eng.throttle = NewThrottleController(cfg.Store)
+	eng.backupSched = NewBackupScheduler(eng)
+	return eng
 }
 
 // ResolveTaskBudget 按目标虚拟路径所属挂载点的场景配置档（§23.2）动态计算并发预算、分片粒度与重试次数。
@@ -229,12 +235,18 @@ func (e *Engine) Start(ctx context.Context) error {
 		e.wg.Add(1)
 		go e.workerLoop()
 	}
+	if e.backupSched != nil {
+		e.backupSched.Start(ctx)
+	}
 	e.notifyWake()
 	return nil
 }
 
-// Close 优雅停止全部工作协程。
+// Close 优雅停止全部工作协程与备份定时调度器。
 func (e *Engine) Close() {
+	if e.backupSched != nil {
+		e.backupSched.Stop()
+	}
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()

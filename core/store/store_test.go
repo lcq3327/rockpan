@@ -199,3 +199,112 @@ func TestConcurrentCredentialUpdatesNoBusy(t *testing.T) {
 		t.Fatalf("最终凭据内容不符合预期: got=%q err=%v", string(last.Cipher), err)
 	}
 }
+
+func TestMigrationV3BackupBatchIndexAndFTS5(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "v3.db"))
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 验证连续重复 Migrate 3 次幂等且 schema_version 包含版本 3
+	for i := 0; i < 3; i++ {
+		if mErr := st.Migrate(ctx); mErr != nil {
+			t.Fatalf("重复 Migrate #%d 失败: %v", i+1, mErr)
+		}
+	}
+	var verCount int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_version WHERE version = 3;`).Scan(&verCount); qErr != nil || verCount != 1 {
+		t.Fatalf("schema_version 缺少版本 3: count=%d err=%v", verCount, qErr)
+	}
+
+	// 2. 验证 backup_job 扩展 5 列存取及 DeletePolicy 默认 "keep"
+	acc := Account{ID: "acc-v3-1", Driver: "139Yun", Label: "测试盘", PrimaryDriver: "139Yun"}
+	if sErr := st.SaveAccountWithCredential(ctx, acc, Credential{
+		AccountID: acc.ID,
+		Cipher:    []byte{9, 8, 7},
+		Nonce:     []byte("123456789012"),
+	}); sErr != nil {
+		t.Fatal(sErr)
+	}
+
+	job := BackupJob{
+		ID:           "bk-v3-1",
+		AccountID:    acc.ID,
+		Label:        "相册备份",
+		LocalDir:     `D:\Photos`,
+		RemoteVFSDir: "/139/Photos",
+		Enabled:      true,
+		ScheduleCron: "0 */6 * * *",
+		IgnoreRules:  "*.tmp\nnode_modules/\n",
+		VerifyHash:   true,
+		WifiOnly:     true,
+	}
+	if sErr := st.SaveBackupJob(ctx, job); sErr != nil {
+		t.Fatalf("SaveBackupJob V3 失败: %v", sErr)
+	}
+	gotJob, gErr := st.GetBackupJob(ctx, job.ID)
+	if gErr != nil {
+		t.Fatalf("GetBackupJob 失败: %v", gErr)
+	}
+	if gotJob.ScheduleCron != "0 */6 * * *" || gotJob.DeletePolicy != BackupDeleteKeep || !gotJob.VerifyHash || !gotJob.WifiOnly {
+		t.Fatalf("backup_job V3 扩展列读回不一致: %+v", gotJob)
+	}
+	jobs, lErr := st.ListBackupJobs(ctx)
+	if lErr != nil || len(jobs) != 1 || jobs[0].IgnoreRules != "*.tmp\nnode_modules/\n" {
+		t.Fatalf("ListBackupJobs V3 异常: jobs=%+v err=%v", jobs, lErr)
+	}
+
+	// 3. 验证 backup_state 插入及随 backup_job 删除级联清理
+	if _, eErr := st.db.ExecContext(ctx, `
+		INSERT INTO backup_state(job_id, rel_path, size, mtime, hash, synced_at, fail_count, last_err)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+	`, job.ID, "2026/a.jpg", 1024, 1700000000, "sha256:abcd", 1700000100, 1, "temp error"); eErr != nil {
+		t.Fatalf("插入 backup_state 失败: %v", eErr)
+	}
+	if dErr := st.DeleteBackupJob(ctx, job.ID); dErr != nil {
+		t.Fatalf("DeleteBackupJob 失败: %v", dErr)
+	}
+	var stateCnt int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM backup_state WHERE job_id = ?;`, job.ID).Scan(&stateCnt); qErr != nil || stateCnt != 0 {
+		t.Fatalf("backup_job 删除后 backup_state 应级联清空: count=%d err=%v", stateCnt, qErr)
+	}
+
+	// 4. 验证 op_log 写入与按 batch_id 查询
+	if _, eErr := st.db.ExecContext(ctx, `
+		INSERT INTO op_log(batch_id, op_type, src_path, dst_path, status, err_msg, ts)
+		VALUES('batch-01', 'copy', '/139/a.txt', '/baidu/a.txt', 'ok', '', 1700000200)
+	`); eErr != nil {
+		t.Fatalf("插入 op_log 失败: %v", eErr)
+	}
+	var opType string
+	if qErr := st.db.QueryRowContext(ctx, `SELECT op_type FROM op_log WHERE batch_id = 'batch-01';`).Scan(&opType); qErr != nil || opType != "copy" {
+		t.Fatalf("查询 op_log 失败: opType=%q err=%v", opType, qErr)
+	}
+
+	// 5. 验证 file_index_fts (FTS5 trigram) 中文与英文子串检索
+	if _, eErr := st.db.ExecContext(ctx, `
+		INSERT INTO file_index_fts(account_id, vfs_path, name, ext, size, mtime)
+		VALUES(?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?)
+	`, acc.ID, "/139/工作/2026年项目设计方案.pdf", "2026年项目设计方案.pdf", ".pdf", 204800, 1700000300,
+		acc.ID, "/139/docs/ArchitectureSpec.md", "ArchitectureSpec.md", ".md", 4096, 1700000301); eErr != nil {
+		t.Fatalf("插入 file_index_fts 失败: %v", eErr)
+	}
+
+	// >=3 字符中文走 FTS5 trigram MATCH
+	var matchedName string
+	if qErr := st.db.QueryRowContext(ctx, `SELECT name FROM file_index_fts WHERE file_index_fts MATCH ?;`, `"设计方"`).Scan(&matchedName); qErr != nil || matchedName != "2026年项目设计方案.pdf" {
+		t.Fatalf("FTS5 trigram 中文3字 MATCH 失败: name=%q err=%v", matchedName, qErr)
+	}
+	// 1~2 字符短中文词走 LIKE 兜底
+	matchedName = ""
+	if qErr := st.db.QueryRowContext(ctx, `SELECT name FROM file_index_fts WHERE name LIKE ?;`, `%设计%`).Scan(&matchedName); qErr != nil || matchedName != "2026年项目设计方案.pdf" {
+		t.Fatalf("FTS5 短词 LIKE 查询失败: name=%q err=%v", matchedName, qErr)
+	}
+	// >=3 字符英文大小写不敏感 trigram MATCH
+	matchedName = ""
+	if qErr := st.db.QueryRowContext(ctx, `SELECT name FROM file_index_fts WHERE file_index_fts MATCH ?;`, `"architect"`).Scan(&matchedName); qErr != nil || matchedName != "ArchitectureSpec.md" {
+		t.Fatalf("FTS5 trigram 英文 MATCH 失败: name=%q err=%v", matchedName, qErr)
+	}
+}

@@ -33,7 +33,7 @@ type XferChunk struct {
 	Done        bool   `json:"done"`
 }
 
-// BackupJob 表示本地目录 → 网盘挂载目录单向增量备份规则（D-003）。
+// BackupJob 表示本地目录 → 网盘挂载目录单向增量备份规则（D-003 / D-020）。
 type BackupJob struct {
 	ID           string `json:"id"`
 	AccountID    string `json:"account_id"`
@@ -44,6 +44,11 @@ type BackupJob struct {
 	LastRunAt    int64  `json:"last_run_at"`
 	LastStatus   string `json:"last_status"`
 	CreatedAt    int64  `json:"created_at"`
+	ScheduleCron string `json:"schedule_cron"`
+	DeletePolicy string `json:"delete_policy"` // keep | mirror
+	IgnoreRules  string `json:"ignore_rules"`
+	VerifyHash   bool   `json:"verify_hash"`
+	WifiOnly     bool   `json:"wifi_only"`
 }
 
 // SaveXferTask 新增或更新传输任务。
@@ -208,51 +213,63 @@ func (s *Store) ListXferChunks(ctx context.Context, taskID string) ([]XferChunk,
 	return out, rows.Err()
 }
 
-// SaveBackupJob 新增或更新单向增量备份规则。
+// SaveBackupJob 新增或更新单向增量备份规则（含 V2.1 Cron/删除策略/忽略规则/Hash/仅 Wi-Fi 列）。
 func (s *Store) SaveBackupJob(ctx context.Context, job BackupJob) error {
 	now := time.Now().Unix()
 	if job.CreatedAt == 0 {
 		job.CreatedAt = now
 	}
-	en := 0
-	if job.Enabled {
-		en = 1
+	if job.DeletePolicy == "" {
+		job.DeletePolicy = BackupDeleteKeep
 	}
 	const q = `INSERT INTO backup_job (
-		id, account_id, label, local_dir, remote_vfs_dir, enabled, last_run_at, last_status, created_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		id, account_id, label, local_dir, remote_vfs_dir, enabled, last_run_at, last_status, created_at,
+		schedule_cron, delete_policy, ignore_rules, verify_hash, wifi_only
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
 		label          = excluded.label,
 		local_dir      = excluded.local_dir,
 		remote_vfs_dir = excluded.remote_vfs_dir,
-		enabled        = excluded.enabled;`
+		enabled        = excluded.enabled,
+		schedule_cron  = excluded.schedule_cron,
+		delete_policy  = excluded.delete_policy,
+		ignore_rules   = excluded.ignore_rules,
+		verify_hash    = excluded.verify_hash,
+		wifi_only      = excluded.wifi_only;`
 	_, err := s.db.ExecContext(ctx, q,
 		job.ID, job.AccountID, job.Label, job.LocalDir, job.RemoteVFSDir,
-		en, job.LastRunAt, job.LastStatus, job.CreatedAt,
+		boolToInt(job.Enabled), job.LastRunAt, job.LastStatus, job.CreatedAt,
+		job.ScheduleCron, job.DeletePolicy, job.IgnoreRules, boolToInt(job.VerifyHash), boolToInt(job.WifiOnly),
 	)
 	return err
 }
 
 // GetBackupJob 按 ID 查询单条备份规则。
 func (s *Store) GetBackupJob(ctx context.Context, id string) (BackupJob, error) {
-	const q = `SELECT id, account_id, label, local_dir, remote_vfs_dir, enabled, last_run_at, last_status, created_at
+	const q = `SELECT id, account_id, label, local_dir, remote_vfs_dir, enabled, last_run_at, last_status, created_at,
+		schedule_cron, delete_policy, ignore_rules, verify_hash, wifi_only
 		FROM backup_job WHERE id = ?;`
 	var j BackupJob
-	var en int
+	var en, verifyInt, wifiInt int
 	err := s.db.QueryRowContext(ctx, q, id).Scan(
 		&j.ID, &j.AccountID, &j.Label, &j.LocalDir, &j.RemoteVFSDir,
 		&en, &j.LastRunAt, &j.LastStatus, &j.CreatedAt,
+		&j.ScheduleCron, &j.DeletePolicy, &j.IgnoreRules, &verifyInt, &wifiInt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return BackupJob{}, errs.Wrap(errs.ErrNotFound, "store", "get_backup_job", err)
 	}
 	j.Enabled = en != 0
+	j.VerifyHash = verifyInt != 0
+	j.WifiOnly = wifiInt != 0
 	return j, err
 }
 
 // ListBackupJobs 列出全部单向增量备份规则。
 func (s *Store) ListBackupJobs(ctx context.Context) ([]BackupJob, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, account_id, label, local_dir, remote_vfs_dir, enabled, last_run_at, last_status, created_at FROM backup_job ORDER BY created_at DESC;`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, account_id, label, local_dir, remote_vfs_dir, enabled, last_run_at, last_status, created_at,
+		schedule_cron, delete_policy, ignore_rules, verify_hash, wifi_only
+		FROM backup_job ORDER BY created_at DESC;`)
 	if err != nil {
 		return nil, err
 	}
@@ -261,11 +278,17 @@ func (s *Store) ListBackupJobs(ctx context.Context) ([]BackupJob, error) {
 	var out []BackupJob
 	for rows.Next() {
 		var j BackupJob
-		var en int
-		if err := rows.Scan(&j.ID, &j.AccountID, &j.Label, &j.LocalDir, &j.RemoteVFSDir, &en, &j.LastRunAt, &j.LastStatus, &j.CreatedAt); err != nil {
+		var en, verifyInt, wifiInt int
+		if err := rows.Scan(
+			&j.ID, &j.AccountID, &j.Label, &j.LocalDir, &j.RemoteVFSDir,
+			&en, &j.LastRunAt, &j.LastStatus, &j.CreatedAt,
+			&j.ScheduleCron, &j.DeletePolicy, &j.IgnoreRules, &verifyInt, &wifiInt,
+		); err != nil {
 			return nil, err
 		}
 		j.Enabled = en != 0
+		j.VerifyHash = verifyInt != 0
+		j.WifiOnly = wifiInt != 0
 		out = append(out, j)
 	}
 	return out, rows.Err()
