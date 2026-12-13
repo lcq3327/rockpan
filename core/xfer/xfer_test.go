@@ -1073,3 +1073,58 @@ func TestMultiChunkSpeedTierConcurrencyAndFallback(t *testing.T) {
 		t.Fatalf("Range 回退顺序流后 SHA256 不一致: len=%d want=%d", len(gotBytes), len(raw))
 	}
 }
+
+type releaseOnSignalReader struct {
+	started chan struct{}
+	release chan struct{}
+	done    chan struct{}
+	once    sync.Once
+}
+
+func (r *releaseOnSignalReader) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	<-r.release
+	for i := range p {
+		p[i] = 0xAA
+	}
+	close(r.done)
+	return len(p), nil
+}
+
+func TestIdleWatchReaderCancelDoesNotRaceCallerBuf(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rr := &releaseOnSignalReader{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	ir := newIdleWatchReader(ctx, rr, 2*time.Second, nil)
+
+	callerBuf := make([]byte, 64)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := ir.Read(callerBuf)
+		errCh <- err
+	}()
+
+	<-rr.started
+	cancel()
+
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("期望取消返回 context.Canceled，实际=%v", err)
+	}
+
+	close(rr.release)
+	for i := range callerBuf {
+		callerBuf[i] = 0x55
+	}
+	<-rr.done
+
+	for i, b := range callerBuf {
+		if b != 0x55 {
+			t.Fatalf("callerBuf[%d]=0x%02x 遭到后台滞留协程污染，期望=0x55", i, b)
+		}
+	}
+}

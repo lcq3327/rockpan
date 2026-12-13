@@ -1059,6 +1059,7 @@ type idleWatchReader struct {
 	r          io.Reader
 	idle       time.Duration
 	isPausedFn func() bool
+	buf        []byte
 }
 
 func newIdleWatchReader(ctx context.Context, r io.Reader, idle time.Duration, isPausedFn func() bool) *idleWatchReader {
@@ -1083,31 +1084,46 @@ func (ir *idleWatchReader) Read(p []byte) (int, error) {
 	default:
 	}
 
+	if cap(ir.buf) < len(p) {
+		ir.buf = make([]byte, len(p))
+	}
+	readBuf := ir.buf[:len(p)]
+
 	type res struct {
 		n   int
 		err error
 	}
 	ch := make(chan res, 1)
-	go func() {
-		n, err := ir.r.Read(p)
+	go func(b []byte) {
+		n, err := ir.r.Read(b)
 		ch <- res{n: n, err: err}
-	}()
+	}(readBuf)
 
 	timer := time.NewTimer(ir.idle)
 	defer timer.Stop()
 
 	select {
 	case out := <-ch:
+		if out.n > 0 {
+			n := out.n
+			if n > len(readBuf) {
+				n = len(readBuf)
+			}
+			copy(p, readBuf[:n])
+		}
 		if ir.isPausedFn != nil && ir.isPausedFn() && out.err != nil {
 			return out.n, errTaskPaused
 		}
 		return out.n, out.err
 	case <-ir.ctx.Done():
+		// 放弃对内部缓冲区的引用，防止后续读写或调用方复用 p 时与滞留后台协程产生数据竞态。
+		ir.buf = nil
 		if ir.isPausedFn != nil && ir.isPausedFn() {
 			return 0, errTaskPaused
 		}
 		return 0, ir.ctx.Err()
 	case <-timer.C:
+		ir.buf = nil
 		return 0, errs.WrapWithDetail(
 			errs.ErrNetwork,
 			"xfer",
