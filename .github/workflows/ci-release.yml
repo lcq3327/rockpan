@@ -16,15 +16,16 @@ jobs:
     name: Seven-Gate Verify & Race Tests
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout with OpenList submodule
+      - name: Checkout with full OpenList submodule history
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           submodules: recursive
 
       - name: Setup Node.js & pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 12
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -47,12 +48,24 @@ jobs:
           pnpm --dir ui run build
 
       - name: Ensure headless browser available for axe-core a11y gate
+        shell: bash
         run: |
-          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y chromium-browser || true
+          if [ -x /usr/bin/google-chrome ]; then
+            echo "ROCKPAN_A11Y_BROWSER=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+          elif [ -x /usr/bin/chromium ]; then
+            echo "ROCKPAN_A11Y_BROWSER=/usr/bin/chromium" >> "$GITHUB_ENV"
+          else
+            BROWSER_BIN="$(pnpm --dir ui exec node -e "import('playwright-core').then(({chromium})=>console.log(chromium.executablePath()))")"
+            if [ ! -x "$BROWSER_BIN" ]; then
+              pnpm --dir ui exec playwright-core install chromium --with-deps
+              BROWSER_BIN="$(pnpm --dir ui exec node -e "import('playwright-core').then(({chromium})=>console.log(chromium.executablePath()))")"
+            fi
+            echo "ROCKPAN_A11Y_BROWSER=$BROWSER_BIN" >> "$GITHUB_ENV"
           fi
 
       - name: Run full RockPan verify gate & release tests
+        env:
+          GOFLAGS: "-p=2"
         run: |
           go test ./tools/release/... ./tools/verify/... -race -count=1
           go run ./tools/verify
@@ -64,11 +77,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           submodules: recursive
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 12
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -81,10 +95,16 @@ jobs:
 
       - name: Build UI & AGPL-3.0 Windows compliant bundle
         shell: pwsh
+        env:
+          ROCKPAN_BAIDU_CLIENT_ID: ${{ secrets.ROCKPAN_BAIDU_CLIENT_ID }}
+          ROCKPAN_BAIDU_CLIENT_SECRET: ${{ secrets.ROCKPAN_BAIDU_CLIENT_SECRET }}
+          ROCKPAN_GOOGLE_CLIENT_ID: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_ID }}
+          ROCKPAN_GOOGLE_CLIENT_SECRET: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_SECRET }}
+          ROCKPAN_OAUTH_WORKER_URL: ${{ secrets.ROCKPAN_OAUTH_WORKER_URL }}
         run: |
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.3.0-ci" }
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v2.1.0-ci" }
           go run ./tools/release --sync-patch-summary --build-local-bundles --version $ver --out-dir dist
           Remove-Item dist/*linux* -Force -ErrorAction SilentlyContinue
 
@@ -104,11 +124,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           submodules: recursive
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 12
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -120,25 +141,21 @@ jobs:
           go-version-file: go.mod
 
       - name: Build static headless core & package AGPL-3.0 bundle
+        env:
+          ROCKPAN_BAIDU_CLIENT_ID: ${{ secrets.ROCKPAN_BAIDU_CLIENT_ID }}
+          ROCKPAN_BAIDU_CLIENT_SECRET: ${{ secrets.ROCKPAN_BAIDU_CLIENT_SECRET }}
+          ROCKPAN_GOOGLE_CLIENT_ID: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_ID }}
+          ROCKPAN_GOOGLE_CLIENT_SECRET: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_SECRET }}
+          ROCKPAN_OAUTH_WORKER_URL: ${{ secrets.ROCKPAN_OAUTH_WORKER_URL }}
         run: |
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
-          VER="${GITHUB_REF_NAME:-v0.3.0-ci}"
-          COMMIT="$(git rev-parse --short=12 HEAD)"
-          BUILT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-          LD="-s -w -X github.com/lcq3327/rockpan/core/version.Version=${VER} -X github.com/lcq3327/rockpan/core/version.Commit=${COMMIT} -X github.com/lcq3327/rockpan/core/version.BuildTime=${BUILT}"
-
-          mkdir -p build dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} go build -trimpath -ldflags "${LD}" -o build/rockpan-core ./cmd/rockpan-core
-          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} go build -trimpath -ldflags "${LD}" -o build/rockpan-cli ./cmd/rockpan-cli
-
-          go run ./tools/release \
-            --sync-patch-summary \
-            --version "${VER}" \
-            --platform "linux-${{ matrix.arch }}-headless" \
-            --package-binary build/rockpan-core \
-            --extra-binary build/rockpan-cli \
-            --out-dir dist
+          VER="v2.1.0-ci"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
+            VER="${GITHUB_REF_NAME}"
+          fi
+          go run ./tools/release --sync-patch-summary --build-local-bundles --version "${VER}" --out-dir dist
+          find dist -maxdepth 1 -name 'RockPan-*-linux-*.zip' ! -name "*linux-${{ matrix.arch }}-*" -delete
 
       - uses: actions/upload-artifact@v4
         with:
@@ -152,11 +169,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           submodules: recursive
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 12
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -176,34 +194,62 @@ jobs:
         uses: android-actions/setup-android@v3
 
       - name: Install NDK 26.3.11579264 & Build librockpan.so (arm64-v8a / armeabi-v7a / x86_64)
+        env:
+          ROCKPAN_BAIDU_CLIENT_ID: ${{ secrets.ROCKPAN_BAIDU_CLIENT_ID }}
+          ROCKPAN_BAIDU_CLIENT_SECRET: ${{ secrets.ROCKPAN_BAIDU_CLIENT_SECRET }}
+          ROCKPAN_GOOGLE_CLIENT_ID: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_ID }}
+          ROCKPAN_GOOGLE_CLIENT_SECRET: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_SECRET }}
+          ROCKPAN_OAUTH_WORKER_URL: ${{ secrets.ROCKPAN_OAUTH_WORKER_URL }}
         run: |
           sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
 
+          VER="v2.1.0-ci"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
+            VER="${GITHUB_REF_NAME}"
+          fi
           NDK_BIN="${ANDROID_SDK_ROOT}/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          mkdir -p android/app/src/main/jniLibs/arm64-v8a \
-                   android/app/src/main/jniLibs/armeabi-v7a \
-                   android/app/src/main/jniLibs/x86_64
 
-          CC="${NDK_BIN}/aarch64-linux-android26-clang" CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
-            go build -buildmode=c-shared -trimpath -ldflags "-s -w" \
-            -o android/app/src/main/jniLibs/arm64-v8a/librockpan.so ./cmd/rockpan-android
+          go run ./tools/release --build-android-so --android-arch arm64 --android-cc "${NDK_BIN}/aarch64-linux-android26-clang" --version "${VER}"
+          go run ./tools/release --build-android-so --android-arch arm --android-cc "${NDK_BIN}/armv7a-linux-androideabi26-clang" --version "${VER}"
+          go run ./tools/release --build-android-so --android-arch amd64 --android-cc "${NDK_BIN}/x86_64-linux-android26-clang" --version "${VER}"
 
-          CC="${NDK_BIN}/armv7a-linux-androideabi26-clang" CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 \
-            go build -buildmode=c-shared -trimpath -ldflags "-s -w" \
-            -o android/app/src/main/jniLibs/armeabi-v7a/librockpan.so ./cmd/rockpan-android
-
-          CC="${NDK_BIN}/x86_64-linux-android26-clang" CGO_ENABLED=1 GOOS=android GOARCH=amd64 \
-            go build -buildmode=c-shared -trimpath -ldflags "-s -w" \
-            -o android/app/src/main/jniLibs/x86_64/librockpan.so ./cmd/rockpan-android
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
 
       - name: Assemble Android APK & Package AGPL-3.0 Bundle
-        uses: gradle/actions/setup-gradle@v4
-      - run: |
-          gradle -p android assembleDebug
-          cp android/app/build/outputs/apk/debug/app-debug.apk build-rockpan-android.apk
-          VER="${GITHUB_REF_NAME:-v0.3.0-ci}"
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          VER="v2.1.0-ci"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
+            VER="${GITHUB_REF_NAME}"
+          fi
+          if [ -n "${ANDROID_KEYSTORE_B64}" ]; then
+            gradle -p android assembleRelease
+            printf '%s' "${ANDROID_KEYSTORE_B64}" | base64 -d > /tmp/rockpan-release.jks
+            trap 'rm -f /tmp/rockpan-release.jks' EXIT
+            BUILD_TOOLS="${ANDROID_SDK_ROOT}/build-tools/34.0.0"
+            "${BUILD_TOOLS}/zipalign" -f -p 4 android/app/build/outputs/apk/release/app-release-unsigned.apk /tmp/rockpan-aligned.apk
+            "${BUILD_TOOLS}/apksigner" sign \
+              --ks /tmp/rockpan-release.jks \
+              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              --out build-rockpan-android.apk \
+              /tmp/rockpan-aligned.apk
+            rm -f /tmp/rockpan-aligned.apk
+          else
+            gradle -p android assembleDebug
+            cp android/app/build/outputs/apk/debug/app-debug.apk build-rockpan-android.apk
+          fi
+
           go run ./tools/release \
             --sync-patch-summary \
             --version "${VER}" \
@@ -226,6 +272,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           submodules: recursive
 
       - uses: actions/setup-go@v5
