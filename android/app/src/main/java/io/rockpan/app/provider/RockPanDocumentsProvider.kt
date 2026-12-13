@@ -1,11 +1,15 @@
 package io.rockpan.app.provider
 
+import android.content.Context
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.os.CancellationSignal
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.os.OperationCanceledException
 import android.os.ParcelFileDescriptor
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract.Document
 import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
@@ -29,11 +33,25 @@ class RockPanDocumentsProvider : DocumentsProvider() {
 
     private val streamPool = Executors.newCachedThreadPool()
     private val ioCallbackHandler = Handler(Looper.getMainLooper())
+    private val proxyHandlerThreadDelegate = lazy {
+        HandlerThread("RockPanProxyFD").apply { start() }
+    }
+    private val proxyHandler by lazy {
+        Handler(proxyHandlerThreadDelegate.value.looper)
+    }
 
     override fun onCreate(): Boolean {
         val ctx = context ?: return false
         runCatching { CoreBridge.ensureStarted(ctx) }
         return true
+    }
+
+    override fun shutdown() {
+        if (proxyHandlerThreadDelegate.isInitialized()) {
+            proxyHandlerThreadDelegate.value.quitSafely()
+        }
+        streamPool.shutdown()
+        super.shutdown()
     }
 
     override fun queryRoots(projection: Array<out String>?): Cursor {
@@ -172,18 +190,10 @@ class RockPanDocumentsProvider : DocumentsProvider() {
             mode.contains('w')
 
         if (!isWrite) {
-            val meta = callOrThrowFileNotFound(
-                JSONObject().put("op", "open_read").put("id", documentId)
-            )
-            val streamUrl = meta.getString("stream_url")
-            val pipe = ParcelFileDescriptor.createReliablePipe()
-            val readEnd = pipe[0]
-            val writeEnd = pipe[1]
-
-            streamPool.execute {
-                streamLoopbackToPipe(streamUrl, writeEnd, signal)
+            if (signal?.isCanceled == true) {
+                throw OperationCanceledException()
             }
-            return readEnd
+            return openReadWithProxyOrFallback(ctx, documentId, signal)
         }
 
         // 写路径：落地私有缓存目录暂存文件，待调用方关闭描述符后由 Go 核心以 30s 空闲超时流式提交远端网盘
@@ -215,6 +225,90 @@ class RockPanDocumentsProvider : DocumentsProvider() {
                     stageFile.delete()
                 }
             }
+        }
+    }
+
+    private fun openReadWithProxyOrFallback(
+        ctx: Context,
+        documentId: String,
+        signal: CancellationSignal?
+    ): ParcelFileDescriptor {
+        val storageManager = ctx.getSystemService(StorageManager::class.java)
+            ?: return openReadWithReliablePipe(documentId, signal)
+
+        val proxyMeta = try {
+            CoreBridge.call(JSONObject().put("op", "proxy_open").put("id", documentId))
+        } catch (e: BridgeException) {
+            if (e.errClass == "not_supported") {
+                return openReadWithReliablePipe(documentId, signal)
+            }
+            throw FileNotFoundException("${e.errClass}: ${e.message}")
+        }
+
+        val handleId = proxyMeta.optString("hid", "")
+        val size = proxyMeta.optLong("sz", -1L)
+        val readUrl = proxyMeta.optString("read_url", "")
+        val authHeader = proxyMeta.optString("auth_hdr", ProxyReadCallback.DEFAULT_AUTH_HEADER)
+        val authCode = proxyMeta.optString("auth_tok", "")
+
+        if (size < 0L || handleId.isBlank() || readUrl.isBlank() || authCode.isBlank()) {
+            releaseProxyHandleQuietly(handleId)
+            return openReadWithReliablePipe(documentId, signal)
+        }
+
+        val callback = ProxyReadCallback(
+            handleId = handleId,
+            fileSize = size,
+            readUrl = readUrl,
+            authHeader = authHeader,
+            authCode = authCode,
+            signal = signal,
+            onReleaseHandle = ::releaseProxyHandleQuietly
+        )
+
+        return try {
+            storageManager.openProxyFileDescriptor(
+                ParcelFileDescriptor.MODE_READ_ONLY,
+                callback,
+                proxyHandler
+            )
+        } catch (_: IOException) {
+            callback.onRelease()
+            openReadWithReliablePipe(documentId, signal)
+        } catch (_: UnsupportedOperationException) {
+            callback.onRelease()
+            openReadWithReliablePipe(documentId, signal)
+        } catch (_: SecurityException) {
+            callback.onRelease()
+            openReadWithReliablePipe(documentId, signal)
+        } catch (e: RuntimeException) {
+            callback.onRelease()
+            throw e
+        }
+    }
+
+    private fun openReadWithReliablePipe(
+        documentId: String,
+        signal: CancellationSignal?
+    ): ParcelFileDescriptor {
+        val meta = callOrThrowFileNotFound(
+            JSONObject().put("op", "open_read").put("id", documentId)
+        )
+        val streamUrl = meta.getString("stream_url")
+        val pipe = ParcelFileDescriptor.createReliablePipe()
+        val readEnd = pipe[0]
+        val writeEnd = pipe[1]
+
+        streamPool.execute {
+            streamLoopbackToPipe(streamUrl, writeEnd, signal)
+        }
+        return readEnd
+    }
+
+    private fun releaseProxyHandleQuietly(handleId: String) {
+        if (handleId.isBlank()) return
+        runCatching {
+            CoreBridge.call(JSONObject().put("op", "proxy_release").put("hid", handleId))
         }
     }
 
