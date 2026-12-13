@@ -146,7 +146,7 @@ func TestFiveScenarioProfilesAndHotSwitchWithoutRemount(t *testing.T) {
 		{ProfileBackup, 5 * time.Minute, 8, 1 * 1024 * 1024, "auto"},
 		{ProfileTransfer, 0, 32, 16 * 1024 * 1024, "redirect"},
 		{ProfileDocs, 10 * time.Minute, 4, 64 * 1024, "redirect"},
-		{ProfileObsidian, 2 * time.Minute, 4, 64 * 1024, "proxy"},
+		{ProfileObsidian, 15 * time.Second, 4, 64 * 1024, "proxy"},
 	}
 	for _, tc := range cases {
 		if got := ProfileTTL(tc.profile); got != tc.wantTTL {
@@ -165,7 +165,7 @@ func TestFiveScenarioProfilesAndHotSwitchWithoutRemount(t *testing.T) {
 		t.Fatalf("obsidian 必须强制 proxy，实际=%q", eff)
 	}
 
-	// 2. 验证运行期免重挂热切换：docs(10m 缓存) -> transfer(0 缓存) -> obsidian(强制 proxy + 2m 缓存)。
+	// 2. 验证运行期免重挂热切换：docs(10m 缓存) -> transfer(0 缓存) -> obsidian(强制 proxy + 15s 缓存)。
 	ctx := context.Background()
 	now := time.Now()
 	v := New(Config{
@@ -211,7 +211,7 @@ func TestFiveScenarioProfilesAndHotSwitchWithoutRemount(t *testing.T) {
 		t.Fatalf("transfer 档不缓存，连续两次 List 应各触发 1 次底层请求（累计 3 次），实际=%d", listCalls.Load())
 	}
 
-	// 热切换为 obsidian：自动锁定 LinkMode=proxy，2min 缓存重新生效。
+	// 热切换为 obsidian：自动锁定 LinkMode=proxy，15s 短缓存重新生效。
 	updObs, err := v.UpdateMountProfile("/notes", ProfileObsidian, "redirect")
 	if err != nil {
 		t.Fatalf("热切换至 obsidian 失败: %v", err)
@@ -222,12 +222,12 @@ func TestFiveScenarioProfilesAndHotSwitchWithoutRemount(t *testing.T) {
 	_, _ = v.List(ctx, "/notes")
 	_, _ = v.List(ctx, "/notes")
 	if listCalls.Load() != 4 {
-		t.Fatalf("obsidian 档 2min 缓存生效后应仅新增 1 次 List（累计 4 次），实际=%d", listCalls.Load())
+		t.Fatalf("obsidian 档 15s 缓存生效后应仅新增 1 次 List（累计 4 次），实际=%d", listCalls.Load())
 	}
-	now = now.Add(3 * time.Minute)
+	now = now.Add(16 * time.Second)
 	_, _ = v.List(ctx, "/notes")
 	if listCalls.Load() != 5 {
-		t.Fatalf("超过 obsidian 2min TTL 后应重新拉取（累计 5 次），实际=%d", listCalls.Load())
+		t.Fatalf("超过 obsidian 15s TTL 后应重新拉取（累计 5 次），实际=%d", listCalls.Load())
 	}
 
 	// 非法档位必须被拒绝且不破坏原挂载绑定。

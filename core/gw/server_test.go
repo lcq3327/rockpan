@@ -3,16 +3,21 @@ package gw
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
+	stdpath "path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/driver/fakedriver"
+	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vfs"
 )
@@ -498,5 +503,415 @@ func TestDynamicLANServerValidationAndAGPLSourceCodeFile(t *testing.T) {
 	_ = loopResp.Body.Close()
 	if loopResp.StatusCode != http.StatusOK {
 		t.Fatalf("主回环网关期望 200，实际=%d", loopResp.StatusCode)
+	}
+}
+
+type nativeHashFakeDriver struct {
+	*fakedriver.FakeDriver
+	fixedModTime time.Time
+	mu           sync.RWMutex
+	hashes       map[string]string
+}
+
+func (d *nativeHashFakeDriver) List(ctx context.Context, dirPath string) ([]driver.Entry, error) {
+	items, err := d.FakeDriver.List(ctx, dirPath)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.RLock()
+	for i := range items {
+		if h, ok := d.hashes[items[i].Path]; ok {
+			items[i].Hash = h
+		}
+	}
+	d.mu.RUnlock()
+	return items, nil
+}
+
+func (d *nativeHashFakeDriver) Stat(ctx context.Context, relPath string) (driver.Entry, error) {
+	ent, err := d.FakeDriver.Stat(ctx, relPath)
+	if err != nil {
+		return driver.Entry{}, err
+	}
+	d.mu.RLock()
+	if h, ok := d.hashes[ent.Path]; ok {
+		ent.Hash = h
+	}
+	d.mu.RUnlock()
+	return ent, nil
+}
+
+func (d *nativeHashFakeDriver) Put(ctx context.Context, dstDirPath, name string, r io.Reader, size int64, modTime time.Time) error {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	if !d.fixedModTime.IsZero() {
+		modTime = d.fixedModTime
+	}
+	if err := d.FakeDriver.Put(ctx, dstDirPath, name, bytes.NewReader(data), int64(len(data)), modTime); err != nil {
+		return err
+	}
+	sum := sha256.Sum256(data)
+	target := stdpath.Join("/", dstDirPath, name)
+	d.mu.Lock()
+	if d.hashes == nil {
+		d.hashes = make(map[string]string)
+	}
+	d.hashes[target] = "sha256:" + hex.EncodeToString(sum[:])
+	d.mu.Unlock()
+	return nil
+}
+
+func TestObsidianNativeHashETagAndPutRefresh(t *testing.T) {
+	ctx := context.Background()
+	v := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	fixedMod := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	base := fakedriver.New("acc-hash", "139Yun", nil)
+	_ = base.Put(ctx, "/", "nohash.md", bytes.NewReader([]byte("plain")), 5, fixedMod)
+	drv := &nativeHashFakeDriver{
+		FakeDriver:   base,
+		fixedModTime: fixedMod,
+		hashes:       make(map[string]string),
+	}
+	if err := drv.Put(ctx, "/", "note.md", bytes.NewReader([]byte("hello")), 5, fixedMod); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := v.Mount(store.Mount{
+		ID:        "m-hash",
+		AccountID: "acc-hash",
+		VFSPath:   "/vault",
+		Profile:   vfs.ProfileObsidian,
+	}, drv); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		VFS:        v,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	user, key := srv.Credentials()
+	cli := &http.Client{Timeout: 10 * time.Second}
+
+	// 1. 有原生 Hash 返回 "h-sha256:..." 强 ETag；无 Hash 退回 mtime-size。
+	getNote, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/vault/note.md", nil)
+	getNote.SetBasicAuth(user, key)
+	noteResp, err := cli.Do(getNote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = noteResp.Body.Close()
+	etagV1 := noteResp.Header.Get("ETag")
+	wantSum1 := sha256.Sum256([]byte("hello"))
+	wantETag1 := `"h-sha256:` + hex.EncodeToString(wantSum1[:]) + `"`
+	if etagV1 != wantETag1 {
+		t.Fatalf("期望优先原生 Hash ETag %s，实际=%s", wantETag1, etagV1)
+	}
+
+	getFallback, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/vault/nohash.md", nil)
+	getFallback.SetBasicAuth(user, key)
+	fbResp, err := cli.Do(getFallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = fbResp.Body.Close()
+	wantFallback := computeETag(fixedMod, 5)
+	if fbResp.Header.Get("ETag") != wantFallback {
+		t.Fatalf("无原生 Hash 时应回退 size+mtime ETag %s，实际=%s", wantFallback, fbResp.Header.Get("ETag"))
+	}
+
+	// 2. PUT 同尺寸、同时间戳但不同内容：PUT 响应必须回查并刷新返回新 Hash ETag。
+	putReq, _ := http.NewRequest(http.MethodPut, srv.BaseURL()+"/vault/note.md", strings.NewReader("world"))
+	putReq.SetBasicAuth(user, key)
+	putReq.Header.Set("If-Match", etagV1)
+	putResp, err := cli.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = putResp.Body.Close()
+	if putResp.StatusCode >= 300 {
+		t.Fatalf("带正确 If-Match PUT 失败: status=%d", putResp.StatusCode)
+	}
+	etagV2 := putResp.Header.Get("ETag")
+	wantSum2 := sha256.Sum256([]byte("world"))
+	wantETag2 := `"h-sha256:` + hex.EncodeToString(wantSum2[:]) + `"`
+	if etagV2 != wantETag2 || etagV2 == etagV1 {
+		t.Fatalf("PUT 后必须回查刷新为新 Hash ETag %s，实际=%s", wantETag2, etagV2)
+	}
+
+	// 3. 旧 ETag If-Match 被 412 拒绝，新 ETag If-Match 成功。
+	stalePut, _ := http.NewRequest(http.MethodPut, srv.BaseURL()+"/vault/note.md", strings.NewReader("stale"))
+	stalePut.SetBasicAuth(user, key)
+	stalePut.Header.Set("If-Match", etagV1)
+	staleResp, err := cli.Do(stalePut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = staleResp.Body.Close()
+	if staleResp.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("PUT 后旧 Hash ETag 应返回 412，实际=%d", staleResp.StatusCode)
+	}
+
+	okPut, _ := http.NewRequest(http.MethodPut, srv.BaseURL()+"/vault/note.md", strings.NewReader("third"))
+	okPut.SetBasicAuth(user, key)
+	okPut.Header.Set("If-Match", etagV2)
+	okResp, err := cli.Do(okPut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = okResp.Body.Close()
+	if okResp.StatusCode >= 300 {
+		t.Fatalf("使用 PUT 刷新后的 ETag 再次覆盖失败: status=%d", okResp.StatusCode)
+	}
+}
+
+type rateLimitedListDriver struct {
+	*fakedriver.FakeDriver
+	listCalls     atomic.Int32
+	failRemaining atomic.Int32
+	always429     atomic.Bool
+	delay         time.Duration
+}
+
+func (d *rateLimitedListDriver) List(ctx context.Context, dirPath string) ([]driver.Entry, error) {
+	d.listCalls.Add(1)
+	if d.delay > 0 {
+		select {
+		case <-time.After(d.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if d.always429.Load() {
+		return nil, errs.Wrap(errs.ErrRateLimited, "139Yun", "list", nil)
+	}
+	if d.failRemaining.Add(-1) >= 0 {
+		return nil, errs.Wrap(errs.ErrRateLimited, "139Yun", "list", nil)
+	}
+	return d.FakeDriver.List(ctx, dirPath)
+}
+
+func TestObsidianConcurrentPropfindSingleflightAndRateLimitBackoff(t *testing.T) {
+	ctx := context.Background()
+	v := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	base := fakedriver.New("acc-sf", "139Yun", nil)
+	_ = base.Put(ctx, "/", "daily.md", bytes.NewReader([]byte("# sf")), 4, time.Now())
+
+	drv := &rateLimitedListDriver{
+		FakeDriver: base,
+		delay:      60 * time.Millisecond,
+	}
+	if err := v.Mount(store.Mount{
+		ID:        "m-sf",
+		AccountID: "acc-sf",
+		VFSPath:   "/vault",
+		Profile:   vfs.ProfileObsidian,
+	}, drv); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		ListenAddr:             "127.0.0.1:0",
+		VFS:                    v,
+		PropfindRetryBaseDelay: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	user, key := srv.Credentials()
+	cli := &http.Client{Timeout: 10 * time.Second}
+
+	// 1. 16 路并发 PROPFIND Depth:1 经 singleflight 合并，仅触发 1 次底层 List。
+	var wg sync.WaitGroup
+	errsCh := make(chan string, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequest("PROPFIND", srv.BaseURL()+"/vault/", nil)
+			req.SetBasicAuth(user, key)
+			req.Header.Set("Depth", "1")
+			resp, rErr := cli.Do(req)
+			if rErr != nil {
+				errsCh <- rErr.Error()
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusMultiStatus || !strings.Contains(string(body), "daily.md") {
+				errsCh <- fmt.Sprintf("status=%d body=%s", resp.StatusCode, string(body))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errsCh)
+	for msg := range errsCh {
+		t.Fatalf("并发 PROPFIND 失败: %s", msg)
+	}
+	if drv.listCalls.Load() != 1 {
+		t.Fatalf("16 路并发 PROPFIND 期望经 singleflight 合并为 1 次底层 List，实际=%d", drv.listCalls.Load())
+	}
+
+	// 2. 清缓存后模拟前 2 次 429 限流：8 路并发自动合并并指数退避恢复，底层仅重试至成功（共 3 次）。
+	if _, err := v.UpdateMountProfile("/vault", vfs.ProfileObsidian, ""); err != nil {
+		t.Fatal(err)
+	}
+	drv.listCalls.Store(0)
+	drv.delay = 25 * time.Millisecond
+	drv.failRemaining.Store(2)
+
+	errsCh2 := make(chan string, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequest("PROPFIND", srv.BaseURL()+"/vault/", nil)
+			req.SetBasicAuth(user, key)
+			req.Header.Set("Depth", "1")
+			resp, rErr := cli.Do(req)
+			if rErr != nil {
+				errsCh2 <- rErr.Error()
+				return
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusMultiStatus {
+				errsCh2 <- fmt.Sprintf("status=%d", resp.StatusCode)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errsCh2)
+	for msg := range errsCh2 {
+		t.Fatalf("429 退避恢复后 PROPFIND 失败: %s", msg)
+	}
+	if drv.listCalls.Load() != 3 {
+		t.Fatalf("8 路并发遭遇 2 次 429 限流应合并退避为 3 次底层 List，实际=%d", drv.listCalls.Load())
+	}
+
+	// 3. 持续 429 超出退避次数时向客户端明确返回 429 + Retry-After。
+	if _, err := v.UpdateMountProfile("/vault", vfs.ProfileObsidian, ""); err != nil {
+		t.Fatal(err)
+	}
+	drv.delay = 0
+	drv.always429.Store(true)
+	req429, _ := http.NewRequest("PROPFIND", srv.BaseURL()+"/vault/", nil)
+	req429.SetBasicAuth(user, key)
+	req429.Header.Set("Depth", "1")
+	resp429, err := cli.Do(req429)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp429.Body.Close()
+	if resp429.StatusCode != http.StatusTooManyRequests || resp429.Header.Get("Retry-After") == "" {
+		t.Fatalf("持续限流期望返回 429 Too Many Requests + Retry-After，实际 status=%d retry=%q", resp429.StatusCode, resp429.Header.Get("Retry-After"))
+	}
+}
+
+func TestObsidianRetainsDAVClass2LockUnlockAndProppatch501(t *testing.T) {
+	ctx := context.Background()
+	v := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	fake := fakedriver.New("acc-lock", "139Yun", nil)
+	_ = fake.Put(ctx, "/", "doc.docx", bytes.NewReader([]byte("v1")), 2, time.Now())
+
+	if err := v.Mount(store.Mount{
+		ID:        "m-lock",
+		AccountID: "acc-lock",
+		VFSPath:   "/vault",
+		Profile:   vfs.ProfileObsidian,
+	}, fake); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		VFS:        v,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	user, key := srv.Credentials()
+	cli := &http.Client{Timeout: 10 * time.Second}
+
+	// 1. obsidian 档下 LOCK 绝不可返回 501，必须完整保留 DAV Class 2 排他写锁。
+	lockXML := `<?xml version="1.0" encoding="utf-8" ?><D:lockinfo xmlns:D='DAV:'><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner><D:href>WPS</D:href></D:owner></D:lockinfo>`
+	lockReq, _ := http.NewRequest("LOCK", srv.BaseURL()+"/vault/doc.docx", strings.NewReader(lockXML))
+	lockReq.SetBasicAuth(user, key)
+	lockReq.Header.Set("Timeout", "Second-300")
+	lockResp, err := cli.Do(lockReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = lockResp.Body.Close()
+	if lockResp.StatusCode != http.StatusOK || lockResp.Header.Get("Lock-Token") == "" {
+		t.Fatalf("LOCK 必须完整保留 DAV Class 2 语义，实际 status=%d token=%q", lockResp.StatusCode, lockResp.Header.Get("Lock-Token"))
+	}
+	tok := lockResp.Header.Get("Lock-Token")
+
+	// 2. 未持锁覆盖返回 423 Locked；持锁 PUT 返回 201 且刷新 ETag；UNLOCK 返回 204。
+	unauthPut, _ := http.NewRequest(http.MethodPut, srv.BaseURL()+"/vault/doc.docx", strings.NewReader("conflict"))
+	unauthPut.SetBasicAuth(user, key)
+	cResp, err := cli.Do(unauthPut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cResp.Body.Close()
+	if cResp.StatusCode != http.StatusLocked {
+		t.Fatalf("未持锁并发写期望 423，实际=%d", cResp.StatusCode)
+	}
+
+	lockedPut, _ := http.NewRequest(http.MethodPut, srv.BaseURL()+"/vault/doc.docx", strings.NewReader("v2-wps"))
+	lockedPut.SetBasicAuth(user, key)
+	lockedPut.Header.Set("If", "("+tok+")")
+	lpResp, err := cli.Do(lockedPut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = lpResp.Body.Close()
+	if lpResp.StatusCode >= 300 || lpResp.Header.Get("ETag") == "" {
+		t.Fatalf("持锁 PUT 失败: status=%d etag=%q", lpResp.StatusCode, lpResp.Header.Get("ETag"))
+	}
+
+	unlockReq, _ := http.NewRequest("UNLOCK", srv.BaseURL()+"/vault/doc.docx", nil)
+	unlockReq.SetBasicAuth(user, key)
+	unlockReq.Header.Set("Lock-Token", tok)
+	uResp, err := cli.Do(unlockReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = uResp.Body.Close()
+	if uResp.StatusCode != http.StatusNoContent && uResp.StatusCode != http.StatusOK {
+		t.Fatalf("UNLOCK 期望 204/200，实际=%d", uResp.StatusCode)
+	}
+
+	// 3. 仅 PROPPATCH 返回 501。
+	ppReq, _ := http.NewRequest("PROPPATCH", srv.BaseURL()+"/vault/doc.docx", strings.NewReader(`<?xml version="1.0"?><propertyupdate xmlns="DAV:"></propertyupdate>`))
+	ppReq.SetBasicAuth(user, key)
+	ppResp, err := cli.Do(ppReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ppResp.Body.Close()
+	if ppResp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("PROPPATCH 期望 501，实际=%d", ppResp.StatusCode)
 	}
 }

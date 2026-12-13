@@ -16,7 +16,7 @@ const (
 	ProfileTransfer = "transfer"
 	// ProfileDocs 办公文档直开档：4 连接、64KB 缓冲、10min 目录缓存 + 写后强一致失效。
 	ProfileDocs = "docs"
-	// ProfileObsidian 笔记双向同步档：强制本机 proxy 保 ETag、2min 目录缓存、If-Match 冲突保护。
+	// ProfileObsidian 笔记双向同步档：强制本机 proxy 保 ETag、15s 短目录缓存 + 写后即失效、If-Match 冲突保护。
 	ProfileObsidian = "obsidian"
 )
 
@@ -68,9 +68,9 @@ var profileOrderedCatalog = []ProfileSpec{
 	{
 		Name:            ProfileObsidian,
 		Title:           "Obsidian 笔记同步",
-		Description:     "强制本机中继确保稳定返回 ETag 与 If-Match 防覆盖，专供 Remotely Save",
-		DirCacheTTL:     2 * time.Minute,
-		DirCacheTTLSec:  120,
+		Description:     "强制本机中继确保稳定返回 ETag（15s 短目录缓存 + 写后即失效）与 If-Match 防覆盖，专供 Remotely Save",
+		DirCacheTTL:     15 * time.Second,
+		DirCacheTTLSec:  15,
 		DefaultLinkMode: "proxy",
 		ForceProxy:      true,
 		MaxConnections:  4,

@@ -26,6 +26,8 @@ type Entry struct {
 	Size    int64
 	ModTime time.Time
 	IsDir   bool
+	// Hash 为网盘原生内容摘要（如 "sha256:..." / "sha1:..." / "md5:..."），供 WebDAV ETag 优先使用。
+	Hash string
 }
 
 // ResolvedLink 表示驱动解析出的下载源信息，既支持带自定义 Header 的 URL 也支持流式 RangeReader。

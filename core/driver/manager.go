@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	stdpath "path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -692,7 +693,52 @@ func toEntry(o rockpanfacade.Obj, cleanP string) Entry {
 		Size:    o.GetSize(),
 		ModTime: o.ModTime(),
 		IsDir:   o.IsDir(),
+		Hash:    extractNativeHash(o),
 	}
+}
+
+// extractNativeHash 优先提取上游网盘返回的强摘要（SHA256 > SHA1 > MD5），避免无谓回退弱 ETag。
+func extractNativeHash(o rockpanfacade.Obj) string {
+	if o == nil || o.IsDir() {
+		return ""
+	}
+	hi := o.GetHash()
+	for _, ht := range []*rockpanfacade.HashType{
+		rockpanfacade.HashSHA256,
+		rockpanfacade.HashSHA1,
+		rockpanfacade.HashMD5,
+	} {
+		if ht == nil {
+			continue
+		}
+		if v := strings.TrimSpace(hi.GetHash(ht)); v != "" {
+			return strings.ToLower(ht.Name + ":" + v)
+		}
+	}
+	exported := hi.Export()
+	if len(exported) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(exported))
+	rawByName := make(map[string]string, len(exported))
+	for ht, v := range exported {
+		val := strings.TrimSpace(v)
+		if ht == nil || val == "" {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(ht.Name))
+		if name == "" {
+			name = "hash"
+		}
+		keys = append(keys, name)
+		rawByName[name] = val
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	k := keys[0]
+	return k + ":" + strings.ToLower(rawByName[k])
 }
 
 func cleanRelPath(p string) string {

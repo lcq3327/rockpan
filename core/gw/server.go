@@ -71,12 +71,13 @@ func init() {
 
 // Config 定义 WebDAV 与流中继网关参数。
 type Config struct {
-	ListenAddr            string
-	AllowLAN              bool
-	BasicUser             string
-	BasicKey              string
-	VFS                   *vfs.VFS
-	AllowTestRedirectHTTP bool
+	ListenAddr             string
+	AllowLAN               bool
+	BasicUser              string
+	BasicKey               string
+	VFS                    *vfs.VFS
+	AllowTestRedirectHTTP  bool
+	PropfindRetryBaseDelay time.Duration
 }
 
 // LANStatus 描述局域网 WebDAV 动态监听的实时状态。
@@ -131,6 +132,7 @@ type Server struct {
 	hmacKey       []byte
 	sourceContent []byte
 	sourceModTime time.Time
+	davFS         *davFS
 	davHandler    *webdav.Handler
 	httpSrv       *http.Server
 	ln            net.Listener
@@ -195,6 +197,7 @@ func NewServer(cfg Config) (*Server, error) {
 		srcMod = time.Now().UTC().Truncate(time.Second)
 	}
 
+	dfs := newDAVFS(cfg.VFS, cfg.AllowLAN, cfg.PropfindRetryBaseDelay)
 	s := &Server{
 		cfg:           cfg,
 		bindIP:        bindIP,
@@ -203,8 +206,9 @@ func NewServer(cfg Config) (*Server, error) {
 		hmacKey:       hmacKey,
 		sourceContent: srcContent,
 		sourceModTime: srcMod,
+		davFS:         dfs,
 		davHandler: &webdav.Handler{
-			FileSystem: newDAVFS(cfg.VFS, cfg.AllowLAN),
+			FileSystem: dfs,
 			LockSystem: webdav.NewMemLS(),
 		},
 	}
@@ -234,6 +238,7 @@ func (s *Server) Close(ctx context.Context) error {
 	if s.httpSrv == nil {
 		return nil
 	}
+	s.httpSrv.SetKeepAlivesEnabled(false)
 	return s.httpSrv.Shutdown(ctx)
 }
 
@@ -256,19 +261,25 @@ func (s *Server) EnableLAN(ctx context.Context, listenAddr, basicUser, basicKey 
 	defer s.lanMu.Unlock()
 
 	if s.lanSrv != nil {
-		shutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_ = s.lanSrv.Close(shutCtx)
+		if s.lanSrv.httpSrv != nil {
+			s.lanSrv.httpSrv.SetKeepAlivesEnabled(false)
+		}
+		shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if cErr := s.lanSrv.Close(shutCtx); errors.Is(cErr, context.DeadlineExceeded) && ctx.Err() == nil && s.lanSrv.httpSrv != nil {
+			_ = s.lanSrv.httpSrv.Close()
+		}
 		cancel()
 		s.lanSrv = nil
 	}
 
 	lanSrv, err := NewServer(Config{
-		ListenAddr:            normAddr,
-		AllowLAN:              true,
-		BasicUser:             trimmedUser,
-		BasicKey:              trimmedKey,
-		VFS:                   s.cfg.VFS,
-		AllowTestRedirectHTTP: s.cfg.AllowTestRedirectHTTP,
+		ListenAddr:             normAddr,
+		AllowLAN:               true,
+		BasicUser:              trimmedUser,
+		BasicKey:               trimmedKey,
+		VFS:                    s.cfg.VFS,
+		AllowTestRedirectHTTP:  s.cfg.AllowTestRedirectHTTP,
+		PropfindRetryBaseDelay: s.cfg.PropfindRetryBaseDelay,
 	})
 	if err != nil {
 		return LANStatus{}, err
@@ -289,9 +300,17 @@ func (s *Server) DisableLAN(ctx context.Context) error {
 	if lan == nil {
 		return nil
 	}
-	shutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	if lan.httpSrv != nil {
+		lan.httpSrv.SetKeepAlivesEnabled(false)
+	}
+	shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return lan.Close(shutCtx)
+	err := lan.Close(shutCtx)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && lan.httpSrv != nil {
+		_ = lan.httpSrv.Close()
+		return nil
+	}
+	return err
 }
 
 // LANStatus 返回当前局域网 WebDAV 监听状态快照。
@@ -427,6 +446,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 4. PROPPATCH 优雅返回 501 Not Implemented（设计方案 §23.3：避免探测自定义属性的客户端把 403/500 当成致命故障）。
+	// 严守 D-019 红线：完整保留 DAV Class 2 LOCK / UNLOCK，保障 Windows Office / WPS 两段式保存。
 	if r.Method == "PROPPATCH" {
 		http.Error(w, "Not Implemented", http.StatusNotImplemented)
 		return
@@ -445,7 +465,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			exists := statErr == nil
 			curETag := ""
 			if exists && !ent.IsDir {
-				curETag = computeETag(ent.ModTime, ent.Size)
+				curETag = computeEntryETag(ent)
 			}
 			if ifMatch != "" {
 				if !exists || ent.IsDir || !etagMatchesHeader(ifMatch, curETag, false) {
@@ -464,6 +484,41 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+		}
+	}
+
+	// 5b. 并发 PROPFIND singleflight 请求合并与 429 指数退避（保护 Obsidian 并发扫描不被上游限流）。
+	if r.Method == "PROPFIND" && s.davFS != nil {
+		depth := strings.TrimSpace(r.Header.Get("Depth"))
+		if depth == "" || depth == "0" || depth == "1" || strings.EqualFold(depth, "infinity") {
+			cleanPath := normalizeReqPath(r.URL.Path)
+			fi, statErr := s.davFS.statCoalesced(r.Context(), cleanPath)
+			if statErr != nil {
+				if errors.Is(statErr, errs.ErrRateLimited) {
+					w.Header().Set("Retry-After", "2")
+					http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+					return
+				}
+				http.Error(w, statErr.Error(), errs.HTTPStatus(statErr))
+				return
+			}
+			var dirEntries []driver.Entry
+			hasEntries := false
+			if fi.IsDir() && depth != "0" {
+				entries, listErr := s.davFS.listDirCoalesced(r.Context(), cleanPath)
+				if listErr != nil {
+					if errors.Is(listErr, errs.ErrRateLimited) {
+						w.Header().Set("Retry-After", "2")
+						http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+						return
+					}
+					http.Error(w, listErr.Error(), errs.HTTPStatus(listErr))
+					return
+				}
+				dirEntries = entries
+				hasEntries = true
+			}
+			r = r.WithContext(withPropfindSnapshot(r.Context(), cleanPath, fi, dirEntries, hasEntries))
 		}
 	}
 
@@ -516,7 +571,7 @@ func (s *Server) handleSignedStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveFileContent(w http.ResponseWriter, r *http.Request, vfsPath string, ent driver.Entry) {
-	preETag := computeETag(ent.ModTime, ent.Size)
+	preETag := computeEntryETag(ent)
 	if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" {
 		if !etagMatchesHeader(ifMatch, preETag, false) {
 			http.Error(w, "Precondition Failed", http.StatusPreconditionFailed)
@@ -559,7 +614,7 @@ func (s *Server) serveFileContent(w http.ResponseWriter, r *http.Request, vfsPat
 	}
 
 	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("ETag", computeETag(ent.ModTime, totalSize))
+	w.Header().Set("ETag", computeETagWithHash(ent.Hash, ent.ModTime, totalSize))
 	w.Header().Set("Last-Modified", ent.ModTime.UTC().Format(http.TimeFormat))
 	w.Header().Set("Content-Type", detectStaticMIME(ent.Name))
 

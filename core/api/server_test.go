@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -39,6 +40,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/gw"
+	"github.com/lcq3327/rockpan/core/platform"
 	"github.com/lcq3327/rockpan/core/share"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
@@ -4137,4 +4139,587 @@ func TestS601GooglePrivateOAuthAutoProxyLoopbackAndWorkerMode(t *testing.T) {
 	}
 }
 
+
+
+type fakeMountPlatform struct {
+	mu        sync.Mutex
+	preflight platform.PreflightReport
+	active    map[string]platform.ActiveMount
+}
+
+func newFakeMountPlatform() *fakeMountPlatform {
+	return &fakeMountPlatform{
+		preflight: platform.PreflightReport{
+			OS:              "windows",
+			Ready:           true,
+			Backend:         "webdav-wnet",
+			WinFspInstalled: false,
+		},
+		active: make(map[string]platform.ActiveMount),
+	}
+}
+
+func (p *fakeMountPlatform) SetPreflight(rep platform.PreflightReport) {
+	p.mu.Lock()
+	p.preflight = rep
+	p.mu.Unlock()
+}
+
+func (p *fakeMountPlatform) PreflightCheck(context.Context) (platform.PreflightReport, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.preflight, nil
+}
+
+func (p *fakeMountPlatform) AvailableDriveLetters() ([]string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []string
+	for ch := byte('Z'); ch >= 'D'; ch-- {
+		l := string(ch) + ":"
+		if _, used := p.active[l]; !used {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+func (p *fakeMountPlatform) Mount(_ context.Context, req platform.MountRequest) (platform.ActiveMount, error) {
+	l, err := platform.NormalizeDriveLetter(req.Letter)
+	if err != nil {
+		return platform.ActiveMount{}, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	am := platform.ActiveMount{
+		MountID:   req.MountID,
+		Letter:    l,
+		Backend:   platform.BackendWebDAV,
+		RemoteUNC: `\\127.0.0.1@8730\DavWWWRoot` + req.VFSPath,
+		VFSPath:   req.VFSPath,
+		MountedAt: time.Now().Unix(),
+	}
+	p.active[l] = am
+	return am, nil
+}
+
+func (p *fakeMountPlatform) Unmount(_ context.Context, letter string) error {
+	l, err := platform.NormalizeDriveLetter(letter)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	delete(p.active, l)
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *fakeMountPlatform) UnmountAll(context.Context) error {
+	p.mu.Lock()
+	clear(p.active)
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *fakeMountPlatform) ListActiveMounts() []platform.ActiveMount {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]platform.ActiveMount, 0, len(p.active))
+	for _, am := range p.active {
+		out = append(out, am)
+	}
+	return out
+}
+
+type oversizedStatFakeDriver struct {
+	*fakedriver.FakeDriver
+	fakeSizes map[string]int64
+}
+
+func (d *oversizedStatFakeDriver) Stat(ctx context.Context, relPath string) (driver.Entry, error) {
+	ent, err := d.FakeDriver.Stat(ctx, relPath)
+	if err != nil {
+		return driver.Entry{}, err
+	}
+	if sz, ok := d.fakeSizes[ent.Path]; ok {
+		ent.Size = sz
+	}
+	return ent, nil
+}
+
+func TestDriveEntityUnifiedAPIAndPartialPrivateVault(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	dbPath := filepath.Join(tmp, "s603-drives.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sealer, _ := vault.NewMemorySealer()
+	vl := vault.New(sealer)
+	env, err := vl.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: tmp,
+		TempDir: tmp,
+		Store:   st,
+		Vault:   vl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	secretTok1 := "SECRET_QUARK_COOKIE_DO_NOT_LEAK_S603"
+	secretTok2 := "SECRET_139_TOKEN_DO_NOT_LEAK_S603"
+	saveTestAcc := func(id, drvName, label, secret string) {
+		cBlob, cNonce, sErr := vl.SealCredential(id, []byte(`{"cookie":"`+secret+`"}`))
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		if err := st.SaveAccountWithCredential(ctx, store.Account{
+			ID:            id,
+			Driver:        drvName,
+			Label:         label,
+			PrimaryDriver: drvName,
+			Status:        "ok",
+		}, store.Credential{
+			AccountID: id,
+			Cipher:    cBlob,
+			Nonce:     cNonce,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	acc1 := "acc-s603-1"
+	acc2 := "acc-s603-2"
+	acc3 := "acc-s603-3"
+	saveTestAcc(acc1, "Quark", "我的夸克", secretTok1)
+	saveTestAcc(acc2, "139Yun", "我的移动盘", secretTok2)
+	saveTestAcc(acc3, "GoogleDrive", "我的谷歌盘", "SECRET_GDRIVE_REFRESH_S603")
+
+	baseFake1 := fakedriver.New(acc1, "Quark", nil)
+	fake1 := &oversizedStatFakeDriver{
+		FakeDriver: baseFake1,
+		fakeSizes:  make(map[string]int64),
+	}
+	fake2 := fakedriver.New(acc2, "139Yun", nil)
+	mgr.RegisterCustomDriver(acc1, fake1)
+	mgr.RegisterCustomDriver(acc2, fake2)
+
+	// 预置一个正常 PNG 图片（1x1）、一个 HTML、一个 SVG、一个伪装 PNG 的 SVG、一个超大占位图。
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	_ = png.Encode(&pngBuf, img)
+	_ = fake1.Put(ctx, "/", "photo.png", bytes.NewReader(pngBuf.Bytes()), int64(pngBuf.Len()), time.Now())
+	_ = fake1.Put(ctx, "/", "evil.html", bytes.NewReader([]byte("<html><script>alert(1)</script></html>")), 38, time.Now())
+	_ = fake1.Put(ctx, "/", "evil.svg", bytes.NewReader([]byte(`<svg onload="alert(1)"><circle r="5"/></svg>`)), 43, time.Now())
+	_ = fake1.Put(ctx, "/", "disguised.png", bytes.NewReader([]byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)), 71, time.Now())
+	bigText := bytes.Repeat([]byte("X"), previewMaxTextBytes+1)
+	_ = fake1.Put(ctx, "/", "huge.txt", bytes.NewReader(bigText), int64(len(bigText)), time.Now())
+	_ = fake1.Put(ctx, "/", "huge.jpg", bytes.NewReader([]byte("small-stub")), 10, time.Now())
+	fake1.fakeSizes["/huge.jpg"] = previewMaxImageBytes + 1
+	_ = fake2.Put(ctx, "/", "mirror.txt", bytes.NewReader([]byte("FROM-DRIVE-2")), 12, time.Now())
+
+	// 预置 1 条 7 天临时分享盘记录。
+	tempMeta := share.TempShareMountMeta{
+		ID:        "shmnt-s603",
+		AccountID: acc1,
+		Provider:  "Quark",
+		ShareID:   "share603",
+		Title:     "设计素材临时盘",
+		VFSPath:   "/share-share603",
+		CreatedAt: time.Now().Unix(),
+		ExpiresAt: time.Now().Add(6 * 24 * time.Hour).Unix(),
+	}
+	tempRaw, _ := json.Marshal([]share.TempShareMountMeta{tempMeta})
+	_ = st.SetPref(ctx, prefShareTempMountList, string(tempRaw))
+
+	v := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "staging")})
+	gwSrv, err := gw.NewServer(gw.Config{ListenAddr: "127.0.0.1:0", VFS: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gwSrv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = gwSrv.Close(ctx) })
+
+	fakePlat := newFakeMountPlatform()
+	fastKDF := vfs.CryptKDFParams{Time: 1, MemoryKiB: 8 * 1024, Threads: 1}
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vl,
+		DriverMgr:  mgr,
+		VFS:        v,
+		Gateway:    gwSrv,
+		Platform:   fakePlat,
+		CryptKDF:   &fastKDF,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(ctx) })
+
+	cli := &http.Client{Timeout: 10 * time.Second}
+	doReq := func(method, path string, body any) (*http.Response, []byte) {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		resp, rErr := cli.Do(req)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if strings.Contains(string(raw), secretTok1) || strings.Contains(string(raw), secretTok2) {
+			t.Fatalf("接口响应泄漏了明文网盘凭据 (%s): %s", path, string(raw))
+		}
+		return resp, raw
+	}
+	uploadMultipart := func(driveID, dir, onConflict, fileName string, content []byte) (int, []byte) {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		if dir != "" {
+			_ = mw.WriteField("dir", dir)
+		}
+		if onConflict != "" {
+			_ = mw.WriteField("on_conflict", onConflict)
+		}
+		fw, cErr := mw.CreateFormFile("file", fileName)
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		_, _ = fw.Write(content)
+		_ = mw.Close()
+
+		req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/drives/"+driveID+"/upload", &buf)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, rErr := cli.Do(req)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// 1. GET /api/drives：返回统一实体（含 7 天临时分享盘），屏蔽 vfs_path 且无明文凭据，正常环境 mount_issue_hint 静默省略。
+	resp, drivesRaw := doReq(http.MethodGet, "/api/drives", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/drives 失败: %d %s", resp.StatusCode, string(drivesRaw))
+	}
+	if strings.Contains(string(drivesRaw), `"vfs_path"`) {
+		t.Fatalf("GET /api/drives 应屏蔽内部 vfs_path 术语: %s", string(drivesRaw))
+	}
+	var listRes struct {
+		Drives         []DriveEntityDTO   `json:"drives"`
+		MountIssueHint *MountIssueHintDTO `json:"mount_issue_hint"`
+	}
+	_ = json.Unmarshal(drivesRaw, &listRes)
+	if len(listRes.Drives) != 4 || listRes.MountIssueHint != nil {
+		t.Fatalf("期望 4 个网盘实体且正常环境下 mount_issue_hint 为 nil: count=%d hint=%+v", len(listRes.Drives), listRes.MountIssueHint)
+	}
+	foundShare := false
+	for _, d := range listRes.Drives {
+		if d.ID == "shmnt-s603" && d.IsTempShare && d.ReadOnly {
+			foundShare = true
+		}
+	}
+	if !foundShare {
+		t.Fatalf("GET /api/drives 缺少 7 天临时分享盘实体: %+v", listRes.Drives)
+	}
+
+	// 2. POST /api/drives/{id}/mount 自动分配盘符 + 按需环境异常引导。
+	mResp, mRaw := doReq(http.MethodPost, "/api/drives/"+acc1+"/mount", map[string]any{})
+	if mResp.StatusCode != http.StatusOK {
+		t.Fatalf("一键挂载失败: %d %s", mResp.StatusCode, string(mRaw))
+	}
+	var mOut struct {
+		Mounted        bool               `json:"mounted"`
+		Letter         string             `json:"letter"`
+		MountIssueHint *MountIssueHintDTO `json:"mount_issue_hint"`
+	}
+	_ = json.Unmarshal(mRaw, &mOut)
+	if !mOut.Mounted || mOut.Letter != "Z:" || mOut.MountIssueHint != nil {
+		t.Fatalf("一键挂载结果异常: %+v", mOut)
+	}
+
+	fakePlat.SetPreflight(platform.PreflightReport{
+		OS:              "windows",
+		Ready:           false,
+		WinFspInstalled: false,
+		Items: []platform.PreflightItem{
+			{
+				Key:           "basic_auth_level",
+				Title:         "BasicAuthLevel",
+				Status:        platform.StatusErr,
+				FixPowerShell: `Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" -Name BasicAuthLevel -Value 2`,
+			},
+		},
+	})
+	m2Resp, m2Raw := doReq(http.MethodPost, "/api/drives/"+acc2+"/mount", map[string]any{"enable": true})
+	if m2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("挂载 acc2 失败: %d %s", m2Resp.StatusCode, string(m2Raw))
+	}
+	var m2Out struct {
+		Letter         string             `json:"letter"`
+		MountIssueHint *MountIssueHintDTO `json:"mount_issue_hint"`
+	}
+	_ = json.Unmarshal(m2Raw, &m2Out)
+	if m2Out.Letter != "Y:" || m2Out.MountIssueHint == nil || !m2Out.MountIssueHint.NeedFix || !strings.Contains(m2Out.MountIssueHint.FixPowerShell, "BasicAuthLevel") {
+		t.Fatalf("缺 WinFsp 且 WebClient 异常时应按需返回 mount_issue_hint: %+v", m2Out)
+	}
+	fakePlat.SetPreflight(platform.PreflightReport{OS: "windows", Ready: true})
+
+	// 卸载 acc1 盘符。
+	umResp, umRaw := doReq(http.MethodPost, "/api/drives/"+acc1+"/mount", map[string]any{"enable": false})
+	if umResp.StatusCode != http.StatusOK || !strings.Contains(string(umRaw), `"mounted":false`) {
+		t.Fatalf("卸载盘符失败: %d %s", umResp.StatusCode, string(umRaw))
+	}
+
+	// 3. PATCH /api/drives/{id}/settings：统一更新别名/场景/代理（密码脱敏）/局部「私密保险箱」并热重载。
+	cryptPass := "S603_PRIVATE_VAULT_PASSPHRASE!"
+	if shResp, _ := doReq(http.MethodPatch, "/api/drives/shmnt-s603/settings", map[string]any{"name": "x"}); shResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("临时分享盘修改设置期望 403，实际=%d", shResp.StatusCode)
+	}
+	pResp, pRaw := doReq(http.MethodPatch, "/api/drives/"+acc1+"/settings", map[string]any{
+		"name":    "工作主盘",
+		"profile": "obsidian",
+		"crypt": map[string]any{
+			"enabled":       true,
+			"encrypt_names": true,
+			"scope_prefix":  "/私密保险箱",
+			"passphrase":    cryptPass,
+		},
+	})
+	if pResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH settings 失败: %d %s", pResp.StatusCode, string(pRaw))
+	}
+	pStr := string(pRaw)
+	if strings.Contains(pStr, cryptPass) {
+		t.Fatalf("PATCH settings 响应泄漏口令: %s", pStr)
+	}
+	if !strings.Contains(pStr, `"profile":"obsidian"`) || !strings.Contains(pStr, `"scope_prefix":"/私密保险箱"`) {
+		t.Fatalf("PATCH settings 响应缺少预期字段: %s", pStr)
+	}
+	// 验证独立代理更新、密码脱敏及非法代理拦截（使用未挂载盘 acc3）。
+	if badProxyResp, _ := doReq(http.MethodPatch, "/api/drives/"+acc3+"/settings", map[string]any{"proxy": "ftp://invalid"}); badProxyResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("非法代理协议期望 400，实际=%d", badProxyResp.StatusCode)
+	}
+	proxyResp, proxyRaw := doReq(http.MethodPatch, "/api/drives/"+acc3+"/settings", map[string]any{
+		"proxy": "http://alice:supersecretpass@127.0.0.1:7897",
+	})
+	if proxyResp.StatusCode != http.StatusOK || strings.Contains(string(proxyRaw), "supersecretpass") || !strings.Contains(string(proxyRaw), "http://alice:xxxxx@127.0.0.1:7897") {
+		t.Fatalf("代理更新与脱敏响应异常: status=%d body=%s", proxyResp.StatusCode, string(proxyRaw))
+	}
+	dbRaw, _ := os.ReadFile(dbPath)
+	if bytes.Contains(dbRaw, []byte(cryptPass)) {
+		t.Fatal("严重安全事故：SQLite 数据库中检出明文 Crypt 口令！")
+	}
+
+	// 4. 流式上传明文区文件与保险箱内文件，校验明文区直通、保险箱云端零明文、/files 排序与搜索。
+	if uCode, uRaw := uploadMultipart(acc1, "/", "overwrite", "公开.txt", []byte("PLAIN-HELLO")); uCode != http.StatusOK {
+		t.Fatalf("上传明文区文件失败: %d %s", uCode, string(uRaw))
+	}
+	if uCode, uRaw := uploadMultipart(acc1, "/私密保险箱", "overwrite", "绝密备忘.md", []byte("# TOP_SECRET_VAULT_NOTE")); uCode != http.StatusOK {
+		t.Fatalf("上传保险箱文件失败: %d %s", uCode, string(uRaw))
+	}
+
+	// 底层驱动确认：/公开.txt 明文可见，/私密保险箱 内零明文文件名与载荷。
+	if _, err := fake1.Stat(ctx, "/公开.txt"); err != nil {
+		t.Fatalf("明文区文件应直通底层网盘: %v", err)
+	}
+	rawVaultItems, err := fake1.List(ctx, "/私密保险箱")
+	if err != nil || len(rawVaultItems) != 1 || strings.Contains(rawVaultItems[0].Name, "绝密备忘") {
+		t.Fatalf("保险箱内底层文件名必须加密，实际=%+v err=%v", rawVaultItems, err)
+	}
+	rawVaultLk, _ := fake1.ResolveLink(ctx, "/私密保险箱/"+rawVaultItems[0].Name, nil)
+	rcRaw, _ := rawVaultLk.OpenRange(ctx, 0, -1)
+	rawVaultBlob, _ := io.ReadAll(rcRaw)
+	_ = rcRaw.Close()
+	if bytes.Contains(rawVaultBlob, []byte("TOP_SECRET_VAULT_NOTE")) {
+		t.Fatal("严重安全事故：保险箱云端载荷检出明文！")
+	}
+
+	// 验证 GET /api/drives/{id}/files 排序（size desc）与关键字过滤（q）。
+	lsResp, lsRaw := doReq(http.MethodGet, "/api/drives/"+acc1+"/files?path=/&sort_by=size&order=desc", nil)
+	if lsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET files 失败: %d %s", lsResp.StatusCode, string(lsRaw))
+	}
+	if strings.Contains(string(lsRaw), `"vfs_path"`) {
+		t.Fatalf("GET files 不应暴露内部 vfs_path: %s", string(lsRaw))
+	}
+	var lsOut struct {
+		Entries []DriveFileEntryDTO `json:"entries"`
+	}
+	_ = json.Unmarshal(lsRaw, &lsOut)
+	if len(lsOut.Entries) < 2 || !lsOut.Entries[0].IsDir || lsOut.Entries[0].Name != "私密保险箱" || !lsOut.Entries[0].InCryptScope {
+		t.Fatalf("GET files 首项应为在加密域内的「私密保险箱」目录，实际=%+v", lsOut.Entries)
+	}
+	// 非目录文件应按 size 降序排列。
+	for i := 2; i < len(lsOut.Entries); i++ {
+		if !lsOut.Entries[i-1].IsDir && !lsOut.Entries[i].IsDir && lsOut.Entries[i-1].Size < lsOut.Entries[i].Size {
+			t.Fatalf("size desc 排序异常: %+v", lsOut.Entries)
+		}
+	}
+
+	qResp, qRaw := doReq(http.MethodGet, "/api/drives/"+acc1+"/files?path="+url.QueryEscape("/私密保险箱")+"&q="+url.QueryEscape("绝密"), nil)
+	if qResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET files 搜索保险箱失败: %d %s", qResp.StatusCode, string(qRaw))
+	}
+	var qOut struct {
+		Entries []DriveFileEntryDTO `json:"entries"`
+	}
+	_ = json.Unmarshal(qRaw, &qOut)
+	if len(qOut.Entries) != 1 || qOut.Entries[0].Name != "绝密备忘.md" || !qOut.Entries[0].InCryptScope {
+		t.Fatalf("保险箱搜索解密视图异常: %+v", qOut.Entries)
+	}
+
+	// 5. 同名冲突策略 on_conflict（upload + /api/vfs/copy + /api/vfs/move）。
+	if code, raw := uploadMultipart(acc1, "/", "ask", "公开.txt", []byte("NEW-ASK")); code != http.StatusConflict || !strings.Contains(string(raw), `"suggested_name":"公开 (1).txt"`) {
+		t.Fatalf("upload on_conflict=ask 期望 409 与建议重命名，实际=%d %s", code, string(raw))
+	}
+	if code, raw := uploadMultipart(acc1, "/", "skip", "公开.txt", []byte("NEW-SKIP")); code != http.StatusOK || !strings.Contains(string(raw), `"skipped":true`) {
+		t.Fatalf("upload on_conflict=skip 期望 200 skipped=true，实际=%d %s", code, string(raw))
+	}
+	if code, raw := uploadMultipart(acc1, "/", "rename", "公开.txt", []byte("NEW-RENAMED")); code != http.StatusOK || !strings.Contains(string(raw), `"name":"公开 (1).txt"`) {
+		t.Fatalf("upload on_conflict=rename 期望生成 公开 (1).txt，实际=%d %s", code, string(raw))
+	}
+	if code, _ := uploadMultipart(acc1, "/", "overwrite", "公开.txt", []byte("OVERWRITTEN-OK")); code != http.StatusOK {
+		t.Fatalf("upload on_conflict=overwrite 失败: %d", code)
+	}
+	lkOver, _ := fake1.ResolveLink(ctx, "/公开.txt", nil)
+	rcOver, _ := lkOver.OpenRange(ctx, 0, -1)
+	overBytes, _ := io.ReadAll(rcOver)
+	_ = rcOver.Close()
+	if string(overBytes) != "OVERWRITTEN-OK" {
+		t.Fatalf("overwrite 后内容不符: %q", string(overBytes))
+	}
+
+	// 联动 vfs_browser_handlers.go：跨盘 copy 的 on_conflict=skip/rename/overwrite。
+	var mnts []store.Mount
+	mnts, _ = st.ListMounts(ctx)
+	m1, _ := srv.findAccountPrimaryMount(mnts, acc1)
+	m2, _ := srv.findAccountPrimaryMount(mnts, acc2)
+	if cResp, _ := doReq(http.MethodPost, "/api/vfs/copy", map[string]any{
+		"src_path":    m2.VFSPath + "/mirror.txt",
+		"dst_dir":     m1.VFSPath,
+		"new_name":    "公开.txt",
+		"on_conflict": "ask",
+	}); cResp.StatusCode != http.StatusConflict {
+		t.Fatalf("vfs/copy on_conflict=ask 期望 409，实际=%d", cResp.StatusCode)
+	}
+	if cResp, cRaw := doReq(http.MethodPost, "/api/vfs/copy", map[string]any{
+		"src_path":    m2.VFSPath + "/mirror.txt",
+		"dst_dir":     m1.VFSPath,
+		"new_name":    "公开.txt",
+		"on_conflict": "skip",
+	}); cResp.StatusCode != http.StatusOK || !strings.Contains(string(cRaw), `"skipped":true`) {
+		t.Fatalf("vfs/copy on_conflict=skip 异常: %d %s", cResp.StatusCode, string(cRaw))
+	}
+	if cResp, cRaw := doReq(http.MethodPost, "/api/vfs/copy", map[string]any{
+		"src_path":    m2.VFSPath + "/mirror.txt",
+		"dst_dir":     m1.VFSPath,
+		"new_name":    "公开.txt",
+		"on_conflict": "rename",
+	}); cResp.StatusCode != http.StatusOK || !strings.Contains(string(cRaw), `公开 (2).txt`) {
+		t.Fatalf("vfs/copy on_conflict=rename 期望生成 公开 (2).txt，实际=%d %s", cResp.StatusCode, string(cRaw))
+	}
+
+	// 同盘 move 的 on_conflict 测试。
+	_ = v.MakeDir(ctx, m1.VFSPath+"/target")
+	_, _ = doReq(http.MethodPost, "/api/vfs/copy", map[string]any{
+		"src_path": m1.VFSPath + "/公开.txt",
+		"dst_dir":  m1.VFSPath + "/target",
+	})
+	if mvResp, _ := doReq(http.MethodPost, "/api/vfs/move", map[string]any{
+		"src_path":    m1.VFSPath + "/公开 (1).txt",
+		"dst_dir":     m1.VFSPath + "/target",
+		"on_conflict": "skip",
+	}); mvResp.StatusCode != http.StatusOK {
+		t.Fatalf("vfs/move skip 失败: %d", mvResp.StatusCode)
+	}
+
+	// 6. GET /api/drives/{id}/preview 安全预览与沙箱头校验。
+	prevPNGResp, prevPNGRaw := doReq(http.MethodGet, "/api/drives/"+acc1+"/preview?path=/photo.png", nil)
+	if prevPNGResp.StatusCode != http.StatusOK ||
+		prevPNGResp.Header.Get("X-Content-Type-Options") != "nosniff" ||
+		prevPNGResp.Header.Get("Content-Security-Policy") != "sandbox" ||
+		prevPNGResp.Header.Get("Content-Type") != "image/png" ||
+		!bytes.Equal(prevPNGRaw, pngBuf.Bytes()) {
+		t.Fatalf("PNG 安全预览响应或响应头异常: status=%d hdr=%v", prevPNGResp.StatusCode, prevPNGResp.Header)
+	}
+
+	prevMDResp, prevMDRaw := doReq(http.MethodGet, "/api/drives/"+acc1+"/preview?path="+url.QueryEscape("/私密保险箱/绝密备忘.md"), nil)
+	if prevMDResp.StatusCode != http.StatusOK ||
+		prevMDResp.Header.Get("X-Content-Type-Options") != "nosniff" ||
+		prevMDResp.Header.Get("Content-Security-Policy") != "sandbox" ||
+		!strings.HasPrefix(prevMDResp.Header.Get("Content-Type"), "text/plain") ||
+		string(prevMDRaw) != "# TOP_SECRET_VAULT_NOTE" {
+		t.Fatalf("保险箱 Markdown 安全预览失败: status=%d hdr=%v body=%q", prevMDResp.StatusCode, prevMDResp.Header, string(prevMDRaw))
+	}
+
+	for _, blocked := range []string{"/evil.html", "/evil.svg", "/disguised.png"} {
+		bResp, _ := doReq(http.MethodGet, "/api/drives/"+acc1+"/preview?path="+url.QueryEscape(blocked), nil)
+		if bResp.StatusCode != http.StatusUnsupportedMediaType ||
+			bResp.Header.Get("X-Content-Type-Options") != "nosniff" ||
+			bResp.Header.Get("Content-Security-Policy") != "sandbox" {
+			t.Fatalf("危险格式/伪装脚本 %s 期望 415 + 沙箱头，实际=%d hdr=%v", blocked, bResp.StatusCode, bResp.Header)
+		}
+	}
+
+	for _, tooBig := range []string{"/huge.txt", "/huge.jpg"} {
+		hResp, _ := doReq(http.MethodGet, "/api/drives/"+acc1+"/preview?path="+url.QueryEscape(tooBig), nil)
+		if hResp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("超限文件 %s 期望 413，实际=%d", tooBig, hResp.StatusCode)
+		}
+	}
+
+	// 7. DELETE /api/drives/{id}：删除临时分享盘与普通网盘并清理挂载与 Crypt 信封。
+	if dShResp, _ := doReq(http.MethodDelete, "/api/drives/shmnt-s603", nil); dShResp.StatusCode != http.StatusOK {
+		t.Fatalf("删除临时分享盘失败: %d", dShResp.StatusCode)
+	}
+	if dAccResp, _ := doReq(http.MethodDelete, "/api/drives/"+acc1, nil); dAccResp.StatusCode != http.StatusOK {
+		t.Fatalf("删除网盘实体 acc1 失败: %d", dAccResp.StatusCode)
+	}
+	if _, err := st.GetAccount(ctx, acc1); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("删除网盘实体后账号应级联移除，实际 err=%v", err)
+	}
+	if _, ok := srv.loadCryptMountEnvelope(ctx, m1.ID); ok {
+		t.Fatalf("删除网盘实体后应清理关联 Crypt 信封")
+	}
+	_, afterDrivesRaw := doReq(http.MethodGet, "/api/drives", nil)
+	if strings.Contains(string(afterDrivesRaw), acc1) || strings.Contains(string(afterDrivesRaw), "shmnt-s603") {
+		t.Fatalf("删除后 /api/drives 仍残留已删除实体: %s", string(afterDrivesRaw))
+	}
+	_ = fmt.Sprintf("verified-%s", acc2)
+}
 

@@ -62,7 +62,30 @@ type CryptOptions struct {
 	Passphrase   string
 	Salt         []byte
 	EncryptNames bool
-	KDF          CryptKDFParams
+	// ScopePrefix 可选限制仅对盘内指定子目录及其后代透明加解密（如 "/私密保险箱"）；空或 "/" 表示整盘加密。
+	ScopePrefix string
+	KDF         CryptKDFParams
+}
+
+// NormalizeCryptScopePrefix 校验并规范化局部加密子目录路径；空或 "/" 返回 ""（表示整盘加密）。
+func NormalizeCryptScopePrefix(raw string) (string, error) {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	if strings.ContainsRune(s, 0) {
+		return "", errors.New("crypt: 加密作用域路径包含非法空字符")
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return "", errors.New("crypt: 加密作用域路径不能包含越界段 (..)")
+		}
+	}
+	if s == "" || s == "/" || s == "." {
+		return "", nil
+	}
+	clean := stdpath.Clean("/" + strings.TrimPrefix(s, "/"))
+	if clean == "/" {
+		return "", nil
+	}
+	return clean, nil
 }
 
 // GenerateCryptSalt 生成 16 字节高熵随机盐，供新建加密挂载初始化时持久化。
@@ -110,9 +133,13 @@ func PlainSizeFromEncrypted(encSize int64) (int64, bool) {
 type CryptDriver struct {
 	inner        driver.FSDriver
 	encryptNames bool
+	scopePrefix  string
+	initTime     time.Time
 	dataKey      []byte      // 32B 数据主密钥
 	nameIVKey    []byte      // 32B 文件名合成 IV 密钥
 	nameGCM      cipher.AEAD // 文件名 AES-256-GCM 实例
+
+	scopeMu sync.Mutex
 
 	hdrMu    sync.RWMutex
 	hdrCache map[string][cryptHeaderSize]byte // key: encPath + "#" + encSize
@@ -128,6 +155,10 @@ func NewCryptDriver(inner driver.FSDriver, opts CryptOptions) (*CryptDriver, err
 	}
 	if len(opts.Salt) < cryptSaltLen {
 		return nil, errors.New("crypt: 加密盐长度必须至少为 16 字节")
+	}
+	scopePrefix, err := NormalizeCryptScopePrefix(opts.ScopePrefix)
+	if err != nil {
+		return nil, err
 	}
 	kdf := opts.KDF
 	if kdf.Time == 0 || kdf.MemoryKiB == 0 || kdf.Threads == 0 {
@@ -172,6 +203,8 @@ func NewCryptDriver(inner driver.FSDriver, opts CryptOptions) (*CryptDriver, err
 	return &CryptDriver{
 		inner:        inner,
 		encryptNames: opts.EncryptNames,
+		scopePrefix:  scopePrefix,
+		initTime:     time.Now().UTC().Truncate(time.Second),
 		dataKey:      dataKey,
 		nameIVKey:    nameIVKey,
 		nameGCM:      nameGCM,
@@ -255,8 +288,91 @@ func (c *CryptDriver) DecryptName(encName string) (string, error) {
 	return string(plain), nil
 }
 
-func (c *CryptDriver) AccountID() string  { return c.inner.AccountID() }
-func (c *CryptDriver) DriverName() string { return c.inner.DriverName() }
+func (c *CryptDriver) AccountID() string   { return c.inner.AccountID() }
+func (c *CryptDriver) DriverName() string  { return c.inner.DriverName() }
+func (c *CryptDriver) ScopePrefix() string { return c.scopePrefix }
+
+// InScope 判断盘内相对路径是否受加密作用域覆盖（整盘加密模式下始终为 true）。
+func (c *CryptDriver) InScope(relPath string) bool {
+	if c.scopePrefix == "" {
+		return true
+	}
+	return c.isScopeOrInside(cleanVFSPath(relPath))
+}
+
+func (c *CryptDriver) isScopeRoot(clean string) bool {
+	return c.scopePrefix != "" && clean == c.scopePrefix
+}
+
+func (c *CryptDriver) isInsideScope(clean string) bool {
+	return c.scopePrefix != "" && strings.HasPrefix(clean, c.scopePrefix+"/")
+}
+
+func (c *CryptDriver) isScopeOrInside(clean string) bool {
+	return c.isScopeRoot(clean) || c.isInsideScope(clean)
+}
+
+func (c *CryptDriver) isScopeAncestor(clean string) bool {
+	if c.scopePrefix == "" {
+		return false
+	}
+	if clean == "/" {
+		return true
+	}
+	return strings.HasPrefix(c.scopePrefix, clean+"/")
+}
+
+func (c *CryptDriver) nextScopeSegment(ancestorClean string) (childName, childPath string, ok bool) {
+	if !c.isScopeAncestor(ancestorClean) {
+		return "", "", false
+	}
+	var rest string
+	if ancestorClean == "/" {
+		rest = strings.TrimPrefix(c.scopePrefix, "/")
+	} else {
+		rest = strings.TrimPrefix(c.scopePrefix, ancestorClean+"/")
+	}
+	if rest == "" {
+		return "", "", false
+	}
+	if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+		rest = rest[:idx]
+	}
+	return rest, stdpath.Join(ancestorClean, rest), true
+}
+
+func (c *CryptDriver) ensureScopeDir(ctx context.Context) error {
+	if c.scopePrefix == "" {
+		return nil
+	}
+	c.scopeMu.Lock()
+	defer c.scopeMu.Unlock()
+
+	segs := strings.Split(strings.TrimPrefix(c.scopePrefix, "/"), "/")
+	cur := "/"
+	for _, seg := range segs {
+		if seg == "" {
+			continue
+		}
+		next := stdpath.Join(cur, seg)
+		ent, err := c.inner.Stat(ctx, next)
+		if err == nil {
+			if !ent.IsDir {
+				return errs.Wrap(errs.ErrNotDir, c.DriverName(), "ensure_scope", nil)
+			}
+			cur = next
+			continue
+		}
+		if !errors.Is(err, errs.ErrNotFound) {
+			return err
+		}
+		if mkErr := c.inner.MakeDir(ctx, cur, seg); mkErr != nil && !errors.Is(mkErr, errs.ErrAlreadyExists) {
+			return mkErr
+		}
+		cur = next
+	}
+	return nil
+}
 
 func (c *CryptDriver) Quota(ctx context.Context) (driver.QuotaInfo, error) {
 	return c.inner.Quota(ctx)
@@ -270,6 +386,25 @@ func (c *CryptDriver) Close(ctx context.Context) error {
 
 func (c *CryptDriver) encodeDirPath(plainDir string) (string, error) {
 	clean := cleanVFSPath(plainDir)
+	if c.scopePrefix != "" {
+		if !c.isInsideScope(clean) {
+			// 局部加密模式下，scopePrefix 本身及外部目录保持云端明文路径。
+			return clean, nil
+		}
+		if !c.encryptNames {
+			return clean, nil
+		}
+		rel := strings.TrimPrefix(clean, c.scopePrefix+"/")
+		segs := strings.Split(rel, "/")
+		for i, seg := range segs {
+			enc, err := c.EncryptName(seg)
+			if err != nil {
+				return "", err
+			}
+			segs[i] = enc
+		}
+		return c.scopePrefix + "/" + strings.Join(segs, "/"), nil
+	}
 	if clean == "/" {
 		return "/", nil
 	}
@@ -291,6 +426,9 @@ func (c *CryptDriver) encodeFileOrDirPath(ctx context.Context, plainPath string)
 	clean := cleanVFSPath(plainPath)
 	if clean == "/" {
 		return "/", nil
+	}
+	if c.scopePrefix != "" && !c.isInsideScope(clean) {
+		return clean, nil
 	}
 	if c.encryptNames {
 		return c.encodeDirPath(clean)
@@ -324,6 +462,7 @@ func (c *CryptDriver) decodeEntry(parentPlainDir string, raw driver.Entry) (driv
 			Size:    sz,
 			ModTime: raw.ModTime,
 			IsDir:   raw.IsDir,
+			Hash:    raw.Hash,
 		}, true
 	}
 
@@ -335,6 +474,7 @@ func (c *CryptDriver) decodeEntry(parentPlainDir string, raw driver.Entry) (driv
 			Size:    0,
 			ModTime: raw.ModTime,
 			IsDir:   true,
+			Hash:    raw.Hash,
 		}, true
 	}
 	if !strings.HasSuffix(raw.Name, cryptContentOnlySuffix) {
@@ -352,17 +492,52 @@ func (c *CryptDriver) decodeEntry(parentPlainDir string, raw driver.Entry) (driv
 		Size:    pSz,
 		ModTime: raw.ModTime,
 		IsDir:   false,
+		Hash:    raw.Hash,
 	}, true
 }
 
 func (c *CryptDriver) List(ctx context.Context, dirPath string) ([]driver.Entry, error) {
 	cleanPlain := cleanVFSPath(dirPath)
+	if c.scopePrefix != "" && !c.isScopeOrInside(cleanPlain) {
+		rawList, err := c.inner.List(ctx, cleanPlain)
+		if err != nil {
+			if c.isScopeAncestor(cleanPlain) && errors.Is(err, errs.ErrNotFound) {
+				rawList = nil
+			} else {
+				return nil, err
+			}
+		}
+		childName, childPath, needScopeEntry := c.nextScopeSegment(cleanPlain)
+		seenScopeChild := false
+		out := make([]driver.Entry, 0, len(rawList)+1)
+		for _, r := range rawList {
+			if needScopeEntry && r.Name == childName {
+				seenScopeChild = true
+			}
+			r.Path = stdpath.Join(cleanPlain, r.Name)
+			out = append(out, r)
+		}
+		if needScopeEntry && !seenScopeChild {
+			out = append(out, driver.Entry{
+				ID:      childPath,
+				Path:    childPath,
+				Name:    childName,
+				ModTime: c.initTime,
+				IsDir:   true,
+			})
+		}
+		return out, nil
+	}
+
 	encDir, err := c.encodeDirPath(cleanPlain)
 	if err != nil {
 		return nil, err
 	}
 	rawList, err := c.inner.List(ctx, encDir)
 	if err != nil {
+		if c.isScopeRoot(cleanPlain) && errors.Is(err, errs.ErrNotFound) {
+			return []driver.Entry{}, nil
+		}
 		return nil, err
 	}
 	out := make([]driver.Entry, 0, len(rawList))
@@ -378,6 +553,23 @@ func (c *CryptDriver) Stat(ctx context.Context, relPath string) (driver.Entry, e
 	cleanPlain := cleanVFSPath(relPath)
 	if cleanPlain == "/" {
 		return c.inner.Stat(ctx, "/")
+	}
+	if c.scopePrefix != "" && !c.isInsideScope(cleanPlain) {
+		ent, err := c.inner.Stat(ctx, cleanPlain)
+		if err != nil {
+			if (c.isScopeRoot(cleanPlain) || c.isScopeAncestor(cleanPlain)) && errors.Is(err, errs.ErrNotFound) {
+				return driver.Entry{
+					ID:      cleanPlain,
+					Path:    cleanPlain,
+					Name:    stdpath.Base(cleanPlain),
+					ModTime: c.initTime,
+					IsDir:   true,
+				}, nil
+			}
+			return driver.Entry{}, err
+		}
+		ent.Path = cleanPlain
+		return ent, nil
 	}
 	encPath, err := c.encodeFileOrDirPath(ctx, cleanPlain)
 	if err != nil {
@@ -395,7 +587,15 @@ func (c *CryptDriver) Stat(ctx context.Context, relPath string) (driver.Entry, e
 }
 
 func (c *CryptDriver) MakeDir(ctx context.Context, parentPath, name string) error {
-	encParent, err := c.encodeDirPath(parentPath)
+	cleanParent := cleanVFSPath(parentPath)
+	target := stdpath.Join(cleanParent, name)
+	if c.scopePrefix != "" && !c.isInsideScope(target) {
+		return c.inner.MakeDir(ctx, cleanParent, name)
+	}
+	if err := c.ensureScopeDir(ctx); err != nil {
+		return err
+	}
+	encParent, err := c.encodeDirPath(cleanParent)
 	if err != nil {
 		return err
 	}
@@ -410,7 +610,20 @@ func (c *CryptDriver) MakeDir(ctx context.Context, parentPath, name string) erro
 }
 
 func (c *CryptDriver) Rename(ctx context.Context, relPath, newName string) error {
-	encPath, err := c.encodeFileOrDirPath(ctx, relPath)
+	cleanPlain := cleanVFSPath(relPath)
+	target := stdpath.Join(stdpath.Dir(cleanPlain), newName)
+	if c.scopePrefix != "" {
+		if cleanPlain == "/" || c.isScopeRoot(cleanPlain) || c.isScopeAncestor(cleanPlain) {
+			return errs.WrapWithDetail(errs.ErrPermission, c.DriverName(), "rename", "crypt_scope_protected", "不能重命名私密保险箱根目录", nil)
+		}
+		if c.isScopeRoot(target) || c.isScopeAncestor(target) {
+			return errs.WrapWithDetail(errs.ErrPermission, c.DriverName(), "rename", "crypt_scope_collision", "目标名称与私密保险箱路径冲突", nil)
+		}
+		if !c.isInsideScope(cleanPlain) {
+			return c.inner.Rename(ctx, cleanPlain, newName)
+		}
+	}
+	encPath, err := c.encodeFileOrDirPath(ctx, cleanPlain)
 	if err != nil {
 		return err
 	}
@@ -427,11 +640,30 @@ func (c *CryptDriver) Rename(ctx context.Context, relPath, newName string) error
 }
 
 func (c *CryptDriver) Move(ctx context.Context, srcPath, dstDirPath string) error {
-	encSrc, err := c.encodeFileOrDirPath(ctx, srcPath)
+	cleanSrc := cleanVFSPath(srcPath)
+	cleanDstDir := cleanVFSPath(dstDirPath)
+	if c.scopePrefix != "" {
+		if cleanSrc == "/" || c.isScopeRoot(cleanSrc) || c.isScopeAncestor(cleanSrc) {
+			return errs.WrapWithDetail(errs.ErrPermission, c.DriverName(), "move", "crypt_scope_protected", "不能移动私密保险箱根目录", nil)
+		}
+		srcIn := c.isInsideScope(cleanSrc)
+		dstIn := c.isScopeOrInside(cleanDstDir)
+		if srcIn != dstIn {
+			return errs.WrapWithDetail(errs.ErrNotSupported, c.DriverName(), "move", "cross_crypt_scope_move", "暂不支持在明文区与私密保险箱之间直接移动文件，请使用复制", nil)
+		}
+		dstTarget := stdpath.Join(cleanDstDir, stdpath.Base(cleanSrc))
+		if c.isScopeRoot(dstTarget) || c.isScopeAncestor(dstTarget) {
+			return errs.WrapWithDetail(errs.ErrPermission, c.DriverName(), "move", "crypt_scope_collision", "目标位置与私密保险箱路径冲突", nil)
+		}
+		if !srcIn {
+			return c.inner.Move(ctx, cleanSrc, cleanDstDir)
+		}
+	}
+	encSrc, err := c.encodeFileOrDirPath(ctx, cleanSrc)
 	if err != nil {
 		return err
 	}
-	encDstDir, err := c.encodeDirPath(dstDirPath)
+	encDstDir, err := c.encodeDirPath(cleanDstDir)
 	if err != nil {
 		return err
 	}
@@ -439,7 +671,16 @@ func (c *CryptDriver) Move(ctx context.Context, srcPath, dstDirPath string) erro
 }
 
 func (c *CryptDriver) Remove(ctx context.Context, relPath string) error {
-	encPath, err := c.encodeFileOrDirPath(ctx, relPath)
+	cleanPlain := cleanVFSPath(relPath)
+	if c.scopePrefix != "" {
+		if cleanPlain == "/" || c.isScopeRoot(cleanPlain) || c.isScopeAncestor(cleanPlain) {
+			return errs.WrapWithDetail(errs.ErrPermission, c.DriverName(), "remove", "crypt_scope_protected", "不能直接删除私密保险箱根目录，请先在网盘设置关闭保险箱", nil)
+		}
+		if !c.isInsideScope(cleanPlain) {
+			return c.inner.Remove(ctx, cleanPlain)
+		}
+	}
+	encPath, err := c.encodeFileOrDirPath(ctx, cleanPlain)
 	if err != nil {
 		return err
 	}
@@ -447,7 +688,20 @@ func (c *CryptDriver) Remove(ctx context.Context, relPath string) error {
 }
 
 func (c *CryptDriver) Put(ctx context.Context, dstDirPath, name string, r io.Reader, size int64, modTime time.Time) error {
-	encDir, err := c.encodeDirPath(dstDirPath)
+	cleanDir := cleanVFSPath(dstDirPath)
+	target := stdpath.Join(cleanDir, name)
+	if c.scopePrefix != "" {
+		if c.isScopeRoot(target) || c.isScopeAncestor(target) {
+			return errs.Wrap(errs.ErrIsDir, c.DriverName(), "put", nil)
+		}
+		if !c.isInsideScope(target) {
+			return c.inner.Put(ctx, cleanDir, name, r, size, modTime)
+		}
+		if err := c.ensureScopeDir(ctx); err != nil {
+			return err
+		}
+	}
+	encDir, err := c.encodeDirPath(cleanDir)
 	if err != nil {
 		return err
 	}
@@ -466,8 +720,17 @@ func (c *CryptDriver) Put(ctx context.Context, dstDirPath, name string, r io.Rea
 	return c.inner.Put(ctx, encDir, encName, encReader, encSize, modTime)
 }
 
-func (c *CryptDriver) ResolveLink(ctx context.Context, relPath string, _ http.Header) (*driver.ResolvedLink, error) {
-	encPath, err := c.encodeFileOrDirPath(ctx, relPath)
+func (c *CryptDriver) ResolveLink(ctx context.Context, relPath string, clientHeader http.Header) (*driver.ResolvedLink, error) {
+	cleanPlain := cleanVFSPath(relPath)
+	if c.scopePrefix != "" {
+		if c.isScopeRoot(cleanPlain) || c.isScopeAncestor(cleanPlain) {
+			return nil, errs.Wrap(errs.ErrIsDir, c.DriverName(), "link", nil)
+		}
+		if !c.isInsideScope(cleanPlain) {
+			return c.inner.ResolveLink(ctx, cleanPlain, clientHeader)
+		}
+	}
+	encPath, err := c.encodeFileOrDirPath(ctx, cleanPlain)
 	if err != nil {
 		return nil, err
 	}

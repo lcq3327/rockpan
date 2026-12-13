@@ -87,9 +87,10 @@ type Server struct {
 	statusNotes   sync.Map
 	scanSessions  sync.Map
 	smsSessions   sync.Map
-	oauthSessions sync.Map
-	shareSessions sync.Map
-	httpSrv       *http.Server
+	oauthSessions    sync.Map
+	shareSessions    sync.Map
+	driveUploadGates sync.Map
+	httpSrv          *http.Server
 	ln            net.Listener
 }
 
@@ -470,6 +471,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handlePushExternalRPC(w, r)
 	case path == "/api/external/open-player" && r.Method == http.MethodPost:
 		s.handleOpenExternalPlayer(w, r)
+	case path == "/api/drives" || strings.HasPrefix(path, "/api/drives/"):
+		s.routeDrivesAPI(w, r)
 	default:
 		writeJSONError(w, http.StatusNotFound, "未知接口路径")
 	}
@@ -1051,6 +1054,7 @@ func (s *Server) handleListMounts(w http.ResponseWriter, r *http.Request) {
 			"remote_unc":          am.RemoteUNC,
 			"crypt_enabled":       cryptEnv.Enabled,
 			"crypt_encrypt_names": cryptEnv.EncryptNames,
+			"crypt_scope_prefix":  cryptEnv.ScopePrefix,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

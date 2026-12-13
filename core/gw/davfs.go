@@ -10,6 +10,7 @@ import (
 	"os"
 	stdpath "path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
@@ -24,6 +25,8 @@ const (
 	SourceCodeFileName = "SOURCE-CODE.txt"
 	// SourceCodeVFSPath 为局域网 WebDAV 根目录下虚拟源码说明文件的规范路径。
 	SourceCodeVFSPath = "/SOURCE-CODE.txt"
+
+	defaultPropfindRetryBaseDelay = 150 * time.Millisecond
 )
 
 func buildSourceCodeText() []byte {
@@ -54,24 +57,137 @@ func isSourceCodePath(name string) bool {
 	return strings.EqualFold(normalizeReqPath(name), SourceCodeVFSPath)
 }
 
-// davFS 将 *vfs.VFS 适配为 golang.org/x/net/webdav.FileSystem。
-type davFS struct {
-	vfs              *vfs.VFS
-	exposeSourceCode bool
-	sourceContent    []byte
-	sourceModTime    time.Time
+type propfindSnapshotKey struct{}
+
+type propfindSnapshot struct {
+	cleanPath  string
+	info       davFileInfo
+	hasEntries bool
+	entries    []driver.Entry
 }
 
-func newDAVFS(v *vfs.VFS, exposeSourceCode bool) *davFS {
+func withPropfindSnapshot(ctx context.Context, cleanPath string, info davFileInfo, entries []driver.Entry, hasEntries bool) context.Context {
+	return context.WithValue(ctx, propfindSnapshotKey{}, propfindSnapshot{
+		cleanPath:  cleanPath,
+		info:       info,
+		hasEntries: hasEntries,
+		entries:    entries,
+	})
+}
+
+func getPropfindSnapshot(ctx context.Context, cleanPath string) (propfindSnapshot, bool) {
+	snap, ok := ctx.Value(propfindSnapshotKey{}).(propfindSnapshot)
+	if !ok || snap.cleanPath != cleanPath {
+		return propfindSnapshot{}, false
+	}
+	return snap, true
+}
+
+type flightCall[T any] struct {
+	done chan struct{}
+	val  T
+	err  error
+}
+
+type flightGroup[T any] struct {
+	mu    sync.Mutex
+	calls map[string]*flightCall[T]
+}
+
+func (g *flightGroup[T]) do(ctx context.Context, key string, fn func(context.Context) (T, error)) (T, error) {
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[string]*flightCall[T])
+	}
+	if call, ok := g.calls[key]; ok {
+		g.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.val, call.err
+		case <-ctx.Done():
+			var zero T
+			return zero, ctx.Err()
+		}
+	}
+	call := &flightCall[T]{done: make(chan struct{})}
+	g.calls[key] = call
+	g.mu.Unlock()
+
+	workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+	defer cancel()
+
+	var (
+		val T
+		err error
+	)
+	func() {
+		defer func() {
+			call.val = val
+			call.err = err
+			g.mu.Lock()
+			delete(g.calls, key)
+			g.mu.Unlock()
+			close(call.done)
+		}()
+		val, err = fn(workCtx)
+	}()
+
+	select {
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	default:
+		return val, err
+	}
+}
+
+func retryOnRateLimit[T any](ctx context.Context, baseDelay time.Duration, fn func(context.Context) (T, error)) (T, error) {
+	if baseDelay <= 0 {
+		baseDelay = defaultPropfindRetryBaseDelay
+	}
+	const maxRetries = 2
+	var zero T
+	for attempt := 0; ; attempt++ {
+		val, err := fn(ctx)
+		if err == nil || !errors.Is(err, errs.ErrRateLimited) || attempt >= maxRetries {
+			return val, err
+		}
+		wait := baseDelay << attempt
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return zero, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// davFS 将 *vfs.VFS 适配为 golang.org/x/net/webdav.FileSystem。
+type davFS struct {
+	vfs            *vfs.VFS
+	exposeSourceCode bool
+	sourceContent  []byte
+	sourceModTime  time.Time
+	retryBaseDelay time.Duration
+	statFlights    flightGroup[davFileInfo]
+	listFlights    flightGroup[[]driver.Entry]
+}
+
+func newDAVFS(v *vfs.VFS, exposeSourceCode bool, retryBaseDelay time.Duration) *davFS {
 	var src []byte
 	if exposeSourceCode {
 		src = buildSourceCodeText()
+	}
+	if retryBaseDelay <= 0 {
+		retryBaseDelay = defaultPropfindRetryBaseDelay
 	}
 	return &davFS{
 		vfs:              v,
 		exposeSourceCode: exposeSourceCode,
 		sourceContent:    src,
 		sourceModTime:    time.Now().UTC().Truncate(time.Second),
+		retryBaseDelay:   retryBaseDelay,
 	}
 }
 
@@ -100,11 +216,55 @@ func (d *davFS) Rename(ctx context.Context, oldName, newName string) error {
 	return toOSErr(d.vfs.MoveOrRename(ctx, oldName, newName))
 }
 
-func (d *davFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
-	if d.exposeSourceCode && isSourceCodePath(name) {
+func (d *davFS) statCoalesced(ctx context.Context, name string) (davFileInfo, error) {
+	clean := normalizeReqPath(name)
+	if d.exposeSourceCode && isSourceCodePath(clean) {
 		return d.sourceFileInfo(), nil
 	}
-	ent, err := d.vfs.Stat(ctx, name)
+	return d.statFlights.do(ctx, clean, func(callCtx context.Context) (davFileInfo, error) {
+		return retryOnRateLimit(callCtx, d.retryBaseDelay, func(attemptCtx context.Context) (davFileInfo, error) {
+			ent, err := d.vfs.Stat(attemptCtx, clean)
+			if err != nil {
+				return davFileInfo{}, err
+			}
+			return newDAVFileInfo(ent), nil
+		})
+	})
+}
+
+func (d *davFS) listDirCoalesced(ctx context.Context, name string) ([]driver.Entry, error) {
+	clean := normalizeReqPath(name)
+	return d.listFlights.do(ctx, clean, func(callCtx context.Context) ([]driver.Entry, error) {
+		return retryOnRateLimit(callCtx, d.retryBaseDelay, func(attemptCtx context.Context) ([]driver.Entry, error) {
+			return d.vfs.List(attemptCtx, clean)
+		})
+	})
+}
+
+func (d *davFS) buildDirChildren(name string, entries []driver.Entry) []os.FileInfo {
+	infos := make([]os.FileInfo, 0, len(entries)+1)
+	hasSource := false
+	for _, ch := range entries {
+		if strings.EqualFold(ch.Name, SourceCodeFileName) {
+			hasSource = true
+		}
+		infos = append(infos, newDAVFileInfo(ch))
+	}
+	if d.exposeSourceCode && normalizeReqPath(name) == "/" && !hasSource {
+		infos = append(infos, d.sourceFileInfo())
+	}
+	return infos
+}
+
+func (d *davFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	clean := normalizeReqPath(name)
+	if snap, ok := getPropfindSnapshot(ctx, clean); ok {
+		return snap.info, nil
+	}
+	if d.exposeSourceCode && isSourceCodePath(clean) {
+		return d.sourceFileInfo(), nil
+	}
+	ent, err := d.vfs.Stat(ctx, clean)
 	if err != nil {
 		return nil, toOSErr(err)
 	}
@@ -136,38 +296,52 @@ func (d *davFS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMo
 		if err != nil {
 			return nil, toOSErr(err)
 		}
-		return wh, nil
+		return &davWriteFile{
+			WriteHandle: wh,
+			vfs:         d.vfs,
+			path:        normalizeReqPath(name),
+		}, nil
 	}
 
-	ent, err := d.vfs.Stat(ctx, name)
+	clean := normalizeReqPath(name)
+	if snap, ok := getPropfindSnapshot(ctx, clean); ok {
+		if snap.info.isDir {
+			entries := snap.entries
+			if !snap.hasEntries {
+				var err error
+				entries, err = d.listDirCoalesced(ctx, clean)
+				if err != nil {
+					return nil, toOSErr(err)
+				}
+			}
+			return &davDirFile{info: snap.info, children: d.buildDirChildren(clean, entries)}, nil
+		}
+		return &davLazyReadFile{
+			ctx:  ctx,
+			vfs:  d.vfs,
+			path: clean,
+			info: snap.info,
+		}, nil
+	}
+
+	ent, err := d.vfs.Stat(ctx, clean)
 	if err != nil {
 		return nil, toOSErr(err)
 	}
 	info := newDAVFileInfo(ent)
 	if ent.IsDir {
-		entries, err := d.vfs.List(ctx, name)
+		entries, err := d.listDirCoalesced(ctx, clean)
 		if err != nil {
 			return nil, toOSErr(err)
 		}
-		infos := make([]os.FileInfo, 0, len(entries)+1)
-		hasSource := false
-		for _, ch := range entries {
-			if strings.EqualFold(ch.Name, SourceCodeFileName) {
-				hasSource = true
-			}
-			infos = append(infos, newDAVFileInfo(ch))
-		}
-		if d.exposeSourceCode && normalizeReqPath(name) == "/" && !hasSource {
-			infos = append(infos, d.sourceFileInfo())
-		}
-		return &davDirFile{info: info, children: infos}, nil
+		return &davDirFile{info: info, children: d.buildDirChildren(clean, entries)}, nil
 	}
 
 	// 只读打开采用惰性流：PROPFIND / LOCK 等仅查属性的操作绝不触发底层 ResolveLink 网络请求。
 	return &davLazyReadFile{
 		ctx:  ctx,
 		vfs:  d.vfs,
-		path: name,
+		path: clean,
 		info: info,
 	}, nil
 }
@@ -179,6 +353,7 @@ type davFileInfo struct {
 	size    int64
 	modTime time.Time
 	isDir   bool
+	hash    string
 }
 
 func newDAVFileInfo(e driver.Entry) davFileInfo {
@@ -191,6 +366,7 @@ func newDAVFileInfo(e driver.Entry) davFileInfo {
 		size:    e.Size,
 		modTime: e.ModTime,
 		isDir:   e.IsDir,
+		hash:    e.Hash,
 	}
 }
 
@@ -206,12 +382,81 @@ func (fi davFileInfo) ModTime() time.Time { return fi.modTime }
 func (fi davFileInfo) IsDir() bool        { return fi.isDir }
 func (fi davFileInfo) Sys() any           { return nil }
 
+func sanitizeETagHash(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= '0' && r <= '9') ||
+			(r >= 'a' && r <= 'z') ||
+			(r >= 'A' && r <= 'Z') ||
+			r == ':' || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func computeETag(modTime time.Time, size int64) string {
 	return fmt.Sprintf(`"%x-%x"`, modTime.UTC().UnixNano(), size)
 }
 
+// computeETagWithHash 优先使用网盘原生内容 Hash 生成强 ETag，无 Hash 时安全回退 size+mtime。
+func computeETagWithHash(nativeHash string, modTime time.Time, size int64) string {
+	if clean := sanitizeETagHash(nativeHash); clean != "" {
+		return fmt.Sprintf(`"h-%s"`, clean)
+	}
+	return computeETag(modTime, size)
+}
+
+func computeEntryETag(ent driver.Entry) string {
+	if ent.IsDir {
+		return computeETag(ent.ModTime, ent.Size)
+	}
+	return computeETagWithHash(ent.Hash, ent.ModTime, ent.Size)
+}
+
 func (fi davFileInfo) ETag(_ context.Context) (string, error) {
-	return computeETag(fi.modTime, fi.size), nil
+	if fi.isDir {
+		return computeETag(fi.modTime, fi.size), nil
+	}
+	return computeETagWithHash(fi.hash, fi.modTime, fi.size), nil
+}
+
+// davWriteFile 包装 *vfs.WriteHandle，在 PUT 关闭提交后通过 Stat() 返回的 ETager 回查云端最新 ETag。
+type davWriteFile struct {
+	*vfs.WriteHandle
+	vfs  *vfs.VFS
+	path string
+}
+
+func (w *davWriteFile) Stat() (os.FileInfo, error) {
+	fi, err := w.WriteHandle.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return davWriteFileInfo{
+		FileInfo: fi,
+		vfs:      w.vfs,
+		path:     w.path,
+	}, nil
+}
+
+type davWriteFileInfo struct {
+	os.FileInfo
+	vfs  *vfs.VFS
+	path string
+}
+
+func (fi davWriteFileInfo) ETag(ctx context.Context) (string, error) {
+	if fi.vfs != nil {
+		if ent, err := fi.vfs.Stat(ctx, fi.path); err == nil {
+			return computeEntryETag(ent), nil
+		}
+	}
+	return computeETag(fi.ModTime(), fi.Size()), nil
+}
+
+func (fi davWriteFileInfo) ContentType(_ context.Context) (string, error) {
+	return detectStaticMIME(fi.Name()), nil
 }
 
 func (fi davFileInfo) ContentType(_ context.Context) (string, error) {

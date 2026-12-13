@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -24,6 +25,11 @@ const (
 	vfsBrowserListTimeout = 60 * time.Second
 	vfsMetaOpTimeout      = 30 * time.Second
 	prefVFSAllowDelete    = "vfs.allow_delete.v1"
+
+	conflictAsk       = "ask"
+	conflictOverwrite = "overwrite"
+	conflictSkip      = "skip"
+	conflictRename    = "rename"
 )
 
 // BrowserBreadcrumb 表示云端或本地路径面包屑节点。
@@ -345,6 +351,7 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 		TargetLocalDir string   `json:"target_local_dir"`
 		LocalPaths     []string `json:"local_paths"`
 		TargetVFSDir   string   `json:"target_vfs_dir"`
+		OnConflict     string   `json:"on_conflict"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "批量传输请求参数格式非法")
@@ -360,6 +367,7 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 	const maxBatchTasks = 500
 	var enqueued []store.XferTask
 	skippedDirs := 0
+	skippedConflicts := 0
 
 	if direction == "download" {
 		if len(req.VFSPaths) == 0 {
@@ -455,6 +463,11 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "请至少选择一个待上传的本地文件或目录")
 			return
 		}
+		conflictPolicy, cPolErr := normalizeConflictPolicy(req.OnConflict, conflictOverwrite)
+		if cPolErr != nil {
+			writeJSONError(w, http.StatusBadRequest, cPolErr.Error())
+			return
+		}
 		if hasDotDotSegment(req.TargetVFSDir) {
 			writeJSONError(w, http.StatusBadRequest, "目标云端路径包含非法越界段 (..)")
 			return
@@ -493,7 +506,20 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if !fi.IsDir() {
-				dstVFS := stdpath.Join(cleanTargetVFS, vfs.ToWindowsName(filepath.Base(cleanLP)))
+				leaf := vfs.ToWindowsName(filepath.Base(cleanLP))
+				_, dstVFS, skip, suggested, cErr := resolveVFSConflict(ctx, s.cfg.VFS, cleanTargetVFS, leaf, conflictPolicy)
+				if errors.Is(cErr, errs.ErrConflict) {
+					writeConflictJSON(w, dstVFS, suggested)
+					return
+				}
+				if cErr != nil {
+					writeJSONError(w, errs.HTTPStatus(cErr), cErr.Error())
+					return
+				}
+				if skip {
+					skippedConflicts++
+					continue
+				}
 				t, enqErr := s.cfg.Xfer.Enqueue(ctx, accID, "upload", cleanLP, dstVFS)
 				if enqErr != nil {
 					writeJSONError(w, errs.HTTPStatus(enqErr), enqErr.Error())
@@ -532,7 +558,20 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 				if de.Type()&os.ModeSymlink != 0 {
 					continue
 				}
-				dstVFS := stdpath.Join(subVFSDir, vfs.ToWindowsName(de.Name()))
+				leaf := vfs.ToWindowsName(de.Name())
+				_, dstVFS, skip, suggested, cErr := resolveVFSConflict(ctx, s.cfg.VFS, subVFSDir, leaf, conflictPolicy)
+				if errors.Is(cErr, errs.ErrConflict) {
+					writeConflictJSON(w, dstVFS, suggested)
+					return
+				}
+				if cErr != nil {
+					writeJSONError(w, errs.HTTPStatus(cErr), cErr.Error())
+					return
+				}
+				if skip {
+					skippedConflicts++
+					continue
+				}
 				t, enqErr := s.cfg.Xfer.Enqueue(ctx, accID, "upload", childPath, dstVFS)
 				if enqErr != nil {
 					writeJSONError(w, errs.HTTPStatus(enqErr), enqErr.Error())
@@ -543,15 +582,16 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if len(enqueued) == 0 {
+	if len(enqueued) == 0 && skippedConflicts == 0 {
 		writeJSONError(w, http.StatusBadRequest, "所选条目中没有可传输的文件（子目录为空或仅含嵌套文件夹）")
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tasks":          enqueued,
-		"enqueued_count": len(enqueued),
-		"skipped_dirs":   skippedDirs,
+		"tasks":             enqueued,
+		"enqueued_count":    len(enqueued),
+		"skipped_dirs":      skippedDirs,
+		"skipped_conflicts": skippedConflicts,
 	})
 }
 
@@ -836,6 +876,77 @@ func appendCopySuffix(name string) string {
 	return stem + " (副本)" + ext
 }
 
+func normalizeConflictPolicy(raw, defaultPolicy string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return defaultPolicy, nil
+	}
+	switch s {
+	case conflictAsk, conflictOverwrite, conflictSkip, conflictRename:
+		return s, nil
+	default:
+		return "", errors.New("不支持的同名冲突策略，仅允许 overwrite / skip / rename / ask")
+	}
+}
+
+func nextUniqueConflictName(ctx context.Context, v *vfs.VFS, dirPath, leafName string) (string, error) {
+	ext := stdpath.Ext(leafName)
+	stem := leafName
+	if ext == leafName {
+		ext = ""
+	} else if ext != "" {
+		stem = strings.TrimSuffix(leafName, ext)
+	}
+	for i := 1; i <= 999; i++ {
+		cand := fmt.Sprintf("%s (%d)%s", stem, i, ext)
+		_, err := v.Stat(ctx, stdpath.Join(dirPath, cand))
+		if errors.Is(err, errs.ErrNotFound) {
+			return cand, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", errors.New("同名自动重命名候选序号已耗尽")
+}
+
+// resolveVFSConflict 检测目标目录中同名碰撞并按 on_conflict 策略计算最终落盘名。
+func resolveVFSConflict(ctx context.Context, v *vfs.VFS, dstDir, leafName, policy string) (finalName, finalPath string, skip bool, suggested string, err error) {
+	target := stdpath.Join(dstDir, leafName)
+	_, statErr := v.Stat(ctx, target)
+	if errors.Is(statErr, errs.ErrNotFound) {
+		return leafName, target, false, "", nil
+	}
+	if statErr != nil {
+		return "", "", false, "", statErr
+	}
+
+	switch policy {
+	case conflictOverwrite:
+		return leafName, target, false, "", nil
+	case conflictSkip:
+		return leafName, target, true, "", nil
+	case conflictRename:
+		nextName, nErr := nextUniqueConflictName(ctx, v, dstDir, leafName)
+		if nErr != nil {
+			return "", "", false, "", nErr
+		}
+		return nextName, stdpath.Join(dstDir, nextName), false, "", nil
+	default:
+		sugg, _ := nextUniqueConflictName(ctx, v, dstDir, leafName)
+		return leafName, target, false, sugg, errs.ErrConflict
+	}
+}
+
+func writeConflictJSON(w http.ResponseWriter, conflictPath, suggestedName string) {
+	writeJSON(w, http.StatusConflict, map[string]any{
+		"error":          "目标位置已存在同名文件或文件夹",
+		"code":           "conflict",
+		"conflict_path":  conflictPath,
+		"suggested_name": suggestedName,
+	})
+}
+
 func (s *Server) handleGetVFSSettings(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
@@ -1003,11 +1114,17 @@ func (s *Server) handleVFSMove(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	var req struct {
-		SrcPath string `json:"src_path"`
-		DstDir  string `json:"dst_dir"`
+		SrcPath    string `json:"src_path"`
+		DstDir     string `json:"dst_dir"`
+		OnConflict string `json:"on_conflict"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "移动参数格式非法")
+		return
+	}
+	policy, polErr := normalizeConflictPolicy(req.OnConflict, conflictAsk)
+	if polErr != nil {
+		writeJSONError(w, http.StatusBadRequest, polErr.Error())
 		return
 	}
 	if hasDotDotSegment(req.SrcPath) || hasDotDotSegment(req.DstDir) {
@@ -1056,26 +1173,43 @@ func (s *Server) handleVFSMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dstPath := stdpath.Join(cleanDstDir, stdpath.Base(cleanSrc))
-	if dstPath == cleanSrc {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": dstPath})
+	origDstPath := stdpath.Join(cleanDstDir, stdpath.Base(cleanSrc))
+	if origDstPath == cleanSrc {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": origDstPath})
 		return
 	}
-	if _, statErr := s.cfg.VFS.Stat(ctx, dstPath); statErr == nil {
-		writeJSONError(w, http.StatusConflict, "目标文件夹下已存在同名条目")
+	_, finalDstPath, skip, suggested, cErr := resolveVFSConflict(ctx, s.cfg.VFS, cleanDstDir, stdpath.Base(cleanSrc), policy)
+	if errors.Is(cErr, errs.ErrConflict) {
+		writeConflictJSON(w, finalDstPath, suggested)
+		return
+	}
+	if cErr != nil {
+		writeJSONError(w, errs.HTTPStatus(cErr), cErr.Error())
+		return
+	}
+	if skip {
+		s.RecordAuditEvent(srcBind.Mount.AccountID, "vfs", "vfs_move", origDstPath, time.Since(start), nil, "conflict=skip")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              true,
+			"skipped":         true,
+			"conflict_action": conflictSkip,
+			"src_path":        cleanSrc,
+			"path":            origDstPath,
+		})
 		return
 	}
 
-	err = s.cfg.VFS.MoveOrRename(ctx, cleanSrc, dstPath)
-	s.RecordAuditEvent(srcBind.Mount.AccountID, "vfs", "vfs_move", dstPath, time.Since(start), err, "")
+	err = s.cfg.VFS.MoveOrRename(ctx, cleanSrc, finalDstPath)
+	s.RecordAuditEvent(srcBind.Mount.AccountID, "vfs", "vfs_move", finalDstPath, time.Since(start), err, "")
 	if err != nil {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"src_path": cleanSrc,
-		"path":     dstPath,
+		"ok":              true,
+		"src_path":        cleanSrc,
+		"path":            finalDstPath,
+		"conflict_action": policy,
 	})
 }
 
@@ -1089,12 +1223,18 @@ func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
 	defer metaCancel()
 
 	var req struct {
-		SrcPath string `json:"src_path"`
-		DstDir  string `json:"dst_dir"`
-		NewName string `json:"new_name"`
+		SrcPath    string `json:"src_path"`
+		DstDir     string `json:"dst_dir"`
+		NewName    string `json:"new_name"`
+		OnConflict string `json:"on_conflict"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "复制参数格式非法")
+		return
+	}
+	policy, polErr := normalizeConflictPolicy(req.OnConflict, conflictAsk)
+	if polErr != nil {
+		writeJSONError(w, http.StatusBadRequest, polErr.Error())
 		return
 	}
 	if hasDotDotSegment(req.SrcPath) || hasDotDotSegment(req.DstDir) {
@@ -1157,10 +1297,27 @@ func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
 
 	dstPath := stdpath.Join(cleanDstDir, leafName)
 	if dstPath == cleanSrc && strings.TrimSpace(req.NewName) == "" {
-		dstPath = stdpath.Join(cleanDstDir, appendCopySuffix(leafName))
+		leafName = appendCopySuffix(leafName)
 	}
-	if _, statErr := s.cfg.VFS.Stat(metaCtx, dstPath); statErr == nil {
-		writeJSONError(w, http.StatusConflict, "目标位置已存在同名文件")
+	_, dstPath, skip, suggested, cErr := resolveVFSConflict(metaCtx, s.cfg.VFS, cleanDstDir, leafName, policy)
+	if errors.Is(cErr, errs.ErrConflict) {
+		writeConflictJSON(w, dstPath, suggested)
+		return
+	}
+	if cErr != nil {
+		writeJSONError(w, errs.HTTPStatus(cErr), cErr.Error())
+		return
+	}
+	if skip {
+		s.RecordAuditEvent(dstBind.Mount.AccountID, "vfs", "vfs_copy", dstPath, time.Since(start), nil, "conflict=skip")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              true,
+			"skipped":         true,
+			"conflict_action": conflictSkip,
+			"src_path":        cleanSrc,
+			"dst_path":        dstPath,
+			"bytes_copied":    0,
+		})
 		return
 	}
 
@@ -1237,10 +1394,11 @@ func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"src_path":     cleanSrc,
-		"dst_path":     dstPath,
-		"bytes_copied": size,
+		"ok":              true,
+		"src_path":        cleanSrc,
+		"dst_path":        dstPath,
+		"bytes_copied":    size,
+		"conflict_action": policy,
 	})
 }
 

@@ -582,6 +582,7 @@ func toVFSEntry(cleanVFSPath string, raw driver.Entry) driver.Entry {
 		Size:    raw.Size,
 		ModTime: raw.ModTime,
 		IsDir:   raw.IsDir,
+		Hash:    raw.Hash,
 	}
 }
 

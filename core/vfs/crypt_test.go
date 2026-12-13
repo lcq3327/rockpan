@@ -307,3 +307,160 @@ func TestCryptDriverTamperAndTruncationDetection(t *testing.T) {
 		t.Fatalf("密文比特翻转攻击必须触发 ErrPermission 认证拒绝，实际 err=%v", corruptErr)
 	}
 }
+
+func TestCryptDriverPartialScopePrefixMixedPlainAndSecret(t *testing.T) {
+	ctx := context.Background()
+	for _, encNames := range []bool{true, false} {
+		rawCloud := fakedriver.New("acc-partial", "139Yun", nil)
+		salt, err := GenerateCryptSalt()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 非法越界 ScopePrefix 必须被拒绝。
+		if _, badErr := NewCryptDriver(rawCloud, CryptOptions{
+			Passphrase:  "partial-scope-pass-2026",
+			Salt:        salt,
+			ScopePrefix: "/私密保险箱/../越界",
+			KDF:         fastTestCryptKDF(),
+		}); badErr == nil {
+			t.Fatalf("期望拒绝包含 .. 的非法 ScopePrefix")
+		}
+
+		cd, err := NewCryptDriver(rawCloud, CryptOptions{
+			Passphrase:   "partial-scope-pass-2026",
+			Salt:         salt,
+			EncryptNames: encNames,
+			ScopePrefix:  "/私密保险箱",
+			KDF:          fastTestCryptKDF(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cd.Close(ctx)
+
+		if cd.ScopePrefix() != "/私密保险箱" {
+			t.Fatalf("ScopePrefix 期望 /私密保险箱，实际=%q", cd.ScopePrefix())
+		}
+		if cd.InScope("/公开笔记.md") || !cd.InScope("/私密保险箱") || !cd.InScope("/私密保险箱/机密/合同.pdf") {
+			t.Fatalf("InScope 范围判定异常")
+		}
+
+		// 1. 新建前根目录列表即自动可见「私密保险箱」，进入保险箱返回空切片无报错。
+		rootEntries, err := cd.List(ctx, "/")
+		if err != nil || len(rootEntries) != 1 || rootEntries[0].Name != "私密保险箱" || !rootEntries[0].IsDir {
+			t.Fatalf("局部加密根目录应自动合成可见「私密保险箱」目录，实际=%+v err=%v", rootEntries, err)
+		}
+		vaultInitList, err := cd.List(ctx, "/私密保险箱")
+		if err != nil || len(vaultInitList) != 0 {
+			t.Fatalf("未落盘前的保险箱目录 List 期望空切片，实际=%+v err=%v", vaultInitList, err)
+		}
+
+		// 2. 明文区写入与列表直通底盘。
+		plainNote := []byte("# 公开会议纪要 2026")
+		if err := cd.Put(ctx, "/", "公开笔记.md", bytes.NewReader(plainNote), int64(len(plainNote)), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := cd.MakeDir(ctx, "/", "工作"); err != nil {
+			t.Fatal(err)
+		}
+		plainWork := []byte("plain-work-txt")
+		if err := cd.Put(ctx, "/工作", "普通.txt", bytes.NewReader(plainWork), int64(len(plainWork)), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3. 保险箱内创建多级加密目录并写入跨多块（150KiB）机密文件。
+		if err := cd.MakeDir(ctx, "/私密保险箱", "机密"); err != nil {
+			t.Fatal(err)
+		}
+		secretLen := 150*1024 + 123
+		secretData := make([]byte, secretLen)
+		if _, err := rand.Read(secretData); err != nil {
+			t.Fatal(err)
+		}
+		copy(secretData[70000:70024], []byte("VAULT_PARTIAL_MARKER_99!"))
+		if err := cd.Put(ctx, "/私密保险箱/机密", "合同.pdf", bytes.NewReader(secretData), int64(secretLen), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+
+		// 4. 校验底层云盘：明文区零加密、保险箱外保持原名、保险箱内零明文文件名且零明文内容泄漏。
+		rawRoot, err := rawCloud.List(ctx, "/")
+		if err != nil || len(rawRoot) != 3 {
+			t.Fatalf("底层云盘根目录期望 3 项（公开笔记.md、工作、私密保险箱），实际=%+v err=%v", rawRoot, err)
+		}
+		rawNoteLk, err := rawCloud.ResolveLink(ctx, "/公开笔记.md", make(http.Header))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rcPlain, _ := rawNoteLk.OpenRange(ctx, 0, -1)
+		gotRawPlain, _ := io.ReadAll(rcPlain)
+		_ = rcPlain.Close()
+		if !bytes.Equal(gotRawPlain, plainNote) {
+			t.Fatalf("明文区文件在云端应为原始明文，实际=%q", string(gotRawPlain))
+		}
+
+		rawVaultEntries, err := rawCloud.List(ctx, "/私密保险箱")
+		if err != nil || len(rawVaultEntries) != 1 {
+			t.Fatalf("底层云盘保险箱目录下期望 1 项加密子目录，实际=%+v err=%v", rawVaultEntries, err)
+		}
+		if encNames && !strings.HasPrefix(rawVaultEntries[0].Name, cryptNamePrefix) {
+			t.Fatalf("开启文件名加密时，保险箱子目录必须加密，实际=%q", rawVaultEntries[0].Name)
+		}
+		encSubDir := "/私密保险箱/" + rawVaultEntries[0].Name
+		rawEncFiles, err := rawCloud.List(ctx, encSubDir)
+		if err != nil || len(rawEncFiles) != 1 {
+			t.Fatalf("底层保险箱子目录文件数量异常: %+v err=%v", rawEncFiles, err)
+		}
+		if encNames && strings.Contains(rawEncFiles[0].Name, "合同") {
+			t.Fatalf("云端密文文件名泄漏明文: %q", rawEncFiles[0].Name)
+		}
+		if !encNames && rawEncFiles[0].Name != "合同.pdf"+cryptContentOnlySuffix {
+			t.Fatalf("仅内容加密模式下期望带 .rpcrypt 后缀，实际=%q", rawEncFiles[0].Name)
+		}
+		rawEncLk, _ := rawCloud.ResolveLink(ctx, encSubDir+"/"+rawEncFiles[0].Name, make(http.Header))
+		rcEnc, _ := rawEncLk.OpenRange(ctx, 0, -1)
+		encBlob, _ := io.ReadAll(rcEnc)
+		_ = rcEnc.Close()
+		if bytes.Contains(encBlob, []byte("VAULT_PARTIAL_MARKER_99!")) {
+			t.Fatal("严重安全事故：保险箱云端密文中检出明文标记！")
+		}
+
+		// 5. 保险箱内跨块 Range 解密读取 & 明文区读取。
+		secretLk, err := cd.ResolveLink(ctx, "/私密保险箱/机密/合同.pdf", make(http.Header))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rcRange, err := secretLk.OpenRange(ctx, 70000, 24)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotMarker, _ := io.ReadAll(rcRange)
+		_ = rcRange.Close()
+		if string(gotMarker) != "VAULT_PARTIAL_MARKER_99!" {
+			t.Fatalf("保险箱 Range 解密不匹配: %q", string(gotMarker))
+		}
+
+		// 6. 禁止跨明/密区 Move 与保护保险箱根目录不被删改，同区移动正常。
+		if mvErr := cd.Move(ctx, "/公开笔记.md", "/私密保险箱"); !errors.Is(mvErr, errs.ErrNotSupported) {
+			t.Fatalf("明文区移入保险箱期望 ErrNotSupported，实际=%v", mvErr)
+		}
+		if mvErr := cd.Move(ctx, "/私密保险箱/机密/合同.pdf", "/工作"); !errors.Is(mvErr, errs.ErrNotSupported) {
+			t.Fatalf("保险箱移出明文区期望 ErrNotSupported，实际=%v", mvErr)
+		}
+		if rmErr := cd.Remove(ctx, "/私密保险箱"); !errors.Is(rmErr, errs.ErrPermission) {
+			t.Fatalf("删除保险箱根目录期望 ErrPermission，实际=%v", rmErr)
+		}
+		if rnErr := cd.Rename(ctx, "/私密保险箱", "其它名"); !errors.Is(rnErr, errs.ErrPermission) {
+			t.Fatalf("重命名保险箱根目录期望 ErrPermission，实际=%v", rnErr)
+		}
+		if err := cd.Move(ctx, "/公开笔记.md", "/工作"); err != nil {
+			t.Fatalf("明文区同区移动失败: %v", err)
+		}
+		if err := cd.Rename(ctx, "/私密保险箱/机密/合同.pdf", "归档合同.pdf"); err != nil {
+			t.Fatalf("保险箱同区重命名失败: %v", err)
+		}
+		if st, err := cd.Stat(ctx, "/私密保险箱/机密/归档合同.pdf"); err != nil || st.Size != int64(secretLen) {
+			t.Fatalf("保险箱重命名后 Stat 异常: %+v err=%v", st, err)
+		}
+	}
+}

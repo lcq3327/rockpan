@@ -30,10 +30,27 @@ const (
 type cryptMountEnvelope struct {
 	Enabled      bool   `json:"enabled"`
 	EncryptNames bool   `json:"encrypt_names"`
+	ScopePrefix  string `json:"scope_prefix,omitempty"`
 	SaltB64      string `json:"salt_b64"`
 	CipherB64    string `json:"cipher_b64"`
 	NonceB64     string `json:"nonce_b64"`
 	UpdatedAt    int64  `json:"updated_at"`
+}
+
+type apiStatusError struct {
+	status int
+	msg    string
+}
+
+func (e *apiStatusError) Error() string { return e.msg }
+
+func writeAPIStatusError(w http.ResponseWriter, err error) {
+	var se *apiStatusError
+	if errors.As(err, &se) {
+		writeJSONError(w, se.status, se.msg)
+		return
+	}
+	writeJSONError(w, errs.HTTPStatus(err), err.Error())
 }
 
 type cachedShareSession struct {
@@ -106,8 +123,136 @@ func (s *Server) maybeWrapCryptDriver(ctx context.Context, mountID string, baseD
 		Passphrase:   string(plainPass),
 		Salt:         salt,
 		EncryptNames: env.EncryptNames,
+		ScopePrefix:  env.ScopePrefix,
 		KDF:          kdf,
 	})
+}
+
+func (s *Server) isMountActiveInPlatform(m store.Mount) bool {
+	if s.cfg.Platform == nil {
+		return false
+	}
+	for _, am := range s.cfg.Platform.ListActiveMounts() {
+		if am.MountID == m.ID || (m.Letter != "" && strings.EqualFold(am.Letter, m.Letter)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isMountActiveInVFS(vfsPath string) bool {
+	if s.cfg.VFS == nil {
+		return false
+	}
+	for _, b := range s.cfg.VFS.ListMounts() {
+		if b.Mount.VFSPath == vfsPath {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) reloadMountBindingIfActive(ctx context.Context, m store.Mount) error {
+	wasPlatform := s.isMountActiveInPlatform(m)
+	wasVFS := s.isMountActiveInVFS(m.VFSPath)
+	if !wasPlatform && !wasVFS {
+		return nil
+	}
+	if wasPlatform && s.cfg.Platform != nil && m.Letter != "" {
+		_ = s.cfg.Platform.Unmount(ctx, m.Letter)
+	}
+	if s.cfg.VFS != nil {
+		s.cfg.VFS.Unmount(m.VFSPath)
+	}
+	if wasPlatform {
+		return s.ActivateMount(ctx, m)
+	}
+	return s.activateVFSOnly(ctx, m)
+}
+
+func (s *Server) applyMountCryptConfig(
+	ctx context.Context,
+	m store.Mount,
+	enabled bool,
+	encryptNames bool,
+	scopePrefix *string,
+	passphrase string,
+	reloadVFS bool,
+) (cryptMountEnvelope, error) {
+	if s.cfg.Store == nil || s.cfg.Vault == nil {
+		return cryptMountEnvelope{}, &apiStatusError{http.StatusServiceUnavailable, "存储或保险箱服务不可用"}
+	}
+	prev, hasPrev := s.loadCryptMountEnvelope(ctx, m.ID)
+
+	resolvedScope := ""
+	if scopePrefix != nil {
+		normScope, err := vfs.NormalizeCryptScopePrefix(*scopePrefix)
+		if err != nil {
+			return cryptMountEnvelope{}, &apiStatusError{http.StatusBadRequest, err.Error()}
+		}
+		resolvedScope = normScope
+	} else if hasPrev {
+		resolvedScope = prev.ScopePrefix
+	}
+
+	var env cryptMountEnvelope
+	env.Enabled = enabled
+	env.EncryptNames = encryptNames
+	env.ScopePrefix = resolvedScope
+	env.UpdatedAt = time.Now().Unix()
+
+	if hasPrev && prev.SaltB64 != "" {
+		env.SaltB64 = prev.SaltB64
+	} else {
+		salt, err := vfs.GenerateCryptSalt()
+		if err != nil {
+			return cryptMountEnvelope{}, &apiStatusError{http.StatusInternalServerError, err.Error()}
+		}
+		env.SaltB64 = base64.RawStdEncoding.EncodeToString(salt)
+	}
+
+	if enabled {
+		pass := strings.TrimSpace(passphrase)
+		if pass == "" {
+			if hasPrev && prev.CipherB64 != "" && prev.NonceB64 != "" {
+				env.CipherB64 = prev.CipherB64
+				env.NonceB64 = prev.NonceB64
+			} else {
+				return cryptMountEnvelope{}, &apiStatusError{http.StatusBadRequest, "首次开启透明加密视图必须设置至少 6 位加密口令"}
+			}
+		} else {
+			if len(pass) < 6 {
+				return cryptMountEnvelope{}, &apiStatusError{http.StatusBadRequest, "加密口令长度至少为 6 个字符"}
+			}
+			passBytes := []byte(pass)
+			cipherBlob, nonce, err := s.cfg.Vault.SealCredential("crypt:"+m.ID, passBytes)
+			vault.WipeBytes(passBytes)
+			if err != nil {
+				return cryptMountEnvelope{}, &apiStatusError{http.StatusInternalServerError, err.Error()}
+			}
+			env.CipherB64 = base64.RawStdEncoding.EncodeToString(cipherBlob)
+			env.NonceB64 = base64.RawStdEncoding.EncodeToString(nonce)
+		}
+	} else if hasPrev {
+		// 关闭透明加密视图时保留原盐与密文信封，便于后续无需重新初始化即可恢复同一加密目录视图。
+		env.CipherB64 = prev.CipherB64
+		env.NonceB64 = prev.NonceB64
+	}
+
+	rawJSON, err := json.Marshal(env)
+	if err != nil {
+		return cryptMountEnvelope{}, &apiStatusError{http.StatusInternalServerError, err.Error()}
+	}
+	if err := s.cfg.Store.SetPref(ctx, prefCryptMountPrefix+m.ID, string(rawJSON)); err != nil {
+		return cryptMountEnvelope{}, &apiStatusError{http.StatusInternalServerError, err.Error()}
+	}
+
+	if reloadVFS {
+		if err := s.reloadMountBindingIfActive(ctx, m); err != nil {
+			return cryptMountEnvelope{}, &apiStatusError{http.StatusBadGateway, "更新加密配置成功，但热重载挂载失败: " + err.Error()}
+		}
+	}
+	return env, nil
 }
 
 func (s *Server) handleConfigureMountCrypt(w http.ResponseWriter, r *http.Request, mntID string) {
@@ -124,99 +269,35 @@ func (s *Server) handleConfigureMountCrypt(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	var req struct {
-		Enabled      bool   `json:"enabled"`
-		Passphrase   string `json:"passphrase"`
-		EncryptNames bool   `json:"encrypt_names"`
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 8*1024))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "读取请求失败")
+		return
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+	defer vault.WipeBytes(bodyBytes)
+
+	var req struct {
+		Enabled      bool    `json:"enabled"`
+		Passphrase   string  `json:"passphrase"`
+		EncryptNames bool    `json:"encrypt_names"`
+		ScopePrefix  *string `json:"scope_prefix"`
+	}
+	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "参数格式非法")
 		return
 	}
 
-	prev, hasPrev := s.loadCryptMountEnvelope(ctx, mntID)
-	var env cryptMountEnvelope
-	env.Enabled = req.Enabled
-	env.EncryptNames = req.EncryptNames
-	env.UpdatedAt = time.Now().Unix()
-
-	if hasPrev && prev.SaltB64 != "" {
-		env.SaltB64 = prev.SaltB64
-	} else {
-		salt, err := vfs.GenerateCryptSalt()
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		env.SaltB64 = base64.RawStdEncoding.EncodeToString(salt)
-	}
-
-	if req.Enabled {
-		pass := strings.TrimSpace(req.Passphrase)
-		if pass == "" {
-			if hasPrev && prev.CipherB64 != "" && prev.NonceB64 != "" {
-				env.CipherB64 = prev.CipherB64
-				env.NonceB64 = prev.NonceB64
-			} else {
-				writeJSONError(w, http.StatusBadRequest, "首次开启透明加密视图必须设置至少 6 位加密口令")
-				return
-			}
-		} else {
-			if len(pass) < 6 {
-				writeJSONError(w, http.StatusBadRequest, "加密口令长度至少为 6 个字符")
-				return
-			}
-			passBytes := []byte(pass)
-			cipherBlob, nonce, err := s.cfg.Vault.SealCredential("crypt:"+mntID, passBytes)
-			vault.WipeBytes(passBytes)
-			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			env.CipherB64 = base64.RawStdEncoding.EncodeToString(cipherBlob)
-			env.NonceB64 = base64.RawStdEncoding.EncodeToString(nonce)
-		}
-	} else if hasPrev {
-		// 关闭透明加密视图时保留原盐与密文信封，便于后续无需重新初始化即可恢复同一加密目录视图。
-		env.CipherB64 = prev.CipherB64
-		env.NonceB64 = prev.NonceB64
-	}
-
-	rawJSON, err := json.Marshal(env)
+	env, err := s.applyMountCryptConfig(ctx, m, req.Enabled, req.EncryptNames, req.ScopePrefix, req.Passphrase, true)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeAPIStatusError(w, err)
 		return
-	}
-	if err := s.cfg.Store.SetPref(ctx, prefCryptMountPrefix+mntID, string(rawJSON)); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	// 若该挂载当前已在 VFS 中激活，立即热重载挂载绑定使加解密视图即时生效。
-	wasMountedInVFS := false
-	if s.cfg.VFS != nil {
-		for _, b := range s.cfg.VFS.ListMounts() {
-			if b.Mount.VFSPath == m.VFSPath {
-				wasMountedInVFS = true
-				break
-			}
-		}
-	}
-	if wasMountedInVFS {
-		if s.cfg.Platform != nil && m.Letter != "" {
-			_ = s.cfg.Platform.Unmount(ctx, m.Letter)
-		}
-		s.cfg.VFS.Unmount(m.VFSPath)
-		if err := s.ActivateMount(ctx, m); err != nil {
-			writeJSONError(w, http.StatusBadGateway, "更新加密配置成功，但热重载挂载失败: "+err.Error())
-			return
-		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
 		"crypt_enabled":       env.Enabled,
 		"crypt_encrypt_names": env.EncryptNames,
+		"crypt_scope_prefix":  env.ScopePrefix,
 	})
 }
 
