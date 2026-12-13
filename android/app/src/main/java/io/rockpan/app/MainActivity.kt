@@ -61,9 +61,13 @@ class MainActivity : Activity() {
                     if (host == "127.0.0.1" || host == "localhost") {
                         return false
                     }
-                    // 外部认证链接统一移交系统浏览器打开，防止外站页面在主 WebView 内访问本机会话
-                    runCatching {
-                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                    // 外部认证链接统一移交 Chrome Custom Tabs / 系统浏览器打开，防止外站页面在主 WebView 内访问本机会话
+                    if (uri.scheme.equals("https", ignoreCase = true)) {
+                        launchExternalAuthBrowser(uri)
+                    } else {
+                        runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        }
                     }
                     return true
                 }
@@ -91,6 +95,18 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
+        setIntent(intent)
+        if (isOAuthReturnDeepLink(intent)) {
+            if (this::webView.isInitialized) {
+                runOnUiThread {
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('rockpan:oauth-return'))",
+                        null
+                    )
+                }
+            }
+            return
+        }
         val pairUri = extractPairDeepLink(intent) ?: return
         bootPool.execute {
             runCatching {
@@ -143,6 +159,42 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun isOAuthReturnDeepLink(intent: Intent?): Boolean {
+        val data = intent?.data ?: return false
+        return data.scheme.equals("rockpan", ignoreCase = true) &&
+            data.host.equals("oauth-done", ignoreCase = true)
+    }
+
+    private fun launchExternalAuthBrowser(uri: Uri): Boolean {
+        if (!uri.scheme.equals("https", ignoreCase = true)) {
+            return false
+        }
+        val host = uri.host?.lowercase()?.trim() ?: ""
+        if (host.isEmpty()) {
+            return false
+        }
+        if (host == "oplist.org" || host.endsWith(".oplist.org") ||
+            host == "extscreen.com" || host.endsWith(".extscreen.com")
+        ) {
+            return false
+        }
+
+        // 零依赖复用系统 Chrome Custom Tabs，免登录重输即可直接选用手机已登录 Google 账号。
+        val customTabExtras = Bundle().apply {
+            putBinder("android.support.customtabs.extra.SESSION", null)
+            putInt("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
+            putInt("android.support.customtabs.extra.SHARE_STATE", 2)
+        }
+        val customTabIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            putExtras(customTabExtras)
+        }
+        if (runCatching { startActivity(customTabIntent) }.isSuccess) {
+            return true
+        }
+        return runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }.isSuccess
+    }
+
     private fun extractPairDeepLink(intent: Intent?): String? {
         val data = intent?.data ?: return null
         if (data.scheme.equals("rockpan", ignoreCase = true) &&
@@ -164,6 +216,14 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun getDeviceInfo(): String {
             return CoreBridge.buildRuntimeHints(applicationContext, foregroundRunning = true).toString()
+        }
+
+        @JavascriptInterface
+        fun openExternalUrl(rawUrl: String): Boolean {
+            val clean = rawUrl.trim()
+            if (clean.isEmpty()) return false
+            val uri = runCatching { Uri.parse(clean) }.getOrNull() ?: return false
+            return launchExternalAuthBrowser(uri)
         }
 
         @JavascriptInterface

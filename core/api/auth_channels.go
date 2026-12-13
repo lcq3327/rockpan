@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -546,31 +547,49 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 			sess.authURL = gdrive.BuildAuthorizeURL(cid, redirectURI, stateNonce, challenge)
 		}
 		sess.qrDataURL = encodeQRDataURL(sess.authURL)
-		sess.message = "请扫描上方二维码或复制官方授权链接完成授权；若页面未能自动返回，可将跳转后的完整回调地址粘贴到下方"
+		sess.message = "请点击「在浏览器中打开」完成官方登录授权（授权后自动回环挂盘）；也可扫码或复制链接在其他浏览器中打开"
 
 		cbMux := http.NewServeMux()
 		cbMux.HandleFunc("/callback", func(cw http.ResponseWriter, cr *http.Request) {
+			writeCBHTML := func(status int, success bool, title, detail string) {
+				cw.Header().Set("Content-Type", "text/html; charset=utf-8")
+				cw.Header().Set("Cache-Control", "no-store")
+				cw.WriteHeader(status)
+				_, _ = cw.Write([]byte(renderOAuthCallbackHTML(success, title, detail)))
+			}
+
 			if cr.URL.Query().Get("state") != stateNonce {
-				http.Error(cw, "State mismatch", http.StatusBadRequest)
+				writeCBHTML(http.StatusBadRequest, false, "授权状态校验失败", "回调 state 参数与当前授权会话不匹配，请返回 RockPan 重新发起登录授权。")
+				return
+			}
+			if errParam := strings.TrimSpace(cr.URL.Query().Get("error")); errParam != "" {
+				errDesc := strings.TrimSpace(cr.URL.Query().Get("error_description"))
+				detail := "官方授权已取消或未完成：" + vault.Redact(errParam)
+				if errDesc != "" {
+					detail += " (" + vault.Redact(errDesc) + ")"
+				}
+				sess.mu.Lock()
+				if sess.state != "confirmed" {
+					sess.state = "error"
+					sess.message = fmt.Sprintf("官方授权未完成（%s），请重新发起授权", vault.Redact(errParam))
+				}
+				sess.mu.Unlock()
+				go sess.closeCallbackServer()
+				writeCBHTML(http.StatusOK, false, "授权已取消或未完成", detail)
 				return
 			}
 			code := strings.TrimSpace(cr.URL.Query().Get("code"))
 			if code == "" {
-				http.Error(cw, "Missing authorization code", http.StatusBadRequest)
+				writeCBHTML(http.StatusBadRequest, false, "未收到授权码", "官方回调未携带授权码 code，请返回 RockPan 重新发起登录授权。")
 				return
 			}
 			exCtx, exCancel := context.WithTimeout(context.Background(), 35*time.Second)
 			defer exCancel()
 			if exErr := s.completeOAuthCodeExchange(exCtx, sess, code); exErr != nil {
-				cw.Header().Set("Content-Type", "text/plain; charset=utf-8")
-				cw.Header().Set("Cache-Control", "no-store")
-				cw.WriteHeader(http.StatusBadGateway)
-				_, _ = cw.Write([]byte("RockPan 换取令牌失败：" + vault.Redact(exErr.Error())))
+				writeCBHTML(http.StatusBadGateway, false, "换取授权令牌失败", "RockPan 换取令牌失败："+vault.Redact(exErr.Error()))
 				return
 			}
-			cw.Header().Set("Content-Type", "text/html; charset=utf-8")
-			cw.Header().Set("Cache-Control", "no-store")
-			_, _ = cw.Write([]byte(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>RockPan 授权成功</title></head><body><h2>RockPan 授权成功并已完成加密挂盘</h2><p>窗口将自动关闭；如浏览器未自动关闭，可手动关闭此标签页返回客户端。</p><script>window.close();</script></body></html>`))
+			writeCBHTML(http.StatusOK, true, "RockPan 授权成功并已完成加密挂盘", "即将自动返回 RockPan 客户端；如页面未自动关闭，可点击下方按钮或手动关闭标签页。")
 		})
 		cbSrv := &http.Server{Handler: cbMux, ReadHeaderTimeout: 10 * time.Second}
 		sess.cbSrv = cbSrv
@@ -1041,6 +1060,54 @@ func encodeQRDataURL(content string) string {
 		return ""
 	}
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+}
+
+func renderOAuthCallbackHTML(success bool, title, detail string) string {
+	escTitle := html.EscapeString(strings.TrimSpace(title))
+	escDetail := html.EscapeString(strings.TrimSpace(detail))
+	badgeText := "授权成功"
+	badgeColor := "#1B7A34"
+	autoCloseJS := "true"
+	if !success {
+		badgeText = "未完成"
+		badgeColor = "#C81E1E"
+		autoCloseJS = "false"
+	}
+	return fmt.Sprintf(`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%s</title>
+<style>
+body{margin:0;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#f5f5f7;color:#111;display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box}
+.card{max-width:440px;width:100%%;background:#fff;border-radius:14px;padding:24px;box-shadow:0 6px 24px rgba(0,0,0,.08)}
+.badge{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;color:#fff;background:%s;margin-bottom:12px}
+h1{margin:0 0 10px;font-size:20px;line-height:1.35}
+p{margin:0 0 18px;font-size:14px;line-height:1.6;color:#444;word-break:break-word}
+.btn{display:inline-block;padding:10px 18px;border-radius:10px;background:#0064d2;color:#fff;text-decoration:none;font-size:14px;font-weight:600}
+</style>
+</head>
+<body>
+<div class="card">
+<span class="badge">%s</span>
+<h1>%s</h1>
+<p>%s</p>
+<a class="btn" href="rockpan://oauth-done">返回 RockPan 应用</a>
+</div>
+<script>
+(function(){
+  if (/Android/i.test(navigator.userAgent || '')) {
+    setTimeout(function(){ window.location.href = 'rockpan://oauth-done'; }, 150);
+    return;
+  }
+  if (%s) {
+    setTimeout(function(){ window.close(); }, 400);
+  }
+})();
+</script>
+</body>
+</html>`, escTitle, badgeColor, badgeText, escTitle, escDetail, autoCloseJS)
 }
 
 func maskPhoneHint(phone string) string {

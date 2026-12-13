@@ -792,3 +792,141 @@ func TestBaiduZeroConfigPassportQRAndWoPanNativeQR(t *testing.T) {
 		t.Fatalf("联通纯 Go 扫码加密入库凭据异常: %+v", wpAdd)
 	}
 }
+
+func TestGoogleDriveBrowserOAuthCallbackSuccessCancelAndOpenURL(t *testing.T) {
+	gdrive.Register()
+	restoreEmpty := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{})
+	defer restoreEmpty()
+
+	const (
+		gdCID  = "GD_BROWSER_CID_TEST"
+		gdCSec = "GD_BROWSER_SECRET_TEST_123"
+	)
+
+	gTokenMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"gd_browser_at","refresh_token":"gd_browser_rt_ok"}`))
+	}))
+	defer gTokenMock.Close()
+
+	var openedMu sync.Mutex
+	var openedURLs []string
+	srv, st, v := newS803TestServer(t, func(cfg *Config) {
+		cfg.GoogleTokenEndpoint = gTokenMock.URL
+		cfg.OAuthHTTPClient = gTokenMock.Client()
+		cfg.OpenURLFn = func(target string) error {
+			openedMu.Lock()
+			openedURLs = append(openedURLs, target)
+			openedMu.Unlock()
+			return nil
+		}
+	})
+
+	if resp, _ := callS803API(t, srv, http.MethodPost, "/api/settings/oauth-apps", map[string]any{
+		"driver":        "GoogleDrive",
+		"client_id":     gdCID,
+		"client_secret": gdCSec,
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("保存 Google OAuth 失败: %d", resp.StatusCode)
+	}
+
+	// 1. 验证点击式 /api/open-url 允许官方授权地址与 Google Cloud 控制台地址，但继续拦截 oplist.org。
+	for _, allowed := range []string{
+		"https://accounts.google.com/o/oauth2/v2/auth?client_id=test&scope=drive",
+		"https://console.cloud.google.com/apis/credentials",
+	} {
+		r, body := callS803API(t, srv, http.MethodPost, "/api/open-url", map[string]any{"url": allowed})
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("合法官方地址 %s 期望 200，实际=%d %s", allowed, r.StatusCode, string(body))
+		}
+	}
+	if r, _ := callS803API(t, srv, http.MethodPost, "/api/open-url", map[string]any{"url": "https://api.oplist.org/"}); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("oplist.org 地址必须仍被 400 拦截，实际=%d", r.StatusCode)
+	}
+	openedMu.Lock()
+	if len(openedURLs) != 2 {
+		openedMu.Unlock()
+		t.Fatalf("期望触发 2 次 OpenURLFn，实际=%v", openedURLs)
+	}
+	openedMu.Unlock()
+
+	// 2. 启动 Google Drive 会话，模拟成功回调（携带 rockpan://oauth-done 返回页）与入库。
+	useProxyFalse := false
+	st1Resp, st1Raw := callS803API(t, srv, http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     "GoogleDrive",
+		"method":     "oauth_browser",
+		"use_proxy":  &useProxyFalse,
+		"auto_mount": false,
+	})
+	if st1Resp.StatusCode != http.StatusOK {
+		t.Fatalf("启动 Google OAuth 失败: %d %s", st1Resp.StatusCode, string(st1Raw))
+	}
+	var dto1 DriveConnectSessionDTO
+	_ = json.Unmarshal(st1Raw, &dto1)
+	u1, _ := url.Parse(dto1.AuthURL)
+	state1 := u1.Query().Get("state")
+
+	cbOK, err := (&http.Client{}).Get(dto1.RedirectURI + "?state=" + url.QueryEscape(state1) + "&code=ok_code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cbOKRaw, _ := io.ReadAll(cbOK.Body)
+	_ = cbOK.Body.Close()
+	if cbOK.StatusCode != http.StatusOK || !strings.Contains(string(cbOKRaw), "rockpan://oauth-done") {
+		t.Fatalf("成功回调页应返回 200 且包含 rockpan://oauth-done，实际 code=%d body=%s", cbOK.StatusCode, string(cbOKRaw))
+	}
+
+	_, pollOKRaw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/"+dto1.ConnectID+"/status", nil)
+	var pollOK DriveConnectSessionDTO
+	_ = json.Unmarshal(pollOKRaw, &pollOK)
+	if pollOK.State != "confirmed" || pollOK.AccountID == "" {
+		t.Fatalf("成功回调后期望 confirmed，实际=%+v", pollOK)
+	}
+	cred, _ := st.GetCredential(context.Background(), pollOK.AccountID)
+	plain, _ := v.OpenCredential(pollOK.AccountID, cred.Cipher, cred.Nonce)
+	var savedAdd map[string]any
+	_ = json.Unmarshal(plain, &savedAdd)
+	if savedAdd["refresh_token"] != "gd_browser_rt_ok" || savedAdd["use_online_api"] != false {
+		t.Fatalf("Google 浏览器授权入库凭据异常: %+v", savedAdd)
+	}
+
+	// 3. 再次启动会话，模拟用户取消授权且附带 XSS 字符的 error_description，验证立即转 error 且 HTML 安全转义。
+	st2Resp, st2Raw := callS803API(t, srv, http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     "GoogleDrive",
+		"method":     "oauth_browser",
+		"use_proxy":  &useProxyFalse,
+		"auto_mount": false,
+	})
+	if st2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("启动第二次 Google OAuth 失败: %d %s", st2Resp.StatusCode, string(st2Raw))
+	}
+	var dto2 DriveConnectSessionDTO
+	_ = json.Unmarshal(st2Raw, &dto2)
+	u2, _ := url.Parse(dto2.AuthURL)
+	state2 := u2.Query().Get("state")
+
+	cbCancel, err := (&http.Client{}).Get(dto2.RedirectURI + "?state=" + url.QueryEscape(state2) + "&error=access_denied&error_description=" + url.QueryEscape("<script>alert(1)</script>"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cbCancelRaw, _ := io.ReadAll(cbCancel.Body)
+	_ = cbCancel.Body.Close()
+	cbCancelHTML := string(cbCancelRaw)
+	if cbCancel.StatusCode != http.StatusOK {
+		t.Fatalf("取消授权回调期望 200（供浏览器拉回应用），实际=%d", cbCancel.StatusCode)
+	}
+	if !strings.Contains(cbCancelHTML, "rockpan://oauth-done") {
+		t.Fatalf("取消授权页缺少 rockpan://oauth-done 深链: %s", cbCancelHTML)
+	}
+	if strings.Contains(cbCancelHTML, "<script>alert(1)</script>") {
+		t.Fatalf("安全违规：回调页面未对 error_description 进行 HTML 转义: %s", cbCancelHTML)
+	}
+
+	_, pollCancelRaw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/"+dto2.ConnectID+"/status", nil)
+	var pollCancel DriveConnectSessionDTO
+	_ = json.Unmarshal(pollCancelRaw, &pollCancel)
+	if pollCancel.State != "error" || !strings.Contains(pollCancel.Message, "access_denied") {
+		t.Fatalf("取消授权后会话状态期望立即置为 error 且含 access_denied，实际=%+v", pollCancel)
+	}
+}

@@ -1514,14 +1514,3 @@ func isLoopbackHostPort(hostPort string) bool {
 	ip := net.ParseIP(h)
 	return ip != nil && ip.IsLoopback()
 }
-
-func defaultOpenBrowser(targetURL string) error {
-	switch runtime.GOOS {
-	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
-	case "linux":
-		return exec.Command("xdg-open", targetURL).Start()
-	default:
-		return errors.New("unsupported platform browser launcher")
-	}
-}

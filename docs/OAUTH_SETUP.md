@@ -13,7 +13,12 @@ RockPan 源码仓严格遵守**零密钥入库**红线：公开代码与公开 C
 | 网盘 | 开放平台入口 | 应用类型与关键设置 | 获取字段 |
 |---|---|---|---|
 | **百度网盘** | [百度网盘开放平台](https://pan.baidu.com/union) | 创建「软件/桌面」应用，开通 `basic` 与 `netdisk` 权限，回调地址填 `http://127.0.0.1` | `AppKey` (`CLIENT_ID`)、`SecretKey` (`CLIENT_SECRET`) |
-| **Google Drive** | [Google Cloud Console](https://console.cloud.google.com/apis/credentials) | 启用 **Google Drive API**；创建「**桌面应用（Desktop app）**」OAuth 2.0 客户端 ID（天然放行动态端口 `http://127.0.0.1:<port>/callback`） | `客户端 ID`、`客户端密钥` |
+| **Google Drive** | [Google Cloud Console](https://console.cloud.google.com/apis/credentials) | 启用 **Google Drive API**；在 OAuth 同意屏幕点击 **Publish App（发布生产）**（小范围自用/亲友 ≤100 人免付费审核，仅首次提示「未验证应用 → 高级 → 继续」，不发布则 `refresh_token` 仅 7 天有效）；创建「**桌面应用（Desktop app）**」OAuth 2.0 客户端 ID（天然放行动态端口 `http://127.0.0.1:<port>/callback`） | `客户端 ID`、`客户端密钥` |
+
+### 统一三端网页授权与安卓拉回体验
+
+- **Windows / Linux 桌面端**：在添加向导点击「在浏览器中打开 谷歌云盘 授权」，即通过系统原生默认浏览器完成 Google 登录（支持自动或按需开启本机代理），回调 `http://127.0.0.1:<port>/callback` 后自动 PKCE 换码、加密入库并关闭标签页/完成挂盘。
+- **Android 端**：通过零闭源依赖的 **Chrome Custom Tabs** 拉起系统浏览器，天然复用手机 Chrome 已登录的 Google 账号选号授权（免重新输密码）；回调页自动触发 `rockpan://oauth-done` 深链把 RockPan 拉回前台并即时刷新授权结果。
 
 ---
 

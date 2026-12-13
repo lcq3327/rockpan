@@ -483,6 +483,7 @@ export class APIError extends Error {
 export interface AndroidHostBridge {
   hapticTick?: () => void
   openKeepAliveSettings?: (intentAction: string, vendorComponent?: string) => boolean
+  openExternalUrl?: (url: string) => boolean
   getDeviceInfo?: () => string
 }
 

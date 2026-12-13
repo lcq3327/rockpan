@@ -26,13 +26,16 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- 支持系统相机扫描电脑端 rockpan://pair 二维码后直接唤起配对 -->
+            <!-- 支持系统相机扫描电脑端 rockpan://pair 二维码以及系统浏览器 OAuth 回调 rockpan://oauth-done 返回主界面 -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:host="pair"
+                    android:scheme="rockpan" />
+                <data
+                    android:host="oauth-done"
                     android:scheme="rockpan" />
             </intent-filter>
         </activity>

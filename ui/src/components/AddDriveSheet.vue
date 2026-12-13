@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   ArrowLeft,
   Check,
@@ -9,6 +9,7 @@ import {
   ChevronUp,
   Cloud,
   Copy,
+  ExternalLink,
   FolderCheck,
   HardDrive,
   KeyRound,
@@ -68,6 +69,7 @@ const selectedProvider = ref<DriveConnectProviderDTO | null>(null)
 const activeMethod = ref<DriveConnectMethodKey>('native_qr')
 const session = ref<DriveConnectSessionDTO | null>(null)
 const busy = ref(false)
+const openingBrowser = ref(false)
 const oauthSaving = ref(false)
 const statusError = ref('')
 const copiedAuthLink = ref(false)
@@ -101,6 +103,10 @@ let copyResetTimer: number | null = null
 const isDevMode = computed(
   () => Boolean(props.developerMode || catalog.value?.developer_mode)
 )
+const isAndroidHost = computed(
+  () => typeof window !== 'undefined' && Boolean(window.RockPanAndroid)
+)
+const isGoogleProvider = computed(() => selectedProvider.value?.driver === 'GoogleDrive')
 
 const isOAuthCapable = computed(() =>
   Boolean(selectedProvider.value && OAUTH_APP_DRIVERS.has(selectedProvider.value.driver))
@@ -166,6 +172,7 @@ function resetProviderState() {
   clearCopyTimer()
   session.value = null
   busy.value = false
+  openingBrowser.value = false
   oauthSaving.value = false
   statusError.value = ''
   copiedAuthLink.value = false
@@ -476,6 +483,66 @@ async function copyAuthURL() {
   }
 }
 
+async function openExternalAuthURL(rawURL: string, successToast: string) {
+  const clean = rawURL.trim()
+  if (!clean.startsWith('https://')) {
+    statusError.value = '仅支持跳转合法的 https:// 官方授权页面'
+    return
+  }
+  openingBrowser.value = true
+  statusError.value = ''
+  try {
+    const androidBridge = typeof window !== 'undefined' ? window.RockPanAndroid : undefined
+    if (typeof androidBridge?.openExternalUrl === 'function') {
+      if (androidBridge.openExternalUrl(clean)) {
+        emit('notify', 'info', successToast)
+        return
+      }
+    }
+    await api.openExternalURL(clean)
+    emit('notify', 'info', successToast)
+  } catch (err) {
+    statusError.value =
+      err instanceof Error ? err.message : '拉起系统浏览器失败，请点击下方「复制授权链接」手动在浏览器打开'
+  } finally {
+    openingBrowser.value = false
+  }
+}
+
+async function openAuthInBrowser() {
+  if (
+    !session.value?.auth_url ||
+    session.value.state === 'error' ||
+    session.value.state === 'expired'
+  ) {
+    await startPrimaryFlow()
+  }
+  const authUrl = session.value?.auth_url?.trim() || ''
+  if (!authUrl) return
+  const toastMsg = isAndroidHost.value
+    ? '已在系统浏览器打开授权页面（可复用已登录 Google 账号），完成后自动返回'
+    : '已在系统浏览器打开官方授权页，完成后将自动回环挂盘'
+  await openExternalAuthURL(authUrl, toastMsg)
+}
+
+async function pollNowIfWaiting() {
+  if (!props.open || activeMethod.value !== 'oauth_browser') return
+  const cid = session.value?.connect_id
+  const st = session.value?.state
+  if (!cid || (st !== 'waiting' && st !== 'scanned')) return
+  try {
+    const next = await api.pollDriveConnect(cid)
+    session.value = next
+    if (next.state === 'confirmed') {
+      handleConfirmedSession(next)
+    } else if (next.state === 'expired' || next.state === 'error') {
+      stopPolling()
+    }
+  } catch {
+    // 返回前台首拍网络抖动时保留定时器继续兜底
+  }
+}
+
 async function submitSmsStart() {
   const prov = selectedProvider.value
   if (!prov || busy.value) return
@@ -653,7 +720,24 @@ watch(
   { immediate: true }
 )
 
+function handleWindowOAuthReturn() {
+  void pollNowIfWaiting()
+}
+
+function handleVisibilityReturn() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    void pollNowIfWaiting()
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('rockpan:oauth-return', handleWindowOAuthReturn)
+  document.addEventListener('visibilitychange', handleVisibilityReturn)
+})
+
 onUnmounted(() => {
+  window.removeEventListener('rockpan:oauth-return', handleWindowOAuthReturn)
+  document.removeEventListener('visibilitychange', handleVisibilityReturn)
   stopPolling()
   clearCopyTimer()
 })
@@ -821,7 +905,12 @@ onUnmounted(() => {
 
         <p class="add-drive__status-text">
           <template v-if="needsOAuthBeforeConnect">
-            请先在下方填写并保存 {{ selectedProvider.name }} 自建 OAuth 应用凭据后生成官方授权码
+            <template v-if="isGoogleProvider">
+              首次连接需配置一次 Google Cloud 桌面应用凭据（非手动填 Token），保存后即可直接跳转浏览器完成 Google 登录
+            </template>
+            <template v-else>
+              请先在下方填写并保存 {{ selectedProvider.name }} 自建 OAuth 应用凭据后生成官方授权码
+            </template>
           </template>
           <template v-else>
             {{ session?.message || selectedProvider.primary_hint }}
@@ -869,26 +958,38 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div v-if="!needsOAuthBeforeConnect" class="add-drive__actions-row">
+        <div v-if="!needsOAuthBeforeConnect" class="add-drive__actions-col">
           <button
             type="button"
-            class="rp-btn rp-btn--secondary"
-            :disabled="busy"
-            @click="startPrimaryFlow"
+            class="rp-btn rp-btn--primary add-drive__primary-browser-btn"
+            :disabled="busy || openingBrowser"
+            @click="openAuthInBrowser"
           >
-            <RefreshCw :size="16" :stroke-width="1.5" />
-            <span>{{ session?.auth_url ? '刷新授权码' : '生成授权二维码' }}</span>
+            <Loader2 v-if="openingBrowser" :size="16" :stroke-width="1.5" class="add-drive__spin" />
+            <ExternalLink v-else :size="16" :stroke-width="1.5" />
+            <span>在浏览器中打开 {{ selectedProvider.name }} 授权</span>
           </button>
-          <button
-            v-if="session?.auth_url"
-            type="button"
-            class="rp-btn rp-btn--primary"
-            @click="copyAuthURL"
-          >
-            <Check v-if="copiedAuthLink" :size="16" :stroke-width="1.5" />
-            <Copy v-else :size="16" :stroke-width="1.5" />
-            <span>{{ copiedAuthLink ? '已复制链接' : '复制授权链接' }}</span>
-          </button>
+          <div class="add-drive__actions-row">
+            <button
+              v-if="session?.auth_url"
+              type="button"
+              class="rp-btn rp-btn--secondary"
+              @click="copyAuthURL"
+            >
+              <Check v-if="copiedAuthLink" :size="16" :stroke-width="1.5" />
+              <Copy v-else :size="16" :stroke-width="1.5" />
+              <span>{{ copiedAuthLink ? '已复制链接' : '复制授权链接' }}</span>
+            </button>
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary"
+              :disabled="busy"
+              @click="startPrimaryFlow"
+            >
+              <RefreshCw :size="16" :stroke-width="1.5" />
+              <span>{{ session?.auth_url ? '刷新授权码' : '生成授权二维码' }}</span>
+            </button>
+          </div>
         </div>
 
         <div v-if="session?.auth_url" class="add-drive__oauth-fallback">
@@ -1064,6 +1165,25 @@ onUnmounted(() => {
             <template v-else>
               一次录入自建开放平台应用的 Client ID 与 Client Secret 后将加密存入本地保险箱，后续添加同盘无需重复填写。
             </template>
+          </div>
+          <div v-if="isGoogleProvider" class="add-drive__oauth-guide">
+            <div class="add-drive__oauth-guide-title">
+              {{ isAndroidHost ? '安卓/桌面通用 Google Cloud 配置（仅需 1 次）' : 'Google Cloud 配置指南（仅需 1 次）' }}
+            </div>
+            <ol class="add-drive__oauth-guide-list">
+              <li>启用 <strong>Google Drive API</strong>，并将 OAuth 同意屏幕设为 <strong>Production</strong>（避免 7 天过期）。</li>
+              <li>创建 <strong>Desktop app（桌面应用）</strong> 类型的 OAuth 2.0 客户端，天然放行本机回环回调。</li>
+              <li>将生成的 Client ID 与 Client Secret 填入下方，之后直接点击「在浏览器中打开」选号登录即可。</li>
+            </ol>
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary"
+              :disabled="openingBrowser"
+              @click="openExternalAuthURL('https://console.cloud.google.com/apis/credentials', '已在浏览器打开 Google Cloud 凭据控制台')"
+            >
+              <ExternalLink :size="15" :stroke-width="1.5" />
+              <span>前往 Google Cloud 凭据控制台</span>
+            </button>
           </div>
           <div class="add-drive__field">
             <label class="rp-label" for="add-oauth-client-id">Client ID</label>
@@ -1430,6 +1550,46 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
+}
+
+.add-drive__actions-col {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+}
+
+.add-drive__primary-browser-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.add-drive__oauth-guide {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+}
+
+.add-drive__oauth-guide-title {
+  font-size: var(--text-footnote);
+  font-weight: 700;
+  color: var(--color-label-primary);
+}
+
+.add-drive__oauth-guide-list {
+  margin: 0;
+  padding-left: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+  line-height: 1.5;
 }
 
 .add-drive__primary-cta {
