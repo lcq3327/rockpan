@@ -6,8 +6,10 @@ import {
   Cloud,
   HardDrive,
   Lock,
+  Minimize2,
   PanelLeftClose,
   PanelLeftOpen,
+  Pin,
   Plus,
   Settings,
   Share2,
@@ -32,6 +34,9 @@ const props = withDefaults(
     drawerMode?: boolean
     drawerOpen?: boolean
     internalDrag?: InternalDragPayload | null
+    vaultProtected?: boolean
+    desktopBridgeReady?: boolean
+    minimizeToTray?: boolean
   }>(),
   {
     activeTransfersCount: 0,
@@ -39,7 +44,10 @@ const props = withDefaults(
     collapsed: false,
     drawerMode: false,
     drawerOpen: false,
-    internalDrag: null
+    internalDrag: null,
+    vaultProtected: false,
+    desktopBridgeReady: false,
+    minimizeToTray: false
   }
 )
 
@@ -50,6 +58,9 @@ const emit = defineEmits<{
   openDriveSettings: [driveId: string]
   toggleCollapse: []
   closeDrawer: []
+  lockVault: []
+  toggleMinimizeToTray: []
+  enterMiniMode: []
   dropOnDrive: [
     payload: {
       targetDrive: DriveEntityDTO
@@ -430,6 +441,41 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
         <Settings :size="18" :stroke-width="1.6" />
         <span v-if="drawerMode || !collapsed" class="rp-sidebar__item-text">设置</span>
       </button>
+
+      <div v-if="vaultProtected || desktopBridgeReady" class="rp-sidebar__util-row">
+        <button
+          v-if="vaultProtected"
+          type="button"
+          class="rp-sidebar__util-btn"
+          aria-label="立即锁定保险箱"
+          title="锁定保险箱（清零内存密钥并卸载盘符）"
+          @click="emit('lockVault')"
+        >
+          <Lock :size="15" :stroke-width="1.6" />
+        </button>
+        <template v-if="desktopBridgeReady">
+          <button
+            type="button"
+            class="rp-sidebar__util-btn"
+            :class="{ 'rp-sidebar__util-btn--active': minimizeToTray }"
+            :aria-pressed="minimizeToTray"
+            aria-label="关闭按钮最小化到系统托盘"
+            :title="minimizeToTray ? '关闭时最小化到托盘（已开启）' : '关闭时直接退出（点击改为最小化到托盘）'"
+            @click="emit('toggleMinimizeToTray')"
+          >
+            <Pin :size="15" :stroke-width="1.6" />
+          </button>
+          <button
+            type="button"
+            class="rp-sidebar__util-btn"
+            aria-label="切换为迷你网速悬浮窗"
+            title="切换迷你网速窗"
+            @click="emit('enterMiniMode')"
+          >
+            <Minimize2 :size="15" :stroke-width="1.6" />
+          </button>
+        </template>
+      </div>
     </footer>
   </aside>
 </template>
@@ -788,5 +834,47 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 
 .rp-sidebar__speed-sep {
   color: var(--color-label-group);
+}
+
+.rp-sidebar__util-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  padding-top: var(--space-1);
+}
+
+.rp-sidebar--collapsed .rp-sidebar__util-row {
+  flex-direction: column;
+}
+
+.rp-sidebar__util-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-secondary);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-press),
+    color var(--dur-fast) var(--ease-press);
+}
+
+.rp-sidebar__util-btn:hover {
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-primary);
+}
+
+.rp-sidebar__util-btn--active {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
+.rp-sidebar__util-btn:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
 }
 </style>

@@ -7,9 +7,7 @@ import {
   Lock,
   Maximize2,
   Menu,
-  Minimize2,
   Pause,
-  Pin,
   Play,
   RefreshCw,
   Send,
@@ -195,7 +193,10 @@ const layoutMode = computed<'desktop' | 'tablet' | 'phone'>(() => {
   return 'desktop'
 })
 
+const vaultProtected = computed(() => Boolean(vaultStatus.value?.has_master_password))
 const isWideDesktop = computed(() => viewportWidth.value >= 1180 && layoutMode.value === 'desktop')
+const isDriveWorkspace = computed(() => activeNav.value === 'drives' && drives.value.length > 0)
+const showTabletToolbar = computed(() => layoutMode.value === 'tablet' && !isDriveWorkspace.value)
 
 watch(layoutMode, (nextMode) => {
   if (nextMode !== 'tablet') {
@@ -1078,22 +1079,27 @@ onUnmounted(() => {
       :drawer-mode="layoutMode === 'tablet'"
       :drawer-open="drawerOpen"
       :internal-drag="internalDragState"
+      :vault-protected="vaultProtected"
+      :desktop-bridge-ready="desktopBridgeReady"
+      :minimize-to-tray="minimizeToTray"
       @select="selectNav"
       @select-drive="handleSelectDrive"
       @add-drive="openAddDrive()"
       @open-drive-settings="openDriveSettings"
       @toggle-collapse="sidebarCollapsed = !sidebarCollapsed"
       @close-drawer="drawerOpen = false"
+      @lock-vault="handleLockVault"
+      @toggle-minimize-to-tray="toggleMinimizeToTray"
+      @enter-mini-mode="toggleMiniMode(true)"
       @drop-on-drive="handleSidebarDropOnDrive"
       @drop-forbidden="(msg) => showBanner('warn', msg)"
     />
 
     <div class="rp-stage">
-      <!-- 桌面端 & 平板端顶栏导航 -->
-      <header v-if="layoutMode !== 'phone'" class="rp-toolbar">
+      <!-- 平板非工作区顶栏导航（桌面端已去除顶部横幅，工作区平板抽屉入口集成至地址栏左侧） -->
+      <header v-if="showTabletToolbar" class="rp-toolbar">
         <div class="rp-toolbar__left">
           <button
-            v-if="layoutMode === 'tablet'"
             type="button"
             class="rp-toolbar__icon-btn"
             aria-label="打开网盘导航侧栏"
@@ -1114,41 +1120,24 @@ onUnmounted(() => {
           />
         </div>
 
-        <div class="rp-toolbar__right">
-          <button
-            v-if="vaultStatus?.has_master_password"
-            type="button"
-            class="rp-toolbar__icon-btn"
-            aria-label="立即锁定保险箱"
-            title="锁定保险箱（清零内存密钥并卸载盘符）"
-            @click="handleLockVault"
-          >
-            <Lock :size="16" :stroke-width="1.6" />
-          </button>
-          <template v-if="desktopBridgeReady">
-            <button
-              type="button"
-              class="rp-toolbar__icon-btn"
-              :class="{ 'rp-toolbar__icon-btn--active': minimizeToTray }"
-              :aria-pressed="minimizeToTray"
-              aria-label="关闭按钮最小化到系统托盘"
-              :title="minimizeToTray ? '关闭时最小化到托盘（已开启）' : '关闭时直接退出（点击改为最小化到托盘）'"
-              @click="toggleMinimizeToTray"
-            >
-              <Pin :size="16" :stroke-width="1.6" />
-            </button>
-            <button
-              type="button"
-              class="rp-toolbar__icon-btn"
-              aria-label="切换为迷你网速悬浮窗"
-              title="切换迷你网速窗"
-              @click="toggleMiniMode(true)"
-            >
-              <Minimize2 :size="16" :stroke-width="1.6" />
-            </button>
-          </template>
-        </div>
+        <div class="rp-toolbar__right" aria-hidden="true" />
       </header>
+
+      <!-- 无顶栏模式下仅在触发瞬态提示时浮现状态胶囊 -->
+      <div
+        v-if="layoutMode !== 'phone' && !showTabletToolbar && pillToast && pillToast.message"
+        class="rp-floating-toast"
+        role="status"
+        aria-live="polite"
+      >
+        <RpStatusPill
+          :toast="pillToast"
+          :summary="xferSummary"
+          :active-count="activeTransfersCount"
+          @open-transfers="selectNav('transfers')"
+          @dismiss-toast="pillToast = null"
+        />
+      </div>
 
       <!-- 手机竖屏可折叠大标题导航栏（适配顶部安全区） -->
       <header
@@ -1167,10 +1156,15 @@ onUnmounted(() => {
       </header>
 
       <div class="rp-workspace">
-        <main ref="mainEl" class="rp-main" @scroll.passive="handleMainScroll">
+        <main
+          ref="mainEl"
+          class="rp-main"
+          :class="{ 'rp-main--workspace': isDriveWorkspace && layoutMode !== 'phone' }"
+          @scroll.passive="handleMainScroll"
+        >
           <div
             class="rp-container"
-            :class="{ 'rp-container--workspace': activeNav === 'drives' && drives.length > 0 }"
+            :class="{ 'rp-container--workspace': isDriveWorkspace }"
           >
             <div
               v-if="layoutMode === 'phone'"
@@ -1255,6 +1249,7 @@ onUnmounted(() => {
               @select-drive="handleSelectDrive"
               @open-add-drive="openAddDrive"
               @open-drive-settings="openDriveSettings"
+              @open-drawer="drawerOpen = true"
               @reload="loadAll"
               @select-file="handleSelectFile"
               @open-properties="handleOpenProperties"
@@ -1748,14 +1743,17 @@ onUnmounted(() => {
   color: var(--color-label-primary);
 }
 
-.rp-toolbar__icon-btn--active {
-  background-color: var(--color-accent-tint);
-  color: var(--color-accent-text);
-}
-
 .rp-toolbar__icon-btn:focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: 2px;
+}
+
+.rp-floating-toast {
+  position: fixed;
+  right: var(--space-6);
+  bottom: var(--space-8);
+  z-index: 60;
+  pointer-events: auto;
 }
 
 .rp-workspace {
@@ -1823,6 +1821,10 @@ onUnmounted(() => {
   min-width: 0;
   overflow-y: auto;
   padding: var(--space-4) var(--space-6);
+}
+
+.rp-main--workspace {
+  padding: var(--space-3) var(--space-4);
 }
 
 .rp-shell--phone .rp-main {

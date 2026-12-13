@@ -3,6 +3,7 @@ import { computed, nextTick, reactive, ref, watch } from 'vue'
 import {
   Activity,
   Check,
+  HardDrive,
   KeyRound,
   Lock,
   RefreshCw,
@@ -52,6 +53,7 @@ const proxyModeOptions: SegmentedOption[] = [
 ]
 
 const busy = ref(false)
+const mountingDrive = ref(false)
 const renamingVolume = ref(false)
 const detectingProxy = ref(false)
 const testingCustomProxy = ref(false)
@@ -215,6 +217,31 @@ async function handleApplyVolumeName() {
     formError.value = err instanceof Error ? err.message : '更新本地挂载盘名称失败'
   } finally {
     renamingVolume.value = false
+  }
+}
+
+async function handleToggleMount() {
+  const d = props.drive
+  if (!d || d.is_temp_share || mountingDrive.value || busy.value) return
+  formError.value = ''
+  mountingDrive.value = true
+  try {
+    const res = await api.mountDrive(d.id, { enable: !d.mounted })
+    if (res.letter) {
+      form.letter = res.letter
+    }
+    emit(
+      'notify',
+      res.mounted ? 'success' : 'info',
+      res.mounted
+        ? `已挂载至本地盘符 ${res.letter || d.letter || ''}`
+        : `已断开盘符 ${res.letter || d.letter || ''}`
+    )
+    emit('saved', { ...d, mounted: res.mounted, letter: res.letter || d.letter })
+  } catch (err) {
+    formError.value = err instanceof Error ? err.message : '切换本地盘符挂载失败'
+  } finally {
+    mountingDrive.value = false
   }
 }
 
@@ -463,6 +490,37 @@ function handleRelogin() {
             </div>
           </div>
           <p class="rp-hint">{{ selectedProfileDesc }}</p>
+
+          <div class="rp-ds__switch-row">
+            <div>
+              <div class="rp-ds__switch-title">本地挂载状态</div>
+              <div class="rp-ds__switch-sub rp-tabular">
+                {{
+                  drive.mounted
+                    ? `当前本地挂载状态：已挂载 ${drive.letter || '本地磁盘'}`
+                    : '当前本地挂载状态：未挂载本地盘符'
+                }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="rp-btn"
+              :class="drive.mounted ? 'rp-btn--secondary' : 'rp-btn--primary'"
+              :disabled="mountingDrive || busy"
+              @click="handleToggleMount"
+            >
+              <HardDrive :size="15" :stroke-width="1.6" />
+              <span class="rp-tabular">
+                {{
+                  mountingDrive
+                    ? '处理中…'
+                    : drive.mounted
+                      ? `已挂载 ${drive.letter || ''}（断开）`
+                      : '立即挂载盘符'
+                }}
+              </span>
+            </button>
+          </div>
 
           <div class="rp-ds__switch-row">
             <div>

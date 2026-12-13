@@ -1162,6 +1162,21 @@ func isPathInCryptScope(cryptEnabled bool, scopePrefix, relPath string) bool {
 	return cleanRel == cleanScope || strings.HasPrefix(cleanRel, cleanScope+"/")
 }
 
+// driveBreadcrumbRootLabel 根据挂载状态与盘符/挂载点构造地址栏根面包屑文案，不暴露网盘显示名称。
+func driveBreadcrumbRootLabel(mounted bool, letter string) string {
+	if !mounted {
+		return "/"
+	}
+	clean := strings.TrimRight(strings.TrimSpace(letter), "\\/")
+	if len(clean) == 2 && clean[1] == ':' && ((clean[0] >= 'A' && clean[0] <= 'Z') || (clean[0] >= 'a' && clean[0] <= 'z')) {
+		return strings.ToUpper(clean) + `\`
+	}
+	if strings.HasPrefix(clean, "/") {
+		return clean
+	}
+	return "/"
+}
+
 func (s *Server) handleListDriveFiles(w http.ResponseWriter, r *http.Request, driveID string) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), vfsBrowserListTimeout)
@@ -1265,11 +1280,8 @@ func (s *Server) handleListDriveFiles(w http.ResponseWriter, r *http.Request, dr
 		return cmp < 0
 	})
 
-	driveTitle := driveID
-	if acc, err := s.cfg.Store.GetAccount(ctx, binding.Mount.AccountID); err == nil && strings.TrimSpace(acc.Label) != "" {
-		driveTitle = acc.Label
-	}
-	crumbs := []BrowserBreadcrumb{{Label: driveTitle, Path: "/"}}
+	rootLabel := driveBreadcrumbRootLabel(s.isDriveMounted(binding.Mount), binding.Mount.Letter)
+	crumbs := []BrowserBreadcrumb{{Label: rootLabel, Path: "/"}}
 	if relDir != "/" {
 		cur := ""
 		for _, seg := range strings.Split(strings.TrimPrefix(relDir, "/"), "/") {

@@ -4579,9 +4579,13 @@ func TestDriveEntityUnifiedAPIAndPartialPrivateVault(t *testing.T) {
 		t.Fatalf("GET files 不应暴露内部 vfs_path: %s", string(lsRaw))
 	}
 	var lsOut struct {
-		Entries []DriveFileEntryDTO `json:"entries"`
+		Breadcrumbs []BrowserBreadcrumb `json:"breadcrumbs"`
+		Entries     []DriveFileEntryDTO `json:"entries"`
 	}
 	_ = json.Unmarshal(lsRaw, &lsOut)
+	if len(lsOut.Breadcrumbs) != 1 || lsOut.Breadcrumbs[0].Label != "/" || lsOut.Breadcrumbs[0].Path != "/" {
+		t.Fatalf("未挂载盘根目录面包屑应仅显示 / 而不显示网盘名称，实际=%+v", lsOut.Breadcrumbs)
+	}
 	if len(lsOut.Entries) < 2 || !lsOut.Entries[0].IsDir || lsOut.Entries[0].Name != "私密保险箱" || !lsOut.Entries[0].InCryptScope {
 		t.Fatalf("GET files 首项应为在加密域内的「私密保险箱」目录，实际=%+v", lsOut.Entries)
 	}
@@ -4597,11 +4601,28 @@ func TestDriveEntityUnifiedAPIAndPartialPrivateVault(t *testing.T) {
 		t.Fatalf("GET files 搜索保险箱失败: %d %s", qResp.StatusCode, string(qRaw))
 	}
 	var qOut struct {
-		Entries []DriveFileEntryDTO `json:"entries"`
+		Breadcrumbs []BrowserBreadcrumb `json:"breadcrumbs"`
+		Entries     []DriveFileEntryDTO `json:"entries"`
 	}
 	_ = json.Unmarshal(qRaw, &qOut)
+	if len(qOut.Breadcrumbs) != 2 || qOut.Breadcrumbs[0].Label != "/" || qOut.Breadcrumbs[1].Label != "私密保险箱" {
+		t.Fatalf("子目录面包屑不应包含网盘名称，实际=%+v", qOut.Breadcrumbs)
+	}
 	if len(qOut.Entries) != 1 || qOut.Entries[0].Name != "绝密备忘.md" || !qOut.Entries[0].InCryptScope {
 		t.Fatalf("保险箱搜索解密视图异常: %+v", qOut.Entries)
+	}
+
+	// 已挂载盘 (acc2 -> Y:) 的面包屑根应直接显示盘符挂载路径 Y:\。
+	ls2Resp, ls2Raw := doReq(http.MethodGet, "/api/drives/"+acc2+"/files?path=/", nil)
+	if ls2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET acc2 files 失败: %d %s", ls2Resp.StatusCode, string(ls2Raw))
+	}
+	var ls2Out struct {
+		Breadcrumbs []BrowserBreadcrumb `json:"breadcrumbs"`
+	}
+	_ = json.Unmarshal(ls2Raw, &ls2Out)
+	if len(ls2Out.Breadcrumbs) != 1 || ls2Out.Breadcrumbs[0].Label != `Y:\` || ls2Out.Breadcrumbs[0].Path != "/" {
+		t.Fatalf("已挂载盘根目录面包屑应显示挂载路径 Y:\\，实际=%+v", ls2Out.Breadcrumbs)
 	}
 
 	// 5. 同名冲突策略 on_conflict（upload + /api/vfs/copy + /api/vfs/move）。
@@ -5160,6 +5181,25 @@ func TestDriveConnectEngineAndNativeWebView2HttpOnlyCapture(t *testing.T) {
 	})
 	if vFileResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("将文件当预设目录校验应返回 400，实际=%d", vFileResp.StatusCode)
+	}
+}
+
+func TestDriveBreadcrumbRootLabel(t *testing.T) {
+	cases := []struct {
+		mounted bool
+		letter  string
+		want    string
+	}{
+		{mounted: true, letter: "r:", want: `R:\`},
+		{mounted: true, letter: `Z:\`, want: `Z:\`},
+		{mounted: true, letter: "/mnt/rockpan/", want: "/mnt/rockpan"},
+		{mounted: false, letter: "R:", want: "/"},
+		{mounted: false, letter: "", want: "/"},
+	}
+	for _, tc := range cases {
+		if got := driveBreadcrumbRootLabel(tc.mounted, tc.letter); got != tc.want {
+			t.Fatalf("driveBreadcrumbRootLabel(%v, %q) = %q, want %q", tc.mounted, tc.letter, got, tc.want)
+		}
 	}
 }
 

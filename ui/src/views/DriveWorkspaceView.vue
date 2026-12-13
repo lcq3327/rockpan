@@ -22,6 +22,7 @@ import {
   LayoutGrid,
   List,
   Lock,
+  Menu,
   Plus,
   QrCode,
   RefreshCw,
@@ -101,6 +102,7 @@ const emit = defineEmits<{
   selectDrive: [driveId: string]
   openAddDrive: [driver?: string]
   openDriveSettings: [driveId: string]
+  openDrawer: []
   reload: []
   selectFile: [payload: { drive: DriveEntityDTO; entry: DriveFileEntryDTO } | null]
   openProperties: [payload: { drive: DriveEntityDTO; entry: DriveFileEntryDTO }]
@@ -266,6 +268,46 @@ const pickerState = reactive<{
 const activeDrive = computed<DriveEntityDTO | null>(() => {
   if (props.drives.length === 0) return null
   return props.drives.find((d) => d.id === props.selectedDriveId) ?? props.drives[0]
+})
+
+const activeMountRoot = computed<{ label: string; isWindowsDrive: boolean; prefix: string }>(() => {
+  const drv = activeDrive.value
+  const rawLetter = (drv?.letter || '').trim()
+  if (drv?.mounted && rawLetter) {
+    const clean = rawLetter.replace(/[\\/]+$/, '')
+    if (/^[A-Za-z]:$/.test(clean)) {
+      const upper = clean.toUpperCase()
+      return { label: `${upper}\\`, isWindowsDrive: true, prefix: upper }
+    }
+    if (clean.startsWith('/')) {
+      return { label: clean, isWindowsDrive: false, prefix: clean }
+    }
+  }
+  return { label: '/', isWindowsDrive: false, prefix: '' }
+})
+
+function formatAddressPath(relPath: string): string {
+  const norm = relPath && relPath.startsWith('/') ? relPath : `/${relPath || ''}`
+  const clean = norm === '/' ? '/' : norm.replace(/\/+$/, '') || '/'
+  const root = activeMountRoot.value
+  if (root.isWindowsDrive) {
+    return clean === '/' ? root.label : `${root.prefix}${clean.replace(/\//g, '\\')}`
+  }
+  if (root.prefix) {
+    return clean === '/' ? root.prefix : `${root.prefix}${clean}`
+  }
+  return clean
+}
+
+const displayBreadcrumbs = computed(() => {
+  const rootLabel = activeMountRoot.value.label
+  const raw = breadcrumbs.value
+  if (!raw || raw.length === 0) {
+    return [{ label: rootLabel, path: '/' }]
+  }
+  return raw.map((item, idx) =>
+    idx === 0 && item.path === '/' ? { ...item, label: rootLabel } : item
+  )
 })
 
 const welcomePrimaryCards = computed<FallbackProviderCard[]>(() => {
@@ -444,7 +486,7 @@ async function fetchDirectory(targetPath: string, pushHistory = false) {
     if (seq !== dirFetchSeq || activeDrive.value?.id !== drv.id) return
     currentPath.value = res.path || '/'
     parentPath.value = res.parent_path || '/'
-    breadcrumbs.value = res.breadcrumbs ?? [{ label: drv.name, path: '/' }]
+    breadcrumbs.value = res.breadcrumbs ?? [{ label: activeMountRoot.value.label, path: '/' }]
     rawEntries.value = res.entries ?? []
     allowDelete.value = Boolean(res.allow_delete)
 
@@ -535,7 +577,7 @@ function goUp() {
 
 function enterAddressEdit() {
   if (!activeDrive.value) return
-  addressInput.value = currentPath.value || '/'
+  addressInput.value = formatAddressPath(currentPath.value || '/')
   addressEditing.value = true
   void nextTick(() => {
     addressInputEl.value?.focus()
@@ -549,10 +591,33 @@ function cancelAddressEdit() {
 
 function commitAddressEdit() {
   if (!addressEditing.value) return
-  const raw = addressInput.value.trim().replace(/\\/g, '/')
+  let raw = addressInput.value.trim().replace(/\\/g, '/')
   if (!raw) {
     addressEditing.value = false
     return
+  }
+  const root = activeMountRoot.value
+  const winDriveMatch = /^([A-Za-z]:)(\/.*)?$/.exec(raw)
+  if (winDriveMatch) {
+    const typedLetter = winDriveMatch[1].toUpperCase()
+    if (root.isWindowsDrive && typedLetter === root.prefix) {
+      raw = winDriveMatch[2] || '/'
+    } else {
+      emit(
+        'notify',
+        'warn',
+        root.isWindowsDrive
+          ? `当前网盘挂载路径为 ${root.label}，请输入 ${root.label} 或 / 开头的路径`
+          : '当前网盘未挂载本地盘符，请输入以 / 开头的云端目录路径'
+      )
+      return
+    }
+  } else if (root.prefix && !root.isWindowsDrive) {
+    if (raw === root.prefix) {
+      raw = '/'
+    } else if (raw.startsWith(`${root.prefix}/`)) {
+      raw = raw.slice(root.prefix.length) || '/'
+    }
   }
   const rawSegs = raw.split('/').filter(Boolean)
   if (rawSegs.some((s) => s === '..')) {
@@ -2189,79 +2254,19 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
       </button>
     </div>
 
-    <!-- 网盘实体头栏：盘符挂载开关 + 设置 -->
-    <header class="rp-dw__header">
-      <div class="rp-dw__drive-meta">
-        <div class="rp-dw__title-row">
-          <h2 class="rp-dw__title">{{ activeDrive.name || activeDrive.driver_title }}</h2>
-          <span class="rp-badge rp-badge--neutral">{{ activeDrive.driver_title }}</span>
-          <span v-if="activeDrive.crypt?.enabled" class="rp-badge rp-badge--ok">
-            <Lock :size="12" :stroke-width="1.8" />
-            <span>{{ activeDrive.crypt.scope_prefix ? '局部保险箱' : '全盘加密' }}</span>
-          </span>
-          <span v-if="activeDrive.read_only" class="rp-badge rp-badge--warn">只读</span>
-        </div>
-        <div v-if="activeDriveQuotaText" class="rp-dw__quota rp-tabular">
-          已用 {{ activeDriveQuotaText }}
-        </div>
-      </div>
-
-      <div class="rp-dw__header-actions">
-        <button
-          v-if="effectiveMountHint?.need_fix && !activeDrive.mounted"
-          type="button"
-          class="rp-btn rp-btn--ghost rp-dw__hint-trigger"
-          @click="showMountHintSheet = true"
-        >
-          <Wrench :size="15" :stroke-width="1.6" />
-          <span>修复盘符挂载</span>
-        </button>
-
-        <button
-          type="button"
-          class="rp-btn"
-          :class="activeDrive.mounted ? 'rp-btn--secondary' : 'rp-btn--primary'"
-          :disabled="workspaceMountBusy"
-          @click="handleToggleWorkspaceMount"
-        >
-          <HardDrive :size="16" :stroke-width="1.6" />
-          <span class="rp-tabular">
-            {{
-              workspaceMountBusy
-                ? '处理中…'
-                : activeDrive.mounted
-                  ? `已挂载 ${activeDrive.letter}（点击断开）`
-                  : `挂载盘符 ${activeDrive.letter || '自动'}`
-            }}
-          </span>
-        </button>
-
-        <button
-          v-if="layoutMode === 'desktop' && activeDrive.mounted"
-          type="button"
-          class="rp-dw__icon-btn"
-          aria-label="在系统文件管理器打开盘符"
-          title="在系统文件管理器打开"
-          @click="handleRevealMountedDrive"
-        >
-          <ExternalLink :size="17" :stroke-width="1.6" />
-        </button>
-
-        <button
-          type="button"
-          class="rp-dw__icon-btn"
-          aria-label="打开单盘设置"
-          title="网盘设置"
-          @click="emit('openDriveSettings', activeDrive.id)"
-        >
-          <Settings :size="18" :stroke-width="1.6" />
-        </button>
-      </div>
-    </header>
-
-    <!-- 首行：Windows 资源管理器范式导航 [←/→/↑/↻] + 可编辑路径地址栏 + 右侧固定常驻全盘搜索 -->
+    <!-- 首行：Windows 资源管理器范式导航 [←/→/↑/↻] + 可编辑挂载路径地址栏 + 右侧固定常驻全盘搜索 -->
     <div class="rp-dw__address-row">
       <div class="rp-dw__nav-btns">
+        <button
+          v-if="layoutMode === 'tablet'"
+          type="button"
+          class="rp-dw__icon-btn"
+          aria-label="打开网盘导航侧栏"
+          title="打开网盘导航侧栏"
+          @click="emit('openDrawer')"
+        >
+          <Menu :size="17" :stroke-width="1.6" />
+        </button>
         <button
           type="button"
           class="rp-dw__icon-btn"
@@ -2316,24 +2321,25 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
           type="text"
           class="rp-dw__address-input"
           aria-label="编辑目录路径（回车跳转，Esc 取消）"
-          placeholder="/目录路径"
+          :placeholder="activeMountRoot.isWindowsDrive ? `${activeMountRoot.label}目录路径` : '/目录路径'"
           @keydown.enter.prevent="commitAddressEdit"
           @keydown.escape.prevent="cancelAddressEdit"
           @blur="cancelAddressEdit"
         />
         <template v-else>
           <nav class="rp-dw__breadcrumbs" aria-label="路径导航">
-            <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.path">
+            <template v-for="(crumb, idx) in displayBreadcrumbs" :key="crumb.path">
               <ChevronRight v-if="idx > 0" :size="14" :stroke-width="1.6" class="rp-dw__crumb-sep" />
               <button
                 type="button"
                 class="rp-dw__crumb"
                 :class="{
-                  'rp-dw__crumb--current': idx === breadcrumbs.length - 1,
+                  'rp-dw__crumb--root': idx === 0,
+                  'rp-dw__crumb--current': idx === displayBreadcrumbs.length - 1,
                   'rp-dw__crumb--drop-target': hoverCrumbPath === crumb.path && !hoverCrumbForbidden,
                   'rp-dw__crumb--drop-forbidden': hoverCrumbPath === crumb.path && hoverCrumbForbidden
                 }"
-                :title="`打开「${crumb.path}」（支持将条目拖放到此层级）`"
+                :title="`打开「${formatAddressPath(crumb.path)}」（支持将条目拖放到此层级）`"
                 @click="navigateToPath(crumb.path)"
                 @dragover="handleCrumbDragOver(crumb.path, $event)"
                 @dragleave="handleCrumbDragLeave(crumb.path, $event)"
@@ -2584,17 +2590,76 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
       @clear-filter="filterQuery = ''"
     />
 
-    <!-- 底部状态栏 -->
+    <!-- 底部状态栏（含精简容量/加密态与盘符挂载控制） -->
     <footer class="rp-dw__statusbar" aria-label="目录状态信息">
-      <span class="rp-tabular">
-        共 {{ rawEntries.length }} 个项目<template v-if="filterQuery.trim()">（已筛选 {{ filteredEntries.length }}）</template>
-      </span>
-      <span v-if="selectedEntries.length > 0" class="rp-dw__status-sep rp-tabular">
-        已选中 {{ selectedEntries.length }} 项<template v-if="selectedFileTotalBytes > 0">（{{ formatByteSize(selectedFileTotalBytes) }}）</template>
-      </span>
-      <span v-if="clipboard && clipboard.paths.length > 0" class="rp-dw__status-clip">
-        剪贴板：{{ clipboard.mode === 'cut' ? '已剪切' : '已复制' }} {{ clipboard.paths.length }} 项（Ctrl+V 粘贴 / Esc 清除）
-      </span>
+      <div class="rp-dw__status-left">
+        <span class="rp-tabular">
+          共 {{ rawEntries.length }} 个项目<template v-if="filterQuery.trim()">（已筛选 {{ filteredEntries.length }}）</template>
+        </span>
+        <span v-if="selectedEntries.length > 0" class="rp-dw__status-sep rp-tabular">
+          已选中 {{ selectedEntries.length }} 项<template v-if="selectedFileTotalBytes > 0">（{{ formatByteSize(selectedFileTotalBytes) }}）</template>
+        </span>
+        <span v-if="clipboard && clipboard.paths.length > 0" class="rp-dw__status-clip">
+          剪贴板：{{ clipboard.mode === 'cut' ? '已剪切' : '已复制' }} {{ clipboard.paths.length }} 项（Ctrl+V 粘贴 / Esc 清除）
+        </span>
+      </div>
+
+      <div class="rp-dw__status-actions">
+        <span v-if="activeDriveQuotaText" class="rp-dw__status-quota rp-tabular">
+          已用 {{ activeDriveQuotaText }}
+        </span>
+        <span v-if="activeDrive.crypt?.enabled" class="rp-dw__status-crypt">
+          <Lock :size="12" :stroke-width="1.7" />
+          <span>{{ activeDrive.crypt.scope_prefix ? '局部保险箱' : '全盘加密' }}</span>
+        </span>
+        <button
+          v-if="effectiveMountHint?.need_fix && !activeDrive.mounted"
+          type="button"
+          class="rp-dw__status-btn rp-dw__status-btn--warn"
+          @click="showMountHintSheet = true"
+        >
+          <Wrench :size="13" :stroke-width="1.6" />
+          <span>修复挂载</span>
+        </button>
+        <button
+          type="button"
+          class="rp-dw__status-btn"
+          :class="activeDrive.mounted ? 'rp-dw__status-btn--mounted' : 'rp-dw__status-btn--primary'"
+          :disabled="workspaceMountBusy"
+          :title="activeDrive.mounted ? '点击断开本地盘符挂载' : '挂载为本地磁盘'"
+          @click="handleToggleWorkspaceMount"
+        >
+          <HardDrive :size="13" :stroke-width="1.6" />
+          <span class="rp-tabular">
+            {{
+              workspaceMountBusy
+                ? '处理中…'
+                : activeDrive.mounted
+                  ? `已挂载 ${activeDrive.letter}`
+                  : `挂载盘符 ${activeDrive.letter || '自动'}`
+            }}
+          </span>
+        </button>
+        <button
+          v-if="layoutMode === 'desktop' && activeDrive.mounted"
+          type="button"
+          class="rp-dw__status-icon-btn"
+          aria-label="在系统文件管理器打开盘符"
+          title="在系统文件管理器打开"
+          @click="handleRevealMountedDrive"
+        >
+          <ExternalLink :size="14" :stroke-width="1.6" />
+        </button>
+        <button
+          type="button"
+          class="rp-dw__status-icon-btn"
+          aria-label="打开单盘设置"
+          title="网盘设置"
+          @click="emit('openDriveSettings', activeDrive.id)"
+        >
+          <Settings :size="14" :stroke-width="1.6" />
+        </button>
+      </div>
     </footer>
 
     <!-- 拖放上传高光提示层 -->
@@ -3039,11 +3104,12 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
 /* 工作区主体样式 */
 .rp-dw {
   position: relative;
+  flex: 1;
+  min-height: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-  height: 100%;
-  min-height: calc(100vh - 8.5rem);
 }
 
 .rp-dw__phone-switcher {
@@ -3085,56 +3151,6 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
 
 .rp-dw__phone-letter {
   opacity: 0.85;
-}
-
-.rp-dw__header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-separator);
-  background-color: var(--color-bg-tertiary);
-  box-shadow: var(--shadow-card);
-}
-
-.rp-dw__drive-meta {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  min-width: 0;
-}
-
-.rp-dw__title-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.rp-dw__title {
-  margin: 0;
-  font-size: var(--text-title-2);
-  font-weight: 700;
-  color: var(--color-label-primary);
-}
-
-.rp-dw__quota {
-  font-size: var(--text-caption);
-  color: var(--color-label-secondary);
-}
-
-.rp-dw__header-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.rp-dw__hint-trigger {
-  color: var(--color-orange-text);
 }
 
 .rp-dw__address-row {
@@ -3233,6 +3249,10 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
   color: var(--color-label-primary);
 }
 
+.rp-dw__crumb--root {
+  font-family: var(--font-mono);
+}
+
 .rp-dw__crumb--current {
   color: var(--color-label-primary);
   font-weight: 700;
@@ -3303,7 +3323,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-3);
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
   padding: var(--space-1) var(--space-3);
   border-radius: var(--radius-sm);
   border: 1px solid var(--color-separator);
@@ -3312,15 +3333,104 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
   font-size: var(--text-caption);
 }
 
+.rp-dw__status-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
 .rp-dw__status-sep {
   color: var(--color-label-primary);
   font-weight: 600;
 }
 
 .rp-dw__status-clip {
-  margin-left: auto;
   color: var(--color-accent-text);
   font-weight: 600;
+}
+
+.rp-dw__status-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+.rp-dw__status-quota {
+  color: var(--color-label-secondary);
+}
+
+.rp-dw__status-crypt {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-green-tint);
+  color: var(--color-green-text);
+  font-weight: 600;
+}
+
+.rp-dw__status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 1.75rem;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-primary);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-press),
+    border-color var(--dur-fast) var(--ease-press);
+}
+
+.rp-dw__status-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.rp-dw__status-btn--primary {
+  background-color: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+}
+
+.rp-dw__status-btn--mounted {
+  background-color: var(--color-bg-secondary);
+  border-color: var(--color-separator);
+  color: var(--color-label-primary);
+}
+
+.rp-dw__status-btn--warn {
+  background-color: var(--color-orange-tint);
+  border-color: var(--color-orange);
+  color: var(--color-orange-text);
+}
+
+.rp-dw__status-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.75rem;
+  min-height: 1.75rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-secondary);
+  cursor: pointer;
+}
+
+.rp-dw__status-icon-btn:hover {
+  background-color: var(--color-bg-secondary);
+  border-color: var(--color-separator);
+  color: var(--color-label-primary);
 }
 
 .rp-dw__del-list {
