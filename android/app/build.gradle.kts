@@ -11,8 +11,8 @@ android {
         applicationId = "io.rockpan.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.3.0"
+        versionCode = 210
+        versionName = "2.1.0"
 
         ndk {
             // 对齐设计方案 §22.8：由 cmd/rockpan-android -buildmode=c-shared 产出对应 ABI 的 librockpan.so

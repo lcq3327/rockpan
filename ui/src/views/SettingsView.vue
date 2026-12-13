@@ -22,6 +22,7 @@ import {
   Smartphone,
   Stethoscope,
   Trash2,
+  Upload,
   Wifi
 } from 'lucide-vue-next'
 import {
@@ -29,6 +30,7 @@ import {
   type DetectedPlayerItem,
   type ExternalRPCPresetItem,
   type LANGatewayStatus,
+  type MigrationImportSummaryDTO,
   type NetworkPolicyDTO,
   type PairedPeerItem,
   type PairQRCreateResponse,
@@ -277,6 +279,89 @@ async function handleSubmitMasterPassword() {
     emit('notify', 'error', err instanceof Error ? err.message : '更新主密码配置失败')
   } finally {
     vaultBusy.value = false
+  }
+}
+
+// .rpbak 五域加密迁移向导
+const migTab = ref<'export' | 'import'>('export')
+const migTabOptions: SegmentedOption[] = [
+  { value: 'export', label: '导出迁移包 (.rpbak)' },
+  { value: 'import', label: '从 .rpbak 恢复' }
+]
+const migExportPass = ref('')
+const migExportConfirm = ref('')
+const migExportBusy = ref(false)
+const migImportFile = ref<File | null>(null)
+const migImportPass = ref('')
+const migConflictPolicy = ref<'skip' | 'overwrite'>('skip')
+const migImportBusy = ref(false)
+const migFileInputEl = ref<HTMLInputElement | null>(null)
+const migImportSummary = ref<MigrationImportSummaryDTO | null>(null)
+
+function handleMigFileChanged(ev: Event) {
+  const input = ev.target as HTMLInputElement | null
+  migImportFile.value = input?.files?.[0] ?? null
+}
+
+async function handleExportMigrationBundle() {
+  const trimmed = migExportPass.value.trim()
+  if (Array.from(trimmed).length < 12) {
+    emit('notify', 'warn', '一次性迁移口令长度至少为 12 位字符')
+    return
+  }
+  if (migExportPass.value !== migExportConfirm.value) {
+    emit('notify', 'warn', '两次输入的迁移口令不一致')
+    return
+  }
+  migExportBusy.value = true
+  try {
+    const res = await api.exportMigrationBundle(migExportPass.value)
+    migExportPass.value = ''
+    migExportConfirm.value = ''
+    emit(
+      'notify',
+      'success',
+      `已导出五域加密迁移包「${res.filename}」(${Math.max(1, Math.round(res.size_bytes / 1024))} KiB)`
+    )
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '导出 .rpbak 迁移包失败')
+  } finally {
+    migExportBusy.value = false
+  }
+}
+
+async function handleImportMigrationBundle() {
+  if (!migImportFile.value) {
+    emit('notify', 'warn', '请先选择要恢复的 .rpbak 迁移文件')
+    return
+  }
+  if (Array.from(migImportPass.value.trim()).length < 12) {
+    emit('notify', 'warn', '请输入至少 12 位一次性迁移解密口令')
+    return
+  }
+  migImportBusy.value = true
+  try {
+    const sum = await api.importMigrationBundle({
+      file: migImportFile.value,
+      passphrase: migImportPass.value,
+      conflictPolicy: migConflictPolicy.value
+    })
+    migImportSummary.value = sum
+    migImportPass.value = ''
+    migImportFile.value = null
+    if (migFileInputEl.value) {
+      migFileInputEl.value.value = ''
+    }
+    emit(
+      'notify',
+      'success',
+      `迁移恢复完成：账号 ${sum.accounts_restored} 个、挂载 ${sum.mounts_restored} 条、备份规则 ${sum.backups_restored} 条（已重封 ${sum.vault_domains_sealed.length} 类密域）`
+    )
+    void loadVaultStatus()
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '导入 .rpbak 迁移包失败')
+  } finally {
+    migImportBusy.value = false
   }
 }
 
@@ -952,6 +1037,132 @@ onMounted(async () => {
                 />
               </template>
             </RpRow>
+          </RpInsetList>
+
+          <RpInsetList
+            title="换机加密迁移包（.rpbak 五域重封）"
+            footer="采用 Argon2id（64 MiB / 3 轮 / 4 线程）与 AES-256-GCM(AAD) 封装全部 5 类保险箱密域（网盘凭据、透明加密口令、外链 RPC 密钥、局域网 WebDAV 凭据、设备配对码）及备份限速策略；导出/导入均强制要求 ≥12 位一次性口令，且导入失败不会污染已有配置。"
+          >
+            <RpRow
+              title="跨设备 1 分钟无缝迁出与重封恢复"
+              subtitle="在新设备先完成保险箱解锁，再导入旧机导出的 .rpbak 即可自动以新设备硬件密钥重封所有凭据"
+              status-dot="ok"
+            >
+              <template #icon>
+                <FileArchive :size="18" :stroke-width="1.6" />
+              </template>
+            </RpRow>
+
+            <div class="rp-pair-panel">
+              <div class="rp-vault-seg-wrap">
+                <RpSegmented
+                  :model-value="migTab"
+                  :options="migTabOptions"
+                  aria-label="选择迁移包导出或导入模式"
+                  :disabled="migExportBusy || migImportBusy"
+                  @update:model-value="(val) => (migTab = val as 'export' | 'import')"
+                />
+              </div>
+
+              <form v-if="migTab === 'export'" class="rp-mig-form" @submit.prevent="handleExportMigrationBundle">
+                <div class="rp-pair-panel__row">
+                  <div class="rp-pair-panel__field">
+                    <label class="rp-label" for="mig-export-pass">
+                      一次性迁移口令（当前 {{ Array.from(migExportPass.trim()).length }}/12+ 位）
+                    </label>
+                    <input
+                      id="mig-export-pass"
+                      v-model="migExportPass"
+                      type="password"
+                      class="rp-input"
+                      autocomplete="new-password"
+                      placeholder="请设定至少 12 位临时高强度口令"
+                      :disabled="migExportBusy"
+                    />
+                  </div>
+                  <div class="rp-pair-panel__field">
+                    <label class="rp-label" for="mig-export-confirm">确认迁移口令</label>
+                    <input
+                      id="mig-export-confirm"
+                      v-model="migExportConfirm"
+                      type="password"
+                      class="rp-input"
+                      autocomplete="new-password"
+                      placeholder="再次输入一次性迁移口令"
+                      :disabled="migExportBusy"
+                    />
+                  </div>
+                </div>
+                <div class="rp-pair-panel__actions">
+                  <button
+                    type="submit"
+                    class="rp-btn rp-btn--primary"
+                    :disabled="migExportBusy || Array.from(migExportPass.trim()).length < 12"
+                  >
+                    <Download :size="15" :stroke-width="1.5" />
+                    <span>{{ migExportBusy ? '正在五域封装…' : '导出加密迁移包 (.rpbak)' }}</span>
+                  </button>
+                </div>
+              </form>
+
+              <form v-else class="rp-mig-form" @submit.prevent="handleImportMigrationBundle">
+                <div class="rp-pair-panel__row">
+                  <div class="rp-pair-panel__field">
+                    <label class="rp-label" for="mig-import-file">选择 .rpbak 迁移文件</label>
+                    <input
+                      id="mig-import-file"
+                      ref="migFileInputEl"
+                      type="file"
+                      accept=".rpbak,application/octet-stream"
+                      class="rp-input"
+                      :disabled="migImportBusy"
+                      @change="handleMigFileChanged"
+                    />
+                  </div>
+                  <div class="rp-pair-panel__field">
+                    <label class="rp-label" for="mig-import-pass">一次性迁移解密口令（≥12 位）</label>
+                    <input
+                      id="mig-import-pass"
+                      v-model="migImportPass"
+                      type="password"
+                      class="rp-input"
+                      autocomplete="off"
+                      placeholder="输入导出时设定的一次性迁移口令"
+                      :disabled="migImportBusy"
+                    />
+                  </div>
+                  <div class="rp-pair-panel__field">
+                    <label class="rp-label" for="mig-conflict-policy">同名账号与配置冲突策略</label>
+                    <select
+                      id="mig-conflict-policy"
+                      v-model="migConflictPolicy"
+                      class="rp-select"
+                      :disabled="migImportBusy"
+                    >
+                      <option value="skip">保留本机已有同名项（跳过冲突）</option>
+                      <option value="overwrite">覆盖本机已有同名项（完整还原）</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div v-if="migImportSummary" class="rp-mig-summary" role="status">
+                  <span>
+                    已还原：账号 {{ migImportSummary.accounts_restored }} 个（跳过 {{ migImportSummary.accounts_skipped }}），挂载 {{ migImportSummary.mounts_restored }} 条，备份规则 {{ migImportSummary.backups_restored }} 条，偏好 {{ migImportSummary.prefs_restored }} 项；已重封密域：{{ migImportSummary.vault_domains_sealed.join('、') || '无密文域' }}
+                  </span>
+                </div>
+
+                <div class="rp-pair-panel__actions">
+                  <button
+                    type="submit"
+                    class="rp-btn rp-btn--primary"
+                    :disabled="migImportBusy || !migImportFile || Array.from(migImportPass.trim()).length < 12"
+                  >
+                    <Upload :size="15" :stroke-width="1.5" />
+                    <span>{{ migImportBusy ? '正在校验并重封入库…' : '导入并重封到本机' }}</span>
+                  </button>
+                </div>
+              </form>
+            </div>
           </RpInsetList>
 
           <RpInsetList title="安全与隐私红线（默认强锁定）">
@@ -1976,5 +2187,21 @@ onMounted(async () => {
 .rp-vault-warn {
   margin: 0;
   color: var(--color-orange-text);
+}
+
+.rp-mig-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.rp-mig-summary {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-green-tint);
+  color: var(--color-green-text);
+  font-size: var(--text-caption);
+  line-height: 1.5;
 }
 </style>

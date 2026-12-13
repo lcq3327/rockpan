@@ -1380,6 +1380,58 @@ export const api = {
     return requestJSON(`/api/op-logs/${encodeURIComponent(String(id))}/retry`, {
       method: 'POST'
     })
+  },
+  async exportMigrationBundle(
+    passphrase: string
+  ): Promise<{ filename: string; size_bytes: number }> {
+    const resp = await fetch('/api/migration/export', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-RockPan-Client': 'webview'
+      },
+      body: JSON.stringify({ passphrase })
+    })
+    if (!resp.ok) {
+      const errBody = await resp.json().catch(() => ({}))
+      const msg =
+        typeof errBody?.error === 'string'
+          ? errBody.error
+          : `导出 .rpbak 迁移包失败 (${resp.status})`
+      throw new Error(msg)
+    }
+    const blob = await resp.blob()
+    const disp = resp.headers.get('Content-Disposition') || ''
+    const match = /filename="?([^";]+)"?/i.exec(disp)
+    const filename = match?.[1] || `rockpan-backup-${Date.now()}.rpbak`
+    const objURL = URL.createObjectURL(blob)
+    try {
+      const a = document.createElement('a')
+      a.href = objURL
+      a.download = filename
+      a.style.display = 'none'
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(objURL), 3000)
+    }
+    return { filename, size_bytes: blob.size }
+  },
+  importMigrationBundle(params: {
+    file: File
+    passphrase: string
+    conflictPolicy?: 'skip' | 'overwrite'
+  }): Promise<MigrationImportSummaryDTO> {
+    const form = new FormData()
+    form.append('file', params.file, params.file.name)
+    form.append('passphrase', params.passphrase)
+    form.append('conflict_policy', params.conflictPolicy ?? 'skip')
+    return requestJSON<MigrationImportSummaryDTO>('/api/migration/import', {
+      method: 'POST',
+      body: form
+    })
   }
 }
 
@@ -1696,6 +1748,16 @@ export interface OpLogRetryResponse {
   ok: boolean
   error?: string
   item?: OpLogItem
+}
+
+export interface MigrationImportSummaryDTO {
+  conflict_policy: 'skip' | 'overwrite'
+  accounts_restored: number
+  accounts_skipped: number
+  mounts_restored: number
+  backups_restored: number
+  prefs_restored: number
+  vault_domains_sealed: string[]
 }
 
 export function formatByteSize(bytes?: number): string {
