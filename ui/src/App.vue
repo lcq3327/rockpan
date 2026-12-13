@@ -98,6 +98,8 @@ const probeSummary = ref<ProbesSummaryResponse | null>(null)
 const probeRunning = ref(false)
 const probeAlerts = computed<ProbeAccountSnapshot[]>(() => probeSummary.value?.alerts ?? [])
 let probePollTimer: number | null = null
+let autoMountPollTimer: number | null = null
+let autoMountPollTicks = 0
 
 const incomingShare = ref<IncomingShareIntent | null>(null)
 let incomingShareSeq = 0
@@ -779,7 +781,54 @@ async function handleGlobalPaste(ev: ClipboardEvent) {
   }
 }
 
+function stopAutoMountPoll() {
+  if (autoMountPollTimer !== null) {
+    window.clearTimeout(autoMountPollTimer)
+    autoMountPollTimer = null
+  }
+  autoMountPollTicks = 0
+}
+
+function scheduleAutoMountPoll() {
+  if (autoMountPollTimer !== null || vaultLocked.value) return
+  if (autoMountPollTicks >= 25) {
+    autoMountPollTicks = 0
+    return
+  }
+  autoMountPollTicks += 1
+  autoMountPollTimer = window.setTimeout(async () => {
+    autoMountPollTimer = null
+    if (vaultLocked.value) {
+      autoMountPollTicks = 0
+      return
+    }
+    try {
+      const drvRes = await api.listDrives()
+      drives.value = drvRes.drives ?? []
+      freeLetters.value = drvRes.free_letters ?? []
+      if (drvRes.profiles?.length) profiles.value = drvRes.profiles
+      mountIssueHint.value = drvRes.mount_issue_hint ?? null
+      if (drvRes.auto_mount_in_progress) {
+        scheduleAutoMountPoll()
+      } else {
+        autoMountPollTicks = 0
+        void api
+          .listMounts()
+          .then((mRes) => {
+            mounts.value = mRes.mounts ?? []
+          })
+          .catch(() => {})
+      }
+    } catch (err) {
+      if (!syncLockedOn423(err)) {
+        autoMountPollTicks = 0
+      }
+    }
+  }, 1200)
+}
+
 function clearUnlockedState() {
+  stopAutoMountPoll()
   drives.value = []
   accounts.value = []
   mounts.value = []
@@ -876,6 +925,11 @@ async function loadAll() {
     }
 
     void loadProbesSummary()
+    if (drvRes.auto_mount_in_progress) {
+      scheduleAutoMountPoll()
+    } else {
+      stopAutoMountPoll()
+    }
   } catch (err) {
     if (!syncLockedOn423(err)) {
       showBanner('error', err instanceof Error ? err.message : '加载网盘状态失败')
@@ -977,6 +1031,7 @@ onUnmounted(() => {
     window.clearInterval(probePollTimer)
     probePollTimer = null
   }
+  stopAutoMountPoll()
 })
 </script>
 

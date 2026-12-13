@@ -231,9 +231,18 @@ func (m *Manager) RefreshProxyRouting(ctx context.Context) error {
 
 	m.mu.RLock()
 	managedList := make([]*managedDriver, 0, len(m.instances))
-	for _, inst := range m.instances {
+	customUpdaters := make([]struct {
+		accID string
+		drv   RouteUpdater
+	}, 0)
+	for accID, inst := range m.instances {
 		if md, ok := inst.(*managedDriver); ok {
 			managedList = append(managedList, md)
+		} else if ru, ok := inst.(RouteUpdater); ok {
+			customUpdaters = append(customUpdaters, struct {
+				accID string
+				drv   RouteUpdater
+			}{accID: accID, drv: ru})
 		}
 	}
 	m.mu.RUnlock()
@@ -245,6 +254,14 @@ func (m *Manager) RefreshProxyRouting(ctx context.Context) error {
 			updated.AccountID = md.accountID
 			updated.DriverName = md.drvName
 			md.setRoute(updated)
+		}
+	}
+	for _, cu := range customUpdaters {
+		baseID := normalizeRouteAccountID(cu.accID)
+		if nr, ok := nextRoutes[baseID]; ok {
+			updated := nr
+			updated.AccountID = cu.accID
+			cu.drv.UpdateAccountRoute(updated)
 		}
 	}
 	return nil
@@ -413,6 +430,23 @@ func (m *Manager) InstantiateRaw(ctx context.Context, acc store.Account, additio
 		DriverName: drvName,
 		Logger:     m.logger,
 	})
+
+	if hasSpec && spec.InstantiateCustom != nil {
+		customDrv, handled, customErr := spec.InstantiateCustom(ctx, CustomDriverDeps{
+			Account:               acc,
+			SanitizedAdditionJSON: cleanJSON,
+			HTTPClient:            m.httpCli,
+			Route:                 route,
+			Runner:                runner,
+			IdleTimeout:           runner.IdleTimeout(),
+		})
+		if customErr != nil {
+			return nil, customErr
+		}
+		if handled {
+			return customDrv, nil
+		}
+	}
 
 	var rawDrv rockpanfacade.Driver
 	err := runner.DoMeta(ctx, "init", "/", func(callCtx context.Context) error {

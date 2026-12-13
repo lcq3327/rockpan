@@ -294,6 +294,7 @@ func runHeadless(ctx context.Context, cfg HeadlessConfig) error {
 
 	// 恢复数据库中已启用 AutoMount 的网盘挂载与有效期内的只读临时分享视图。
 	if !cfg.SmokeTest {
+		apiSrv.SetAutoMountInProgress(true)
 		autoCtx, autoCancel := context.WithTimeout(ctx, 60*time.Second)
 		if mounts, listErr := st.ListMounts(autoCtx); listErr == nil {
 			for _, m := range mounts {
@@ -304,6 +305,7 @@ func runHeadless(ctx context.Context, cfg HeadlessConfig) error {
 		}
 		apiSrv.RestoreTempShareMounts(autoCtx)
 		autoCancel()
+		apiSrv.SetAutoMountInProgress(false)
 	}
 
 	// 若通过 --mount 指定了全局挂载目录/盘符，立即执行系统级挂载。

@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -12,15 +13,18 @@ import {
   Cloud,
   Copy,
   CornerLeftUp,
+  Download,
   Edit3,
   ExternalLink,
   FilePlus,
+  FolderInput,
   FolderPlus,
   HardDrive,
   History,
   Info,
   LayoutGrid,
   List,
+  ListChecks,
   Lock,
   Menu,
   Plus,
@@ -29,6 +33,7 @@ import {
   Scissors,
   Settings,
   ShieldAlert,
+  Square,
   Trash2,
   Upload,
   Wrench
@@ -270,10 +275,29 @@ const activeDrive = computed<DriveEntityDTO | null>(() => {
   return props.drives.find((d) => d.id === props.selectedDriveId) ?? props.drives[0]
 })
 
+const filesMountMeta = ref<{ driveId: string; mounted: boolean; letter: string } | null>(null)
+
+function isDriveUnavailable(d: DriveEntityDTO): boolean {
+  const st = (d.status || '').toLowerCase()
+  const disconnected =
+    st === 'need_relogin' ||
+    st === 'error' ||
+    st === 'disabled' ||
+    st === 'offline' ||
+    st === 'disconnected'
+  return !d.mounted || disconnected
+}
+
 const activeMountRoot = computed<{ label: string; isWindowsDrive: boolean; prefix: string }>(() => {
   const drv = activeDrive.value
-  const rawLetter = (drv?.letter || '').trim()
-  if (drv?.mounted && rawLetter) {
+  const freshMeta = filesMountMeta.value && filesMountMeta.value.driveId === drv?.id ? filesMountMeta.value : null
+  const isMounted = Boolean(drv?.mounted || freshMeta?.mounted)
+  const rawLetter = (
+    (drv?.mounted && drv?.letter ? drv.letter : '') ||
+    (freshMeta?.mounted && freshMeta?.letter ? freshMeta.letter : '') ||
+    (drv?.letter || '')
+  ).trim()
+  if (isMounted && rawLetter) {
     const clean = rawLetter.replace(/[\\/]+$/, '')
     if (/^[A-Za-z]:$/.test(clean)) {
       const upper = clean.toUpperCase()
@@ -281,6 +305,17 @@ const activeMountRoot = computed<{ label: string; isWindowsDrive: boolean; prefi
     }
     if (clean.startsWith('/')) {
       return { label: clean, isWindowsDrive: false, prefix: clean }
+    }
+  }
+  const bc0 = breadcrumbs.value[0]
+  if (bc0?.path === '/' && bc0.label) {
+    const cleanBc = bc0.label.trim().replace(/[\\/]+$/, '')
+    if (/^[A-Za-z]:$/.test(cleanBc)) {
+      const upper = cleanBc.toUpperCase()
+      return { label: `${upper}\\`, isWindowsDrive: true, prefix: upper }
+    }
+    if (cleanBc.startsWith('/') && cleanBc.length > 1) {
+      return { label: cleanBc, isWindowsDrive: false, prefix: cleanBc }
     }
   }
   return { label: '/', isWindowsDrive: false, prefix: '' }
@@ -397,6 +432,12 @@ const selectedEntries = computed(() => {
   return filteredEntries.value.filter((e) => s.has(e.path))
 })
 
+const allVisibleSelected = computed(
+  () =>
+    filteredEntries.value.length > 0 &&
+    selectedEntries.value.length === filteredEntries.value.length
+)
+
 const selectedFileTotalBytes = computed(() =>
   selectedEntries.value.reduce((acc, e) => acc + (e.is_dir ? 0 : Math.max(0, e.size)), 0)
 )
@@ -486,6 +527,13 @@ async function fetchDirectory(targetPath: string, pushHistory = false) {
     if (seq !== dirFetchSeq || activeDrive.value?.id !== drv.id) return
     currentPath.value = res.path || '/'
     parentPath.value = res.parent_path || '/'
+    if (typeof res.mounted === 'boolean') {
+      const liveLetter = (res.letter || '').trim()
+      filesMountMeta.value = { driveId: drv.id, mounted: res.mounted, letter: liveLetter }
+      if (res.mounted !== drv.mounted || (liveLetter && liveLetter !== (drv.letter || '').trim())) {
+        emit('reload')
+      }
+    }
     breadcrumbs.value = res.breadcrumbs ?? [{ label: activeMountRoot.value.label, path: '/' }]
     rawEntries.value = res.entries ?? []
     allowDelete.value = Boolean(res.allow_delete)
@@ -513,12 +561,14 @@ watch(
   () => activeDrive.value?.id,
   (nextId, prevId) => {
     if (!nextId) {
+      filesMountMeta.value = null
       rawEntries.value = []
       breadcrumbs.value = []
       selectedPaths.value = []
       return
     }
     if (nextId !== prevId) {
+      filesMountMeta.value = null
       filterQuery.value = ''
       historyStack.value = ['/']
       historyIndex.value = 0
@@ -719,6 +769,40 @@ function handleClearSelection() {
   if (selectedPaths.value.length === 0) return
   selectedPaths.value = []
   emit('selectFile', null)
+}
+
+function handleToggleItem(entry: DriveFileEntryDTO) {
+  handleEntrySelect({ entry, multi: true, range: false })
+}
+
+function handleSelectAll() {
+  if (filteredEntries.value.length === 0) return
+  handleEntrySelectSet(filteredEntries.value.map((e) => e.path))
+}
+
+function handleToggleSelectAll() {
+  if (allVisibleSelected.value) {
+    handleClearSelection()
+  } else {
+    handleSelectAll()
+  }
+}
+
+function handleInvertSelection() {
+  if (filteredEntries.value.length === 0) return
+  const cur = new Set(selectedPaths.value)
+  const next = filteredEntries.value.filter((e) => !cur.has(e.path)).map((e) => e.path)
+  handleEntrySelectSet(next)
+}
+
+function openDownloadForSelected() {
+  if (selectedEntries.value.length === 0) return
+  void handleMenuAction('download', selectedEntries.value[0])
+}
+
+function openMoveForSelected() {
+  if (selectedEntries.value.length === 0) return
+  void handleMenuAction('move', selectedEntries.value[0])
 }
 
 function openPropertiesForEntry(preferred?: DriveFileEntryDTO | null) {
@@ -1511,13 +1595,21 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
     cutSelectionToClipboard()
     return
   }
+  if (action === 'select_all') {
+    handleSelectAll()
+    return
+  }
+  if (action === 'clear_selection') {
+    handleClearSelection()
+    return
+  }
   if (action === 'properties') {
     openPropertiesForEntry(entry)
     return
   }
 
   const batchTargets =
-    ctxMenu.mode === 'multi' && selectedEntries.value.length > 1
+    selectedEntries.value.length > 1 && (!entry || selectedPaths.value.includes(entry.path))
       ? selectedEntries.value
       : entry
         ? [entry]
@@ -2235,7 +2327,10 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
           :key="drv.id"
           type="button"
           class="rp-dw__phone-pill"
-          :class="{ 'rp-dw__phone-pill--active': drv.id === activeDrive.id }"
+          :class="{
+            'rp-dw__phone-pill--active': drv.id === activeDrive.id,
+            'rp-dw__phone-pill--unavailable': isDriveUnavailable(drv)
+          }"
           @click="emit('selectDrive', drv.id)"
         >
           <span>{{ drv.name || drv.driver_title }}</span>
@@ -2416,6 +2511,52 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
         <button
           type="button"
           class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          :disabled="filteredEntries.length === 0 || allVisibleSelected"
+          title="全选当前目录 (Ctrl+A)"
+          @click="handleSelectAll"
+        >
+          <CheckCheck :size="15" :stroke-width="1.6" />
+          <span>全选</span>
+        </button>
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          :disabled="selectedEntries.length === 0"
+          title="取消当前所选 (Esc)"
+          @click="handleClearSelection"
+        >
+          <Square :size="15" :stroke-width="1.6" />
+          <span>取消全选</span>
+        </button>
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          :disabled="filteredEntries.length === 0"
+          title="反选当前目录项目"
+          @click="handleInvertSelection"
+        >
+          <ListChecks :size="15" :stroke-width="1.6" />
+          <span>反选</span>
+        </button>
+
+        <span class="rp-dw__cmd-sep" aria-hidden="true" />
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          :disabled="selectedEntries.length === 0"
+          title="下载选中项目到本地"
+          @click="openDownloadForSelected"
+        >
+          <Download :size="15" :stroke-width="1.6" />
+          <span>下载</span>
+        </button>
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
           :disabled="selectedEntries.length === 0"
           title="复制选中项目 (Ctrl+C)"
           @click="copySelectionToClipboard"
@@ -2433,6 +2574,17 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
         >
           <Scissors :size="15" :stroke-width="1.6" />
           <span>剪切</span>
+        </button>
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          :disabled="selectedEntries.length === 0 || !canMove"
+          :title="canMove ? '将选中项目移动到目标目录' : disabledReasonFor('move')"
+          @click="openMoveForSelected"
+        >
+          <FolderInput :size="15" :stroke-width="1.6" />
+          <span>移动</span>
         </button>
 
         <button
@@ -2577,6 +2729,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
       :is-coarse-pointer="isCoarsePointer || layoutMode !== 'desktop'"
       @select="handleEntrySelect"
       @select-set="handleEntrySelectSet"
+      @toggle-item="handleToggleItem"
+      @toggle-select-all="handleToggleSelectAll"
       @clear-selection="handleClearSelection"
       @open="handleEntryOpen"
       @preview="openPreviewForEntry"
@@ -3146,6 +3300,17 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
 .rp-dw__phone-pill--active {
   background-color: var(--color-accent);
   border-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+}
+
+.rp-dw__phone-pill--unavailable {
+  color: var(--color-red-text);
+  border-color: var(--color-red);
+}
+
+.rp-dw__phone-pill--unavailable.rp-dw__phone-pill--active {
+  background-color: var(--color-red);
+  border-color: var(--color-red);
   color: var(--color-accent-contrast);
 }
 

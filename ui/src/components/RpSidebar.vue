@@ -2,7 +2,6 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
   ArrowUpDown,
-  Clock,
   Cloud,
   HardDrive,
   Lock,
@@ -13,7 +12,6 @@ import {
   Plus,
   Settings,
   Share2,
-  SlidersHorizontal,
   X
 } from 'lucide-vue-next'
 import type { DriveEntityDTO, XferEngineSummary } from '../api/client'
@@ -78,27 +76,27 @@ const dropDriveForbidden = ref(false)
 const regularDrives = computed(() => props.drives.filter((d) => !d.is_temp_share))
 const tempShareDrives = computed(() => props.drives.filter((d) => d.is_temp_share))
 
-function statusDotClass(d: DriveEntityDTO): string {
-  if (d.status === 'need_relogin' || d.status === 'error') {
-    return 'rp-sidebar__dot--err'
-  }
-  if (d.probe?.alert_active || d.status === 'warn' || d.status === 'degraded') {
-    return 'rp-sidebar__dot--warn'
-  }
-  if (d.mounted || d.status === 'ok' || d.status === 'ready') {
-    return 'rp-sidebar__dot--ok'
-  }
-  return 'rp-sidebar__dot--idle'
+function isDriveUnavailable(d: DriveEntityDTO): boolean {
+  const st = (d.status || '').toLowerCase()
+  const disconnected =
+    st === 'need_relogin' ||
+    st === 'error' ||
+    st === 'disabled' ||
+    st === 'offline' ||
+    st === 'disconnected'
+  return !d.mounted || disconnected
 }
 
-function formatTempShareRemaining(expiresAt?: number): string {
-  if (!expiresAt) return '临时 7天'
-  const diffSec = expiresAt - Math.floor(Date.now() / 1000)
-  if (diffSec <= 0) return '已过期'
-  const hours = Math.ceil(diffSec / 3600)
-  if (hours < 24) return `剩${hours}h`
-  const days = Math.ceil(hours / 24)
-  return `剩${days}天`
+function driveTooltip(d: DriveEntityDTO): string {
+  const base = d.name || d.driver_title || d.driver
+  if (isDriveUnavailable(d)) {
+    const st = (d.status || '').toLowerCase()
+    if (st === 'need_relogin' || st === 'error' || st === 'disconnected' || st === 'offline') {
+      return `${base}（未连接或授权异常）`
+    }
+    return `${base}（未挂载本地磁盘）`
+  }
+  return d.letter ? `${base} (${d.letter})` : base
 }
 
 function formatCompactRate(bps?: number): string {
@@ -283,6 +281,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
           class="rp-sidebar__drive-row"
           :class="{
             'rp-sidebar__drive-row--active': active === 'drives' && selectedDriveId === drv.id,
+            'rp-sidebar__drive-row--unavailable': isDriveUnavailable(drv),
             'rp-sidebar__drive-row--drop-target': dropDriveId === drv.id && !dropDriveForbidden,
             'rp-sidebar__drive-row--drop-forbidden': dropDriveId === drv.id && dropDriveForbidden
           }"
@@ -293,38 +292,19 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
           <button
             type="button"
             class="rp-sidebar__drive-btn"
-            :title="drv.name || drv.driver_title"
+            :title="driveTooltip(drv)"
             @click="handleDriveClick(drv.id)"
           >
-            <span class="rp-sidebar__dot" :class="statusDotClass(drv)" />
             <template v-if="drawerMode || !collapsed">
               <span class="rp-sidebar__drive-name">{{ drv.name || drv.driver_title }}</span>
-              <Lock
-                v-if="drv.crypt?.enabled"
-                :size="13"
-                :stroke-width="1.7"
-                class="rp-sidebar__crypt-icon"
-                aria-label="已启用私密保险箱"
-              />
               <span
                 v-if="drv.letter && drv.mounted"
                 class="rp-sidebar__letter rp-tabular"
-                title="已挂载本地盘符"
               >
                 {{ drv.letter }}
               </span>
             </template>
             <HardDrive v-else :size="16" :stroke-width="1.6" />
-          </button>
-          <button
-            v-if="drawerMode || !collapsed"
-            type="button"
-            class="rp-sidebar__gear-btn"
-            :aria-label="`${drv.name || drv.driver_title} 设置`"
-            title="网盘设置"
-            @click.stop="emit('openDriveSettings', drv.id)"
-          >
-            <SlidersHorizontal :size="14" :stroke-width="1.6" />
           </button>
         </div>
 
@@ -336,6 +316,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
             class="rp-sidebar__drive-row"
             :class="{
               'rp-sidebar__drive-row--active': active === 'drives' && selectedDriveId === ts.id,
+              'rp-sidebar__drive-row--unavailable': isDriveUnavailable(ts),
               'rp-sidebar__drive-row--drop-target': dropDriveId === ts.id && !dropDriveForbidden,
               'rp-sidebar__drive-row--drop-forbidden': dropDriveId === ts.id && dropDriveForbidden
             }"
@@ -346,26 +327,19 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
             <button
               type="button"
               class="rp-sidebar__drive-btn"
-              :title="ts.name"
+              :title="driveTooltip(ts)"
               @click="handleDriveClick(ts.id)"
             >
-              <Clock :size="15" :stroke-width="1.6" class="rp-sidebar__temp-icon" />
               <template v-if="drawerMode || !collapsed">
                 <span class="rp-sidebar__drive-name">{{ ts.name }}</span>
-                <span class="rp-sidebar__expiry rp-tabular">
-                  {{ formatTempShareRemaining(ts.expires_at) }}
+                <span
+                  v-if="ts.letter && ts.mounted"
+                  class="rp-sidebar__letter rp-tabular"
+                >
+                  {{ ts.letter }}
                 </span>
               </template>
-            </button>
-            <button
-              v-if="drawerMode || !collapsed"
-              type="button"
-              class="rp-sidebar__gear-btn"
-              :aria-label="`${ts.name} 管理`"
-              title="管理临时挂载"
-              @click.stop="emit('openDriveSettings', ts.id)"
-            >
-              <SlidersHorizontal :size="14" :stroke-width="1.6" />
+              <HardDrive v-else :size="16" :stroke-width="1.6" />
             </button>
           </div>
         </template>
@@ -653,6 +627,24 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 .rp-sidebar__drive-row--active .rp-sidebar__drive-btn {
   color: var(--color-accent-text);
   font-weight: 600;
+}
+
+.rp-sidebar__drive-row--unavailable .rp-sidebar__drive-btn {
+  color: var(--color-red-text);
+}
+
+.rp-sidebar__drive-row--unavailable.rp-sidebar__drive-row--active {
+  background-color: var(--color-red-tint);
+}
+
+.rp-sidebar__drive-row--unavailable.rp-sidebar__drive-row--active .rp-sidebar__drive-btn {
+  color: var(--color-red-text);
+  font-weight: 600;
+}
+
+.rp-sidebar__drive-row--unavailable .rp-sidebar__letter {
+  color: var(--color-red-text);
+  border-color: var(--color-red);
 }
 
 .rp-sidebar__drive-name {

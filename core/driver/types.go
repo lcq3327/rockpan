@@ -7,6 +7,9 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/lcq3327/rockpan/core/guard"
+	"github.com/lcq3327/rockpan/core/store"
 )
 
 // LinkPolicy 定义直链可否由网关直接签发 302 或必须本机中继。
@@ -72,6 +75,21 @@ type Copier interface {
 	Copy(ctx context.Context, srcPath, dstDirPath string) error
 }
 
+// RouteUpdater 允许自定义原生驱动在运行时热更新账号代理路由，无需重建驱动实例。
+type RouteUpdater interface {
+	UpdateAccountRoute(route AccountRoute)
+}
+
+// CustomDriverDeps 为原生自研驱动实例（如百度免密扫码网页会话驱动）提供安全隔离依赖。
+type CustomDriverDeps struct {
+	Account               store.Account
+	SanitizedAdditionJSON string
+	HTTPClient            *http.Client
+	Route                 AccountRoute
+	Runner                *guard.Runner
+	IdleTimeout           time.Duration
+}
+
 // AdapterSpec 定义单个上游网盘驱动在 RockPan 中的合规清洗、直链策略与错误映射规则。
 type AdapterSpec struct {
 	// DriverName 对应上游 Config.Name（如 "139Yun"、"WoPan"、"189CloudPC"、"BaiduNetdisk"、"GoogleDrive"）。
@@ -82,6 +100,9 @@ type AdapterSpec struct {
 	FallbackDomains []string
 	// SanitizeAddition 在传给上游前清洗配置 JSON（例如强制禁用在线 API、锁死百度 DownloadAPI="official"）。
 	SanitizeAddition func(rawJSON string, allowOnlineAPI bool) (string, error)
+	// InstantiateCustom 可选：为特定认证模式（如百度网页扫码会话）构造自研受控 FSDriver。
+	// 返回 (drv, true, nil) 时绕过上游 rockpanfacade，直接使用自研驱动。
+	InstantiateCustom func(ctx context.Context, deps CustomDriverDeps) (FSDriver, bool, error)
 	// MapError 将上游驱动抛出的原始错误归类为 core/errs 标准错误（即 AGENTS.md §4 的 toRockErr）。
 	MapError func(op string, err error) error
 }

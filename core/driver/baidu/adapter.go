@@ -31,12 +31,14 @@ func Register() {
 // Spec 返回百度网盘适配规范：
 // 1. 硬编码锁死 DownloadAPI="official"（严禁 crack / crack_video 非官方接口）；
 // 2. 默认禁用第三方在线刷新（D-010）；
-// 3. DefaultLinkPolicy=LinkPreferProxy（官方直链要求特定 User-Agent: pan.baidu.com，需由本机网关附带 Header 中继）。
+// 3. DefaultLinkPolicy=LinkPreferProxy（官方直链要求特定 User-Agent，需由本机网关附带 Header 中继）；
+// 4. 支持免开放平台配置的 Passport 网页扫码会话（InstantiateCustom）。
 func Spec() driver.AdapterSpec {
 	return driver.AdapterSpec{
 		DriverName:        DriverName,
 		DefaultLinkPolicy: driver.LinkPreferProxy,
 		SanitizeAddition:  SanitizeAddition,
+		InstantiateCustom: instantiateCustomBaiduDriver,
 		MapError:          toRockErr,
 	}
 }
@@ -86,6 +88,26 @@ func SanitizeAddition(rawJSON string, allowOnlineAPI bool) (string, error) {
 	}
 	if _, ok := m["use_dynamic_upload_api"]; !ok {
 		m["use_dynamic_upload_api"] = true
+	}
+
+	if isWebSessionAddition(m) {
+		m["auth_mode"] = "web_cookie"
+		m["use_online_api"] = false
+		m["api_url_address"] = ""
+		bdussVal, _ := m["bduss"].(string)
+		rawCk, _ := m["cookie"].(string)
+		if strings.TrimSpace(bdussVal) == "" {
+			bdussVal = extractCookiePair(rawCk, "BDUSS")
+		}
+		if strings.TrimSpace(bdussVal) == "" {
+			return "", errs.WrapWithDetail(errs.ErrNeedRelogin, DriverName, "sanitize", "missing_bduss", "缺少百度网盘网页会话凭证 BDUSS，请重新扫码登录", nil)
+		}
+		m["bduss"] = strings.TrimSpace(bdussVal)
+		out, err := json.Marshal(m)
+		if err != nil {
+			return "", errs.Wrap(errs.ErrNetwork, DriverName, "sanitize", err)
+		}
+		return string(out), nil
 	}
 
 	rt, _ := m["refresh_token"].(string)

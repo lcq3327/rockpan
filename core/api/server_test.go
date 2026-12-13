@@ -243,6 +243,7 @@ func TestScanLoginEmbeddedHelperIPCSealing(t *testing.T) {
 	cli := &http.Client{}
 	startReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/scan-login/start", strings.NewReader(`{
 		"driver": "WoPan",
+		"mode": "webview_scan",
 		"auto_mount": false
 	}`))
 	startReq.Header.Set("Authorization", "Bearer "+srv.AuthKey())
@@ -3798,12 +3799,12 @@ func TestS601BaiduPrivateOAuthAutoDeviceQRAndFallback(t *testing.T) {
 		return resp.StatusCode, b
 	}
 
-	// 1. 未注入态且未授权公共 API 时，平滑降级返回 400 引导信息。
+	// 1. 未注入态且显式要求 OAuth 设备码模式时，平滑降级返回 400 引导信息。
 	restoreEmpty := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{})
-	fallCode, _ := callAPI(http.MethodPost, "/api/scan-login/start", `{"driver":"BaiduNetdisk","auto_mount":false}`)
+	fallCode, _ := callAPI(http.MethodPost, "/api/scan-login/start", `{"driver":"BaiduNetdisk","mode":"device_qr","auto_mount":false}`)
 	restoreEmpty()
 	if fallCode != http.StatusBadRequest {
-		t.Fatalf("未注入态免密钥扫码应平滑降级返回 400，实际=%d", fallCode)
+		t.Fatalf("未注入态显式 device_qr 扫码应平滑降级返回 400，实际=%d", fallCode)
 	}
 
 	// 2. 注入态下免填任何 client_id/client_secret 直接出设备扫码二维码。
@@ -5200,6 +5201,124 @@ func TestDriveBreadcrumbRootLabel(t *testing.T) {
 		if got := driveBreadcrumbRootLabel(tc.mounted, tc.letter); got != tc.want {
 			t.Fatalf("driveBreadcrumbRootLabel(%v, %q) = %q, want %q", tc.mounted, tc.letter, got, tc.want)
 		}
+	}
+}
+
+func TestTianyiActiveMountLetterSyncAndAutoMountFlag(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "mount-sync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	vl := vault.New(nil)
+	env, _ := vl.InitNew("")
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+	mgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: tmp,
+		TempDir: tmp,
+		Store:   st,
+		Vault:   vl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vInst := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "staging")})
+	fakePlat := newFakeMountPlatform()
+
+	accID := "acc-189-sync"
+	cipher, nonce, _ := vl.SealCredential(accID, []byte("{}"))
+	_ = st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            accID,
+		Driver:        "189CloudPC",
+		PrimaryDriver: "189CloudPC",
+		Label:         "天翼云盘-sync",
+		Status:        "ok",
+	}, store.Credential{AccountID: accID, Cipher: cipher, Nonce: nonce})
+	fake189 := fakedriver.New(accID, "189CloudPC", nil)
+	_ = fake189.MakeDir(ctx, "/", "文档")
+	mgr.RegisterCustomDriver(accID, fake189)
+
+	// 写入两个挂载记录：旧记录未挂载且无盘符，新记录对应 VFSPath 且已在 Platform 激活 Z:。
+	oldM := store.Mount{ID: "mnt-old-empty", AccountID: accID, VFSPath: "/drive-old", Profile: vfs.ProfileStream, LinkMode: "auto", CreatedAt: 100}
+	activeM := store.Mount{ID: "mnt-active-z", AccountID: accID, VFSPath: "/drive-active", Letter: "Z:", Profile: vfs.ProfileStream, LinkMode: "auto", AutoMount: true, CreatedAt: 200}
+	_ = st.SaveMount(ctx, oldM)
+	_ = st.SaveMount(ctx, activeM)
+	if _, err := fakePlat.Mount(ctx, platform.MountRequest{MountID: activeM.ID, Letter: "Z:", VFSPath: activeM.VFSPath}); err != nil {
+		t.Fatal(err)
+	}
+	// VFS 故意绑定一个没有 Letter 的副本，检验 resolveActiveMountState 能从 Platform 实时补齐 Z:。
+	noLetterBind := activeM
+	noLetterBind.Letter = ""
+	if err := vInst.Mount(noLetterBind, fake189); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vl,
+		DriverMgr:  mgr,
+		VFS:        vInst,
+		Platform:   fakePlat,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(ctx) })
+
+	srv.SetAutoMountInProgress(true)
+
+	cli := &http.Client{}
+	call := func(path string) []byte {
+		req, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+path, nil)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		resp, rErr := cli.Do(req)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return b
+	}
+
+	drvRaw := call("/api/drives")
+	var drvList struct {
+		AutoMountInProgress bool             `json:"auto_mount_in_progress"`
+		Drives              []DriveEntityDTO `json:"drives"`
+	}
+	_ = json.Unmarshal(drvRaw, &drvList)
+	if !drvList.AutoMountInProgress || len(drvList.Drives) != 1 || !drvList.Drives[0].Mounted || drvList.Drives[0].Letter != "Z:" {
+		t.Fatalf("GET /api/drives 应优先选择活动挂载 Z: 并暴露 auto_mount_in_progress=true，实际=%+v", drvList)
+	}
+
+	srv.SetAutoMountInProgress(false)
+	drvRaw2 := call("/api/drives")
+	_ = json.Unmarshal(drvRaw2, &drvList)
+	if drvList.AutoMountInProgress {
+		t.Fatalf("SetAutoMountInProgress(false) 后期望 auto_mount_in_progress=false")
+	}
+
+	filesRaw := call("/api/drives/" + accID + "/files?path=%2F")
+	var filesRes struct {
+		Mounted     bool                `json:"mounted"`
+		Letter      string              `json:"letter"`
+		Breadcrumbs []BrowserBreadcrumb `json:"breadcrumbs"`
+	}
+	_ = json.Unmarshal(filesRaw, &filesRes)
+	if !filesRes.Mounted || filesRes.Letter != "Z:" || len(filesRes.Breadcrumbs) == 0 || filesRes.Breadcrumbs[0].Label != `Z:\` {
+		t.Fatalf("GET /api/drives/{id}/files 应从 Platform 实时补齐盘符 Z:\\，实际=%+v", filesRes)
 	}
 }
 

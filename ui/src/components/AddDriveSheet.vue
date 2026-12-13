@@ -116,14 +116,17 @@ const hasAnyOAuthReady = computed(() =>
   Boolean(currentOAuthApp.value?.configured || currentOAuthApp.value?.built_in)
 )
 
-const needsOAuthBeforeConnect = computed(
-  () =>
-    isOAuthCapable.value &&
-    !hasAnyOAuthReady.value &&
-    (activeMethod.value === 'native_qr' ||
-      activeMethod.value === 'webview_scan' ||
-      activeMethod.value === 'oauth_browser')
-)
+const needsOAuthBeforeConnect = computed(() => {
+  if (!isOAuthCapable.value || hasAnyOAuthReady.value) return false
+  if (selectedProvider.value?.driver === 'BaiduNetdisk' && activeMethod.value === 'native_qr') {
+    return false
+  }
+  return (
+    activeMethod.value === 'native_qr' ||
+    activeMethod.value === 'webview_scan' ||
+    activeMethod.value === 'oauth_browser'
+  )
+})
 
 const isInAppQRMethod = computed(
   () => activeMethod.value === 'native_qr' || activeMethod.value === 'webview_scan'
@@ -252,7 +255,7 @@ async function selectProvider(prov: DriveConnectProviderDTO) {
   selectedProvider.value = prov
   activeMethod.value = prov.primary_method
 
-  if (isOAuthCapable.value && !hasAnyOAuthReady.value) {
+  if (needsOAuthBeforeConnect.value) {
     showOAuthAppConfig.value = true
     return
   }

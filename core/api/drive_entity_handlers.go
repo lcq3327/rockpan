@@ -234,6 +234,16 @@ func (s *Server) findAccountPrimaryMount(mounts []store.Mount, accountID string)
 		return store.Mount{}, false
 	}
 	sort.Slice(matched, func(i, j int) bool {
+		miMounted, miLetter := s.resolveActiveMountState(matched[i])
+		mjMounted, mjLetter := s.resolveActiveMountState(matched[j])
+		if miMounted != mjMounted {
+			return miMounted
+		}
+		hasLi := strings.TrimSpace(miLetter) != ""
+		hasLj := strings.TrimSpace(mjLetter) != ""
+		if hasLi != hasLj {
+			return hasLi
+		}
 		if matched[i].CreatedAt != matched[j].CreatedAt {
 			return matched[i].CreatedAt < matched[j].CreatedAt
 		}
@@ -367,11 +377,28 @@ func (s *Server) ensureDriveVFSBinding(ctx context.Context, driveID string) (bin
 	return vfs.MountBinding{}, false, scopePrefix, errs.Wrap(errs.ErrNotFound, "drives", "vfs_bind", nil)
 }
 
-func (s *Server) isDriveMounted(m store.Mount) bool {
+// resolveActiveMountState 查询指定挂载在当前运行期（Platform / VFS）的真实激活状态与盘符。
+func (s *Server) resolveActiveMountState(m store.Mount) (bool, string) {
 	if s.cfg.Platform != nil {
-		return s.isMountActiveInPlatform(m)
+		for _, am := range s.cfg.Platform.ListActiveMounts() {
+			if (m.ID != "" && am.MountID == m.ID) ||
+				(m.VFSPath != "" && am.VFSPath == m.VFSPath) ||
+				(m.Letter != "" && strings.EqualFold(am.Letter, m.Letter)) {
+				effLetter := strings.TrimSpace(am.Letter)
+				if effLetter == "" {
+					effLetter = m.Letter
+				}
+				return true, effLetter
+			}
+		}
+		return false, m.Letter
 	}
-	return s.isMountActiveInVFS(m.VFSPath)
+	return s.isMountActiveInVFS(m.VFSPath), m.Letter
+}
+
+func (s *Server) isDriveMounted(m store.Mount) bool {
+	mounted, _ := s.resolveActiveMountState(m)
+	return mounted
 }
 
 func (s *Server) inspectMountIssueHint(ctx context.Context) *MountIssueHintDTO {
@@ -501,6 +528,11 @@ func (s *Server) buildAccountDriveDTO(ctx context.Context, acc store.Account, mo
 		cp := p
 		probePtr = &cp
 	}
+	mounted, effLetter := false, m.Letter
+	if hasMount {
+		mounted, effLetter = s.resolveActiveMountState(m)
+		m.Letter = effLetter
+	}
 	dto := DriveEntityDTO{
 		ID:                acc.ID,
 		Name:              acc.Label,
@@ -509,8 +541,8 @@ func (s *Server) buildAccountDriveDTO(ctx context.Context, acc store.Account, mo
 		Status:            acc.Status,
 		StatusMsg:         statusMsg,
 		IsTempShare:       false,
-		Letter:            m.Letter,
-		Mounted:           hasMount && s.isDriveMounted(m),
+		Letter:            effLetter,
+		Mounted:           hasMount && mounted,
 		AutoMount:         m.AutoMount,
 		ReadOnly:          m.ReadOnly,
 		Profile:           spec.Name,
@@ -570,6 +602,7 @@ func (s *Server) handleListDrives(w http.ResponseWriter, r *http.Request) {
 			VFSPath: ts.VFSPath,
 			Letter:  ts.Letter,
 		}
+		tsMounted, tsLetter := s.resolveActiveMountState(pseudoMount)
 		drives = append(drives, DriveEntityDTO{
 			ID:                ts.ID,
 			Name:              title,
@@ -579,8 +612,8 @@ func (s *Server) handleListDrives(w http.ResponseWriter, r *http.Request) {
 			Status:            "ok",
 			IsTempShare:       true,
 			ExpiresAt:         ts.ExpiresAt,
-			Letter:            ts.Letter,
-			Mounted:           s.isDriveMounted(pseudoMount),
+			Letter:            tsLetter,
+			Mounted:           tsMounted,
 			AutoMount:         false,
 			ReadOnly:          true,
 			Profile:           vfs.ProfileTransfer,
@@ -599,10 +632,11 @@ func (s *Server) handleListDrives(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"drives":           drives,
-		"free_letters":     freeLetters,
-		"profiles":         vfs.AllProfiles(),
-		"mount_issue_hint": hint,
+		"drives":                 drives,
+		"free_letters":           freeLetters,
+		"profiles":               vfs.AllProfiles(),
+		"mount_issue_hint":       hint,
+		"auto_mount_in_progress": s.IsAutoMountInProgress(),
 	})
 }
 
@@ -1280,7 +1314,8 @@ func (s *Server) handleListDriveFiles(w http.ResponseWriter, r *http.Request, dr
 		return cmp < 0
 	})
 
-	rootLabel := driveBreadcrumbRootLabel(s.isDriveMounted(binding.Mount), binding.Mount.Letter)
+	liveMounted, liveLetter := s.resolveActiveMountState(binding.Mount)
+	rootLabel := driveBreadcrumbRootLabel(liveMounted, liveLetter)
 	crumbs := []BrowserBreadcrumb{{Label: rootLabel, Path: "/"}}
 	if relDir != "/" {
 		cur := ""
@@ -1305,6 +1340,8 @@ func (s *Server) handleListDriveFiles(w http.ResponseWriter, r *http.Request, dr
 		"sort_by":            sortBy,
 		"order":              order,
 		"query":              query,
+		"mounted":            liveMounted,
+		"letter":             liveLetter,
 		"read_only":          binding.Mount.ReadOnly,
 		"allow_delete":       s.isVFSDeleteAllowed(ctx),
 		"crypt_enabled":      cryptEnabled,

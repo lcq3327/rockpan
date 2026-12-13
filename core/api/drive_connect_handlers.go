@@ -866,7 +866,7 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 
 	baiduPrimaryMethod := "native_qr"
 	baiduPrimaryLabel := "手机扫码直登"
-	baiduPrimaryHint := "打开手机「百度网盘 App」扫描应用内二维码完成绑定"
+	baiduPrimaryHint := "打开手机「百度网盘 App」扫一扫应用内二维码免填密钥直接绑定（若已配置自建 OAuth 应用则自动优先走开放平台设备码）"
 	if !baiduApp.Configured && caps.Baidu.Mode == "private_worker" {
 		baiduPrimaryMethod = "oauth_browser"
 		baiduPrimaryLabel = "应用内授权"
@@ -926,9 +926,9 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 			Name:            "联通云盘",
 			Tier:            "primary",
 			Tagline:         "稳定低延迟大文件读写，支持短信直登",
-			PrimaryMethod:   "webview_scan",
-			PrimaryLabel:    "应用内扫码直登",
-			PrimaryHint:     "应用内自动加载中国联通云盘官方二维码，扫码后自动完成绑定",
+			PrimaryMethod:   "native_qr",
+			PrimaryLabel:    "手机扫码登录",
+			PrimaryHint:     "应用内直出联通云盘二维码，打开手机「联通云盘 App」扫一扫免输密码直接挂载",
 			FallbackMethods: appendDevFallback([]DriveConnectMethodOption{{Method: "sms", Label: "短信验证码", Hint: "使用联通手机号与短信验证码登录"}}),
 			SupportsRootDir: true,
 		},
@@ -1164,9 +1164,6 @@ func (s *Server) handleDriveConnectStart(w http.ResponseWriter, r *http.Request)
 	switch method {
 	case "native_qr", "device_qr", "webview_scan":
 		scanMode := method
-		if drvName == baidu.DriverName && method == "native_qr" {
-			scanMode = "device_qr"
-		}
 		useWebFB := req.UseWebFallback || (drvName == aliyundrive.DriverName && method == "webview_scan")
 		sess, code, startErr := s.startScanSessionInternal(ctx, scanStartRequest{
 			Driver:         drvName,

@@ -56,6 +56,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   select: [payload: { entry: DriveFileEntryDTO; multi: boolean; range: boolean }]
   selectSet: [paths: string[]]
+  toggleItem: [entry: DriveFileEntryDTO]
+  toggleSelectAll: []
   clearSelection: []
   open: [entry: DriveFileEntryDTO]
   preview: [entry: DriveFileEntryDTO]
@@ -155,6 +157,10 @@ watch(
 
 const selectedSet = computed(() => new Set(props.selectedPaths))
 const cutSet = computed(() => new Set(props.cutPaths))
+const allSelected = computed(
+  () => props.entries.length > 0 && props.entries.every((e) => selectedSet.value.has(e.path))
+)
+const someSelected = computed(() => props.entries.some((e) => selectedSet.value.has(e.path)))
 
 const listRowHeight = computed(() => (props.isCoarsePointer ? 56 : 48))
 const gridRowHeight = 148
@@ -277,6 +283,11 @@ function handleItemClick(entry: DriveFileEntryDTO, idx: number, ev: MouseEvent) 
   })
 }
 
+function handleCheckboxToggle(entry: DriveFileEntryDTO, idx: number) {
+  focusedIndex.value = idx
+  emit('toggleItem', entry)
+}
+
 function handleItemDblClick(entry: DriveFileEntryDTO) {
   if (entry.is_dir) {
     emit('open', entry)
@@ -296,7 +307,11 @@ function handleContextMenu(entry: DriveFileEntryDTO, ev: MouseEvent) {
 
 function handleViewportContextMenu(ev: MouseEvent) {
   const target = ev.target as HTMLElement | null
-  if (target?.closest('.rp-vfl__row, .rp-vfl__card, button')) return
+  if (
+    target?.closest('.rp-vfl__row, .rp-vfl__card, .rp-vfl__check-cell, .rp-vfl__card-check, button, input, label')
+  ) {
+    return
+  }
   ev.preventDefault()
   emit('blankContextmenu', { x: ev.clientX, y: ev.clientY })
 }
@@ -439,7 +454,11 @@ function handleMarqueeMouseUp() {
 function handleViewportMouseDown(ev: MouseEvent) {
   if (ev.button !== 0) return
   const target = ev.target as HTMLElement | null
-  if (target?.closest('.rp-vfl__row, .rp-vfl__card, button')) return
+  if (
+    target?.closest('.rp-vfl__row, .rp-vfl__card, .rp-vfl__check-cell, .rp-vfl__card-check, button, input, label')
+  ) {
+    return
+  }
   const vp = viewportEl.value
   if (!vp) return
   const vpRect = vp.getBoundingClientRect()
@@ -714,248 +733,317 @@ onUnmounted(() => {
       </button>
     </div>
 
-    <div
-      v-else
-      ref="viewportEl"
-      class="rp-vfl__viewport"
-      tabindex="0"
-      role="region"
-      aria-label="文件列表"
-      @scroll.passive="handleScroll"
-      @keydown="handleKeydown"
-      @mousedown="handleViewportMouseDown"
-      @contextmenu="handleViewportContextMenu"
-    >
+    <template v-else>
       <div
-        ref="canvasEl"
-        class="rp-vfl__canvas"
-        :style="{ minHeight: '100%', height: `${totalCanvasHeight}px` }"
+        v-if="entries.length > 0"
+        class="rp-vfl__header"
+        :class="viewMode === 'list' ? 'rp-vfl__header--list' : 'rp-vfl__header--grid'"
+      >
+        <label class="rp-vfl__check-cell rp-vfl__check-cell--header" @click.stop>
+          <input
+            type="checkbox"
+            class="rp-vfl__checkbox"
+            :checked="allSelected"
+            :indeterminate="someSelected && !allSelected"
+            :aria-label="allSelected ? '取消全选当前目录' : '全选当前目录'"
+            @change="emit('toggleSelectAll')"
+          />
+        </label>
+        <template v-if="viewMode === 'list'">
+          <span class="rp-vfl__header-name">
+            名称
+            <span v-if="selectedPaths.length > 0" class="rp-vfl__header-count rp-tabular">
+              （已选 {{ selectedPaths.length }} / {{ entries.length }}）
+            </span>
+          </span>
+          <span class="rp-vfl__size rp-vfl__header-col">大小</span>
+          <span class="rp-vfl__mtime rp-vfl__header-col">修改时间</span>
+          <span class="rp-vfl__header-action-spacer" aria-hidden="true" />
+        </template>
+        <template v-else>
+          <span class="rp-vfl__header-name">
+            {{ allSelected ? '取消全选' : '全选' }}
+            <span class="rp-vfl__header-count rp-tabular">
+              （已选 {{ selectedPaths.length }} / {{ entries.length }} 项）
+            </span>
+          </span>
+        </template>
+      </div>
+
+      <div
+        ref="viewportEl"
+        class="rp-vfl__viewport"
+        tabindex="0"
+        role="region"
+        aria-label="文件列表"
+        @scroll.passive="handleScroll"
+        @keydown="handleKeydown"
+        @mousedown="handleViewportMouseDown"
+        @contextmenu="handleViewportContextMenu"
       >
         <div
-          v-if="marquee.active"
-          class="rp-vfl__marquee"
-          aria-hidden="true"
-          :style="{
-            left: `${marquee.left}px`,
-            top: `${marquee.top}px`,
-            width: `${marquee.width}px`,
-            height: `${marquee.height}px`
-          }"
-        />
-        <div
-          class="rp-vfl__window"
-          :style="{ transform: `translate3d(0, ${offsetY}px, 0)` }"
+          ref="canvasEl"
+          class="rp-vfl__canvas"
+          :style="{ minHeight: '100%', height: `${totalCanvasHeight}px` }"
         >
-          <template v-if="viewMode === 'list'">
-            <div
-              v-for="row in visibleRows"
-              :key="row.rowIndex"
-              class="rp-vfl__row"
-              :class="{
-                'rp-vfl__row--selected': selectedSet.has(row.items[0].path),
-                'rp-vfl__row--cut': cutSet.has(row.items[0].path),
-                'rp-vfl__row--drop-target':
-                  row.items[0].is_dir && hoverDropPath === row.items[0].path && !hoverDropForbidden,
-                'rp-vfl__row--drop-forbidden':
-                  row.items[0].is_dir && hoverDropPath === row.items[0].path && hoverDropForbidden,
-                'rp-vfl__row--touch': isCoarsePointer
-              }"
-              :style="{ height: `${listRowHeight}px` }"
-              :data-selected="selectedSet.has(row.items[0].path)"
-              :draggable="canDrag && !isCoarsePointer"
-              @click="handleItemClick(row.items[0], row.rowIndex, $event)"
-              @dblclick="handleItemDblClick(row.items[0])"
-              @contextmenu="handleContextMenu(row.items[0], $event)"
-              @dragstart="handleEntryDragStart(row.items[0], $event)"
-              @dragend="handleEntryDragEnd"
-              @dragover="handleFolderDragOver(row.items[0], $event)"
-              @dragleave="handleFolderDragLeave(row.items[0], $event)"
-              @drop="handleFolderDrop(row.items[0], $event)"
-              @pointerdown="handlePointerDown(row.items[0], $event)"
-              @pointermove="handlePointerMove"
-              @pointerup="cancelLongPress"
-              @pointercancel="cancelLongPress"
-            >
-              <div class="rp-vfl__icon-cell">
-                <Folder
-                  v-if="row.items[0].is_dir"
-                  :size="18"
-                  :stroke-width="1.6"
-                  class="rp-vfl__glyph rp-vfl__glyph--folder"
-                />
-                <Film
-                  v-else-if="row.items[0].category === 'video'"
-                  :size="18"
-                  :stroke-width="1.6"
-                  class="rp-vfl__glyph rp-vfl__glyph--video"
-                />
-                <Music
-                  v-else-if="row.items[0].category === 'audio'"
-                  :size="18"
-                  :stroke-width="1.6"
-                  class="rp-vfl__glyph rp-vfl__glyph--audio"
-                />
-                <Image
-                  v-else-if="row.items[0].category === 'image'"
-                  :size="18"
-                  :stroke-width="1.6"
-                  class="rp-vfl__glyph rp-vfl__glyph--image"
-                />
-                <FileText
-                  v-else-if="row.items[0].category === 'doc'"
-                  :size="18"
-                  :stroke-width="1.6"
-                  class="rp-vfl__glyph rp-vfl__glyph--doc"
-                />
-                <Archive
-                  v-else-if="row.items[0].category === 'archive'"
-                  :size="18"
-                  :stroke-width="1.6"
-                  class="rp-vfl__glyph"
-                />
-                <File v-else :size="18" :stroke-width="1.6" class="rp-vfl__glyph" />
-              </div>
-
-              <div class="rp-vfl__name-cell" :title="row.items[0].name">
-                <span class="rp-vfl__name-head">{{ splitMiddleFilename(row.items[0].name).head }}</span>
-                <span
-                  v-if="splitMiddleFilename(row.items[0].name).tail"
-                  class="rp-vfl__name-tail"
-                >
-                  {{ splitMiddleFilename(row.items[0].name).tail }}
-                </span>
-                <span
-                  v-if="row.items[0].in_crypt_scope"
-                  class="rp-vfl__crypt-badge"
-                  title="私密保险箱加密区域"
-                >
-                  <Lock :size="13" :stroke-width="1.7" />
-                </span>
-              </div>
-
-              <span class="rp-vfl__size rp-tabular">
-                {{ row.items[0].is_dir ? '--' : formatByteSize(row.items[0].size) }}
-              </span>
-
-              <span class="rp-vfl__mtime rp-tabular">
-                {{ formatTimestampSec(row.items[0].mod_time) }}
-              </span>
-
-              <button
-                type="button"
-                class="rp-vfl__more-btn"
-                aria-label="更多文件操作"
-                @click.stop="openMoreMenu(row.items[0], $event)"
-              >
-                <MoreVertical :size="16" :stroke-width="1.6" />
-              </button>
-            </div>
-          </template>
-
-          <template v-else>
-            <div
-              v-for="row in visibleRows"
-              :key="row.rowIndex"
-              class="rp-vfl__grid-row"
-              :style="{
-                height: `${gridRowHeight}px`,
-                gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`
-              }"
-            >
+          <div
+            v-if="marquee.active"
+            class="rp-vfl__marquee"
+            aria-hidden="true"
+            :style="{
+              left: `${marquee.left}px`,
+              top: `${marquee.top}px`,
+              width: `${marquee.width}px`,
+              height: `${marquee.height}px`
+            }"
+          />
+          <div
+            class="rp-vfl__window"
+            :style="{ transform: `translate3d(0, ${offsetY}px, 0)` }"
+          >
+            <template v-if="viewMode === 'list'">
               <div
-                v-for="(item, colIdx) in row.items"
-                :key="item.path"
-                class="rp-vfl__card"
+                v-for="row in visibleRows"
+                :key="row.rowIndex"
+                class="rp-vfl__row"
                 :class="{
-                  'rp-vfl__card--selected': selectedSet.has(item.path),
-                  'rp-vfl__card--cut': cutSet.has(item.path),
-                  'rp-vfl__card--drop-target':
-                    item.is_dir && hoverDropPath === item.path && !hoverDropForbidden,
-                  'rp-vfl__card--drop-forbidden':
-                    item.is_dir && hoverDropPath === item.path && hoverDropForbidden
+                  'rp-vfl__row--selected': selectedSet.has(row.items[0].path),
+                  'rp-vfl__row--cut': cutSet.has(row.items[0].path),
+                  'rp-vfl__row--drop-target':
+                    row.items[0].is_dir && hoverDropPath === row.items[0].path && !hoverDropForbidden,
+                  'rp-vfl__row--drop-forbidden':
+                    row.items[0].is_dir && hoverDropPath === row.items[0].path && hoverDropForbidden,
+                  'rp-vfl__row--touch': isCoarsePointer
                 }"
-                :data-selected="selectedSet.has(item.path)"
+                :style="{ height: `${listRowHeight}px` }"
+                :data-selected="selectedSet.has(row.items[0].path)"
                 :draggable="canDrag && !isCoarsePointer"
-                @click="handleItemClick(item, row.rowIndex * gridCols + colIdx, $event)"
-                @dblclick="handleItemDblClick(item)"
-                @contextmenu="handleContextMenu(item, $event)"
-                @dragstart="handleEntryDragStart(item, $event)"
+                @click="handleItemClick(row.items[0], row.rowIndex, $event)"
+                @dblclick="handleItemDblClick(row.items[0])"
+                @contextmenu="handleContextMenu(row.items[0], $event)"
+                @dragstart="handleEntryDragStart(row.items[0], $event)"
                 @dragend="handleEntryDragEnd"
-                @dragover="handleFolderDragOver(item, $event)"
-                @dragleave="handleFolderDragLeave(item, $event)"
-                @drop="handleFolderDrop(item, $event)"
-                @pointerdown="handlePointerDown(item, $event)"
+                @dragover="handleFolderDragOver(row.items[0], $event)"
+                @dragleave="handleFolderDragLeave(row.items[0], $event)"
+                @drop="handleFolderDrop(row.items[0], $event)"
+                @pointerdown="handlePointerDown(row.items[0], $event)"
                 @pointermove="handlePointerMove"
                 @pointerup="cancelLongPress"
                 @pointercancel="cancelLongPress"
               >
-                <button
-                  type="button"
-                  class="rp-vfl__card-more"
-                  aria-label="更多操作"
-                  @click.stop="openMoreMenu(item, $event)"
+                <label
+                  class="rp-vfl__check-cell"
+                  @click.stop
+                  @dblclick.stop
+                  @mousedown.stop
+                  @pointerdown.stop
                 >
-                  <MoreVertical :size="15" :stroke-width="1.6" />
-                </button>
-                <div class="rp-vfl__card-icon">
+                  <input
+                    type="checkbox"
+                    class="rp-vfl__checkbox"
+                    :checked="selectedSet.has(row.items[0].path)"
+                    :aria-label="`选择 ${row.items[0].name}`"
+                    @change="handleCheckboxToggle(row.items[0], row.rowIndex)"
+                  />
+                </label>
+
+                <div class="rp-vfl__icon-cell">
                   <Folder
-                    v-if="item.is_dir"
-                    :size="34"
-                    :stroke-width="1.4"
+                    v-if="row.items[0].is_dir"
+                    :size="18"
+                    :stroke-width="1.6"
                     class="rp-vfl__glyph rp-vfl__glyph--folder"
                   />
                   <Film
-                    v-else-if="item.category === 'video'"
-                    :size="34"
-                    :stroke-width="1.4"
+                    v-else-if="row.items[0].category === 'video'"
+                    :size="18"
+                    :stroke-width="1.6"
                     class="rp-vfl__glyph rp-vfl__glyph--video"
                   />
                   <Music
-                    v-else-if="item.category === 'audio'"
-                    :size="34"
-                    :stroke-width="1.4"
+                    v-else-if="row.items[0].category === 'audio'"
+                    :size="18"
+                    :stroke-width="1.6"
                     class="rp-vfl__glyph rp-vfl__glyph--audio"
                   />
                   <Image
-                    v-else-if="item.category === 'image'"
-                    :size="34"
-                    :stroke-width="1.4"
+                    v-else-if="row.items[0].category === 'image'"
+                    :size="18"
+                    :stroke-width="1.6"
                     class="rp-vfl__glyph rp-vfl__glyph--image"
                   />
                   <FileText
-                    v-else-if="item.category === 'doc'"
-                    :size="34"
-                    :stroke-width="1.4"
+                    v-else-if="row.items[0].category === 'doc'"
+                    :size="18"
+                    :stroke-width="1.6"
                     class="rp-vfl__glyph rp-vfl__glyph--doc"
                   />
-                  <Archive v-else-if="item.category === 'archive'" :size="34" :stroke-width="1.4" />
-                  <File v-else :size="34" :stroke-width="1.4" class="rp-vfl__glyph" />
-                  <span
-                    v-if="item.in_crypt_scope"
-                    class="rp-vfl__card-lock"
-                    title="私密保险箱加密区域"
-                  >
-                    <Lock :size="12" :stroke-width="1.8" />
-                  </span>
+                  <Archive
+                    v-else-if="row.items[0].category === 'archive'"
+                    :size="18"
+                    :stroke-width="1.6"
+                    class="rp-vfl__glyph"
+                  />
+                  <File v-else :size="18" :stroke-width="1.6" class="rp-vfl__glyph" />
                 </div>
-                <div class="rp-vfl__card-name" :title="item.name">
-                  <span class="rp-vfl__name-head">{{ splitMiddleFilename(item.name).head }}</span>
+
+                <div class="rp-vfl__name-cell" :title="row.items[0].name">
+                  <span class="rp-vfl__name-head">{{ splitMiddleFilename(row.items[0].name).head }}</span>
                   <span
-                    v-if="splitMiddleFilename(item.name).tail"
+                    v-if="splitMiddleFilename(row.items[0].name).tail"
                     class="rp-vfl__name-tail"
                   >
-                    {{ splitMiddleFilename(item.name).tail }}
+                    {{ splitMiddleFilename(row.items[0].name).tail }}
+                  </span>
+                  <span
+                    v-if="row.items[0].in_crypt_scope"
+                    class="rp-vfl__crypt-badge"
+                    title="私密保险箱加密区域"
+                  >
+                    <Lock :size="13" :stroke-width="1.7" />
                   </span>
                 </div>
-                <span class="rp-vfl__card-meta rp-tabular">
-                  {{ item.is_dir ? '文件夹' : formatByteSize(item.size) }}
+
+                <span class="rp-vfl__size rp-tabular">
+                  {{ row.items[0].is_dir ? '--' : formatByteSize(row.items[0].size) }}
                 </span>
+
+                <span class="rp-vfl__mtime rp-tabular">
+                  {{ formatTimestampSec(row.items[0].mod_time) }}
+                </span>
+
+                <button
+                  type="button"
+                  class="rp-vfl__more-btn"
+                  aria-label="更多文件操作"
+                  @click.stop="openMoreMenu(row.items[0], $event)"
+                >
+                  <MoreVertical :size="16" :stroke-width="1.6" />
+                </button>
               </div>
-            </div>
-          </template>
+            </template>
+
+            <template v-else>
+              <div
+                v-for="row in visibleRows"
+                :key="row.rowIndex"
+                class="rp-vfl__grid-row"
+                :style="{
+                  height: `${gridRowHeight}px`,
+                  gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`
+                }"
+              >
+                <div
+                  v-for="(item, colIdx) in row.items"
+                  :key="item.path"
+                  class="rp-vfl__card"
+                  :class="{
+                    'rp-vfl__card--selected': selectedSet.has(item.path),
+                    'rp-vfl__card--cut': cutSet.has(item.path),
+                    'rp-vfl__card--drop-target':
+                      item.is_dir && hoverDropPath === item.path && !hoverDropForbidden,
+                    'rp-vfl__card--drop-forbidden':
+                      item.is_dir && hoverDropPath === item.path && hoverDropForbidden
+                  }"
+                  :data-selected="selectedSet.has(item.path)"
+                  :draggable="canDrag && !isCoarsePointer"
+                  @click="handleItemClick(item, row.rowIndex * gridCols + colIdx, $event)"
+                  @dblclick="handleItemDblClick(item)"
+                  @contextmenu="handleContextMenu(item, $event)"
+                  @dragstart="handleEntryDragStart(item, $event)"
+                  @dragend="handleEntryDragEnd"
+                  @dragover="handleFolderDragOver(item, $event)"
+                  @dragleave="handleFolderDragLeave(item, $event)"
+                  @drop="handleFolderDrop(item, $event)"
+                  @pointerdown="handlePointerDown(item, $event)"
+                  @pointermove="handlePointerMove"
+                  @pointerup="cancelLongPress"
+                  @pointercancel="cancelLongPress"
+                >
+                  <label
+                    class="rp-vfl__card-check"
+                    :class="{ 'rp-vfl__card-check--checked': selectedSet.has(item.path) }"
+                    @click.stop
+                    @dblclick.stop
+                    @mousedown.stop
+                    @pointerdown.stop
+                  >
+                    <input
+                      type="checkbox"
+                      class="rp-vfl__checkbox"
+                      :checked="selectedSet.has(item.path)"
+                      :aria-label="`选择 ${item.name}`"
+                      @change="handleCheckboxToggle(item, row.rowIndex * gridCols + colIdx)"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    class="rp-vfl__card-more"
+                    aria-label="更多操作"
+                    @click.stop="openMoreMenu(item, $event)"
+                  >
+                    <MoreVertical :size="15" :stroke-width="1.6" />
+                  </button>
+                  <div class="rp-vfl__card-icon">
+                    <Folder
+                      v-if="item.is_dir"
+                      :size="34"
+                      :stroke-width="1.4"
+                      class="rp-vfl__glyph rp-vfl__glyph--folder"
+                    />
+                    <Film
+                      v-else-if="item.category === 'video'"
+                      :size="34"
+                      :stroke-width="1.4"
+                      class="rp-vfl__glyph rp-vfl__glyph--video"
+                    />
+                    <Music
+                      v-else-if="item.category === 'audio'"
+                      :size="34"
+                      :stroke-width="1.4"
+                      class="rp-vfl__glyph rp-vfl__glyph--audio"
+                    />
+                    <Image
+                      v-else-if="item.category === 'image'"
+                      :size="34"
+                      :stroke-width="1.4"
+                      class="rp-vfl__glyph rp-vfl__glyph--image"
+                    />
+                    <FileText
+                      v-else-if="item.category === 'doc'"
+                      :size="34"
+                      :stroke-width="1.4"
+                      class="rp-vfl__glyph rp-vfl__glyph--doc"
+                    />
+                    <Archive v-else-if="item.category === 'archive'" :size="34" :stroke-width="1.4" />
+                    <File v-else :size="34" :stroke-width="1.4" class="rp-vfl__glyph" />
+                    <span
+                      v-if="item.in_crypt_scope"
+                      class="rp-vfl__card-lock"
+                      title="私密保险箱加密区域"
+                    >
+                      <Lock :size="12" :stroke-width="1.8" />
+                    </span>
+                  </div>
+                  <div class="rp-vfl__card-name" :title="item.name">
+                    <span class="rp-vfl__name-head">{{ splitMiddleFilename(item.name).head }}</span>
+                    <span
+                      v-if="splitMiddleFilename(item.name).tail"
+                      class="rp-vfl__name-tail"
+                    >
+                      {{ splitMiddleFilename(item.name).tail }}
+                    </span>
+                  </div>
+                  <span class="rp-vfl__card-meta rp-tabular">
+                    {{ item.is_dir ? '文件夹' : formatByteSize(item.size) }}
+                  </span>
+                </div>
+              </div>
+            </template>
+          </div>
         </div>
       </div>
-    </div>
+    </template>
   </div>
 </template>
 
@@ -970,6 +1058,67 @@ onUnmounted(() => {
   border-radius: var(--radius-md);
   overflow: hidden;
   box-shadow: var(--shadow-card);
+}
+
+.rp-vfl__header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 2.375rem;
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-secondary);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.rp-vfl__header-name {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.rp-vfl__header-count {
+  color: var(--color-accent-text);
+  font-weight: 600;
+}
+
+.rp-vfl__header-col {
+  color: var(--color-label-secondary);
+  font-size: var(--text-footnote);
+}
+
+.rp-vfl__header-action-spacer {
+  width: 2.75rem;
+  flex-shrink: 0;
+}
+
+.rp-vfl__check-cell {
+  width: 1.75rem;
+  height: 1.75rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.rp-vfl__checkbox {
+  width: 1.0625rem;
+  height: 1.0625rem;
+  margin: 0;
+  accent-color: var(--color-accent);
+  cursor: pointer;
+}
+
+.rp-vfl__checkbox:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
 }
 
 .rp-vfl__viewport {
@@ -1207,6 +1356,27 @@ onUnmounted(() => {
   background: transparent;
   color: var(--color-label-secondary);
   cursor: pointer;
+}
+
+.rp-vfl__card-check {
+  position: absolute;
+  top: var(--space-1);
+  left: var(--space-1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2rem;
+  min-height: 2rem;
+  border-radius: var(--radius-xs);
+  opacity: 0.72;
+  cursor: pointer;
+  transition: opacity var(--dur-fast) var(--ease-press);
+}
+
+.rp-vfl__card:hover .rp-vfl__card-check,
+.rp-vfl__card:focus-within .rp-vfl__card-check,
+.rp-vfl__card-check--checked {
+  opacity: 1;
 }
 
 .rp-vfl__card-icon {

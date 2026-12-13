@@ -349,9 +349,11 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 		autoRestore = *cfg.AutoRestoreMounts
 	}
 	if autoRestore {
+		apiSrv.SetAutoMountInProgress(true)
 		rt.bgWG.Add(1)
 		go func() {
 			defer rt.bgWG.Done()
+			defer apiSrv.SetAutoMountInProgress(false)
 			autoCtx, cancel := context.WithTimeout(bgCtx, listOpTimeout)
 			defer cancel()
 			if mounts, lErr := st.ListMounts(autoCtx); lErr == nil {

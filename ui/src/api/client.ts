@@ -1683,6 +1683,7 @@ export interface ListDrivesResponse {
   free_letters: string[]
   profiles: ProfileSpecItem[]
   mount_issue_hint?: MountIssueHintDTO | null
+  auto_mount_in_progress?: boolean
 }
 
 export interface DriveMountResponse {
@@ -1729,6 +1730,8 @@ export interface DriveFilesResponse {
   sort_by: 'name' | 'size' | 'mtime'
   order: 'asc' | 'desc'
   query: string
+  mounted?: boolean
+  letter?: string
   read_only: boolean
   allow_delete: boolean
   crypt_enabled: boolean

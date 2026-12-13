@@ -133,7 +133,9 @@ func (s *Server) isMountActiveInPlatform(m store.Mount) bool {
 		return false
 	}
 	for _, am := range s.cfg.Platform.ListActiveMounts() {
-		if am.MountID == m.ID || (m.Letter != "" && strings.EqualFold(am.Letter, m.Letter)) {
+		if (m.ID != "" && am.MountID == m.ID) ||
+			(m.VFSPath != "" && am.VFSPath == m.VFSPath) ||
+			(m.Letter != "" && strings.EqualFold(am.Letter, m.Letter)) {
 			return true
 		}
 	}

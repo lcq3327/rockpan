@@ -74,7 +74,9 @@ type scanSession struct {
 
 	c189QR     *cloud189.QRSession
 	quarkQR    *quarkuc.QRSession
+	wopanQR    *wopan.QRSession
 	baiduQR    *baidu.DeviceQRSession
+	baiduWebQR *baidu.WebQRSession
 	aliyunQR   *aliyundrive.QRSession
 	headlessQR bool
 	helper     *exec.Cmd
@@ -125,11 +127,21 @@ func (sess *scanSession) closeResources() {
 	sess.mu.Lock()
 	aliQR := sess.aliyunQR
 	sess.aliyunQR = nil
+	wpQR := sess.wopanQR
+	sess.wopanQR = nil
+	bdWebQR := sess.baiduWebQR
+	sess.baiduWebQR = nil
 	vault.WipeBytes(sess.clientSecBuf)
 	sess.clientSecBuf = nil
 	sess.mu.Unlock()
 	if aliQR != nil {
 		aliQR.Close()
+	}
+	if wpQR != nil {
+		wpQR.Close()
+	}
+	if bdWebQR != nil {
+		bdWebQR.Close()
 	}
 	sess.killHelper()
 }
@@ -269,26 +281,65 @@ func (s *Server) startScanSessionInternal(ctx context.Context, req scanStartRequ
 			sess.message = "请打开手机「夸克 App」扫一扫上方二维码"
 		}
 
+	case drvName == wopan.DriverName && (req.Mode == "" || req.Mode == "native_qr"):
+		sess.mode = "native_qr"
+		var wpEP wopan.QREndpoints
+		if s.cfg.WoPanQREndpoints != nil {
+			wpEP = *s.cfg.WoPanQREndpoints
+		}
+		if strings.TrimSpace(wpEP.ProxyURL) == "" {
+			wpEP.ProxyURL = effectiveProxy
+		}
+		qrSess, qrErr := wopan.StartQRLogin(ctx, &wpEP)
+		if qrErr != nil {
+			return nil, http.StatusBadGateway, qrErr
+		}
+		sess.wopanQR = qrSess
+		sess.qrDataURL = qrSess.QRDataURL
+		sess.authURL = "https://pan.wo.cn/"
+		sess.message = "请打开手机「联通云盘 App」扫一扫上方二维码"
+
 	case drvName == baidu.DriverName && (req.Mode == "device_qr" || req.Mode == "" || req.Mode == "native_qr"):
 		resolved := s.resolveOAuthAppCredentials(ctx, baidu.DriverName, req.ClientID, req.ClientSec)
 		defer resolved.Wipe()
-		if !resolved.HasDirect() || req.UseOnlineAPI {
-			sess.closeResources()
-			return nil, http.StatusBadRequest, fmt.Errorf("请先在面板中配置百度网盘开放平台应用的 Client ID 与 Client Secret，或切换为「网页授权链接」登录")
-		}
-		sess.mode = "native_qr"
-		sess.usedPrivate = resolved.Source == "builtin" || resolved.Source == "vault"
-		devSess, devErr := baidu.StartDeviceQR(ctx, resolved.ClientID, string(resolved.ClientSecBuf), s.cfg.BaiduDeviceEndpoint, s.cfg.BaiduTokenEndpoint)
-		if devErr != nil {
-			sess.closeResources()
-			return nil, http.StatusBadGateway, fmt.Errorf("%s", vault.Redact(devErr.Error()))
-		}
-		sess.baiduQR = devSess
-		sess.qrDataURL = devSess.QRDataURL
-		sess.authURL = devSess.VerificationURL
-		sess.message = "请打开手机「百度网盘 App」扫描上方设备授权码"
-		if devSess.UserCode != "" {
-			sess.message = fmt.Sprintf("请打开手机「百度网盘 App」扫描上方设备授权码（确认码：%s）", devSess.UserCode)
+		if resolved.HasDirect() && !req.UseOnlineAPI {
+			sess.mode = "native_qr"
+			sess.usedPrivate = resolved.Source == "builtin" || resolved.Source == "vault"
+			devSess, devErr := baidu.StartDeviceQR(ctx, resolved.ClientID, string(resolved.ClientSecBuf), s.cfg.BaiduDeviceEndpoint, s.cfg.BaiduTokenEndpoint)
+			if devErr != nil {
+				sess.closeResources()
+				return nil, http.StatusBadGateway, fmt.Errorf("%s", vault.Redact(devErr.Error()))
+			}
+			sess.baiduQR = devSess
+			sess.qrDataURL = devSess.QRDataURL
+			sess.authURL = devSess.VerificationURL
+			sess.message = "请打开手机「百度网盘 App」扫描上方设备授权码"
+			if devSess.UserCode != "" {
+				sess.message = fmt.Sprintf("请打开手机「百度网盘 App」扫描上方设备授权码（确认码：%s）", devSess.UserCode)
+			}
+		} else {
+			if req.Mode == "device_qr" || req.UseOnlineAPI {
+				sess.closeResources()
+				return nil, http.StatusBadRequest, fmt.Errorf("请先在面板中配置百度网盘开放平台应用的 Client ID 与 Client Secret，或使用应用内扫码免密登录")
+			}
+			var webEP baidu.WebQREndpoints
+			if s.cfg.BaiduWebQREndpoints != nil {
+				webEP = *s.cfg.BaiduWebQREndpoints
+			}
+			if strings.TrimSpace(webEP.ProxyURL) == "" {
+				webEP.ProxyURL = effectiveProxy
+			}
+			webSess, webErr := baidu.StartWebQR(ctx, &webEP)
+			if webErr != nil {
+				sess.closeResources()
+				return nil, http.StatusBadGateway, fmt.Errorf("%s", vault.Redact(webErr.Error()))
+			}
+			sess.mode = "native_qr"
+			sess.usedPrivate = false
+			sess.baiduWebQR = webSess
+			sess.qrDataURL = webSess.QRDataURL
+			sess.authURL = "https://pan.baidu.com/"
+			sess.message = "请打开手机「百度网盘 App」扫一扫上方二维码"
 		}
 
 	case drvName == aliyundrive.DriverName && (req.Mode == "" || req.Mode == "native_qr"):
@@ -448,7 +499,9 @@ func (s *Server) pollScanSession(ctx context.Context, sessionID string) (*scanSe
 	curState := sess.state
 	c189QR := sess.c189QR
 	quarkQR := sess.quarkQR
+	wopanQR := sess.wopanQR
 	baiduQR := sess.baiduQR
+	baiduWebQR := sess.baiduWebQR
 	aliQR := sess.aliyunQR
 	sess.mu.Unlock()
 	if expiredNow {
@@ -470,6 +523,33 @@ func (s *Server) pollScanSession(ctx context.Context, sessionID string) (*scanSe
 					sess.mu.Unlock()
 				}
 			}
+		} else if wopanQR != nil {
+			res, err := wopanQR.Poll(ctx)
+			if err == nil {
+				if res.State == "confirmed" {
+					addition := map[string]any{
+						"sort_rule": "name_asc",
+					}
+					if res.AccessToken != "" {
+						addition["access_token"] = res.AccessToken
+					}
+					if res.RefreshToken != "" {
+						addition["refresh_token"] = res.RefreshToken
+					}
+					s.finalizeScanSession(ctx, sess, addition, "")
+					wopanQR.Close()
+				} else {
+					sess.mu.Lock()
+					if sess.state != "confirmed" {
+						sess.state = res.State
+						sess.message = vault.Redact(res.Message)
+					}
+					sess.mu.Unlock()
+					if res.State == "expired" || res.State == "error" {
+						wopanQR.Close()
+					}
+				}
+			}
 		} else if quarkQR != nil {
 			res, err := quarkQR.Poll(ctx)
 			if err == nil {
@@ -482,6 +562,32 @@ func (s *Server) pollScanSession(ctx context.Context, sessionID string) (*scanSe
 						sess.message = res.Message
 					}
 					sess.mu.Unlock()
+				}
+			}
+		} else if baiduWebQR != nil {
+			res, err := baiduWebQR.Poll(ctx)
+			if err == nil {
+				if res.State == "confirmed" {
+					addition := map[string]any{
+						"auth_mode":      "web_cookie",
+						"bduss":          res.BDUSS,
+						"stoken":         res.STOKEN,
+						"bdstoken":       res.BDSToken,
+						"download_api":   "official",
+						"use_online_api": false,
+					}
+					s.finalizeScanSession(ctx, sess, addition, res.LoginName)
+					baiduWebQR.Close()
+				} else {
+					sess.mu.Lock()
+					if sess.state != "confirmed" {
+						sess.state = res.State
+						sess.message = vault.Redact(res.Message)
+					}
+					sess.mu.Unlock()
+					if res.State == "expired" || res.State == "error" {
+						baiduWebQR.Close()
+					}
 				}
 			}
 		} else if baiduQR != nil {

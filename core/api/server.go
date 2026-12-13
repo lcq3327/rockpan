@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/auth"
@@ -27,6 +28,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
+	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/gw"
 	"github.com/lcq3327/rockpan/core/platform"
@@ -61,6 +63,7 @@ type Config struct {
 	SpawnHelperFn      func(spec LoginHelperSpec) error
 	C189QREndpoints    *cloud189.QREndpoints
 	QuarkUCQREndpoints *quarkuc.QREndpoints
+	WoPanQREndpoints   *wopan.QREndpoints
 	ShareEndpoints     *share.Endpoints
 	CryptKDF           *vfs.CryptKDFParams
 	WoPanRoundTripper  http.RoundTripper
@@ -72,6 +75,7 @@ type Config struct {
 	ProxyDetectFn       func(ctx context.Context) auth.ProxyDetectResult
 	BaiduDeviceEndpoint string
 	BaiduTokenEndpoint  string
+	BaiduWebQREndpoints *baidu.WebQREndpoints
 	GoogleTokenEndpoint string
 }
 
@@ -89,10 +93,23 @@ type Server struct {
 	smsSessions   sync.Map
 	oauthSessions    sync.Map
 	shareSessions    sync.Map
-	driveUploadGates sync.Map
-	connectRootDirs  sync.Map
-	httpSrv          *http.Server
-	ln            net.Listener
+	driveUploadGates    sync.Map
+	connectRootDirs     sync.Map
+	autoMountInProgress atomic.Bool
+	httpSrv             *http.Server
+	ln                  net.Listener
+}
+
+// SetAutoMountInProgress 更新启动后台自动挂载恢复状态。
+func (s *Server) SetAutoMountInProgress(active bool) {
+	if s != nil {
+		s.autoMountInProgress.Store(active)
+	}
+}
+
+// IsAutoMountInProgress 返回后台启动自动挂载是否仍在进行中。
+func (s *Server) IsAutoMountInProgress() bool {
+	return s != nil && s.autoMountInProgress.Load()
 }
 
 // NewServer 初始化本机回环 API 与静态页面服务。
@@ -1324,7 +1341,19 @@ func (s *Server) ActivateMount(ctx context.Context, m store.Mount) error {
 	if err := s.cfg.VFS.Mount(m, drv); err != nil {
 		return err
 	}
-	if s.cfg.Platform == nil || s.cfg.Gateway == nil || m.Letter == "" {
+	if s.cfg.Platform == nil || s.cfg.Gateway == nil {
+		return nil
+	}
+	if m.AutoMount && strings.TrimSpace(m.Letter) == "" {
+		if chosen, lErr := s.pickDriveLetterForMount(ctx, "", ""); lErr == nil && chosen != "" {
+			m.Letter = chosen
+			if s.cfg.Store != nil {
+				_ = s.cfg.Store.SaveMount(ctx, m)
+			}
+			_ = s.cfg.VFS.Mount(m, drv)
+		}
+	}
+	if strings.TrimSpace(m.Letter) == "" {
 		return nil
 	}
 	volName := strings.TrimSpace(m.VolumeName)
@@ -1336,7 +1365,7 @@ func (s *Server) ActivateMount(ctx context.Context, m store.Mount) error {
 		}
 	}
 	user, key := s.cfg.Gateway.Credentials()
-	_, err = s.cfg.Platform.Mount(ctx, platform.MountRequest{
+	act, err := s.cfg.Platform.Mount(ctx, platform.MountRequest{
 		MountID:          m.ID,
 		Letter:           m.Letter,
 		GatewayURL:       s.cfg.Gateway.BaseURL(),
@@ -1351,6 +1380,13 @@ func (s *Server) ActivateMount(ctx context.Context, m store.Mount) error {
 	if err != nil {
 		s.cfg.VFS.Unmount(m.VFSPath)
 		return err
+	}
+	if act.Letter != "" && !strings.EqualFold(act.Letter, m.Letter) {
+		m.Letter = act.Letter
+		if s.cfg.Store != nil {
+			_ = s.cfg.Store.SaveMount(ctx, m)
+		}
+		_ = s.cfg.VFS.Mount(m, drv)
 	}
 	return nil
 }

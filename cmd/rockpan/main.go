@@ -208,9 +208,11 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 		xferStartOnce.Do(func() {
 			_ = xferEng.Start(appCtx)
 		})
+		apiSrv.SetAutoMountInProgress(true)
 		bgWg.Add(1)
 		go func() {
 			defer bgWg.Done()
+			defer apiSrv.SetAutoMountInProgress(false)
 			autoCtx, cancel := context.WithTimeout(appCtx, 60*time.Second)
 			defer cancel()
 			apiSrv.RestoreLANGateway(autoCtx)

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,7 +16,10 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 )
 
-const baiduDeviceCodeEndpoint = "https://openapi.baidu.com/oauth/2.0/device/code"
+const (
+	baiduDeviceCodeEndpoint = "https://openapi.baidu.com/oauth/2.0/device/code"
+	baiduOpenDeviceUA       = "pan.baidu.com"
+)
 
 // DeviceQRSession 维护百度网盘开放平台设备码（Device Code Flow）扫码会话。
 type DeviceQRSession struct {
@@ -70,6 +74,7 @@ func StartDeviceQR(ctx context.Context, clientID, clientSecret, customDeviceEndp
 	if err != nil {
 		return nil, errs.Wrap(errs.ErrNetwork, DriverName, "device_qr", err)
 	}
+	req.Header.Set("User-Agent", baiduOpenDeviceUA)
 	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, errs.Wrap(errs.ErrNetwork, DriverName, "device_qr", err)
@@ -105,9 +110,9 @@ func StartDeviceQR(ctx context.Context, clientID, clientSecret, customDeviceEndp
 		verifyTarget = verifyTarget + "?code=" + url.QueryEscape(payload.UserCode)
 	}
 
-	pngBytes, err := qrcode.Encode(verifyTarget, qrcode.Medium, 256)
+	qrDataURL, err := resolveDeviceQRDataURL(reqCtx, cli, devEP, payload.QRCodeURL, verifyTarget)
 	if err != nil {
-		return nil, errs.Wrap(errs.ErrNetwork, DriverName, "device_qr_encode", err)
+		return nil, err
 	}
 	interval := payload.Interval
 	if interval <= 0 {
@@ -120,11 +125,52 @@ func StartDeviceQR(ctx context.Context, clientID, clientSecret, customDeviceEndp
 		DeviceCode:      payload.DeviceCode,
 		UserCode:        payload.UserCode,
 		VerificationURL: payload.VerificationURL,
-		QRDataURL:       "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes),
+		QRDataURL:       qrDataURL,
 		IntervalSec:     interval,
 		tokenEndpoint:   tokEP,
 		httpCli:         cli,
 	}, nil
+}
+
+func resolveDeviceQRDataURL(ctx context.Context, cli *http.Client, devEP, qrCodeURL, verifyTarget string) (string, error) {
+	rawQR := strings.TrimSpace(qrCodeURL)
+	if strings.HasPrefix(strings.ToLower(rawQR), "data:image/") {
+		return rawQR, nil
+	}
+	if rawQR != "" && shouldFetchDeviceQRImage(devEP, rawQR) {
+		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawQR, nil); err == nil {
+			req.Header.Set("User-Agent", baiduOpenDeviceUA)
+			if resp, doErr := cli.Do(req); doErr == nil {
+				imgBytes, rErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+				ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+				_ = resp.Body.Close()
+				if rErr == nil && resp.StatusCode == http.StatusOK && len(imgBytes) > 0 && strings.HasPrefix(ct, "image/") {
+					if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+						ct = strings.TrimSpace(ct[:semi])
+					}
+					return fmt.Sprintf("data:%s;base64,%s", ct, base64.StdEncoding.EncodeToString(imgBytes)), nil
+				}
+			}
+		}
+	}
+	pngBytes, err := qrcode.Encode(verifyTarget, qrcode.Medium, 256)
+	if err != nil {
+		return "", errs.Wrap(errs.ErrNetwork, DriverName, "device_qr_encode", err)
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes), nil
+}
+
+func shouldFetchDeviceQRImage(devEP, qrCodeURL string) bool {
+	qrU, err := url.Parse(qrCodeURL)
+	if err != nil || (qrU.Scheme != "http" && qrU.Scheme != "https") {
+		return false
+	}
+	host := strings.ToLower(qrU.Hostname())
+	if (host == "openapi.baidu.com" || strings.HasSuffix(host, ".baidu.com")) && qrU.Scheme == "https" {
+		return true
+	}
+	baseU, bErr := url.Parse(devEP)
+	return bErr == nil && strings.EqualFold(qrU.Host, baseU.Host)
 }
 
 // Poll 轮询百度设备码是否已在手机端完成扫码确认。
@@ -142,6 +188,7 @@ func (s *DeviceQRSession) Poll(ctx context.Context) (DevicePollResult, error) {
 	if err != nil {
 		return DevicePollResult{}, errs.Wrap(errs.ErrNetwork, DriverName, "device_poll", err)
 	}
+	req.Header.Set("User-Agent", baiduOpenDeviceUA)
 	resp, err := s.httpCli.Do(req)
 	if err != nil {
 		return DevicePollResult{}, errs.Wrap(errs.ErrNetwork, DriverName, "device_poll", err)

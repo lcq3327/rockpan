@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
+  CheckCheck,
   ClipboardPaste,
   Copy,
   Download,
@@ -17,6 +18,7 @@ import {
   RefreshCw,
   Scissors,
   Send,
+  Square,
   Trash2,
   Upload
 } from 'lucide-vue-next'
@@ -42,6 +44,8 @@ export type ContextMenuAction =
   | 'move'
   | 'copy_to'
   | 'delete'
+  | 'select_all'
+  | 'clear_selection'
   | 'properties'
 
 interface MenuItemSpec {
@@ -167,6 +171,10 @@ const menuItems = computed<MenuItemSpec[]>(() => {
       disabledReason: uploadPerm.reason
     })
     items.push({ action: 'refresh', label: '刷新当前目录', shortcut: 'F5' })
+    items.push({ action: 'select_all', label: '全选当前目录', shortcut: 'Ctrl+A' })
+    if ((props.selectedCount || 0) > 0) {
+      items.push({ action: 'clear_selection', label: '取消全选', shortcut: 'Esc' })
+    }
     items.push({ divider: true })
     items.push({ action: 'properties', label: '当前目录属性', shortcut: 'Alt+Enter' })
     return items
@@ -175,6 +183,7 @@ const menuItems = computed<MenuItemSpec[]>(() => {
   if (props.mode === 'multi') {
     const cnt = Math.max(2, props.selectedCount || 0)
     items.push({ action: 'download', label: `批量下载所选 (${cnt} 项)` })
+    items.push({ action: 'clear_selection', label: '取消全选', shortcut: 'Esc' })
     items.push({ divider: true })
     items.push({ action: 'copy_clipboard', label: `复制 (${cnt} 项)`, shortcut: 'Ctrl+C' })
     items.push({
@@ -409,6 +418,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
             <RefreshCw v-else-if="item.action === 'refresh'" :size="15" :stroke-width="1.6" />
             <Edit3 v-else-if="item.action === 'rename'" :size="15" :stroke-width="1.6" />
             <FolderInput v-else-if="item.action === 'move'" :size="15" :stroke-width="1.6" />
+            <CheckCheck v-else-if="item.action === 'select_all'" :size="15" :stroke-width="1.6" />
+            <Square v-else-if="item.action === 'clear_selection'" :size="15" :stroke-width="1.6" />
             <Info v-else-if="item.action === 'properties'" :size="15" :stroke-width="1.6" />
             <Trash2 v-else :size="15" :stroke-width="1.6" />
             <span class="rp-ctx-menu__label">{{ item.label }}</span>

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/lcq3327/rockpan/core/auth"
 	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
@@ -638,5 +639,156 @@ func TestGoogleDriveOptionalProxyAndDirectQR(t *testing.T) {
 	acc, err := st.GetAccount(context.Background(), stDTO.AccountID)
 	if err != nil || acc.Proxy != customProxy {
 		t.Fatalf("Google 账号应持久化所选代理 %q，实际=%+v err=%v", customProxy, acc, err)
+	}
+}
+
+func TestBaiduZeroConfigPassportQRAndWoPanNativeQR(t *testing.T) {
+	baidu.Register()
+	wopan.Register()
+	restoreEmpty := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{})
+	defer restoreEmpty()
+
+	rawQRPNG := []byte("\x89PNG\r\n\x1a\napi-test-qr-img")
+	rawQRB64 := base64.StdEncoding.EncodeToString(rawQRPNG)
+	var bdStep, wpStep atomic.Int32
+	var bdMock *httptest.Server
+	bdMock = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/api/getqrcode":
+			host := strings.TrimPrefix(bdMock.URL, "http://")
+			_, _ = w.Write([]byte(`{"errno":0,"sign":"bd-api-sign","imgurl":"` + host + `/qr.png"}`))
+		case "/qr.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(rawQRPNG)
+		case "/channel/unicast":
+			if bdStep.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"errno":0,"channel_v":"{\"status\":1}"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"errno":0,"channel_v":"{\"status\":0,\"v\":\"bd-ticket-s8\"}"}`))
+		case "/v3/login/main/qrbdusslogin":
+			http.SetCookie(w, &http.Cookie{Name: "BDUSS", Value: "bduss_api_secret_ok", Path: "/"})
+			_, _ = w.Write([]byte(`{"errInfo":{"no":"0"}}`))
+		case "/disk/main":
+			http.SetCookie(w, &http.Cookie{Name: "STOKEN", Value: "stoken_api_secret_ok", Path: "/"})
+			_, _ = w.Write([]byte(`ok`))
+		case "/api/gettemplatevariable":
+			_, _ = w.Write([]byte(`{"errno":0,"result":{"bdstoken":"bdstoken_api_ok","username":"百度免密测试"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer bdMock.Close()
+
+	wpMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/QRCode/generate":
+			_, _ = w.Write([]byte(`{"meta":{"code":"200","message":"ok"},"result":{"image":"` + rawQRB64 + `","uuid":"wp-api-uuid"}}`))
+		case "/QRCode/query":
+			if wpStep.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"meta":{"code":"200","message":"ok"},"result":{"state":2}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"meta":{"code":"200","message":"ok"},"result":{"state":3,"token":"wopan_api_access_12345678","refreshToken":"wopan_api_refresh_87654321"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer wpMock.Close()
+
+	srv, st, v := newS803TestServer(t, func(cfg *Config) {
+		cfg.BaiduWebQREndpoints = &baidu.WebQREndpoints{
+			GetQRCodeURL:   bdMock.URL + "/v2/api/getqrcode",
+			UnicastURL:     bdMock.URL + "/channel/unicast",
+			QRLoginURL:     bdMock.URL + "/v3/login/main/qrbdusslogin",
+			PanMainURL:     bdMock.URL + "/disk/main",
+			TplVarURL:      bdMock.URL + "/api/gettemplatevariable",
+			AllowedImgHost: "127.0.0.1",
+			HTTPClient:     bdMock.Client(),
+		}
+		cfg.WoPanQREndpoints = &wopan.QREndpoints{
+			GenerateURL: wpMock.URL + "/QRCode/generate",
+			QueryURL:    wpMock.URL + "/QRCode/query",
+			HTTPClient:  wpMock.Client(),
+		}
+	})
+
+	// 1. 百度网盘：无任何 OAuth 配置下直接 method=native_qr 出码并闭环入库。
+	bdStartResp, bdStartRaw := callS803API(t, srv, http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     "BaiduNetdisk",
+		"method":     "native_qr",
+		"auto_mount": false,
+	})
+	if bdStartResp.StatusCode != http.StatusOK {
+		t.Fatalf("百度免 OAuth 扫码启动失败: %d %s", bdStartResp.StatusCode, string(bdStartRaw))
+	}
+	var bdStartDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(bdStartRaw, &bdStartDTO)
+	if bdStartDTO.Method != "native_qr" || bdStartDTO.UsedPrivateOAuth || !strings.HasPrefix(bdStartDTO.QRDataURL, "data:image/png;base64,") {
+		t.Fatalf("百度免密扫码启动返回异常: %+v", bdStartDTO)
+	}
+
+	var bdSt DriveConnectSessionDTO
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		_, stRaw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/"+bdStartDTO.ConnectID+"/status", nil)
+		if strings.Contains(string(stRaw), "bduss_api_secret_ok") || strings.Contains(string(stRaw), "stoken_api_secret_ok") {
+			t.Fatalf("状态响应泄漏明文百度 Cookie: %s", string(stRaw))
+		}
+		_ = json.Unmarshal(stRaw, &bdSt)
+		if bdSt.State == "confirmed" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if bdSt.State != "confirmed" || bdSt.AccountID == "" {
+		t.Fatalf("百度免密扫码未确认入库: %+v", bdSt)
+	}
+	bdCred, _ := st.GetCredential(context.Background(), bdSt.AccountID)
+	bdPlain, _ := v.OpenCredential(bdSt.AccountID, bdCred.Cipher, bdCred.Nonce)
+	var bdAdd map[string]any
+	_ = json.Unmarshal(bdPlain, &bdAdd)
+	if bdAdd["auth_mode"] != "web_cookie" || bdAdd["bduss"] != "bduss_api_secret_ok" || bdAdd["download_api"] != "official" {
+		t.Fatalf("百度免密加密入库凭据异常: %+v", bdAdd)
+	}
+
+	// 2. 联通云盘：method=native_qr 纯 Go 直出扫码并加密入库。
+	wpStartResp, wpStartRaw := callS803API(t, srv, http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     "WoPan",
+		"method":     "native_qr",
+		"auto_mount": false,
+	})
+	if wpStartResp.StatusCode != http.StatusOK {
+		t.Fatalf("联通纯 Go 扫码启动失败: %d %s", wpStartResp.StatusCode, string(wpStartRaw))
+	}
+	var wpStartDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(wpStartRaw, &wpStartDTO)
+	if wpStartDTO.Method != "native_qr" || !strings.HasPrefix(wpStartDTO.QRDataURL, "data:image/png;base64,") {
+		t.Fatalf("联通扫码启动返回异常: %+v", wpStartDTO)
+	}
+
+	_, s1Raw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/"+wpStartDTO.ConnectID+"/status", nil)
+	var wpSt1 DriveConnectSessionDTO
+	_ = json.Unmarshal(s1Raw, &wpSt1)
+	if wpSt1.State != "scanned" {
+		t.Fatalf("联通第 1 次轮询期望 scanned，实际=%+v", wpSt1)
+	}
+
+	_, s2Raw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/"+wpStartDTO.ConnectID+"/status", nil)
+	if strings.Contains(string(s2Raw), "wopan_api_access_12345678") || strings.Contains(string(s2Raw), "wopan_api_refresh_87654321") {
+		t.Fatalf("联通状态接口泄漏明文令牌: %s", string(s2Raw))
+	}
+	var wpSt2 DriveConnectSessionDTO
+	_ = json.Unmarshal(s2Raw, &wpSt2)
+	if wpSt2.State != "confirmed" || wpSt2.AccountID == "" {
+		t.Fatalf("联通第 2 次轮询期望 confirmed，实际=%+v", wpSt2)
+	}
+	wpCred, _ := st.GetCredential(context.Background(), wpSt2.AccountID)
+	wpPlain, _ := v.OpenCredential(wpSt2.AccountID, wpCred.Cipher, wpCred.Nonce)
+	var wpAdd map[string]any
+	_ = json.Unmarshal(wpPlain, &wpAdd)
+	if wpAdd["access_token"] != "wopan_api_access_12345678" || wpAdd["refresh_token"] != "wopan_api_refresh_87654321" {
+		t.Fatalf("联通纯 Go 扫码加密入库凭据异常: %+v", wpAdd)
 	}
 }
