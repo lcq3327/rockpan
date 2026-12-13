@@ -60,6 +60,7 @@ type Manager struct {
 	mu         sync.RWMutex
 	active     map[string]platform.ActiveMount
 	unmountFns map[string]func() error
+	labelOps   *volumeLabelOps
 }
 
 // New 创建 Windows 平台挂载管理器。
@@ -290,6 +291,7 @@ func (m *Manager) Mount(ctx context.Context, req platform.MountRequest) (platfor
 				m.active[letter] = act
 				m.unmountFns[letter] = unmountFn
 				m.mu.Unlock()
+				m.applyInitialVolumeLabel(ctx, letter, req.VolumeName, act, "")
 				return act, nil
 			}
 			// 若调用方强制指定仅使用 WinFsp，则直接返回明确原因；auto 模式继续无缝回退 WebDAV。
@@ -331,6 +333,7 @@ func (m *Manager) Mount(ctx context.Context, req platform.MountRequest) (platfor
 	m.active[letter] = act
 	delete(m.unmountFns, letter)
 	m.mu.Unlock()
+	m.applyInitialVolumeLabel(ctx, letter, req.VolumeName, act, uncTarget)
 	return act, nil
 }
 

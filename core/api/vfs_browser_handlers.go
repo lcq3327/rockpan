@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/lcq3327/rockpan/core/errs"
-	"github.com/lcq3327/rockpan/core/guard"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vfs"
 )
@@ -1016,77 +1015,14 @@ func (s *Server) recordVFSOpLog(ctx context.Context, batchID, opType, srcPath, d
 }
 
 func (s *Server) executeVFSCopyStream(parentCtx, metaCtx context.Context, cleanSrc, dstPath string) (int64, error) {
-	dstBind, _, err := s.cfg.VFS.Resolve(dstPath)
-	if err != nil {
-		return 0, err
+	if s.cfg.VFS == nil {
+		return 0, errs.Wrap(errs.ErrNotSupported, "vfs", "copy", nil)
 	}
-	if dstBind.Mount.ReadOnly {
-		return 0, errs.WrapWithDetail(errs.ErrPermission, "vfs", "copy", "read_only_mount", "目标网盘挂载点为只读模式，禁止写入", nil)
-	}
-	srcEnt, err := s.cfg.VFS.Stat(metaCtx, cleanSrc)
-	if err != nil {
-		return 0, err
-	}
-	if srcEnt.IsDir {
-		return 0, errs.WrapWithDetail(errs.ErrNotSupported, "vfs", "copy", "dir_not_supported", "云端轻维护当前仅支持单文件流式复制，目录请先导出再备份", nil)
-	}
-
-	lk, _, err := s.cfg.VFS.ResolveLink(metaCtx, cleanSrc, make(http.Header))
-	if err != nil {
-		return 0, err
-	}
-	if lk.OpenRange == nil {
-		return 0, errs.WrapWithDetail(errs.ErrNotSupported, "vfs", "copy", "open_range_unsupported", "源文件链接不支持流式读取", nil)
-	}
-
-	size := srcEnt.Size
-	if lk.ContentLength > 0 {
-		size = lk.ContentLength
-	}
-
-	// D-013：跨盘/同盘大文件复制走流式管道，绑定 30s 数据流空闲超时，禁止使用短总超时或全量落盘。
-	streamCtx, streamCancel := context.WithCancel(parentCtx)
-	defer streamCancel()
-
-	rc, err := lk.OpenRange(streamCtx, 0, -1)
-	if err != nil {
-		return 0, err
-	}
-	idleRC := guard.NewIdleTimeoutReadCloser(rc, streamCancel, "vfs_copy", 30*time.Second)
-	defer idleRC.Close()
-
-	_, dstCloudPath, err := s.cfg.VFS.Resolve(dstPath)
-	if err != nil {
-		return 0, err
-	}
-
-	var copyErr error
-	if size >= 0 {
-		copyErr = dstBind.Driver.Put(streamCtx, stdpath.Dir(dstCloudPath), stdpath.Base(dstCloudPath), idleRC, size, srcEnt.ModTime)
-		if copyErr == nil {
-			// Put 直写后刷新目标挂载点目录缓存，保证列表即时可见。
-			_, _ = s.cfg.VFS.UpdateMountProfile(dstBind.Mount.VFSPath, dstBind.Mount.Profile, dstBind.Mount.LinkMode)
-		} else if size == 0 && errors.Is(copyErr, errs.ErrNotSupported) {
-			wh, wErr := s.cfg.VFS.OpenWrite(streamCtx, dstPath)
-			if wErr != nil {
-				copyErr = wErr
-			} else {
-				copyErr = wh.Close()
-			}
-		}
-		return size, copyErr
-	}
-
-	wh, wErr := s.cfg.VFS.OpenWrite(streamCtx, dstPath)
-	if wErr != nil {
-		return 0, wErr
-	}
-	written, cErr := io.Copy(wh, idleRC)
-	closeErr := wh.Close()
-	if cErr != nil {
-		return written, cErr
-	}
-	return written, closeErr
+	res, err := s.cfg.VFS.CopyEntry(parentCtx, metaCtx, cleanSrc, stdpath.Dir(dstPath), vfs.FileOpOptions{
+		OnConflict: vfs.ConflictOverwrite,
+		NewName:    stdpath.Base(dstPath),
+	})
+	return res.BytesCopied, err
 }
 
 func (s *Server) handleVFSMkdir(w http.ResponseWriter, r *http.Request) {
@@ -1123,12 +1059,20 @@ func (s *Server) handleVFSMkdir(w http.ResponseWriter, r *http.Request) {
 	}
 
 	target := stdpath.Join(parent, name)
-	var accID string
-	if b, _, rErr := s.cfg.VFS.Resolve(target); rErr == nil {
-		accID = b.Mount.AccountID
+	binding, _, rErr := s.cfg.VFS.Resolve(target)
+	if rErr != nil {
+		writeJSONError(w, errs.HTTPStatus(rErr), rErr.Error())
+		return
 	}
+	if stCode, errCode, reason := s.checkVFSBindingPermission(ctx, binding, "mkdir"); stCode != 0 {
+		s.RecordAuditEvent(binding.Mount.AccountID, "vfs", "vfs_mkdir", target, time.Since(start), errs.ErrPermission, errCode)
+		s.recordVFSOpLog(r.Context(), req.BatchID, "mkdir", target, target, errors.New(reason), false)
+		writeJSONErrorWithCode(w, stCode, errCode, reason)
+		return
+	}
+
 	err := s.cfg.VFS.MakeDir(ctx, target)
-	s.RecordAuditEvent(accID, "vfs", "vfs_mkdir", target, time.Since(start), err, "")
+	s.RecordAuditEvent(binding.Mount.AccountID, "vfs", "vfs_mkdir", target, time.Since(start), err, "")
 	s.recordVFSOpLog(r.Context(), req.BatchID, "mkdir", target, target, err, false)
 	if err != nil {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
@@ -1176,8 +1120,10 @@ func (s *Server) handleVFSRename(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "不能直接重命名顶层挂载点")
 		return
 	}
-	if binding.Mount.ReadOnly {
-		writeJSONError(w, http.StatusForbidden, "该挂载点为只读模式，禁止重命名")
+	if stCode, errCode, reason := s.checkVFSBindingPermission(ctx, binding, "rename"); stCode != 0 {
+		s.RecordAuditEvent(binding.Mount.AccountID, "vfs", "vfs_rename", cleanSrc, time.Since(start), errs.ErrPermission, errCode)
+		s.recordVFSOpLog(r.Context(), req.BatchID, "rename", cleanSrc, "", errors.New(reason), false)
+		writeJSONErrorWithCode(w, stCode, errCode, reason)
 		return
 	}
 
@@ -1197,10 +1143,20 @@ func (s *Server) handleVFSRename(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = s.cfg.VFS.MoveOrRename(ctx, cleanSrc, dstPath)
+	mvRes, err := s.cfg.VFS.MoveEntry(r.Context(), ctx, cleanSrc, stdpath.Dir(cleanSrc), vfs.FileOpOptions{
+		OnConflict: vfs.ConflictAsk,
+		NewName:    newName,
+	})
+	if mvRes.DstPath != "" {
+		dstPath = mvRes.DstPath
+	}
 	s.RecordAuditEvent(binding.Mount.AccountID, "vfs", "vfs_rename", dstPath, time.Since(start), err, "")
 	s.recordVFSOpLog(r.Context(), req.BatchID, "rename", cleanSrc, dstPath, err, false)
 	if err != nil {
+		if errors.Is(err, errs.ErrConflict) {
+			writeJSONError(w, http.StatusConflict, "目标位置已存在同名文件或文件夹")
+			return
+		}
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
@@ -1260,13 +1216,34 @@ func (s *Server) handleVFSMove(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "不能移动顶层挂载点")
 		return
 	}
-	if srcBind.Mount.VFSPath != dstBind.Mount.VFSPath {
-		writeJSONError(w, http.StatusBadRequest, "移动操作仅限同一网盘挂载内，跨网盘请使用「复制」功能")
+
+	isCrossMount := srcBind.Mount.VFSPath != dstBind.Mount.VFSPath
+	if stCode, errCode, reason := s.checkVFSBindingPermission(ctx, srcBind, "move"); stCode != 0 {
+		s.RecordAuditEvent(srcBind.Mount.AccountID, "vfs", "vfs_move", cleanSrc, time.Since(start), errs.ErrPermission, errCode)
+		s.recordVFSOpLog(r.Context(), req.BatchID, "move", cleanSrc, cleanDstDir, errors.New(reason), false)
+		writeJSONErrorWithCode(w, stCode, errCode, reason)
 		return
 	}
-	if srcBind.Mount.ReadOnly {
-		writeJSONError(w, http.StatusForbidden, "该挂载点为只读模式，禁止移动")
-		return
+	if isCrossMount {
+		if stCode, errCode, reason := s.checkVFSBindingPermission(ctx, dstBind, "copy"); stCode != 0 {
+			s.RecordAuditEvent(dstBind.Mount.AccountID, "vfs", "vfs_move", cleanDstDir, time.Since(start), errs.ErrPermission, errCode)
+			s.recordVFSOpLog(r.Context(), req.BatchID, "move", cleanSrc, cleanDstDir, errors.New(reason), false)
+			writeJSONErrorWithCode(w, stCode, errCode, reason)
+			return
+		}
+		if !s.isVFSDeleteAllowed(ctx) {
+			reason := "跨网盘移动会删除源文件，请先在「设置」开启云端删除保护开关，或改用「复制」功能"
+			s.RecordAuditEvent(srcBind.Mount.AccountID, "vfs", "vfs_move", cleanSrc, time.Since(start), errs.ErrPermission, "delete_gate_disabled")
+			s.recordVFSOpLog(r.Context(), req.BatchID, "move", cleanSrc, cleanDstDir, errors.New(reason), false)
+			writeJSONErrorWithCode(w, http.StatusBadRequest, "delete_gate_disabled", reason)
+			return
+		}
+		if stCode, errCode, reason := s.checkVFSBindingPermission(ctx, srcBind, "delete"); stCode != 0 {
+			s.RecordAuditEvent(srcBind.Mount.AccountID, "vfs", "vfs_move", cleanSrc, time.Since(start), errs.ErrPermission, errCode)
+			s.recordVFSOpLog(r.Context(), req.BatchID, "move", cleanSrc, cleanDstDir, errors.New(reason), false)
+			writeJSONErrorWithCode(w, stCode, errCode, reason)
+			return
+		}
 	}
 
 	if cleanDstDir == cleanSrc || strings.HasPrefix(cleanDstDir, cleanSrc+"/") {
@@ -1304,14 +1281,30 @@ func (s *Server) handleVFSMove(w http.ResponseWriter, r *http.Request) {
 			"conflict_action": conflictSkip,
 			"src_path":        cleanSrc,
 			"path":            origDstPath,
+			"cross_mount":     isCrossMount,
 		})
 		return
 	}
 
-	err = s.cfg.VFS.MoveOrRename(ctx, cleanSrc, finalDstPath)
-	s.RecordAuditEvent(srcBind.Mount.AccountID, "vfs", "vfs_move", finalDstPath, time.Since(start), err, "")
+	mvRes, err := s.cfg.VFS.MoveEntry(r.Context(), ctx, cleanSrc, cleanDstDir, vfs.FileOpOptions{
+		OnConflict: vfs.ConflictPolicy(policy),
+		NewName:    stdpath.Base(finalDstPath),
+	})
+	if mvRes.DstPath != "" {
+		finalDstPath = mvRes.DstPath
+	}
+	detail := "cross_mount=false"
+	if isCrossMount {
+		detail = "cross_mount=true"
+	}
+	s.RecordAuditEvent(srcBind.Mount.AccountID, "vfs", "vfs_move", finalDstPath, time.Since(start), err, detail)
 	s.recordVFSOpLog(r.Context(), req.BatchID, "move", cleanSrc, finalDstPath, err, false)
 	if err != nil {
+		if errors.Is(err, errs.ErrConflict) {
+			sugg, _ := s.cfg.VFS.NextUniqueName(ctx, cleanDstDir, stdpath.Base(finalDstPath))
+			writeConflictJSON(w, finalDstPath, sugg)
+			return
+		}
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
@@ -1319,6 +1312,11 @@ func (s *Server) handleVFSMove(w http.ResponseWriter, r *http.Request) {
 		"ok":              true,
 		"src_path":        cleanSrc,
 		"path":            finalDstPath,
+		"is_dir":          mvRes.IsDir,
+		"cross_mount":     mvRes.CrossMount,
+		"bytes_moved":     mvRes.BytesMoved,
+		"files_moved":     mvRes.FilesMoved,
+		"dirs_created":    mvRes.DirsCreated,
 		"conflict_action": policy,
 	})
 }
@@ -1355,7 +1353,7 @@ func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
 	cleanSrc := normalizeBrowserVFSPath(req.SrcPath)
 	cleanDstDir := normalizeBrowserVFSPath(req.DstDir)
 	if cleanSrc == "/" || cleanDstDir == "/" {
-		writeJSONError(w, http.StatusBadRequest, "请选择具体网盘内的源文件和目标文件夹")
+		writeJSONError(w, http.StatusBadRequest, "请选择具体网盘内的源条目和目标文件夹")
 		return
 	}
 
@@ -1373,8 +1371,10 @@ func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
-	if dstBind.Mount.ReadOnly {
-		writeJSONError(w, http.StatusForbidden, "目标网盘挂载点为只读模式，禁止写入")
+	if stCode, errCode, reason := s.checkVFSBindingPermission(metaCtx, dstBind, "copy"); stCode != 0 {
+		s.RecordAuditEvent(dstBind.Mount.AccountID, "vfs", "vfs_copy", cleanDstDir, time.Since(start), errs.ErrPermission, errCode)
+		s.recordVFSOpLog(r.Context(), req.BatchID, "copy", cleanSrc, cleanDstDir, errors.New(reason), false)
+		writeJSONErrorWithCode(w, stCode, errCode, reason)
 		return
 	}
 
@@ -1383,11 +1383,6 @@ func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
-	if srcEnt.IsDir {
-		writeJSONError(w, http.StatusBadRequest, "云端轻维护当前仅支持单文件流式复制，目录请先导出再备份")
-		return
-	}
-
 	if dstDirEnt, err := s.cfg.VFS.Stat(metaCtx, cleanDstDir); err != nil {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
@@ -1395,22 +1390,25 @@ func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "目标路径不是文件夹")
 		return
 	}
+	if srcEnt.IsDir && (cleanDstDir == cleanSrc || strings.HasPrefix(cleanDstDir, cleanSrc+"/")) {
+		writeJSONError(w, http.StatusBadRequest, "不能把文件夹复制到其自身或子目录内")
+		return
+	}
 
 	leafName := strings.TrimSpace(req.NewName)
 	if leafName != "" {
 		if !isValidSingleSegmentName(leafName) {
-			writeJSONError(w, http.StatusBadRequest, "目标文件名不能为空且不能包含路径分隔符")
+			writeJSONError(w, http.StatusBadRequest, "目标名称不能为空且不能包含路径分隔符")
 			return
 		}
 	} else {
 		leafName = stdpath.Base(cleanSrc)
+		if stdpath.Join(cleanDstDir, leafName) == cleanSrc {
+			leafName = appendCopySuffix(leafName)
+		}
 	}
 
-	dstPath := stdpath.Join(cleanDstDir, leafName)
-	if dstPath == cleanSrc && strings.TrimSpace(req.NewName) == "" {
-		leafName = appendCopySuffix(leafName)
-	}
-	_, dstPath, skip, suggested, cErr := resolveVFSConflict(metaCtx, s.cfg.VFS, cleanDstDir, leafName, policy)
+	finalLeaf, dstPath, skip, suggested, cErr := resolveVFSConflict(metaCtx, s.cfg.VFS, cleanDstDir, leafName, policy)
 	if errors.Is(cErr, errs.ErrConflict) {
 		writeConflictJSON(w, dstPath, suggested)
 		return
@@ -1428,17 +1426,29 @@ func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
 			"conflict_action": conflictSkip,
 			"src_path":        cleanSrc,
 			"dst_path":        dstPath,
+			"is_dir":          srcEnt.IsDir,
 			"bytes_copied":    0,
 		})
 		return
 	}
 
-	size, copyErr := s.executeVFSCopyStream(r.Context(), metaCtx, cleanSrc, dstPath)
+	cpRes, copyErr := s.cfg.VFS.CopyEntry(r.Context(), metaCtx, cleanSrc, cleanDstDir, vfs.FileOpOptions{
+		OnConflict: vfs.ConflictPolicy(policy),
+		NewName:    finalLeaf,
+	})
+	if cpRes.DstPath != "" {
+		dstPath = cpRes.DstPath
+	}
 
-	detail := "src_mount=" + srcBind.Mount.VFSPath + ",dst_mount=" + dstBind.Mount.VFSPath
+	detail := fmt.Sprintf("src_mount=%s,dst_mount=%s,native=%v,dir=%v", srcBind.Mount.VFSPath, dstBind.Mount.VFSPath, cpRes.UsedNativeCopy, srcEnt.IsDir)
 	s.RecordAuditEvent(dstBind.Mount.AccountID, "vfs", "vfs_copy", dstPath, time.Since(start), copyErr, detail)
 	s.recordVFSOpLog(r.Context(), req.BatchID, "copy", cleanSrc, dstPath, copyErr, false)
 	if copyErr != nil {
+		if errors.Is(copyErr, errs.ErrConflict) {
+			sugg, _ := s.cfg.VFS.NextUniqueName(metaCtx, cleanDstDir, finalLeaf)
+			writeConflictJSON(w, dstPath, sugg)
+			return
+		}
 		if errors.Is(copyErr, errs.ErrNotSupported) && strings.Contains(copyErr.Error(), "流式读取") {
 			writeJSONError(w, http.StatusNotImplemented, copyErr.Error())
 			return
@@ -1448,11 +1458,15 @@ func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":              true,
-		"src_path":        cleanSrc,
-		"dst_path":        dstPath,
-		"bytes_copied":    size,
-		"conflict_action": policy,
+		"ok":               true,
+		"src_path":         cleanSrc,
+		"dst_path":         dstPath,
+		"is_dir":           cpRes.IsDir,
+		"used_native_copy": cpRes.UsedNativeCopy,
+		"bytes_copied":     cpRes.BytesCopied,
+		"files_copied":     cpRes.FilesCopied,
+		"dirs_created":     cpRes.DirsCreated,
+		"conflict_action":  policy,
 	})
 }
 
@@ -1499,8 +1513,10 @@ func (s *Server) handleVFSDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "不能直接删除顶层网盘挂载点")
 		return
 	}
-	if binding.Mount.ReadOnly {
-		writeJSONError(w, http.StatusForbidden, "该挂载点为只读模式，禁止删除")
+	if stCode, errCode, reason := s.checkVFSBindingPermission(ctx, binding, "delete"); stCode != 0 {
+		s.RecordAuditEvent(binding.Mount.AccountID, "vfs", "vfs_delete", cleanP, time.Since(start), errs.ErrPermission, errCode)
+		s.recordVFSOpLog(r.Context(), req.BatchID, "delete", cleanP, "", errors.New(reason), false)
+		writeJSONErrorWithCode(w, stCode, errCode, reason)
 		return
 	}
 
