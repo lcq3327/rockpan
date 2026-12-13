@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 7（V2.1 深度增强）`S7-01`～`S7-03` 已合并入 `main`，待执行 `S7-04`
-- 已完成卡片：47（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00～03）
-- 待开发卡片：2（S7-04～S7-05）
+- 阶段：切片 7（V2.1 深度增强）`S7-01`～`S7-04` 已完成并待发版收尾，仅剩 `S7-05`
+- 已完成卡片：48（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00～04）
+- 待开发卡片：1（S7-05）
 - 进行中：无
 - 阻塞：无
 
@@ -177,3 +177,8 @@
 - 已完成：基于已有 `golang.org/x/time/rate` 实现 `core/xfer/throttle.go`（全局+单任务双令牌桶串联、`burst` 步进 `WaitN`、`PrefXferLimits`/`PrefXferWifiOnly` 持久化及切蜂窝挂起/回非计费 Wi-Fi 精准恢复）并接入 `engine.go` 单流读写与 `chunk_download.go` 多线程分片下载；替换 `core/api/throttle_handlers.go` 6 个 `501` 桩并在 `xfer_handlers.go` `XferTaskDTO` 回显 `limit_bps`/`paused_by_network`；升级 `core/platform/android/network_bridge.go` 与 Android 壳（`AndroidManifest.xml` `ACCESS_NETWORK_STATE` + `NetworkMonitor.kt` + `CoreKeepAliveService.kt`）；完善 `ui/src/{api/client.ts,views/TransfersBackupView.vue,views/SettingsView.vue}` 限速与仅 Wi-Fi 守卫面板，全量 `-race` 单测与 Light/Dark 无障碍门禁通过
 - 未完成：无（`S7-04` 跨盘聚合搜索与 `op_log`、`S7-05` `.rpbak` 迁移与 `v2.1.0` 发版待后续卡片承接）
 - 坑：① 令牌桶不可变替换与流封装顺序——每次热调速率重建新 `rate.Limiter` 指针，且 `WrapReader` 须套在 `idleWatchReader` 外层避免低速限流触发 `30s` 空闲超时，同时 `runSlowWatchdog` 在有效限速 `<= 2×minBPS×shares` 时跳过假性重连；② 挂起/恢复与手动暂停并发收敛——`Engine` 独立追踪 `netPausedTasks` 与 `manualPaused`，并在 `Pause`/`Resume`/网络恢复处有界等待 `doneCh` 收尾且在回写前校验 `isManualPaused` 与阻断态，防止旧协程将已恢复任务覆写回 `paused`；③ 无障碍与门禁细节——`a11y-check.mjs` 未 mock 新增限速/策略路由返回 `{}`，前端需做字段容错，且拆分原生任务选择 `<button>` 后不可再设遗漏摘要可见文本的 `aria-label`（否则触发 `label-content-name-mismatch`）
+
+## S7-04 跨盘聚合搜索（原生检索 + FTS5 隐私硬隔离）与 op_log 批量审计重试面板 ✅ 2026-12-13
+- 已完成：实现 `core/store/{file_index,op_log}.go`（`UpsertFileIndexEntries`/`ReplaceFileIndexPrefix`/`DeleteAccountFileIndex`/`DeleteFileIndexByPrefix`/`SearchFileIndex` 及 `InsertOpLog`/`ListOpLogs`/`GetOpLog`/`UpdateOpLogStatus`）与 `core/vfs/search.go`（`dir`/`drive`/`all` 并发聚合 `driver.Searcher` + `file_index_fts` + 目录缓存降级，`Reindex` 与 `PurgeEncryptedIndex` 强制经 `IsEncryptedPath` 与密文特征阻断私密保险箱写入）；完善 `core/api/search_oplog_handlers.go`（`/api/search`、`/api/search/reindex`、`/api/op-logs`、`/api/op-logs/{id}/retry`）并在 `vfs_browser_handlers.go` 抽取流式复制复用 helper 将 `mkdir`/`rename`/`move`/`copy`/`delete` 真实落入 `op_log`；新增 `ui/src/components/{GlobalSearchBar,OpLogSheet}.vue` 并接入 `DriveWorkspaceView.vue`
+- 未完成：无（仅剩收官卡 `S7-05` `.rpbak` 导入导出与 `v2.1.0` 发版）
+- 坑：① FTS5 `trigram` 分词最小长度 3 字符，1～2 字符中文/英文关键词（如“报告”“go”）用 `MATCH` 必然零命中，须按所有词元均 ≥3 rune 时走带双引号转义的 `FTS5 MATCH`，含短词时自动切换 `LOWER(...) LIKE ... ESCAPE '\'` 兜底并严格转义 `%`/`_`/`\`；② VFS 单盘搜索超时用 `mountCtx` 取消远端 `driver.Searcher` 后，同一协程紧接查本地 SQLite `file_index_fts` fallback 绝不能复用已过期的 `mountCtx`，须改传 `parentCtx` 派生短超时以免误报超时；③ 前后端对齐隐藏内部挂载前缀——`SearchHitDTO.Path` 必须剥离 `/MountPath` 返回盘内相对路径，否则前端 `DriveWorkspaceView` 切换网盘按相对目录跳转会找不到路径

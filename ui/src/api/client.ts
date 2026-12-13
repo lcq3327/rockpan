@@ -1332,6 +1332,54 @@ export const api = {
       contentType: contentType || 'text/plain; charset=utf-8',
       text
     }
+  },
+  searchFiles(params: {
+    q: string
+    scope?: SearchScope
+    drive_id?: string
+    path?: string
+    limit?: number
+  }): Promise<SearchResponseDTO> {
+    const q = new URLSearchParams()
+    q.set('q', params.q)
+    if (params.scope) q.set('scope', params.scope)
+    if (params.drive_id) q.set('drive_id', params.drive_id)
+    if (params.path) q.set('path', params.path)
+    if (params.limit && params.limit > 0) q.set('limit', String(params.limit))
+    return requestJSON(`/api/search?${q.toString()}`)
+  },
+  reindexSearch(body?: {
+    drive_id?: string
+    path?: string
+    max_depth?: number
+  }): Promise<SearchReindexResponse> {
+    return requestJSON('/api/search/reindex', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {})
+    })
+  },
+  listOpLogs(params?: {
+    batch_id?: string
+    status?: string
+    op_type?: string
+    limit?: number
+    offset?: number
+  }): Promise<OpLogListDTO> {
+    const q = new URLSearchParams()
+    if (params?.batch_id) q.set('batch_id', params.batch_id)
+    if (params?.status) q.set('status', params.status)
+    if (params?.op_type) q.set('op_type', params.op_type)
+    if (params?.limit && params.limit > 0) q.set('limit', String(params.limit))
+    if (typeof params?.offset === 'number' && params.offset >= 0) {
+      q.set('offset', String(params.offset))
+    }
+    const qs = q.toString()
+    return requestJSON(`/api/op-logs${qs ? '?' + qs : ''}`)
+  },
+  retryOpLog(id: number): Promise<OpLogRetryResponse> {
+    return requestJSON(`/api/op-logs/${encodeURIComponent(String(id))}/retry`, {
+      method: 'POST'
+    })
   }
 }
 
@@ -1587,6 +1635,67 @@ export interface DrivePreviewResult {
   contentType: string
   blob?: Blob
   text?: string
+}
+
+export type SearchScope = 'dir' | 'drive' | 'all'
+export type SearchSource = 'native' | 'index' | 'cache'
+
+export interface SearchHitDTO {
+  drive_id: string
+  drive_name: string
+  name: string
+  path: string
+  size: number
+  mod_time: number
+  is_dir: boolean
+  category: BrowserMediaCategory
+  source: SearchSource
+}
+
+export interface SearchSourceStatusDTO {
+  drive_id: string
+  drive_name: string
+  source: SearchSource
+  degraded: boolean
+  skipped: boolean
+  reason?: string
+}
+
+export interface SearchResponseDTO {
+  query: string
+  scope: SearchScope
+  hits: SearchHitDTO[]
+  sources: SearchSourceStatusDTO[]
+}
+
+export interface SearchReindexResponse {
+  ok: boolean
+  path: string
+  indexed_count: number
+  skipped_vaults: number
+  purged_rows: number
+}
+
+export interface OpLogItem {
+  id: number
+  batch_id: string
+  op_type: 'copy' | 'move' | 'delete' | 'rename' | 'mkdir' | 'backup' | string
+  src_path: string
+  dst_path: string
+  status: 'ok' | 'failed' | 'skipped' | string
+  err_msg: string
+  ts: number
+}
+
+export interface OpLogListDTO {
+  items: OpLogItem[]
+  total: number
+}
+
+export interface OpLogRetryResponse {
+  ok: boolean
+  error?: string
+  item?: OpLogItem
 }
 
 export function formatByteSize(bytes?: number): string {

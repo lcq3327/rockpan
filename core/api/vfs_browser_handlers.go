@@ -986,6 +986,109 @@ func (s *Server) handleSetVFSSettings(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) recordVFSOpLog(ctx context.Context, batchID, opType, srcPath, dstPath string, opErr error, skipped bool) {
+	if s == nil || s.cfg.Store == nil {
+		return
+	}
+	bid := strings.TrimSpace(batchID)
+	if bid == "" {
+		bid = fmt.Sprintf("%s-%d", opType, time.Now().UnixNano())
+	}
+	status := store.OpLogStatusOK
+	errMsg := ""
+	if skipped {
+		status = store.OpLogStatusSkipped
+	} else if opErr != nil {
+		status = store.OpLogStatusFailed
+		errMsg = opErr.Error()
+	}
+	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_, _ = s.cfg.Store.InsertOpLog(logCtx, store.OpLog{
+		BatchID: bid,
+		OpType:  opType,
+		SrcPath: srcPath,
+		DstPath: dstPath,
+		Status:  status,
+		ErrMsg:  errMsg,
+		TS:      time.Now().Unix(),
+	})
+}
+
+func (s *Server) executeVFSCopyStream(parentCtx, metaCtx context.Context, cleanSrc, dstPath string) (int64, error) {
+	dstBind, _, err := s.cfg.VFS.Resolve(dstPath)
+	if err != nil {
+		return 0, err
+	}
+	if dstBind.Mount.ReadOnly {
+		return 0, errs.WrapWithDetail(errs.ErrPermission, "vfs", "copy", "read_only_mount", "目标网盘挂载点为只读模式，禁止写入", nil)
+	}
+	srcEnt, err := s.cfg.VFS.Stat(metaCtx, cleanSrc)
+	if err != nil {
+		return 0, err
+	}
+	if srcEnt.IsDir {
+		return 0, errs.WrapWithDetail(errs.ErrNotSupported, "vfs", "copy", "dir_not_supported", "云端轻维护当前仅支持单文件流式复制，目录请先导出再备份", nil)
+	}
+
+	lk, _, err := s.cfg.VFS.ResolveLink(metaCtx, cleanSrc, make(http.Header))
+	if err != nil {
+		return 0, err
+	}
+	if lk.OpenRange == nil {
+		return 0, errs.WrapWithDetail(errs.ErrNotSupported, "vfs", "copy", "open_range_unsupported", "源文件链接不支持流式读取", nil)
+	}
+
+	size := srcEnt.Size
+	if lk.ContentLength > 0 {
+		size = lk.ContentLength
+	}
+
+	// D-013：跨盘/同盘大文件复制走流式管道，绑定 30s 数据流空闲超时，禁止使用短总超时或全量落盘。
+	streamCtx, streamCancel := context.WithCancel(parentCtx)
+	defer streamCancel()
+
+	rc, err := lk.OpenRange(streamCtx, 0, -1)
+	if err != nil {
+		return 0, err
+	}
+	idleRC := guard.NewIdleTimeoutReadCloser(rc, streamCancel, "vfs_copy", 30*time.Second)
+	defer idleRC.Close()
+
+	_, dstCloudPath, err := s.cfg.VFS.Resolve(dstPath)
+	if err != nil {
+		return 0, err
+	}
+
+	var copyErr error
+	if size >= 0 {
+		copyErr = dstBind.Driver.Put(streamCtx, stdpath.Dir(dstCloudPath), stdpath.Base(dstCloudPath), idleRC, size, srcEnt.ModTime)
+		if copyErr == nil {
+			// Put 直写后刷新目标挂载点目录缓存，保证列表即时可见。
+			_, _ = s.cfg.VFS.UpdateMountProfile(dstBind.Mount.VFSPath, dstBind.Mount.Profile, dstBind.Mount.LinkMode)
+		} else if size == 0 && errors.Is(copyErr, errs.ErrNotSupported) {
+			wh, wErr := s.cfg.VFS.OpenWrite(streamCtx, dstPath)
+			if wErr != nil {
+				copyErr = wErr
+			} else {
+				copyErr = wh.Close()
+			}
+		}
+		return size, copyErr
+	}
+
+	wh, wErr := s.cfg.VFS.OpenWrite(streamCtx, dstPath)
+	if wErr != nil {
+		return 0, wErr
+	}
+	written, cErr := io.Copy(wh, idleRC)
+	closeErr := wh.Close()
+	if cErr != nil {
+		return written, cErr
+	}
+	return written, closeErr
+}
+
 func (s *Server) handleVFSMkdir(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.VFS == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统尚未初始化")
@@ -998,6 +1101,7 @@ func (s *Server) handleVFSMkdir(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ParentPath string `json:"parent_path"`
 		Name       string `json:"name"`
+		BatchID    string `json:"batch_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "新建文件夹参数格式非法")
@@ -1025,6 +1129,7 @@ func (s *Server) handleVFSMkdir(w http.ResponseWriter, r *http.Request) {
 	}
 	err := s.cfg.VFS.MakeDir(ctx, target)
 	s.RecordAuditEvent(accID, "vfs", "vfs_mkdir", target, time.Since(start), err, "")
+	s.recordVFSOpLog(r.Context(), req.BatchID, "mkdir", target, target, err, false)
 	if err != nil {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
@@ -1047,6 +1152,7 @@ func (s *Server) handleVFSRename(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path    string `json:"path"`
 		NewName string `json:"new_name"`
+		BatchID string `json:"batch_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "重命名参数格式非法")
@@ -1093,6 +1199,7 @@ func (s *Server) handleVFSRename(w http.ResponseWriter, r *http.Request) {
 
 	err = s.cfg.VFS.MoveOrRename(ctx, cleanSrc, dstPath)
 	s.RecordAuditEvent(binding.Mount.AccountID, "vfs", "vfs_rename", dstPath, time.Since(start), err, "")
+	s.recordVFSOpLog(r.Context(), req.BatchID, "rename", cleanSrc, dstPath, err, false)
 	if err != nil {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
@@ -1117,6 +1224,7 @@ func (s *Server) handleVFSMove(w http.ResponseWriter, r *http.Request) {
 		SrcPath    string `json:"src_path"`
 		DstDir     string `json:"dst_dir"`
 		OnConflict string `json:"on_conflict"`
+		BatchID    string `json:"batch_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "移动参数格式非法")
@@ -1189,6 +1297,7 @@ func (s *Server) handleVFSMove(w http.ResponseWriter, r *http.Request) {
 	}
 	if skip {
 		s.RecordAuditEvent(srcBind.Mount.AccountID, "vfs", "vfs_move", origDstPath, time.Since(start), nil, "conflict=skip")
+		s.recordVFSOpLog(r.Context(), req.BatchID, "move", cleanSrc, origDstPath, nil, true)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":              true,
 			"skipped":         true,
@@ -1201,6 +1310,7 @@ func (s *Server) handleVFSMove(w http.ResponseWriter, r *http.Request) {
 
 	err = s.cfg.VFS.MoveOrRename(ctx, cleanSrc, finalDstPath)
 	s.RecordAuditEvent(srcBind.Mount.AccountID, "vfs", "vfs_move", finalDstPath, time.Since(start), err, "")
+	s.recordVFSOpLog(r.Context(), req.BatchID, "move", cleanSrc, finalDstPath, err, false)
 	if err != nil {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
@@ -1227,6 +1337,7 @@ func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
 		DstDir     string `json:"dst_dir"`
 		NewName    string `json:"new_name"`
 		OnConflict string `json:"on_conflict"`
+		BatchID    string `json:"batch_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "复制参数格式非法")
@@ -1310,6 +1421,7 @@ func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
 	}
 	if skip {
 		s.RecordAuditEvent(dstBind.Mount.AccountID, "vfs", "vfs_copy", dstPath, time.Since(start), nil, "conflict=skip")
+		s.recordVFSOpLog(r.Context(), req.BatchID, "copy", cleanSrc, dstPath, nil, true)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":              true,
 			"skipped":         true,
@@ -1321,74 +1433,16 @@ func (s *Server) handleVFSCopy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lk, _, err := s.cfg.VFS.ResolveLink(metaCtx, cleanSrc, make(http.Header))
-	if err != nil {
-		s.RecordAuditEvent(dstBind.Mount.AccountID, "vfs", "vfs_copy", dstPath, time.Since(start), err, "")
-		writeJSONError(w, errs.HTTPStatus(err), err.Error())
-		return
-	}
-	if lk.OpenRange == nil {
-		writeJSONError(w, http.StatusNotImplemented, "源文件链接不支持流式读取")
-		return
-	}
-
-	size := srcEnt.Size
-	if lk.ContentLength > 0 {
-		size = lk.ContentLength
-	}
-
-	// D-013：跨盘/同盘大文件复制走流式管道，绑定 30s 数据流空闲超时，禁止使用短总超时或全量落盘。
-	streamCtx, streamCancel := context.WithCancel(r.Context())
-	defer streamCancel()
-
-	rc, err := lk.OpenRange(streamCtx, 0, -1)
-	if err != nil {
-		s.RecordAuditEvent(dstBind.Mount.AccountID, "vfs", "vfs_copy", dstPath, time.Since(start), err, "")
-		writeJSONError(w, errs.HTTPStatus(err), err.Error())
-		return
-	}
-	idleRC := guard.NewIdleTimeoutReadCloser(rc, streamCancel, "vfs_copy", 30*time.Second)
-	defer idleRC.Close()
-
-	_, dstCloudPath, err := s.cfg.VFS.Resolve(dstPath)
-	if err != nil {
-		writeJSONError(w, errs.HTTPStatus(err), err.Error())
-		return
-	}
-
-	var copyErr error
-	if size >= 0 {
-		copyErr = dstBind.Driver.Put(streamCtx, stdpath.Dir(dstCloudPath), stdpath.Base(dstCloudPath), idleRC, size, srcEnt.ModTime)
-		if copyErr == nil {
-			// Put 直写后刷新目标挂载点目录缓存，保证列表即时可见。
-			_, _ = s.cfg.VFS.UpdateMountProfile(dstBind.Mount.VFSPath, dstBind.Mount.Profile, dstBind.Mount.LinkMode)
-		} else if size == 0 && errors.Is(copyErr, errs.ErrNotSupported) {
-			wh, wErr := s.cfg.VFS.OpenWrite(streamCtx, dstPath)
-			if wErr != nil {
-				copyErr = wErr
-			} else {
-				copyErr = wh.Close()
-			}
-		}
-	} else {
-		wh, wErr := s.cfg.VFS.OpenWrite(streamCtx, dstPath)
-		if wErr != nil {
-			copyErr = wErr
-		} else {
-			written, cErr := io.Copy(wh, idleRC)
-			closeErr := wh.Close()
-			if cErr != nil {
-				copyErr = cErr
-			} else {
-				copyErr = closeErr
-				size = written
-			}
-		}
-	}
+	size, copyErr := s.executeVFSCopyStream(r.Context(), metaCtx, cleanSrc, dstPath)
 
 	detail := "src_mount=" + srcBind.Mount.VFSPath + ",dst_mount=" + dstBind.Mount.VFSPath
 	s.RecordAuditEvent(dstBind.Mount.AccountID, "vfs", "vfs_copy", dstPath, time.Since(start), copyErr, detail)
+	s.recordVFSOpLog(r.Context(), req.BatchID, "copy", cleanSrc, dstPath, copyErr, false)
 	if copyErr != nil {
+		if errors.Is(copyErr, errs.ErrNotSupported) && strings.Contains(copyErr.Error(), "流式读取") {
+			writeJSONError(w, http.StatusNotImplemented, copyErr.Error())
+			return
+		}
 		writeJSONError(w, errs.HTTPStatus(copyErr), copyErr.Error())
 		return
 	}
@@ -1414,6 +1468,7 @@ func (s *Server) handleVFSDelete(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path        string `json:"path"`
 		ConfirmName string `json:"confirm_name"`
+		BatchID     string `json:"batch_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "删除参数格式非法")
@@ -1466,6 +1521,7 @@ func (s *Server) handleVFSDelete(w http.ResponseWriter, r *http.Request) {
 
 	err = s.cfg.VFS.Remove(ctx, cleanP)
 	s.RecordAuditEvent(binding.Mount.AccountID, "vfs", "vfs_delete", cleanP, time.Since(start), err, "confirm_name_verified")
+	s.recordVFSOpLog(r.Context(), req.BatchID, "delete", cleanP, "", err, false)
 	if err != nil {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return

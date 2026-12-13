@@ -13,18 +13,17 @@ import {
   ExternalLink,
   FolderPlus,
   HardDrive,
+  History,
   LayoutGrid,
   List,
   Lock,
   Plus,
   QrCode,
   RefreshCw,
-  Search,
   Settings,
   ShieldAlert,
   Upload,
-  Wrench,
-  X
+  Wrench
 } from 'lucide-vue-next'
 import {
   api,
@@ -37,9 +36,12 @@ import {
   type DriveFileEntryDTO,
   type MountIssueHintDTO,
   type MountItem,
+  type SearchHitDTO,
   type TempShareMountItem
 } from '../api/client'
 import FilePreviewModal from '../components/FilePreviewModal.vue'
+import GlobalSearchBar from '../components/GlobalSearchBar.vue'
+import OpLogSheet from '../components/OpLogSheet.vue'
 import RpContextMenu, { type ContextMenuAction } from '../components/RpContextMenu.vue'
 import RpFileBrowserSheet, { type BrowserSelectedResult } from '../components/RpFileBrowserSheet.vue'
 import RpSheet from '../components/RpSheet.vue'
@@ -124,7 +126,9 @@ const historyStack = ref<string[]>(['/'])
 const historyIndex = ref(0)
 
 // DOM Refs & 指针精度检测
-const searchInputEl = ref<HTMLInputElement | null>(null)
+const globalSearchRef = ref<InstanceType<typeof GlobalSearchBar> | null>(null)
+const showOpLogSheet = ref(false)
+const pendingSearchJump = ref<{ driveId: string; dir: string; selectPath: string } | null>(null)
 const fileInputEl = ref<HTMLInputElement | null>(null)
 const virtualListRef = ref<InstanceType<typeof RpVirtualFileList> | null>(null)
 const isCoarsePointer = ref(
@@ -268,6 +272,14 @@ const previewIndex = computed(() => {
   return previewCandidates.value.findIndex((e) => e.path === previewEntry.value?.path)
 })
 
+const isCurrentPathInCryptScope = computed(() => {
+  const drv = activeDrive.value
+  if (!drv?.crypt?.enabled) return false
+  const sp = (drv.crypt.scope_prefix || '').trim()
+  if (!sp || sp === '/') return true
+  return currentPath.value === sp || currentPath.value.startsWith(`${sp}/`)
+})
+
 const effectiveMountHint = computed(() => {
   return mountHintDetail.value || activeDrive.value?.mount_issue_hint || props.mountIssueHint || null
 })
@@ -347,7 +359,17 @@ watch(
       historyIndex.value = 0
       previewOpen.value = false
       previewEntry.value = null
-      void fetchDirectory('/', false)
+      const pending = pendingSearchJump.value
+      if (pending && pending.driveId === nextId) {
+        pendingSearchJump.value = null
+        void fetchDirectory(pending.dir, false).then(() => {
+          if (pending.selectPath && activeDrive.value?.id === nextId) {
+            selectedPaths.value = [pending.selectPath]
+          }
+        })
+      } else {
+        void fetchDirectory('/', false)
+      }
     }
   },
   { immediate: true }
@@ -1070,8 +1092,7 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
 
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f') {
     ev.preventDefault()
-    searchInputEl.value?.focus()
-    searchInputEl.value?.select()
+    globalSearchRef.value?.focus()
     return
   }
   if ((ev.ctrlKey || ev.metaKey) && ev.key === '1') {
@@ -1108,7 +1129,8 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
     !deleteSheet.open &&
     !showMountHintSheet.value &&
     !pickerState.open &&
-    !showImportPairSheet.value
+    !showImportPairSheet.value &&
+    !showOpLogSheet.value
   ) {
     const activeEl = document.activeElement as HTMLElement | null
     const tag = activeEl?.tagName || ''
@@ -1128,6 +1150,37 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
       }
     }
   }
+}
+
+async function handleSearchJump(hit: SearchHitDTO) {
+  const rawHitPath = hit.path.startsWith('/') ? hit.path : `/${hit.path}`
+  const lastSlash = rawHitPath.lastIndexOf('/')
+  const targetDir = hit.is_dir
+    ? rawHitPath
+    : lastSlash > 0
+      ? rawHitPath.slice(0, lastSlash)
+      : '/'
+  const selectTarget = hit.is_dir ? '' : rawHitPath
+
+  if (activeDrive.value?.id === hit.drive_id) {
+    filterQuery.value = ''
+    await fetchDirectory(targetDir, targetDir !== currentPath.value)
+    if (selectTarget) {
+      selectedPaths.value = [selectTarget]
+      const matched = rawEntries.value.find((e) => e.path === selectTarget)
+      if (matched && activeDrive.value) {
+        emit('selectFile', { drive: activeDrive.value, entry: matched })
+      }
+    }
+    return
+  }
+
+  pendingSearchJump.value = {
+    driveId: hit.drive_id,
+    dir: targetDir,
+    selectPath: selectTarget
+  }
+  emit('selectDrive', hit.drive_id)
 }
 
 onMounted(() => window.addEventListener('keydown', handleGlobalKeydown))
@@ -1398,26 +1451,27 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
       </div>
 
       <div class="rp-dw__tools-group">
-        <div class="rp-dw__search">
-          <Search :size="15" :stroke-width="1.6" class="rp-dw__search-icon" />
-          <input
-            ref="searchInputEl"
-            v-model="filterQuery"
-            type="search"
-            class="rp-dw__search-input"
-            placeholder="筛选当前目录 (Ctrl+F)"
-            aria-label="筛选当前目录文件名"
-          />
-          <button
-            v-if="filterQuery"
-            type="button"
-            class="rp-dw__search-clear"
-            aria-label="清除搜索"
-            @click="filterQuery = ''"
-          >
-            <X :size="14" :stroke-width="1.6" />
-          </button>
-        </div>
+        <GlobalSearchBar
+          ref="globalSearchRef"
+          :active-drive-id="activeDrive.id"
+          :active-drive-name="activeDrive.name"
+          :current-path="currentPath"
+          :filter-query="filterQuery"
+          :crypt-enabled="Boolean(activeDrive.crypt?.enabled)"
+          :in-crypt-scope="isCurrentPathInCryptScope"
+          @update:filter-query="filterQuery = $event"
+          @jump="handleSearchJump"
+          @notify="(t, m) => emit('notify', t, m)"
+        />
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          @click="showOpLogSheet = true"
+        >
+          <History :size="16" :stroke-width="1.6" />
+          <span>操作记录</span>
+        </button>
 
         <select v-model="sortBy" class="rp-select rp-dw__sort-select" aria-label="排序字段">
           <option value="name">按名称</option>
@@ -1762,6 +1816,13 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
         </button>
       </template>
     </RpSheet>
+
+    <OpLogSheet
+      :open="showOpLogSheet"
+      @close="showOpLogSheet = false"
+      @retried="fetchDirectory(currentPath, false)"
+      @notify="(t, m) => emit('notify', t, m)"
+    />
   </section>
 </template>
 
@@ -2054,42 +2115,6 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
-}
-
-.rp-dw__search {
-  position: relative;
-  display: flex;
-  align-items: center;
-  min-width: 11rem;
-}
-
-.rp-dw__search-icon {
-  position: absolute;
-  left: var(--space-2);
-  color: var(--color-label-group);
-  pointer-events: none;
-}
-
-.rp-dw__search-input {
-  width: 100%;
-  min-height: 2.375rem;
-  padding: 0 var(--space-6) 0 var(--space-6);
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--color-separator);
-  background-color: var(--color-bg-tertiary);
-  color: var(--color-label-primary);
-  font-size: var(--text-footnote);
-}
-
-.rp-dw__search-clear {
-  position: absolute;
-  right: var(--space-1);
-  border: none;
-  background: transparent;
-  color: var(--color-label-secondary);
-  cursor: pointer;
-  display: inline-flex;
-  padding: var(--space-1);
 }
 
 .rp-dw__sort-select {
