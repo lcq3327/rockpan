@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -4721,5 +4722,444 @@ func TestDriveEntityUnifiedAPIAndPartialPrivateVault(t *testing.T) {
 		t.Fatalf("删除后 /api/drives 仍残留已删除实体: %s", string(afterDrivesRaw))
 	}
 	_ = fmt.Sprintf("verified-%s", acc2)
+}
+
+func TestDriveConnectEngineAndNativeWebView2HttpOnlyCapture(t *testing.T) {
+	yun139.Register()
+	wopan.Register()
+	cloud189.Register()
+	baidu.Register()
+	gdrive.Register()
+	quarkuc.Register()
+	aliyundrive.Register()
+	thunder.Register()
+	driver.RegisterAdapter(driver.AdapterSpec{
+		DriverName:        "fake",
+		DefaultLinkPolicy: driver.LinkPreferProxy,
+	})
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "s602-connect.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	v := vault.New(nil)
+	env, err := v.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	mgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: tmp,
+		TempDir: tmp,
+		Store:   st,
+		Vault:   v,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vfsInst := vfs.New(vfs.Config{StagingDir: tmp})
+	fakePlat := newFakeMountPlatform()
+
+	var specMu sync.Mutex
+	var capturedSpecs []LoginHelperSpec
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      v,
+		DriverMgr:  mgr,
+		VFS:        vfsInst,
+		Platform:   fakePlat,
+		SpawnHelperFn: func(spec LoginHelperSpec) error {
+			specMu.Lock()
+			capturedSpecs = append(capturedSpecs, spec)
+			specMu.Unlock()
+			return nil
+		},
+		ProxyDetectFn: func(context.Context) auth.ProxyDetectResult {
+			return auth.ProxyDetectResult{Found: true, Recommended: "http://127.0.0.1:7897", LatencyMs: 5}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Close(cctx)
+	})
+
+	doAPI := func(method, path string, body any) (*http.Response, []byte) {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, reqErr := http.NewRequest(method, srv.BaseURL()+path, rdr)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", srv.BaseURL())
+		}
+		resp, doErr := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		if doErr != nil {
+			t.Fatal(doErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	postIPC := func(deliverURL, ipcKey string, payload map[string]any) (*http.Response, []byte) {
+		b, _ := json.Marshal(payload)
+		req, err := http.NewRequest(http.MethodPost, deliverURL, bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-RockPan-IPC", ipcKey)
+		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	lastSpec := func() LoginHelperSpec {
+		specMu.Lock()
+		defer specMu.Unlock()
+		return capturedSpecs[len(capturedSpecs)-1]
+	}
+
+	// 1. Catalog 校验：五大主力盘 + 四大扩展盘，默认开发者模式关闭，不暴露 manual_token 且禁止调用。
+	catResp, catRaw := doAPI(http.MethodGet, "/api/drives/connect/catalog", nil)
+	if catResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET catalog 失败: %d %s", catResp.StatusCode, string(catRaw))
+	}
+	var catOut DriveConnectCatalogResponse
+	if err := json.Unmarshal(catRaw, &catOut); err != nil {
+		t.Fatalf("解析 catalog 失败: %v", err)
+	}
+	if len(catOut.Primary) != 5 || len(catOut.Extended) != 4 || catOut.DeveloperMode {
+		t.Fatalf("catalog 梯队或默认开发者模式异常: primary=%d extended=%d dev=%v", len(catOut.Primary), len(catOut.Extended), catOut.DeveloperMode)
+	}
+	for _, p := range append(catOut.Primary, catOut.Extended...) {
+		for _, fb := range p.FallbackMethods {
+			if fb.Method == "manual_token" {
+				t.Fatalf("默认关闭开发者模式时不应暴露 manual_token: %s", p.Driver)
+			}
+		}
+	}
+	if mResp, _ := doAPI(http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":   "BaiduNetdisk",
+		"method":   "manual_token",
+		"addition": map[string]any{"refresh_token": "tok-should-reject"},
+	}); mResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("未开启开发者模式时 manual_token 应被拦截返回 403，实际=%d", mResp.StatusCode)
+	}
+	if dmResp, _ := doAPI(http.MethodPost, "/api/settings/developer-mode", map[string]any{"enabled": true}); dmResp.StatusCode != http.StatusOK {
+		t.Fatalf("开启开发者模式失败: %d", dmResp.StatusCode)
+	}
+	_, dmCatRaw := doAPI(http.MethodGet, "/api/drives/connect/catalog", nil)
+	if !strings.Contains(string(dmCatRaw), `"manual_token"`) {
+		t.Fatalf("开启开发者模式后 catalog 应包含 manual_token 选项: %s", string(dmCatRaw))
+	}
+	_, _ = doAPI(http.MethodPost, "/api/settings/developer-mode", map[string]any{"enabled": false})
+
+	// 2. 移动云盘 139Yun：脱离页面 JS 可见性，仅通过 WebView2 HttpOnly 多域 Cookie 快照完成提取并设预设目录。
+	s139Resp, s139Raw := doAPI(http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     "139Yun",
+		"method":     "webview_scan",
+		"label":      "工作移动盘",
+		"root_dir":   `工作资料\2026`,
+		"auto_mount": false,
+	})
+	if s139Resp.StatusCode != http.StatusOK {
+		t.Fatalf("start 139Yun connect 失败: %d %s", s139Resp.StatusCode, string(s139Raw))
+	}
+	var s139DTO DriveConnectSessionDTO
+	_ = json.Unmarshal(s139Raw, &s139DTO)
+	spec139 := lastSpec()
+	if !strings.Contains(strings.Join(spec139.CaptureOrigins, ","), "mail.10086.cn") {
+		t.Fatalf("139Yun LoginHelperSpec 缺少 mail.10086.cn 巡检域: %+v", spec139.CaptureOrigins)
+	}
+
+	rmKeySecret := "rmkey-httponly-139-secret-9988"
+	cmSecret := "coremail-httponly-139-secret-7766"
+	ipc139Resp, ipc139Raw := postIPC(spec139.DeliverURL, spec139.IPCKey, map[string]any{
+		"native_capture": true,
+		"capture_source": "webview2_com_cookies",
+		"provider":       "139Yun",
+		"source_url":     "https://yun.139.com/w/",
+		"cookies": []map[string]any{
+			{"name": "RMKEY", "value": rmKeySecret, "domain": "mail.10086.cn", "http_only": true, "secure": true},
+			{"name": "Coremail", "value": cmSecret, "domain": ".mail.10086.cn", "http_only": true},
+			{"name": "ud_id", "value": "udid-99887766", "domain": "yun.139.com", "http_only": true},
+			{"name": "ORCHES-I-ACCOUNT", "value": "13800138000", "domain": "yun.139.com"},
+		},
+	})
+	if ipc139Resp.StatusCode != http.StatusOK {
+		t.Fatalf("139Yun IPC 回传 HttpOnly Cookie 失败: %d %s", ipc139Resp.StatusCode, string(ipc139Raw))
+	}
+	st139Resp, st139Raw := doAPI(http.MethodGet, "/api/drives/connect/"+s139DTO.ConnectID+"/status", nil)
+	if st139Resp.StatusCode != http.StatusOK {
+		t.Fatalf("查询 139Yun 连接状态失败: %d", st139Resp.StatusCode)
+	}
+	if strings.Contains(string(st139Raw), rmKeySecret) || strings.Contains(string(st139Raw), cmSecret) {
+		t.Fatalf("状态接口泄漏明文 Cookie: %s", string(st139Raw))
+	}
+	var st139DTO DriveConnectSessionDTO
+	_ = json.Unmarshal(st139Raw, &st139DTO)
+	if st139DTO.State != "confirmed" || st139DTO.AccountID == "" {
+		t.Fatalf("139Yun 期望已确认加密入库，实际=%+v", st139DTO)
+	}
+	cred139, _ := st.GetCredential(ctx, st139DTO.AccountID)
+	plain139, err := v.OpenCredential(st139DTO.AccountID, cred139.Cipher, cred139.Nonce)
+	if err != nil {
+		t.Fatalf("Vault 解封 139Yun 凭据失败: %v", err)
+	}
+	defer vault.WipeBytes(plain139)
+	var add139 map[string]any
+	_ = json.Unmarshal(plain139, &add139)
+	if mc, _ := add139["mail_cookies"].(string); !strings.Contains(mc, rmKeySecret) || !strings.Contains(mc, cmSecret) {
+		t.Fatalf("139Yun 密文块应完整保留 HttpOnly Cookie: %+v", add139)
+	}
+	if add139["user_domain_id"] != "udid-99887766" || add139["root_folder_id"] != "/工作资料/2026" {
+		t.Fatalf("139Yun user_domain_id 或 preset root_dir 不符: %+v", add139)
+	}
+
+	// 验证 139Yun 原生 RequestHeaders Basic Authorization 提取能力。
+	basic139 := base64.StdEncoding.EncodeToString([]byte("13800138000:secret-token-xyz"))
+	ext139, _, ok139 := ExtractCredentialFromNativeCapture("139Yun", NativeCaptureEvent{
+		Provider:       "139Yun",
+		RequestHeaders: map[string]string{"Authorization": "Basic " + basic139},
+		Cookies:        []NativeCapturedCookie{{Name: "ud_id", Value: "ud-req-1", Domain: "yun.139.com", HTTPOnly: true}},
+	})
+	if !ok139 || ext139["authorization"] != basic139 || ext139["user_domain_id"] != "ud-req-1" {
+		t.Fatalf("139Yun 原生请求头提取失败: ok=%v ext=%+v", ok139, ext139)
+	}
+
+	// 3. 联通云盘 WoPan：HttpOnly Cookie 与原生 ResponseBody JSON 提取校验。
+	sWpResp, sWpRaw := doAPI(http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     "WoPan",
+		"method":     "webview_scan",
+		"auto_mount": false,
+	})
+	if sWpResp.StatusCode != http.StatusOK {
+		t.Fatalf("start WoPan connect 失败: %d %s", sWpResp.StatusCode, string(sWpRaw))
+	}
+	var sWpDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(sWpRaw, &sWpDTO)
+	specWp := lastSpec()
+
+	wpAccessSecret := "wp_httponly_access_1234567890"
+	wpRefreshSecret := "wp_httponly_refresh_09876543"
+	if resp, raw := postIPC(specWp.DeliverURL, specWp.IPCKey, map[string]any{
+		"native_capture": true,
+		"capture_source": "webview2_com_cookies",
+		"provider":       "WoPan",
+		"source_url":     "https://pan.wo.cn/",
+		"cookies": []map[string]any{
+			{"name": "access_token", "value": wpAccessSecret, "domain": "pan.wo.cn", "http_only": true, "secure": true},
+			{"name": "refresh_token", "value": wpRefreshSecret, "domain": ".wopan.com.cn", "http_only": true},
+		},
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("WoPan IPC 回传失败: %d %s", resp.StatusCode, string(raw))
+	}
+	_, stWpRaw := doAPI(http.MethodGet, "/api/drives/connect/"+sWpDTO.ConnectID+"/status", nil)
+	if strings.Contains(string(stWpRaw), wpAccessSecret) || strings.Contains(string(stWpRaw), wpRefreshSecret) {
+		t.Fatalf("WoPan 状态响应泄漏明文令牌: %s", string(stWpRaw))
+	}
+	var stWpDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(stWpRaw, &stWpDTO)
+	if stWpDTO.State != "confirmed" || stWpDTO.AccountID == "" {
+		t.Fatalf("WoPan 应已确认入库，实际=%+v", stWpDTO)
+	}
+	credWp, _ := st.GetCredential(ctx, stWpDTO.AccountID)
+	plainWp, _ := v.OpenCredential(stWpDTO.AccountID, credWp.Cipher, credWp.Nonce)
+	defer vault.WipeBytes(plainWp)
+	var addWp map[string]any
+	_ = json.Unmarshal(plainWp, &addWp)
+	if addWp["access_token"] != wpAccessSecret || addWp["refresh_token"] != wpRefreshSecret {
+		t.Fatalf("WoPan 密封令牌不符: %+v", addWp)
+	}
+
+	extWp, _, okWp := ExtractCredentialFromNativeCapture("WoPan", NativeCaptureEvent{
+		Provider:     "WoPan",
+		ResponseBody: `{"STATUS":"200","RSP":{"ACCESS_TOKEN":"wopan_body_access_token_998877","REFRESH_TOKEN":"wopan_body_refresh_1122"}}`,
+	})
+	if !okWp || extWp["access_token"] != "wopan_body_access_token_998877" || extWp["refresh_token"] != "wopan_body_refresh_1122" {
+		t.Fatalf("WoPan ResponseBody 提取失败: ok=%v ext=%+v", okWp, extWp)
+	}
+
+	// 4. 阿里云盘 AliyundriveOpen：D-010 拦截校验 + HttpOnly Cookie + bizExt base64 响应体捕获。
+	if noOptResp, _ := doAPI(http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":           "AliyundriveOpen",
+		"method":           "webview_scan",
+		"use_online_api":   false,
+		"use_web_fallback": true,
+	}); noOptResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("阿里云盘未同意在线续期且无自建凭据应被 D-010 拒绝(400)，实际=%d", noOptResp.StatusCode)
+	}
+
+	// Case A: HttpOnly Cookie + explicit D-010 opt-in
+	sAliResp, sAliRaw := doAPI(http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":           "AliyundriveOpen",
+		"method":           "webview_scan",
+		"use_online_api":   true,
+		"use_web_fallback": true,
+		"auto_mount":       false,
+	})
+	if sAliResp.StatusCode != http.StatusOK {
+		t.Fatalf("start AliyundriveOpen web fallback 失败: %d %s", sAliResp.StatusCode, string(sAliRaw))
+	}
+	var sAliDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(sAliRaw, &sAliDTO)
+	specAli := lastSpec()
+	if specAli.TargetURL != "https://www.alipan.com/" {
+		t.Fatalf("阿里云盘网页兜底应指向 alipan.com，实际=%s", specAli.TargetURL)
+	}
+
+	aliCookieSecret := "ali_httponly_refresh_token_abcdef123456"
+	if resp, raw := postIPC(specAli.DeliverURL, specAli.IPCKey, map[string]any{
+		"native_capture": true,
+		"capture_source": "webview2_com_cookies",
+		"provider":       "AliyundriveOpen",
+		"source_url":     "https://www.alipan.com/",
+		"cookies": []map[string]any{
+			{"name": "pds_refresh_token", "value": aliCookieSecret, "domain": "alipan.com", "http_only": true, "secure": true},
+		},
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("AliyundriveOpen HttpOnly Cookie 回传失败: %d %s", resp.StatusCode, string(raw))
+	}
+	_, stAliRaw := doAPI(http.MethodGet, "/api/drives/connect/"+sAliDTO.ConnectID+"/status", nil)
+	if strings.Contains(string(stAliRaw), aliCookieSecret) {
+		t.Fatalf("阿里云盘状态响应泄漏明文 refresh_token: %s", string(stAliRaw))
+	}
+	var stAliDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(stAliRaw, &stAliDTO)
+	if stAliDTO.State != "confirmed" || stAliDTO.AccountID == "" {
+		t.Fatalf("阿里云盘状态应为 confirmed，实际=%+v", stAliDTO)
+	}
+	credAli, _ := st.GetCredential(ctx, stAliDTO.AccountID)
+	plainAli, _ := v.OpenCredential(stAliDTO.AccountID, credAli.Cipher, credAli.Nonce)
+	defer vault.WipeBytes(plainAli)
+	var addAli map[string]any
+	_ = json.Unmarshal(plainAli, &addAli)
+	if addAli["refresh_token"] != aliCookieSecret || addAli["use_online_api"] != true {
+		t.Fatalf("阿里云盘 Vault 密封参数不符: %+v", addAli)
+	}
+
+	// Case B: bizExt base64 响应体捕获 + 自建凭据（关闭在线续期）。
+	sAliSelfResp, sAliSelfRaw := doAPI(http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":           "AliyundriveOpen",
+		"method":           "webview_scan",
+		"use_online_api":   false,
+		"use_web_fallback": true,
+		"client_id":        "self-ali-cid",
+		"client_secret":    "self-ali-csec",
+		"auto_mount":       false,
+	})
+	if sAliSelfResp.StatusCode != http.StatusOK {
+		t.Fatalf("start AliyundriveOpen self-oauth 失败: %d %s", sAliSelfResp.StatusCode, string(sAliSelfRaw))
+	}
+	var sAliSelfDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(sAliSelfRaw, &sAliSelfDTO)
+	specAliSelf := lastSpec()
+	aliBizRefresh := "ali_bizext_refresh_token_xyz987654321"
+	bizJSON := fmt.Sprintf(`{"pds_login_result":{"refreshToken":%q,"nickName":"13911112222"}}`, aliBizRefresh)
+	bodyEnvelope, _ := json.Marshal(map[string]any{
+		"content": map[string]any{
+			"data": map[string]any{
+				"bizExt": base64.StdEncoding.EncodeToString([]byte(bizJSON)),
+			},
+		},
+	})
+	if resp, raw := postIPC(specAliSelf.DeliverURL, specAliSelf.IPCKey, map[string]any{
+		"native_capture": true,
+		"capture_source": "webview2_com_body",
+		"provider":       "AliyundriveOpen",
+		"source_url":     "https://auth.alipan.com/v2/oauth/token",
+		"response_body":  string(bodyEnvelope),
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("AliyundriveOpen bizExt 捕获回传失败: %d %s", resp.StatusCode, string(raw))
+	}
+	_, stAliSelfRaw := doAPI(http.MethodGet, "/api/drives/connect/"+sAliSelfDTO.ConnectID+"/status", nil)
+	var stAliSelfDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(stAliSelfRaw, &stAliSelfDTO)
+	if stAliSelfDTO.State != "confirmed" || stAliSelfDTO.AccountID == "" {
+		t.Fatalf("AliyundriveOpen self-oauth 状态应为 confirmed: %+v", stAliSelfDTO)
+	}
+	credAliSelf, _ := st.GetCredential(ctx, stAliSelfDTO.AccountID)
+	plainAliSelf, _ := v.OpenCredential(stAliSelfDTO.AccountID, credAliSelf.Cipher, credAliSelf.Nonce)
+	defer vault.WipeBytes(plainAliSelf)
+	var addAliSelf map[string]any
+	_ = json.Unmarshal(plainAliSelf, &addAliSelf)
+	if addAliSelf["refresh_token"] != aliBizRefresh || addAliSelf["use_online_api"] != false || addAliSelf["client_id"] != "self-ali-cid" {
+		t.Fatalf("AliyundriveOpen self-oauth 密封凭据不符: %+v", addAliSelf)
+	}
+
+	// 5. 预设目录验证 /api/drives/connect/validate-dir。
+	for _, badDir := range []string{"../secret", `C:\Users`, "/ok/../../bad"} {
+		bResp, _ := doAPI(http.MethodPost, "/api/drives/connect/validate-dir", map[string]any{
+			"driver":   "BaiduNetdisk",
+			"root_dir": badDir,
+		})
+		if bResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("非法路径 %q 期望 400，实际=%d", badDir, bResp.StatusCode)
+		}
+	}
+
+	fakeDrv := fakedriver.New("acc-fake-val", "fake", nil)
+	_ = fakeDrv.MakeDir(ctx, "/", "工作资料")
+	_ = fakeDrv.Put(ctx, "/", "hello.txt", strings.NewReader("hi"), 2, time.Now())
+	fakeCipher, fakeNonce, _ := v.SealCredential("acc-fake-val", []byte("{}"))
+	_ = st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-fake-val",
+		Driver:        "fake",
+		PrimaryDriver: "fake",
+		Label:         "TestFake",
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: "acc-fake-val",
+		Cipher:    fakeCipher,
+		Nonce:     fakeNonce,
+	})
+	mgr.RegisterCustomDriver("acc-fake-val", fakeDrv)
+
+	vOkResp, vOkRaw := doAPI(http.MethodPost, "/api/drives/connect/validate-dir", map[string]any{
+		"account_id": "acc-fake-val",
+		"root_dir":   `工作资料\`,
+	})
+	if vOkResp.StatusCode != http.StatusOK || !strings.Contains(string(vOkRaw), `"/工作资料"`) || !strings.Contains(string(vOkRaw), `"is_dir":true`) {
+		t.Fatalf("校验有效目录失败: %d %s", vOkResp.StatusCode, string(vOkRaw))
+	}
+	vFileResp, _ := doAPI(http.MethodPost, "/api/drives/connect/validate-dir", map[string]any{
+		"account_id": "acc-fake-val",
+		"root_dir":   "/hello.txt",
+	})
+	if vFileResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("将文件当预设目录校验应返回 400，实际=%d", vFileResp.StatusCode)
+	}
 }
 

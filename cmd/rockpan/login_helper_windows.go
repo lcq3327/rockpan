@@ -45,6 +45,11 @@ func runLoginHelperWindow() error {
 		_ = os.Unsetenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
 	}
 
+	// D-018：优先启动 WebView2 原生 COM CookieManager + 响应拦截引擎，脱离页面 JS 权限捕获 HttpOnly 会话。
+	if err := runNativeWebView2Capture(spec); err == nil {
+		return nil
+	}
+
 	w := webview.New(false)
 	if w == nil || w.Window() == nil {
 		return errors.New("无法初始化扫码登录 WebView2 窗口")
@@ -91,10 +96,18 @@ func buildCaptureScript(provider string) string {
   const PROVIDER = ` + string(provJSON) + `;
   let delivered = false;
   function deliver(obj) {
-    if (delivered || !window.__rockpanDeliverCred) return;
+    if (delivered) return;
     delivered = true;
     try {
-      window.__rockpanDeliverCred(JSON.stringify(obj));
+      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+        window.chrome.webview.postMessage(JSON.stringify(obj));
+        return;
+      }
+      if (window.__rockpanDeliverCred) {
+        window.__rockpanDeliverCred(JSON.stringify(obj));
+        return;
+      }
+      delivered = false;
     } catch (_) {
       delivered = false;
     }
@@ -191,7 +204,7 @@ func buildCaptureScript(provider string) string {
     if (!isOplistProvider()) return;
     if (!document.body || document.getElementById('__rp_helper_bar')) return;
     const host = (location.hostname || '').toLowerCase();
-    if (!host.includes('oplist.org')) return;
+    if (!host.includes('oplist.org') && !host.includes('alipan.com') && !host.includes('aliyundrive.com')) return;
 
     const bar = document.createElement('div');
     bar.id = '__rp_helper_bar';

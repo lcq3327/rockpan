@@ -90,6 +90,7 @@ type Server struct {
 	oauthSessions    sync.Map
 	shareSessions    sync.Map
 	driveUploadGates sync.Map
+	connectRootDirs  sync.Map
 	httpSrv          *http.Server
 	ln            net.Listener
 }
@@ -471,6 +472,22 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handlePushExternalRPC(w, r)
 	case path == "/api/external/open-player" && r.Method == http.MethodPost:
 		s.handleOpenExternalPlayer(w, r)
+	case path == "/api/settings/developer-mode" && r.Method == http.MethodGet:
+		s.handleGetDeveloperMode(w, r)
+	case path == "/api/settings/developer-mode" && r.Method == http.MethodPost:
+		s.handleSetDeveloperMode(w, r)
+	case path == "/api/drives/connect/catalog" && r.Method == http.MethodGet:
+		s.handleDriveConnectCatalog(w, r)
+	case path == "/api/drives/connect/start" && r.Method == http.MethodPost:
+		s.handleDriveConnectStart(w, r)
+	case path == "/api/drives/connect/validate-dir" && r.Method == http.MethodPost:
+		s.handleValidatePresetDir(w, r)
+	case strings.HasPrefix(path, "/api/drives/connect/") && strings.HasSuffix(path, "/status") && r.Method == http.MethodGet:
+		cid := strings.TrimSuffix(strings.TrimPrefix(path, "/api/drives/connect/"), "/status")
+		s.handleDriveConnectStatus(w, r, cid)
+	case strings.HasPrefix(path, "/api/drives/connect/") && strings.HasSuffix(path, "/verify") && r.Method == http.MethodPost:
+		cid := strings.TrimSuffix(strings.TrimPrefix(path, "/api/drives/connect/"), "/verify")
+		s.handleDriveConnectVerify(w, r, cid)
 	case path == "/api/drives" || strings.HasPrefix(path, "/api/drives/"):
 		s.routeDrivesAPI(w, r)
 	default:

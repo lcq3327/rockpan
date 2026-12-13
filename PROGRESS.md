@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 1～5 已收官，切片 6（V2.0 消费级重塑）推进中（`S6-01`、`S6-03` 已并入 `main`）
-- 已完成卡片：40（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00, S6-01, S6-03）
-- 待开发卡片：3（S6-02, S6-04, S6-05）
+- 阶段：切片 1～5 已收官，切片 6（V2.0 消费级重塑）推进中（`S6-01`、`S6-02`、`S6-03` 已完成）
+- 已完成卡片：41（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～03）
+- 待开发卡片：2（S6-04, S6-05）
 - 进行中：无
 - 阻塞：无
 
@@ -142,3 +142,8 @@
 - 已完成：零新依赖、零 schema 变更打通 `Entry.Hash` 透传（`core/driver/{types,manager}.go`、`core/vfs/vfs.go`）与 `CryptDriver` 局部 `ScopePrefix` 作用域加解密路由；将 `obsidian` 档 TTL 收紧至 `15s`（`core/vfs/profile.go`），在 `core/gw/{davfs,server}.go` 实现原生 Hash ETag、PUT 后回查刷新、并发 `PROPFIND` `singleflight` 合并与 429 退避并完整保留 DAV Class 2 `LOCK`/`UNLOCK`；新建 `core/api/drive_entity_handlers.go` 落地 `/api/drives`（含 `mount` 按需 `mount_issue_hint`、`settings`、`files`、`upload`、`preview` 沙箱头与限流）并联动 `crypt_share_handlers.go`/`vfs_browser_handlers.go` 补全 `on_conflict` 四策略，全量 `-race` 单测通过
 - 未完成：前端三栏工作区、`Space` 快览与冲突策略弹窗对接 `/api/drives/*` 待 `S6-04` 推进
 - 坑：① `guard.NewIdleTimeoutReadCloser.Close()` 会同步触发传入的 `cancel()`；在 `POST /api/drives/{id}/upload` 中若把同一 `streamCancel` 传给入流 `idlePart` 与 `VFS.OpenWrite`，读完 `part` 后关闭 `idlePart` 会提前取消尚未执行的 `wh.Close()->Driver.Put`，必须将 `partCtx` 与 `putCtx` 分离并在读超时时先 `putCancel()` 再清理 `.part`；② `x/net/webdav` 在 `PROPFIND` 遇到非 `os.ErrNotExist` 错误时会返回 `405` 而非 `429`，必须在 `gw.Server.serveHTTP` 前置合并拉取并显式返回 `429 + Retry-After`；③ `core/gw` 在 `-race` 下关闭局域网/回环 `http.Server` 前须先 `SetKeepAlivesEnabled(false)` 并配强退避兜底，避免未读尽响应体的客户端连接拖慢 `Shutdown` 触发 3s 超时
+
+## S6-02 WebView2 原生 Cookie/响应捕获引擎与消费级「添加网盘」单步向导 ✅ 2026-12-13
+- 已完成：零新依赖、零 schema 变更落地 `cmd/rockpan/webview2_capture_{windows,other}.go` 与 `login_helper_windows.go`（纯 cgo 静态 Win32/COM 虚表调用 `ICoreWebView2_2` + `ICoreWebView2CookieManager::GetCookies` + `WebResourceResponseReceived`/`GetContent` 捕获含 `HttpOnly` 的多域会话）；新建 `core/api/drive_connect_handlers.go` 并联动 `qr_sessions.go`/`server.go` 交付 `/api/drives/connect/{catalog,start,status,verify,validate-dir}` 与 `/api/settings/developer-mode`；扩展 `ui/src/api/client.ts` 并新建严格遵循 Tokens 与零术语约束的 `ui/src/components/AddDriveSheet.vue`
+- 未完成：三端 HIG 主文件工作区、虚拟滚动、`Space` 快览与 `on_conflict` 弹窗集成 `AddDriveSheet.vue` 待 `S6-04` 推进
+- 坑：① Go cgo 头部注释块 `/* ... */` 内严禁再嵌入 `/* ... */` 注释，否则会提前闭合 cgo 块引发 Go 语法报错；② `webview_go` 在初始化期间仅阻塞运行消息循环，`hwnd` 必须在 `GetMessageW` 前通过 `goWV2OnReady` 回调写入 `atomic.Uintptr`，否则 IPC 完成后异步关窗取不到句柄；③ 离线单测中验证扫码 IPC 密封必须显式设 `auto_mount: false` 并以 `CaptureOrigins`/`HttpOnly` 载荷与 `fakedriver` 分离校验，避免 `ActivateMount` 触发真实上游网盘 `Init` 网络请求

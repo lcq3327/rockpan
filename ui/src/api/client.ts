@@ -1114,5 +1114,176 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body)
     })
+  },
+  getAuthCapabilities(): Promise<AuthCapabilitiesResponse> {
+    return requestJSON('/api/auth/capabilities')
+  },
+  detectLocalProxies(): Promise<ProxyDetectResponse> {
+    return requestJSON('/api/proxy/detect')
+  },
+  getDeveloperMode(): Promise<{ enabled: boolean }> {
+    return requestJSON('/api/settings/developer-mode')
+  },
+  setDeveloperMode(enabled: boolean): Promise<{ enabled: boolean }> {
+    return requestJSON('/api/settings/developer-mode', {
+      method: 'POST',
+      body: JSON.stringify({ enabled })
+    })
+  },
+  getDriveConnectCatalog(): Promise<DriveConnectCatalogResponse> {
+    return requestJSON('/api/drives/connect/catalog')
+  },
+  startDriveConnect(body: DriveConnectStartRequest): Promise<DriveConnectSessionDTO> {
+    return requestJSON('/api/drives/connect/start', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  pollDriveConnect(connectId: string): Promise<DriveConnectSessionDTO> {
+    return requestJSON(`/api/drives/connect/${encodeURIComponent(connectId)}/status`)
+  },
+  verifyDriveConnect(
+    connectId: string,
+    body: { sms_code?: string; pasted_input?: string }
+  ): Promise<DriveConnectSessionDTO> {
+    return requestJSON(`/api/drives/connect/${encodeURIComponent(connectId)}/verify`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  validatePresetDir(body: {
+    driver?: string
+    root_dir: string
+    account_id?: string
+  }): Promise<ValidatePresetDirResponse> {
+    return requestJSON('/api/drives/connect/validate-dir', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
   }
+}
+
+export interface AuthProviderCapability {
+  driver: string
+  private_oauth_ready: boolean
+  direct_secret_ready: boolean
+  worker_ready: boolean
+  one_click_supported: boolean
+  recommended_channel: string
+  mode: 'private_direct' | 'private_worker' | 'manual'
+  client_id_mask: string
+  worker_host_mask?: string
+  label: string
+}
+
+export interface AuthCapabilitiesResponse {
+  private_oauth_injected: boolean
+  worker_configured: boolean
+  worker_host_mask?: string
+  baidu: AuthProviderCapability
+  google: AuthProviderCapability
+}
+
+export interface DetectedProxyItem {
+  url: string
+  scheme: string
+  port: number
+  source: string
+  label: string
+  latency_ms: number
+}
+
+export interface ProxyDetectResponse {
+  found: boolean
+  recommended: string
+  latency_ms: number
+  proxies: DetectedProxyItem[]
+  elapsed_ms: number
+}
+
+export type DriveConnectMethodKey =
+  | 'native_qr'
+  | 'webview_scan'
+  | 'oauth_browser'
+  | 'sms'
+  | 'password'
+  | 'manual_token'
+
+export interface DriveConnectMethodOption {
+  method: DriveConnectMethodKey
+  label: string
+  hint: string
+}
+
+export interface DriveConnectProviderDTO {
+  driver: string
+  name: string
+  tier: 'primary' | 'extended'
+  tagline: string
+  experimental?: boolean
+  primary_method: DriveConnectMethodKey
+  primary_label: string
+  primary_hint: string
+  fallback_methods: DriveConnectMethodOption[]
+  needs_proxy: boolean
+  requires_online_opt_in: boolean
+  supports_root_dir: boolean
+  supports_backup_driver: boolean
+}
+
+export interface DriveConnectCatalogResponse {
+  primary: DriveConnectProviderDTO[]
+  extended: DriveConnectProviderDTO[]
+  capabilities: AuthCapabilitiesResponse
+  free_letters: string[]
+  developer_mode: boolean
+}
+
+export interface DriveConnectStartRequest {
+  driver: string
+  method?: DriveConnectMethodKey
+  label?: string
+  root_dir?: string
+  proxy?: string
+  use_online_api?: boolean
+  use_web_fallback?: boolean
+  enable_backup?: boolean
+  auto_mount?: boolean
+  letter?: string
+  profile?: string
+  yun139_type?: string
+  phone?: string
+  username?: string
+  password?: string
+  client_id?: string
+  client_secret?: string
+  open_browser?: boolean
+  addition?: Record<string, unknown>
+}
+
+export interface DriveConnectSessionDTO {
+  connect_id: string
+  kind: 'scan' | 'oauth' | 'sms' | 'direct'
+  session_id?: string
+  driver: string
+  method: string
+  state: 'waiting' | 'scanned' | 'need_sms' | 'confirmed' | 'expired' | 'error'
+  message: string
+  qr_data_url?: string
+  auth_url?: string
+  redirect_uri?: string
+  proxy_url?: string
+  proxy_auto_detected?: boolean
+  used_private_oauth?: boolean
+  root_dir?: string
+  account_id?: string
+  mounted_letter?: string
+}
+
+export interface ValidatePresetDirResponse {
+  valid: boolean
+  normalized_path: string
+  exists?: boolean
+  is_dir?: boolean
+  message: string
 }
