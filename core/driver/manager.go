@@ -40,6 +40,12 @@ type Manager struct {
 
 	mu        sync.RWMutex
 	instances map[string]FSDriver
+
+	routeMu         sync.RWMutex
+	accountRoutes   map[string]AccountRoute
+	customResolver  ProxyResolver
+	routingSynced   bool
+	routingNeedAuth bool
 }
 
 // NewManager 初始化 rockpanfacade 无数据库运行时并挂接凭据加密写回与日志脱敏钩子。
@@ -57,8 +63,10 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		httpCli: &http.Client{
 			Transport: pt,
 		},
-		instances: make(map[string]FSDriver),
+		instances:     make(map[string]FSDriver),
+		accountRoutes: make(map[string]AccountRoute),
 	}
+	pt.SetProxyResolver(m.resolveTransportProxy)
 
 	err := rockpanfacade.InitRuntime(rockpanfacade.RuntimeConfig{
 		DataDir:   cfg.DataDir,
@@ -75,12 +83,234 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.Store != nil {
+		initCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = m.RefreshProxyRouting(initCtx)
+		cancel()
+	}
 	return m, nil
 }
 
 // Transport 返回底层策略传输器（供测试或代理规则查看使用）。
 func (m *Manager) Transport() *PolicyTransport {
 	return m.transport
+}
+
+func normalizeRouteAccountID(accountID string) string {
+	return strings.TrimSuffix(strings.TrimSpace(accountID), "#backup")
+}
+
+// SetProxyResolver 允许测试或上层自定义动态出站路由解析函数（传入 nil 恢复内置账号路由表）。
+func (m *Manager) SetProxyResolver(fn ProxyResolver) {
+	m.routeMu.Lock()
+	m.customResolver = fn
+	m.routeMu.Unlock()
+}
+
+func (m *Manager) resolveTransportProxy(accountID, driverName string) (string, bool) {
+	m.routeMu.RLock()
+	customFn := m.customResolver
+	baseID := normalizeRouteAccountID(accountID)
+	r, ok := m.accountRoutes[baseID]
+	m.routeMu.RUnlock()
+
+	if customFn != nil {
+		return customFn(accountID, driverName)
+	}
+	if ok {
+		return r.ProxyURL, r.Direct
+	}
+	return "", false
+}
+
+func (m *Manager) resolveRouteForAccount(ctx context.Context, acc store.Account, _ string) (proxyURL string, direct bool) {
+	m.routeMu.RLock()
+	customFn := m.customResolver
+	m.routeMu.RUnlock()
+	if customFn != nil {
+		if p, d := customFn(acc.ID, acc.Driver); d || strings.TrimSpace(p) != "" {
+			return strings.TrimSpace(p), d
+		}
+	}
+	if m.cfg.Store != nil {
+		if ctx == nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+		}
+		if env, err := LoadNetworkProxyEnvelope(ctx, m.cfg.Store); err == nil {
+			globalRaw, _, _ := UnsealGlobalProxyURL(env, m.cfg.Vault)
+			baseAcc := acc
+			baseAcc.ID = normalizeRouteAccountID(acc.ID)
+			effProxy, isDirect, _ := ResolveAccountEffectiveProxy(env, globalRaw, baseAcc)
+			return effProxy, isDirect
+		}
+	}
+	trimmed := strings.TrimSpace(acc.Proxy)
+	if trimmed != "" {
+		return trimmed, false
+	}
+	return "", false
+}
+
+func addSpecFallbackDomains(fallbacks map[string]string, driverName, proxyURL string) {
+	if strings.TrimSpace(driverName) == "" || strings.TrimSpace(proxyURL) == "" {
+		return
+	}
+	spec, hasSpec := LookupAdapter(driverName)
+	if !hasSpec {
+		return
+	}
+	for _, dom := range spec.FallbackDomains {
+		suffix := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(dom), "."))
+		if suffix != "" {
+			fallbacks[suffix] = proxyURL
+		}
+	}
+}
+
+// RefreshProxyRouting 从 Store/Vault 重新加载全局与按网盘代理路由表，原子重算 domainFallbacks 并热更新已缓存驱动路由。
+func (m *Manager) RefreshProxyRouting(ctx context.Context) error {
+	if m.cfg.Store == nil {
+		m.routeMu.Lock()
+		m.routingSynced = true
+		m.routingNeedAuth = false
+		m.routeMu.Unlock()
+		return nil
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+	}
+
+	env, err := LoadNetworkProxyEnvelope(ctx, m.cfg.Store)
+	if err != nil {
+		return err
+	}
+	accs, err := m.cfg.Store.ListAccounts(ctx)
+	if err != nil {
+		return err
+	}
+	sort.Slice(accs, func(i, j int) bool { return accs[i].ID < accs[j].ID })
+
+	globalRaw, needsVault, unsealErr := UnsealGlobalProxyURL(env, m.cfg.Vault)
+	if unsealErr != nil {
+		return unsealErr
+	}
+
+	nextRoutes := make(map[string]AccountRoute, len(accs))
+	nextFallbacks := make(map[string]string)
+	for _, acc := range accs {
+		drvName := acc.PrimaryDriver
+		if drvName == "" {
+			drvName = acc.Driver
+		}
+		effProxy, direct, _ := ResolveAccountEffectiveProxy(env, globalRaw, acc)
+		nextRoutes[acc.ID] = AccountRoute{
+			AccountID:      acc.ID,
+			DriverName:     drvName,
+			ProxyURL:       effProxy,
+			Direct:         direct,
+			AllowOnlineAPI: acc.UseOnlineAPI,
+		}
+		if !direct && strings.TrimSpace(effProxy) != "" {
+			addSpecFallbackDomains(nextFallbacks, drvName, effProxy)
+			addSpecFallbackDomains(nextFallbacks, acc.BackupDriver, effProxy)
+		}
+	}
+
+	m.routeMu.Lock()
+	m.accountRoutes = nextRoutes
+	m.routingSynced = true
+	m.routingNeedAuth = needsVault
+	m.routeMu.Unlock()
+
+	m.transport.RecalculateDomainFallbacks(nextFallbacks)
+	m.transport.CloseIdleConnections()
+
+	m.mu.RLock()
+	managedList := make([]*managedDriver, 0, len(m.instances))
+	for _, inst := range m.instances {
+		if md, ok := inst.(*managedDriver); ok {
+			managedList = append(managedList, md)
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, md := range managedList {
+		baseID := normalizeRouteAccountID(md.accountID)
+		if nr, ok := nextRoutes[baseID]; ok {
+			updated := nr
+			updated.AccountID = md.accountID
+			updated.DriverName = md.drvName
+			md.setRoute(updated)
+		}
+	}
+	return nil
+}
+
+// RefreshAccountRoutes 刷新路由表与 domainFallbacks，并清理受影响（或路由发生变化的）旧缓存驱动实例。
+func (m *Manager) RefreshAccountRoutes(ctx context.Context, affectedAccountIDs ...string) error {
+	m.routeMu.RLock()
+	prevRoutes := make(map[string]AccountRoute, len(m.accountRoutes))
+	for k, v := range m.accountRoutes {
+		prevRoutes[k] = v
+	}
+	m.routeMu.RUnlock()
+
+	if err := m.RefreshProxyRouting(ctx); err != nil {
+		return err
+	}
+
+	m.routeMu.RLock()
+	nextRoutes := make(map[string]AccountRoute, len(m.accountRoutes))
+	for k, v := range m.accountRoutes {
+		nextRoutes[k] = v
+	}
+	m.routeMu.RUnlock()
+
+	evictSet := make(map[string]bool)
+	if len(affectedAccountIDs) > 0 {
+		for _, rawID := range affectedAccountIDs {
+			baseID := normalizeRouteAccountID(rawID)
+			if baseID != "" {
+				evictSet[baseID] = true
+				evictSet[baseID+"#backup"] = true
+			}
+		}
+	} else {
+		for id, prev := range prevRoutes {
+			next, ok := nextRoutes[id]
+			if !ok || prev.ProxyURL != next.ProxyURL || prev.Direct != next.Direct || prev.AllowOnlineAPI != next.AllowOnlineAPI {
+				evictSet[id] = true
+				evictSet[id+"#backup"] = true
+			}
+		}
+		for id, next := range nextRoutes {
+			if _, ok := prevRoutes[id]; !ok && (next.ProxyURL != "" || next.Direct) {
+				evictSet[id] = true
+				evictSet[id+"#backup"] = true
+			}
+		}
+	}
+
+	if len(evictSet) == 0 {
+		return nil
+	}
+	evictIDs := make([]string, 0, len(evictSet))
+	for id := range evictSet {
+		evictIDs = append(evictIDs, id)
+	}
+	sort.Strings(evictIDs)
+
+	var firstErr error
+	for _, id := range evictIDs {
+		if err := m.closeAccountOnly(ctx, id); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (m *Manager) handleSaveAddition(accountID string, _ rockpanfacade.Driver, additionJSON string) error {
@@ -104,6 +334,15 @@ func (m *Manager) handleSaveAddition(accountID string, _ rockpanfacade.Driver, a
 
 // OpenAccount 解密指定账号的凭据并实例化受 core/guard 保护的 FSDriver（已缓存则直接复用）。
 func (m *Manager) OpenAccount(ctx context.Context, accountID string) (FSDriver, error) {
+	m.routeMu.RLock()
+	baseID := normalizeRouteAccountID(accountID)
+	_, hasRoute := m.accountRoutes[baseID]
+	needSync := !m.routingSynced || !hasRoute || (m.routingNeedAuth && m.cfg.Vault != nil && m.cfg.Vault.IsUnlocked())
+	m.routeMu.RUnlock()
+	if needSync && m.cfg.Store != nil {
+		_ = m.RefreshProxyRouting(ctx)
+	}
+
 	m.mu.RLock()
 	if existing, ok := m.instances[accountID]; ok {
 		m.mu.RUnlock()
@@ -155,16 +394,18 @@ func (m *Manager) InstantiateRaw(ctx context.Context, acc store.Account, additio
 		}
 	}
 
-	if strings.TrimSpace(acc.Proxy) != "" && hasSpec {
+	effProxy, direct := m.resolveRouteForAccount(ctx, acc, drvName)
+	if !direct && strings.TrimSpace(effProxy) != "" && hasSpec {
 		for _, dom := range spec.FallbackDomains {
-			m.transport.SetDomainFallbackProxy(dom, acc.Proxy)
+			m.transport.SetDomainFallbackProxy(dom, effProxy)
 		}
 	}
 
 	route := AccountRoute{
 		AccountID:      acc.ID,
 		DriverName:     drvName,
-		ProxyURL:       acc.Proxy,
+		ProxyURL:       effProxy,
+		Direct:         direct,
 		AllowOnlineAPI: acc.UseOnlineAPI,
 	}
 	runner := guard.NewRunner(guard.Config{
@@ -197,8 +438,7 @@ func (m *Manager) RegisterCustomDriver(accountID string, d FSDriver) {
 	m.mu.Unlock()
 }
 
-// CloseAccount 卸载并关闭指定账号驱动实例。
-func (m *Manager) CloseAccount(ctx context.Context, accountID string) error {
+func (m *Manager) closeAccountOnly(ctx context.Context, accountID string) error {
 	m.mu.Lock()
 	d, ok := m.instances[accountID]
 	if ok {
@@ -211,9 +451,25 @@ func (m *Manager) CloseAccount(ctx context.Context, accountID string) error {
 	return d.Close(ctx)
 }
 
+// CloseAccount 卸载并关闭指定账号驱动实例，同时按最新账号与全局代理配置重算域兜底代理表。
+func (m *Manager) CloseAccount(ctx context.Context, accountID string) error {
+	err := m.closeAccountOnly(ctx, accountID)
+	if m.cfg.Store != nil {
+		rCtx := ctx
+		var cancel context.CancelFunc
+		if rCtx == nil || rCtx.Err() != nil {
+			rCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+		}
+		_ = m.RefreshProxyRouting(rCtx)
+	}
+	return err
+}
+
 type managedDriver struct {
 	accountID string
 	drvName   string
+	routeMu   sync.RWMutex
 	route     AccountRoute
 	raw       rockpanfacade.Driver
 	spec      AdapterSpec
@@ -222,6 +478,19 @@ type managedDriver struct {
 
 	objMu    sync.RWMutex
 	objCache map[string]rockpanfacade.Obj
+}
+
+func (d *managedDriver) currentRoute() AccountRoute {
+	d.routeMu.RLock()
+	r := d.route
+	d.routeMu.RUnlock()
+	return r
+}
+
+func (d *managedDriver) setRoute(r AccountRoute) {
+	d.routeMu.Lock()
+	d.route = r
+	d.routeMu.Unlock()
 }
 
 func newManagedDriver(accountID, drvName string, route AccountRoute, raw rockpanfacade.Driver, spec AdapterSpec, runner *guard.Runner, httpCli *http.Client) *managedDriver {
@@ -244,7 +513,7 @@ func (d *managedDriver) List(ctx context.Context, dirPath string) ([]Entry, erro
 	cleanDir := cleanRelPath(dirPath)
 	var out []Entry
 	err := d.runner.DoMeta(ctx, "list", cleanDir, func(callCtx context.Context) error {
-		rCtx := WithAccountRoute(callCtx, d.route)
+		rCtx := WithAccountRoute(callCtx, d.currentRoute())
 		dirObj, err := d.resolveObjUnlocked(rCtx, cleanDir)
 		if err != nil {
 			return err
@@ -274,7 +543,7 @@ func (d *managedDriver) Stat(ctx context.Context, relPath string) (Entry, error)
 	cleanP := cleanRelPath(relPath)
 	var ent Entry
 	err := d.runner.DoMeta(ctx, "stat", cleanP, func(callCtx context.Context) error {
-		rCtx := WithAccountRoute(callCtx, d.route)
+		rCtx := WithAccountRoute(callCtx, d.currentRoute())
 		obj, err := d.resolveObjUnlocked(rCtx, cleanP)
 		if err != nil {
 			return err
@@ -292,7 +561,7 @@ func (d *managedDriver) ResolveLink(ctx context.Context, relPath string, clientH
 	}
 	var res *ResolvedLink
 	err := d.runner.DoMeta(ctx, "link", cleanP, func(callCtx context.Context) error {
-		rCtx := WithAccountRoute(callCtx, d.route)
+		rCtx := WithAccountRoute(callCtx, d.currentRoute())
 		obj, err := d.resolveObjUnlocked(rCtx, cleanP)
 		if err != nil {
 			return err
@@ -330,7 +599,7 @@ func (d *managedDriver) ResolveLink(ctx context.Context, relPath string, clientH
 }
 
 func (d *managedDriver) openLinkRange(ctx context.Context, lk *rockpanfacade.Link, hdr http.Header, start, length int64) (io.ReadCloser, error) {
-	streamCtx, cancel := context.WithCancel(WithAccountRoute(ctx, d.route))
+	streamCtx, cancel := context.WithCancel(WithAccountRoute(ctx, d.currentRoute()))
 	if lk.RangeReader != nil {
 		rc, err := lk.RangeReader.RangeRead(streamCtx, rockpanfacade.Range{Start: start, Length: length})
 		if err != nil {
@@ -398,7 +667,7 @@ func (d *managedDriver) effectiveLinkPolicy(lk *rockpanfacade.Link) LinkPolicy {
 func (d *managedDriver) MakeDir(ctx context.Context, parentPath, name string) error {
 	cleanParent := cleanRelPath(parentPath)
 	return d.runner.DoMeta(ctx, "mkdir", stdpath.Join(cleanParent, name), func(callCtx context.Context) error {
-		rCtx := WithAccountRoute(callCtx, d.route)
+		rCtx := WithAccountRoute(callCtx, d.currentRoute())
 		parentObj, err := d.resolveObjUnlocked(rCtx, cleanParent)
 		if err != nil {
 			return err
@@ -429,7 +698,7 @@ func (d *managedDriver) MakeDir(ctx context.Context, parentPath, name string) er
 func (d *managedDriver) Rename(ctx context.Context, relPath, newName string) error {
 	cleanP := cleanRelPath(relPath)
 	return d.runner.DoMeta(ctx, "rename", cleanP, func(callCtx context.Context) error {
-		rCtx := WithAccountRoute(callCtx, d.route)
+		rCtx := WithAccountRoute(callCtx, d.currentRoute())
 		srcObj, err := d.resolveObjUnlocked(rCtx, cleanP)
 		if err != nil {
 			return err
@@ -456,7 +725,7 @@ func (d *managedDriver) Move(ctx context.Context, srcPath, dstDirPath string) er
 	cleanSrc := cleanRelPath(srcPath)
 	cleanDst := cleanRelPath(dstDirPath)
 	return d.runner.DoMeta(ctx, "move", cleanSrc, func(callCtx context.Context) error {
-		rCtx := WithAccountRoute(callCtx, d.route)
+		rCtx := WithAccountRoute(callCtx, d.currentRoute())
 		srcObj, err := d.resolveObjUnlocked(rCtx, cleanSrc)
 		if err != nil {
 			return err
@@ -490,7 +759,7 @@ func (d *managedDriver) Remove(ctx context.Context, relPath string) error {
 		if !ok {
 			return errs.Wrap(errs.ErrNotSupported, d.drvName, "remove", nil)
 		}
-		rCtx := WithAccountRoute(callCtx, d.route)
+		rCtx := WithAccountRoute(callCtx, d.currentRoute())
 		obj, err := d.resolveObjUnlocked(rCtx, cleanP)
 		if err != nil {
 			return err
@@ -513,7 +782,7 @@ func (d *managedDriver) Put(ctx context.Context, dstDirPath, name string, r io.R
 		if d.raw.Config().NoUpload {
 			return errs.Wrap(errs.ErrNotSupported, d.drvName, "put", nil)
 		}
-		rCtx, cancel := context.WithCancel(WithAccountRoute(callCtx, d.route))
+		rCtx, cancel := context.WithCancel(WithAccountRoute(callCtx, d.currentRoute()))
 		defer cancel()
 
 		dstObj, err := d.resolveObjUnlocked(rCtx, cleanDst)
@@ -565,7 +834,7 @@ func (d *managedDriver) Quota(ctx context.Context) (QuotaInfo, error) {
 		if !ok {
 			return errs.Wrap(errs.ErrNotSupported, d.drvName, "quota", nil)
 		}
-		rCtx := WithAccountRoute(callCtx, d.route)
+		rCtx := WithAccountRoute(callCtx, d.currentRoute())
 		det, err := wd.GetDetails(rCtx)
 		if err != nil {
 			return mapDriverErr(d.drvName, "quota", d.spec, err)
@@ -580,7 +849,7 @@ func (d *managedDriver) Quota(ctx context.Context) (QuotaInfo, error) {
 
 func (d *managedDriver) Close(ctx context.Context) error {
 	return d.runner.DoMeta(ctx, "drop", "/", func(callCtx context.Context) error {
-		rCtx := WithAccountRoute(callCtx, d.route)
+		rCtx := WithAccountRoute(callCtx, d.currentRoute())
 		if err := d.raw.Drop(rCtx); err != nil {
 			return mapDriverErr(d.drvName, "drop", d.spec, err)
 		}

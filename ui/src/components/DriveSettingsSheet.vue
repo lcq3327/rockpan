@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import {
+  Activity,
+  Check,
   KeyRound,
   Lock,
   RefreshCw,
@@ -11,9 +13,11 @@ import {
 import {
   api,
   type DriveEntityDTO,
+  type DriveProxyMode,
   type DriveSettingsPatchRequest,
   type ProfileSpecItem
 } from '../api/client'
+import { proxyApi, type GlobalProxySettingsDTO, type ProxyTestResponse } from '../api/proxy'
 import RpSegmented, { type SegmentedOption } from './RpSegmented.vue'
 import RpSheet from './RpSheet.vue'
 import RpSwitch from './RpSwitch.vue'
@@ -41,19 +45,31 @@ const cryptModeOptions: SegmentedOption[] = [
   { value: 'full', label: '整盘加密' }
 ]
 
+const proxyModeOptions: SegmentedOption[] = [
+  { value: 'direct', label: '直连' },
+  { value: 'global', label: '跟随全局代理' },
+  { value: 'custom', label: '自定义代理' }
+]
+
 const busy = ref(false)
+const renamingVolume = ref(false)
 const detectingProxy = ref(false)
+const testingCustomProxy = ref(false)
+const customProxyTestResult = ref<ProxyTestResponse | null>(null)
+const globalProxyInfo = ref<GlobalProxySettingsDTO | null>(null)
 const formError = ref('')
 const showDeleteConfirm = ref(false)
 const deleteCancelBtn = ref<HTMLButtonElement | null>(null)
 
 const form = reactive({
   name: '',
+  volumeName: '',
   letter: '',
   autoMount: false,
   readOnly: false,
   profile: 'stream',
   linkMode: 'auto',
+  proxyMode: 'direct' as DriveProxyMode,
   proxy: '',
   cryptMode: 'off' as CryptMode,
   cryptScopePrefix: '/私密保险箱',
@@ -61,20 +77,63 @@ const form = reactive({
   cryptPassphrase: ''
 })
 
+const initialSnapshot = reactive({
+  volumeName: '',
+  proxyMode: 'direct' as DriveProxyMode,
+  proxy: '',
+  cryptMode: 'off' as CryptMode,
+  cryptScopePrefix: '/私密保险箱',
+  cryptEncryptNames: true
+})
+
+async function refreshGlobalProxyHint() {
+  try {
+    const res = await proxyApi.getProxySettings()
+    if (res && typeof res === 'object' && 'enabled' in res) {
+      globalProxyInfo.value = {
+        enabled: Boolean(res.enabled),
+        type: typeof res.type === 'string' ? res.type : 'http',
+        host: typeof res.host === 'string' ? res.host : '',
+        port: typeof res.port === 'number' ? res.port : 0,
+        username: typeof res.username === 'string' ? res.username : '',
+        has_auth_pass: Boolean(res.has_auth_pass),
+        proxied_drive_ids: Array.isArray(res.proxied_drive_ids) ? res.proxied_drive_ids : [],
+        effective_url: typeof res.effective_url === 'string' ? res.effective_url : '',
+        drives: Array.isArray(res.drives) ? res.drives : []
+      }
+    } else {
+      globalProxyInfo.value = null
+    }
+  } catch {
+    globalProxyInfo.value = null
+  }
+}
+
 watch(
   () => [props.open, props.drive],
   () => {
     formError.value = ''
     showDeleteConfirm.value = false
+    customProxyTestResult.value = null
     const d = props.drive
     if (!props.open || !d) return
     form.name = d.name || d.driver_title || ''
+    form.volumeName = d.volume_name || d.name || d.driver_title || ''
     form.letter = d.letter || ''
     form.autoMount = Boolean(d.auto_mount)
     form.readOnly = Boolean(d.read_only)
     form.profile = d.profile || 'stream'
     form.linkMode = d.link_mode || 'auto'
+
+    const resolvedMode: DriveProxyMode =
+      d.proxy_mode === 'global' || d.proxy_mode === 'custom' || d.proxy_mode === 'direct'
+        ? d.proxy_mode
+        : d.proxy
+          ? 'custom'
+          : 'direct'
+    form.proxyMode = resolvedMode
     form.proxy = d.proxy || ''
+
     if (!d.crypt?.enabled) {
       form.cryptMode = 'off'
       form.cryptScopePrefix = d.crypt?.scope_prefix || '/私密保险箱'
@@ -87,9 +146,32 @@ watch(
     }
     form.cryptEncryptNames = d.crypt?.encrypt_names ?? true
     form.cryptPassphrase = ''
+
+    initialSnapshot.volumeName = d.volume_name || ''
+    initialSnapshot.proxyMode = resolvedMode
+    initialSnapshot.proxy = d.proxy || ''
+    initialSnapshot.cryptMode = form.cryptMode
+    initialSnapshot.cryptScopePrefix = form.cryptScopePrefix
+    initialSnapshot.cryptEncryptNames = form.cryptEncryptNames
+
+    void refreshGlobalProxyHint()
   },
   { immediate: true }
 )
+
+function validateVolumeNameInput(raw: string): { value: string; error: string } {
+  const cleaned = raw.trim()
+  if (!cleaned) {
+    return { value: '', error: '本地挂载盘显示名称不能为空' }
+  }
+  if (Array.from(cleaned).length > 64) {
+    return { value: '', error: '本地挂载盘显示名称不能超过 64 个字符' }
+  }
+  if (/[\\/:*?"<>|\u0000-\u001f\u007f]/.test(cleaned)) {
+    return { value: '', error: '本地挂载盘显示名称不能包含 \\ / : * ? " < > | 或控制字符' }
+  }
+  return { value: cleaned, error: '' }
+}
 
 const letterOptions = computed(() => {
   const set = new Set<string>()
@@ -105,12 +187,45 @@ const selectedProfileDesc = computed(() => {
   return p?.description || '按场景自动协调并发数、分片与直链策略。'
 })
 
+async function handleApplyVolumeName() {
+  const d = props.drive
+  if (!d || d.is_temp_share || renamingVolume.value || busy.value) return
+  formError.value = ''
+
+  const check = validateVolumeNameInput(form.volumeName)
+  if (check.error) {
+    formError.value = check.error
+    return
+  }
+
+  renamingVolume.value = true
+  try {
+    const res = await api.patchDriveSettings(d.id, { volume_name: check.value })
+    form.volumeName = res.drive.volume_name || check.value
+    initialSnapshot.volumeName = res.drive.volume_name || check.value
+    emit(
+      'notify',
+      'success',
+      res.drive.mounted
+        ? `已免重挂实时更新挂载盘名称为「${form.volumeName}」`
+        : `已保存本地挂载盘名称「${form.volumeName}」`
+    )
+    emit('saved', res.drive)
+  } catch (err) {
+    formError.value = err instanceof Error ? err.message : '更新本地挂载盘名称失败'
+  } finally {
+    renamingVolume.value = false
+  }
+}
+
 async function handleDetectProxy() {
   detectingProxy.value = true
   try {
     const res = await api.detectLocalProxies()
     if (res.found && res.recommended) {
       form.proxy = res.recommended
+      form.proxyMode = 'custom'
+      customProxyTestResult.value = null
       emit('notify', 'success', `已填充本机代理 ${res.recommended}`)
     } else {
       emit('notify', 'info', '未探测到活跃本机代理端口，可留空或手动填写')
@@ -122,6 +237,30 @@ async function handleDetectProxy() {
   }
 }
 
+async function handleTestCustomProxy() {
+  const raw = form.proxy.trim()
+  if (!raw) {
+    formError.value = '请先输入自定义代理地址后再测试连通性'
+    return
+  }
+  if (raw === initialSnapshot.proxy && raw.includes(':xxxxx@')) {
+    formError.value = '当前显示为已脱敏代理口令，如需测速请重新输入完整代理地址'
+    return
+  }
+  formError.value = ''
+  testingCustomProxy.value = true
+  customProxyTestResult.value = null
+  try {
+    const res = await proxyApi.testProxySettings({ proxy_url: raw })
+    customProxyTestResult.value = res
+    emit('notify', res.reachable ? 'success' : 'warn', res.message || '代理探测完成')
+  } catch (err) {
+    formError.value = err instanceof Error ? err.message : '自定义代理测试失败'
+  } finally {
+    testingCustomProxy.value = false
+  }
+}
+
 async function handleSave() {
   const d = props.drive
   if (!d || d.is_temp_share || busy.value) return
@@ -130,6 +269,18 @@ async function handleSave() {
   const trimmedName = form.name.trim()
   if (!trimmedName) {
     formError.value = '网盘显示名称不能为空'
+    return
+  }
+
+  const volCheck = validateVolumeNameInput(form.volumeName)
+  if (volCheck.error) {
+    formError.value = volCheck.error
+    return
+  }
+
+  const trimmedProxy = form.proxy.trim()
+  if (form.proxyMode === 'custom' && !trimmedProxy) {
+    formError.value = '自定义代理模式下请填写有效的代理地址'
     return
   }
 
@@ -156,6 +307,12 @@ async function handleSave() {
     }
   }
 
+  const cryptChanged =
+    form.cryptMode !== initialSnapshot.cryptMode ||
+    form.cryptEncryptNames !== initialSnapshot.cryptEncryptNames ||
+    (form.cryptMode === 'scope' && scopePrefix !== initialSnapshot.cryptScopePrefix) ||
+    pass !== ''
+
   const patch: DriveSettingsPatchRequest = {
     name: trimmedName,
     letter: form.letter,
@@ -163,8 +320,17 @@ async function handleSave() {
     read_only: form.readOnly,
     profile: form.profile,
     link_mode: form.linkMode,
-    proxy: form.proxy.trim(),
-    crypt: {
+    proxy_mode: form.proxyMode
+  }
+
+  if (volCheck.value !== initialSnapshot.volumeName) {
+    patch.volume_name = volCheck.value
+  }
+  if (form.proxyMode === 'custom' && trimmedProxy !== initialSnapshot.proxy) {
+    patch.proxy = trimmedProxy
+  }
+  if (cryptChanged) {
+    patch.crypt = {
       enabled: cryptEnabled,
       encrypt_names: form.cryptEncryptNames,
       scope_prefix: cryptEnabled ? scopePrefix : '',
@@ -251,6 +417,32 @@ function handleRelogin() {
           <div class="rp-ds__field">
             <label class="rp-label" for="ds-name">显示名称</label>
             <input id="ds-name" v-model="form.name" class="rp-input" type="text" />
+          </div>
+
+          <div class="rp-ds__field">
+            <label class="rp-label" for="ds-volume-name">本地挂载盘显示名称</label>
+            <div class="rp-ds__proxy-row">
+              <input
+                id="ds-volume-name"
+                v-model="form.volumeName"
+                class="rp-input"
+                type="text"
+                maxlength="64"
+                placeholder="例如 天翼云盘 - A3F9"
+              />
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary"
+                :disabled="renamingVolume || busy"
+                @click="handleApplyVolumeName"
+              >
+                <Check :size="15" :stroke-width="1.6" />
+                <span>{{ renamingVolume ? '应用中…' : '实时应用' }}</span>
+              </button>
+            </div>
+            <p class="rp-hint">
+              修改本地挂载磁盘显示名称可免卸载重挂实时在系统文件管理中刷新生效。
+            </p>
           </div>
 
           <div class="rp-ds__row-2">
@@ -351,24 +543,78 @@ function handleRelogin() {
             </select>
           </div>
           <div class="rp-ds__field">
-            <label class="rp-label" for="ds-proxy">专属代理地址（可选）</label>
+            <span class="rp-label">代理通道策略</span>
+            <RpSegmented
+              :model-value="form.proxyMode"
+              :options="proxyModeOptions"
+              aria-label="选择单盘代理通道模式"
+              :disabled="busy"
+              @update:model-value="
+                (val) => {
+                  form.proxyMode = val as DriveProxyMode
+                  customProxyTestResult = null
+                }
+              "
+            />
+          </div>
+
+          <p v-if="form.proxyMode === 'direct'" class="rp-hint">
+            当前网盘流量直接出站，不经过任何代理，也不受全局代理开关影响。
+          </p>
+
+          <p
+            v-else-if="form.proxyMode === 'global'"
+            class="rp-hint"
+            :class="globalProxyInfo?.enabled && globalProxyInfo?.effective_url ? '' : 'rp-ds__warn-text'"
+          >
+            {{
+              globalProxyInfo?.enabled && globalProxyInfo?.effective_url
+                ? `将跟随全局代理出站：${globalProxyInfo.effective_url}`
+                : '顶层全局代理当前未开启，本网盘将暂保持直连，直至您在「系统设置 → 网络与代理」开启全局代理。'
+            }}
+          </p>
+
+          <div v-else class="rp-ds__field">
+            <label class="rp-label" for="ds-proxy">专属代理地址</label>
             <div class="rp-ds__proxy-row">
               <input
                 id="ds-proxy"
                 v-model="form.proxy"
-                class="rp-input"
+                class="rp-input rp-ds__input-mono"
                 type="text"
-                placeholder="例如 http://127.0.0.1:7890"
+                placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808"
+                @input="customProxyTestResult = null"
               />
               <button
                 type="button"
                 class="rp-btn rp-btn--secondary"
-                :disabled="detectingProxy"
+                :disabled="detectingProxy || busy"
                 @click="handleDetectProxy"
               >
                 <Wifi :size="15" :stroke-width="1.6" />
                 <span>{{ detectingProxy ? '探测中…' : '自动探测' }}</span>
               </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--ghost"
+                :disabled="testingCustomProxy || busy"
+                @click="handleTestCustomProxy"
+              >
+                <Activity :size="15" :stroke-width="1.6" />
+                <span>{{ testingCustomProxy ? '测试中…' : '测试连通' }}</span>
+              </button>
+            </div>
+            <div
+              v-if="customProxyTestResult"
+              class="rp-ds__proxy-test rp-tabular"
+              :class="
+                customProxyTestResult.reachable
+                  ? 'rp-ds__proxy-test--ok'
+                  : 'rp-ds__proxy-test--err'
+              "
+              role="status"
+            >
+              {{ customProxyTestResult.message }}
             </div>
           </div>
         </div>
@@ -387,7 +633,7 @@ function handleRelogin() {
         </button>
         <button
           type="button"
-          class="rp-btn rp-btn--danger-text"
+          class="rp-btn rp-btn--danger-text rp-ds__danger-btn"
           :disabled="busy"
           @click="openDeleteConfirmation"
         >
@@ -504,11 +750,42 @@ function handleRelogin() {
 
 .rp-ds__proxy-row {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-2);
 }
 
 .rp-ds__proxy-row .rp-input {
   flex: 1;
+  min-width: 11rem;
+}
+
+.rp-ds__input-mono {
+  font-family: var(--font-mono);
+  font-size: var(--text-footnote);
+}
+
+.rp-ds__warn-text {
+  color: var(--color-orange-text);
+}
+
+.rp-ds__proxy-test {
+  margin-top: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-footnote);
+  font-weight: 500;
+}
+
+.rp-ds__proxy-test--ok {
+  border: 1px solid var(--color-green);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-green-text);
+}
+
+.rp-ds__proxy-test--err {
+  border: 1px solid var(--color-red);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-red-text);
 }
 
 .rp-ds__danger-zone {
@@ -516,8 +793,14 @@ function handleRelogin() {
   flex-wrap: wrap;
   justify-content: space-between;
   gap: var(--space-2);
-  padding-top: var(--space-2);
-  border-top: 1px solid var(--color-separator);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-ds__danger-btn {
+  background-color: var(--color-bg-tertiary);
+  border: 1px solid var(--color-separator);
 }
 
 .rp-ds__alert {
@@ -549,7 +832,8 @@ function handleRelogin() {
   margin: 0;
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-sm);
-  background-color: var(--color-red-tint);
+  border: 1px solid var(--color-red);
+  background-color: var(--color-bg-tertiary);
   color: var(--color-red-text);
   font-size: var(--text-footnote);
   font-weight: 500;
