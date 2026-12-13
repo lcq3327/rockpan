@@ -160,7 +160,7 @@ function buildApiMockPayload(pathname) {
       unlocked: true,
       locked: false,
       updated_at: nowSec,
-      app_version: 'v2.2.2',
+      app_version: 'v2.2.3',
       git_commit: 'release-check'
     }
   }
@@ -231,7 +231,7 @@ function buildApiMockPayload(pathname) {
       gateway_addr: '127.0.0.1:8730',
       accounts_count: 2,
       active_mounts_count: 1,
-      app_version: 'v2.2.2',
+      app_version: 'v2.2.3',
       git_commit: 'release-check',
       items: [
         { key: 'webclient_service', title: 'WebClient 系统服务', status: 'ok', current: 'Running', recommended: 'Running', message: '盘符挂载通道就绪' },

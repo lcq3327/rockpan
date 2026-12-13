@@ -48,7 +48,7 @@ const props = withDefaults(
     vaultProtected: false,
     desktopBridgeReady: false,
     minimizeToTray: false,
-    appVersion: 'v2.2.2',
+    appVersion: 'v2.2.3',
     appCommit: ''
   }
 )
