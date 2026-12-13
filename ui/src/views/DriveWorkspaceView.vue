@@ -96,10 +96,12 @@ const props = withDefaults(
     gatewayAddr: string
     layoutMode: 'desktop' | 'tablet' | 'phone'
     loadingDrives?: boolean
+    appVersion?: string
   }>(),
   {
     mountIssueHint: null,
-    loadingDrives: false
+    loadingDrives: false,
+    appVersion: 'v2.2.2'
   }
 )
 
@@ -2211,6 +2213,11 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
         <div class="rp-welcome__logo">
           <Cloud :size="30" :stroke-width="1.6" />
         </div>
+        <div class="rp-welcome__version">
+          <span class="rp-welcome__version-pill rp-tabular" aria-label="当前版本">
+            RockPan {{ appVersion }}
+          </span>
+        </div>
         <h1 class="rp-welcome__title">添加您的第一个云端网盘</h1>
         <p class="rp-welcome__sub">
           选择常用网盘一键扫码或授权登录，所有账号统一管理，即刻浏览文件、流畅播放与离线下载。
@@ -3162,6 +3169,23 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.rp-welcome__version {
+  display: flex;
+  justify-content: center;
+}
+
+.rp-welcome__version-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem var(--space-3);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  line-height: 1.4;
 }
 
 .rp-welcome__title {

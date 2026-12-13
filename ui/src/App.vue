@@ -19,6 +19,7 @@ import {
 import {
   api,
   APIError,
+  APP_RELEASE_VERSION,
   formatByteSize,
   formatTimestampSec,
   type AccountItem,
@@ -196,6 +197,29 @@ const layoutMode = computed<'desktop' | 'tablet' | 'phone'>(() => {
 })
 
 const vaultProtected = computed(() => Boolean(vaultStatus.value?.has_master_password))
+const rawAppVersion = computed(
+  () => preflight.value?.app_version || vaultStatus.value?.app_version || ''
+)
+const displayVersion = computed(() => {
+  const trimmed = rawAppVersion.value.trim()
+  if (trimmed && trimmed !== 'dev') return trimmed
+  return APP_RELEASE_VERSION
+})
+const displayCommit = computed(() => {
+  const c = (preflight.value?.git_commit || vaultStatus.value?.git_commit || '').trim()
+  return c && c !== 'unknown' ? c : ''
+})
+
+watch(
+  displayVersion,
+  (ver) => {
+    if (typeof document !== 'undefined') {
+      document.title = `RockPan ${ver} — 统一网盘挂载客户端`
+    }
+  },
+  { immediate: true }
+)
+
 const isWideDesktop = computed(() => viewportWidth.value >= 1180 && layoutMode.value === 'desktop')
 const isDriveWorkspace = computed(() => activeNav.value === 'drives' && drives.value.length > 0)
 const showTabletToolbar = computed(() => layoutMode.value === 'tablet' && !isDriveWorkspace.value)
@@ -1042,6 +1066,11 @@ onUnmounted(() => {
       <div class="rp-lock-card__badge" aria-hidden="true">
         <Lock :size="26" :stroke-width="1.6" />
       </div>
+      <div class="rp-lock-card__ver-wrap">
+        <span class="rp-version-pill rp-tabular" aria-label="当前版本">
+          RockPan {{ displayVersion }}
+        </span>
+      </div>
       <h1 class="rp-lock-card__title">RockPan 保险箱已锁定</h1>
       <p class="rp-lock-card__desc">
         您已开启主密码双因子保护。请输入主密码解封本机加密密钥，解锁后将自动恢复已勾选的网盘挂载与后台探针。
@@ -1082,6 +1111,7 @@ onUnmounted(() => {
       <div class="rp-mini-bar__title">
         <span class="rp-mini-dot" :class="activeTransfersCount > 0 ? 'rp-mini-dot--active' : ''" />
         <span>RockPan</span>
+        <span class="rp-version-pill rp-tabular">{{ displayVersion }}</span>
         <span v-if="activeTransfersCount > 0" class="rp-mini-badge rp-tabular">
           {{ activeTransfersCount }} 项
         </span>
@@ -1137,6 +1167,8 @@ onUnmounted(() => {
       :vault-protected="vaultProtected"
       :desktop-bridge-ready="desktopBridgeReady"
       :minimize-to-tray="minimizeToTray"
+      :app-version="displayVersion"
+      :app-commit="displayCommit"
       @select="selectNav"
       @select-drive="handleSelectDrive"
       @add-drive="openAddDrive()"
@@ -1163,6 +1195,7 @@ onUnmounted(() => {
             <Menu :size="19" :stroke-width="1.6" />
           </button>
           <span class="rp-toolbar__title">{{ currentLargeTitle }}</span>
+          <span class="rp-version-pill rp-tabular" aria-label="当前版本">{{ displayVersion }}</span>
         </div>
 
         <div class="rp-toolbar__center">
@@ -1200,7 +1233,12 @@ onUnmounted(() => {
         class="rp-mobile-nav"
         :class="{ 'rp-mobile-nav--compact': mainScrolled }"
       >
-        <span class="rp-mobile-nav__compact-title">{{ currentLargeTitle }}</span>
+        <div class="rp-mobile-nav__left">
+          <span class="rp-version-pill rp-tabular" aria-label="当前版本">
+            RockPan {{ displayVersion }}
+          </span>
+          <span class="rp-mobile-nav__compact-title">{{ currentLargeTitle }}</span>
+        </div>
         <RpStatusPill
           :toast="pillToast"
           :summary="xferSummary"
@@ -1301,6 +1339,7 @@ onUnmounted(() => {
               :gateway-addr="preflight?.gateway_addr ?? '127.0.0.1:8730'"
               :layout-mode="layoutMode"
               :loading-drives="loading"
+              :app-version="displayVersion"
               @select-drive="handleSelectDrive"
               @open-add-drive="openAddDrive"
               @open-drive-settings="openDriveSettings"
@@ -1349,6 +1388,8 @@ onUnmounted(() => {
               :desktop-bridge-ready="desktopBridgeReady"
               :minimize-to-tray="minimizeToTray"
               :developer-mode="developerMode"
+              :app-version="displayVersion"
+              :app-commit="displayCommit"
               @update:developer-mode="(v) => (developerMode = v)"
               @toggle-minimize-to-tray="toggleMinimizeToTray"
               @refresh-preflight="loadAll"
@@ -1838,6 +1879,28 @@ onUnmounted(() => {
   border-bottom-color: var(--color-separator);
 }
 
+.rp-mobile-nav__left {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
+}
+
+.rp-version-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .rp-mobile-nav__compact-title {
   font-size: var(--text-headline);
   font-weight: 600;
@@ -2219,6 +2282,11 @@ onUnmounted(() => {
   border-radius: var(--radius-pill);
   background-color: var(--color-accent-tint);
   color: var(--color-accent-text);
+}
+
+.rp-lock-card__ver-wrap {
+  display: flex;
+  justify-content: center;
 }
 
 .rp-lock-card__title {

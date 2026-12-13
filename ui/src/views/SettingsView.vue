@@ -91,6 +91,8 @@ const props = defineProps<{
   desktopBridgeReady?: boolean
   minimizeToTray?: boolean
   developerMode?: boolean
+  appVersion?: string
+  appCommit?: string
 }>()
 
 const emit = defineEmits<{
@@ -1155,9 +1157,19 @@ onMounted(async () => {
 
           <RpInsetList title="关于与开源合规">
             <RpRow
-              title="RockPan 统一网盘挂载客户端 (Windows / Linux / Android)"
-              subtitle="许可证：GNU AGPL-3.0 · 底层驱动基于 OpenList v4.2.10 公开派生分支"
-            />
+              :title="`RockPan 统一网盘挂载客户端 · ${appVersion || 'v2.2.2'} (Windows / Linux / Android)`"
+              :subtitle="
+                appCommit && appCommit !== 'unknown'
+                  ? `构建提交：${appCommit} · 许可证：GNU AGPL-3.0 · 底层驱动基于 OpenList v4.2.10 公开派生分支`
+                  : '许可证：GNU AGPL-3.0 · 底层驱动基于 OpenList v4.2.10 公开派生分支'
+              "
+            >
+              <template #trailing>
+                <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
+                  {{ appVersion || 'v2.2.2' }}
+                </span>
+              </template>
+            </RpRow>
           </RpInsetList>
         </template>
 
@@ -1911,6 +1923,22 @@ onMounted(async () => {
               </button>
             </div>
 
+            <RpRow
+              title="客户端运行版本"
+              :subtitle="
+                appCommit && appCommit !== 'unknown'
+                  ? `当前内核与界面版本 ${appVersion || 'v2.2.2'}（提交 ${appCommit}）`
+                  : `当前内核与界面版本 ${appVersion || 'v2.2.2'}`
+              "
+              status-dot="ok"
+            >
+              <template #trailing>
+                <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
+                  {{ appVersion || 'v2.2.2' }}
+                </span>
+              </template>
+            </RpRow>
+
             <template v-if="effectivePreflight">
               <RpRow
                 title="本机鉴权服务"
@@ -1948,6 +1976,22 @@ onMounted(async () => {
             :empty="!effectivePreflight || effectivePreflight.items.length === 0"
             empty-text="尚未获取到系统环境体检项"
           >
+            <RpRow
+              title="客户端运行版本"
+              :subtitle="
+                appCommit && appCommit !== 'unknown'
+                  ? `当前内核与界面版本 ${appVersion || 'v2.2.2'}（提交 ${appCommit}）`
+                  : `当前内核与界面版本 ${appVersion || 'v2.2.2'}`
+              "
+              status-dot="ok"
+            >
+              <template #trailing>
+                <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
+                  {{ appVersion || 'v2.2.2' }}
+                </span>
+              </template>
+            </RpRow>
+
             <template v-if="effectivePreflight">
               <RpRow
                 v-for="item in effectivePreflight.items"
@@ -2753,5 +2797,18 @@ onMounted(async () => {
 
 .rp-proxy-route-bar {
   justify-content: space-between;
+}
+
+.rp-settings-ver-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
 }
 </style>

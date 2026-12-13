@@ -45,6 +45,7 @@ import (
 	"github.com/lcq3327/rockpan/core/share"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/version"
 	"github.com/lcq3327/rockpan/core/vfs"
 	"github.com/lcq3327/rockpan/core/xfer"
 	qrcodegen "github.com/skip2/go-qrcode"
@@ -5319,6 +5320,81 @@ func TestTianyiActiveMountLetterSyncAndAutoMountFlag(t *testing.T) {
 	_ = json.Unmarshal(filesRaw, &filesRes)
 	if !filesRes.Mounted || filesRes.Letter != "Z:" || len(filesRes.Breadcrumbs) == 0 || filesRes.Breadcrumbs[0].Label != `Z:\` {
 		t.Fatalf("GET /api/drives/{id}/files 应从 Platform 实时补齐盘符 Z:\\，实际=%+v", filesRes)
+	}
+}
+
+func TestVersionMetadataExposedInVaultAndPreflight(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "ver_meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	vl := vault.New(nil)
+	env, err := vl.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(ctx) })
+
+	cli := &http.Client{}
+	getEndpoint := func(ep string) (int, []byte) {
+		req, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+ep, nil)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		resp, rErr := cli.Do(req)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, b
+	}
+
+	wantVer := version.Current().Version
+	wantCommit := version.Current().Commit
+
+	vCode, vBody := getEndpoint("/api/vault/status")
+	if vCode != http.StatusOK {
+		t.Fatalf("GET /api/vault/status 期望 200，实际=%d body=%s", vCode, string(vBody))
+	}
+	var stDTO VaultStatusDTO
+	_ = json.Unmarshal(vBody, &stDTO)
+	if stDTO.AppVersion != wantVer || stDTO.GitCommit == "" || stDTO.GitCommit != wantCommit {
+		t.Fatalf("/api/vault/status 版本元数据不匹配: want=(%s,%s) got=(%s,%s)", wantVer, wantCommit, stDTO.AppVersion, stDTO.GitCommit)
+	}
+
+	pCode, pBody := getEndpoint("/api/preflight")
+	if pCode != http.StatusOK {
+		t.Fatalf("GET /api/preflight 期望 200，实际=%d body=%s", pCode, string(pBody))
+	}
+	var pf struct {
+		AppVersion string `json:"app_version"`
+		GitCommit  string `json:"git_commit"`
+	}
+	_ = json.Unmarshal(pBody, &pf)
+	if pf.AppVersion != wantVer || pf.GitCommit == "" || pf.GitCommit != wantCommit {
+		t.Fatalf("/api/preflight 版本元数据不匹配: want=(%s,%s) got=(%s,%s)", wantVer, wantCommit, pf.AppVersion, pf.GitCommit)
 	}
 }
 

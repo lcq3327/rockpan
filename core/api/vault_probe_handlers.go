@@ -13,15 +13,19 @@ import (
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/version"
 )
 
 // VaultStatusDTO 描述当前保险箱初始化、双因子主密码与解锁状态（绝不包含密码或密文信封）。
 type VaultStatusDTO struct {
-	Initialized       bool  `json:"initialized"`
-	HasMasterPassword bool  `json:"has_master_password"`
-	Unlocked          bool  `json:"unlocked"`
-	Locked            bool  `json:"locked"`
-	UpdatedAt         int64 `json:"updated_at"`
+	Initialized       bool   `json:"initialized"`
+	HasMasterPassword bool   `json:"has_master_password"`
+	Unlocked          bool   `json:"unlocked"`
+	Locked            bool   `json:"locked"`
+	UpdatedAt         int64  `json:"updated_at"`
+	AppVersion        string `json:"app_version"`
+	GitCommit         string `json:"git_commit,omitempty"`
+	BuildTime         string `json:"build_time,omitempty"`
 }
 
 // ProbesSummaryDTO 汇总全账号健康探针快照与当前激活告警列表。
@@ -75,10 +79,14 @@ func (s *Server) HandleProbeEvent(snap driver.ProbeAccountSnapshot) {
 
 func (s *Server) buildVaultStatus(ctx context.Context) VaultStatusDTO {
 	unlocked := !s.isVaultLocked()
+	verInfo := version.Current()
 	dto := VaultStatusDTO{
 		Initialized: unlocked,
 		Unlocked:    unlocked,
 		Locked:      !unlocked,
+		AppVersion:  verInfo.Version,
+		GitCommit:   verInfo.Commit,
+		BuildTime:   verInfo.BuildTime,
 	}
 	if s.cfg.Store != nil {
 		if vm, err := s.cfg.Store.GetVaultMeta(ctx); err == nil {

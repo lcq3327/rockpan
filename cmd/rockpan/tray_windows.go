@@ -5,8 +5,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -14,6 +16,7 @@ import (
 	"unsafe"
 
 	"github.com/lcq3327/rockpan/core/store"
+	"github.com/lcq3327/rockpan/core/version"
 	webview "github.com/webview/webview_go"
 )
 
@@ -384,7 +387,11 @@ func (t *desktopTray) addOrModifyNotifyIcon(action uint32) bool {
 	nid.uFlags = nifMessage | nifIcon | nifTip
 	nid.uCallbackMessage = wmTrayIcon
 	nid.hIcon = hIcon
-	if tip, err := syscall.UTF16FromString("RockPan — 统一网盘挂载客户端"); err == nil {
+	tipText := "RockPan — 统一网盘挂载客户端"
+	if ver := strings.TrimSpace(version.Current().Version); ver != "" && ver != "dev" {
+		tipText = fmt.Sprintf("RockPan %s — 统一网盘挂载客户端", ver)
+	}
+	if tip, err := syscall.UTF16FromString(tipText); err == nil {
 		copy(nid.szTip[:len(nid.szTip)-1], tip)
 	}
 

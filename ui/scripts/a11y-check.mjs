@@ -154,7 +154,15 @@ function buildApiMockPayload(pathname) {
   ]
 
   if (pathname === '/api/vault/status') {
-    return { initialized: true, has_master_password: false, unlocked: true, locked: false, updated_at: nowSec }
+    return {
+      initialized: true,
+      has_master_password: false,
+      unlocked: true,
+      locked: false,
+      updated_at: nowSec,
+      app_version: 'v2.2.2',
+      git_commit: 'release-check'
+    }
   }
   if (pathname === '/api/drives') {
     return {
@@ -223,6 +231,8 @@ function buildApiMockPayload(pathname) {
       gateway_addr: '127.0.0.1:8730',
       accounts_count: 2,
       active_mounts_count: 1,
+      app_version: 'v2.2.2',
+      git_commit: 'release-check',
       items: [
         { key: 'webclient_service', title: 'WebClient 系统服务', status: 'ok', current: 'Running', recommended: 'Running', message: '盘符挂载通道就绪' },
         { key: 'winfsp_runtime', title: 'WinFsp 内核扩展（可选）', status: 'warn', current: '未安装', recommended: '推荐安装', message: '如需挂载超 4GB 大文件写入建议安装', fix_powershell: 'winget install WinFsp.WinFsp' }

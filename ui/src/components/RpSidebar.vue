@@ -35,6 +35,8 @@ const props = withDefaults(
     vaultProtected?: boolean
     desktopBridgeReady?: boolean
     minimizeToTray?: boolean
+    appVersion?: string
+    appCommit?: string
   }>(),
   {
     activeTransfersCount: 0,
@@ -45,7 +47,9 @@ const props = withDefaults(
     internalDrag: null,
     vaultProtected: false,
     desktopBridgeReady: false,
-    minimizeToTray: false
+    minimizeToTray: false,
+    appVersion: 'v2.2.2',
+    appCommit: ''
   }
 )
 
@@ -245,9 +249,19 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
     aria-label="主导航侧栏"
   >
     <div class="rp-sidebar__brand">
-      <div class="rp-sidebar__brand-main">
+      <div
+        class="rp-sidebar__brand-main"
+        :title="appCommit ? `RockPan ${appVersion} (${appCommit})` : `RockPan ${appVersion}`"
+      >
         <Cloud :size="20" :stroke-width="1.8" class="rp-sidebar__brand-icon" />
         <span v-if="drawerMode || !collapsed" class="rp-sidebar__title">RockPan</span>
+        <span
+          v-if="drawerMode || !collapsed"
+          class="rp-sidebar__version rp-tabular"
+          aria-label="当前版本"
+        >
+          {{ appVersion }}
+        </span>
       </div>
       <button
         v-if="drawerMode"
@@ -269,6 +283,15 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
         <PanelLeftOpen v-if="collapsed" :size="17" :stroke-width="1.6" />
         <PanelLeftClose v-else :size="17" :stroke-width="1.6" />
       </button>
+    </div>
+
+    <div
+      v-if="!drawerMode && collapsed"
+      class="rp-sidebar__collapsed-ver rp-tabular"
+      :title="appCommit ? `RockPan ${appVersion} (${appCommit})` : `RockPan ${appVersion}`"
+      aria-label="当前版本"
+    >
+      {{ appVersion }}
     </div>
 
     <div class="rp-sidebar__scroll">
@@ -504,7 +527,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 .rp-sidebar__brand-main {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 0.375rem;
   min-width: 0;
   padding-left: var(--space-1);
 }
@@ -519,6 +542,34 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   font-weight: 700;
   color: var(--color-label-primary);
   letter-spacing: -0.01em;
+}
+
+.rp-sidebar__version {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rp-sidebar__collapsed-ver {
+  align-self: center;
+  margin: calc(var(--space-1) * -1) 0 var(--space-2);
+  padding: 0.0625rem var(--space-1);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  text-align: center;
 }
 
 .rp-sidebar__icon-btn {

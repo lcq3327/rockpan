@@ -1,5 +1,7 @@
 // 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
 
+export const APP_RELEASE_VERSION = 'v2.2.2'
+
 export interface PreflightItem {
   key: string
   title: string
@@ -20,6 +22,9 @@ export interface PreflightResponse {
   gateway_addr: string
   accounts_count: number
   active_mounts_count: number
+  app_version?: string
+  git_commit?: string
+  build_time?: string
 }
 
 export interface AccountItem {
@@ -424,6 +429,9 @@ export interface VaultStatusResponse {
   unlocked: boolean
   locked: boolean
   updated_at: number
+  app_version?: string
+  git_commit?: string
+  build_time?: string
 }
 
 export interface ProbeAdviceItem {

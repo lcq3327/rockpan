@@ -35,6 +35,7 @@ import (
 	"github.com/lcq3327/rockpan/core/share"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/version"
 	"github.com/lcq3327/rockpan/core/vfs"
 	"github.com/lcq3327/rockpan/core/xfer"
 )
@@ -623,6 +624,7 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Gateway != nil {
 		gwAddr = s.cfg.Gateway.Addr()
 	}
+	verInfo := version.Current()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"os":                  rep.OS,
@@ -634,6 +636,9 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 		"gateway_addr":        gwAddr,
 		"accounts_count":      accCount,
 		"active_mounts_count": actCount,
+		"app_version":         verInfo.Version,
+		"git_commit":          verInfo.Commit,
+		"build_time":          verInfo.BuildTime,
 	})
 }
 
