@@ -499,7 +499,7 @@ declare global {
   }
 }
 
-async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
+export async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers)
   headers.set('X-RockPan-Client', 'webview')
   const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData
@@ -864,6 +864,15 @@ export const api = {
     return requestJSON('/api/vfs/mkdir', {
       method: 'POST',
       body: JSON.stringify({ parent_path: parentPath, name })
+    })
+  },
+  createVFSFile(body: {
+    path: string
+    batch_id?: string
+  }): Promise<{ ok: boolean; path: string }> {
+    return requestJSON('/api/vfs/create-file', {
+      method: 'POST',
+      body: JSON.stringify(body)
     })
   },
   vfsRename(path: string, newName: string): Promise<{ ok: boolean; old_path?: string; path: string }> {
@@ -1264,6 +1273,20 @@ export const api = {
       body: JSON.stringify(body)
     })
   },
+  renameDriveVolume(
+    id: string,
+    volumeName: string
+  ): Promise<{ ok: boolean; volume_name: string }> {
+    return requestJSON(`/api/drives/${encodeURIComponent(id)}/rename-volume`, {
+      method: 'POST',
+      body: JSON.stringify({ volume_name: volumeName })
+    })
+  },
+  statDriveEntry(id: string, path: string, deep?: boolean): Promise<DriveEntryStatDTO> {
+    const q = new URLSearchParams({ path })
+    if (deep) q.set('deep', '1')
+    return requestJSON(`/api/drives/${encodeURIComponent(id)}/stat?${q.toString()}`)
+  },
   deleteDrive(id: string): Promise<{ ok: boolean; id: string; is_temp_share?: boolean }> {
     return requestJSON(`/api/drives/${encodeURIComponent(id)}`, {
       method: 'DELETE'
@@ -1530,6 +1553,8 @@ export interface DriveConnectStartRequest {
   client_id?: string
   client_secret?: string
   open_browser?: boolean
+  use_proxy?: boolean
+  headless_qr?: boolean
   addition?: Record<string, unknown>
 }
 
@@ -1592,9 +1617,43 @@ export interface DriveProbeDTO {
   advice: ProbeAdviceItem
 }
 
+export type DriveProxyMode = 'direct' | 'global' | 'custom'
+
+export interface DrivePermissionsDTO {
+  can_mkdir: boolean
+  can_create_file: boolean
+  can_rename: boolean
+  can_move: boolean
+  can_copy: boolean
+  can_delete: boolean
+  can_upload: boolean
+  delete_gate_enabled: boolean
+  read_only_reason?: string
+}
+
+export interface DriveEntryStatDTO {
+  drive_id: string
+  drive_name: string
+  name: string
+  path: string
+  size: number
+  mod_time: number
+  is_dir: boolean
+  category: BrowserMediaCategory
+  hash?: string
+  in_crypt_scope: boolean
+  item_count?: number
+  folder_count?: number
+  file_count?: number
+  total_size?: number
+  deep_computed: boolean
+  permissions: DrivePermissionsDTO
+}
+
 export interface DriveEntityDTO {
   id: string
   name: string
+  volume_name?: string
   driver: string
   driver_title: string
   status: string
@@ -1609,8 +1668,11 @@ export interface DriveEntityDTO {
   link_mode: string
   effective_link_mode: string
   proxy: string
+  proxy_mode?: DriveProxyMode
+  effective_proxy?: string
   quota: DriveQuotaDTO
   crypt: DriveCryptDTO
+  permissions?: DrivePermissionsDTO
   probe?: DriveProbeDTO
   mount_issue_hint?: MountIssueHintDTO
   updated_at: number
@@ -1633,12 +1695,14 @@ export interface DriveMountResponse {
 
 export interface DriveSettingsPatchRequest {
   name?: string
+  volume_name?: string
   letter?: string
   auto_mount?: boolean
   read_only?: boolean
   profile?: string
   link_mode?: string
   proxy?: string
+  proxy_mode?: DriveProxyMode
   crypt?: {
     enabled?: boolean
     encrypt_names?: boolean

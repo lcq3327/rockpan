@@ -66,29 +66,46 @@ type MountIssueHintDTO struct {
 	Items         []platform.PreflightItem `json:"items,omitempty"`
 }
 
+// DrivePermissionsDTO 描述单盘运行期操作能力与实时权限约束（前后端按钮禁用/明确原因提示均以本契约为准）。
+type DrivePermissionsDTO struct {
+	CanMkdir          bool   `json:"can_mkdir"`
+	CanCreateFile     bool   `json:"can_create_file"`
+	CanRename         bool   `json:"can_rename"`
+	CanMove           bool   `json:"can_move"`
+	CanCopy           bool   `json:"can_copy"`
+	CanDelete         bool   `json:"can_delete"`
+	CanUpload         bool   `json:"can_upload"`
+	DeleteGateEnabled bool   `json:"delete_gate_enabled"`
+	ReadOnlyReason    string `json:"read_only_reason,omitempty"`
+}
+
 // DriveEntityDTO 为「一盘一实体」统一前端展示模型（彻底屏蔽 vfs_path 与分离 ID，严禁包含任何凭据）。
 type DriveEntityDTO struct {
-	ID                string             `json:"id"`
-	Name              string             `json:"name"`
-	Driver            string             `json:"driver"`
-	DriverTitle       string             `json:"driver_title"`
-	Status            string             `json:"status"`
-	StatusMsg         string             `json:"status_msg,omitempty"`
-	IsTempShare       bool               `json:"is_temp_share"`
-	ExpiresAt         int64              `json:"expires_at,omitempty"`
-	Letter            string             `json:"letter"`
-	Mounted           bool               `json:"mounted"`
-	AutoMount         bool               `json:"auto_mount"`
-	ReadOnly          bool               `json:"read_only"`
-	Profile           string             `json:"profile"`
-	LinkMode          string             `json:"link_mode"`
-	EffectiveLinkMode string             `json:"effective_link_mode"`
-	Proxy             string             `json:"proxy"`
-	Quota             DriveQuotaDTO      `json:"quota"`
-	Crypt             DriveCryptDTO      `json:"crypt"`
-	Probe             *DriveProbeDTO     `json:"probe,omitempty"`
-	MountIssueHint    *MountIssueHintDTO `json:"mount_issue_hint,omitempty"`
-	UpdatedAt         int64              `json:"updated_at"`
+	ID                string              `json:"id"`
+	Name              string              `json:"name"`
+	VolumeName        string              `json:"volume_name"`
+	Driver            string              `json:"driver"`
+	DriverTitle       string              `json:"driver_title"`
+	Status            string              `json:"status"`
+	StatusMsg         string              `json:"status_msg,omitempty"`
+	IsTempShare       bool                `json:"is_temp_share"`
+	ExpiresAt         int64               `json:"expires_at,omitempty"`
+	Letter            string              `json:"letter"`
+	Mounted           bool                `json:"mounted"`
+	AutoMount         bool                `json:"auto_mount"`
+	ReadOnly          bool                `json:"read_only"`
+	Profile           string              `json:"profile"`
+	LinkMode          string              `json:"link_mode"`
+	EffectiveLinkMode string              `json:"effective_link_mode"`
+	Proxy             string              `json:"proxy"`
+	ProxyMode         string              `json:"proxy_mode"`
+	EffectiveProxy    string              `json:"effective_proxy,omitempty"`
+	Quota             DriveQuotaDTO       `json:"quota"`
+	Crypt             DriveCryptDTO       `json:"crypt"`
+	Permissions       DrivePermissionsDTO `json:"permissions"`
+	Probe             *DriveProbeDTO      `json:"probe,omitempty"`
+	MountIssueHint    *MountIssueHintDTO  `json:"mount_issue_hint,omitempty"`
+	UpdatedAt         int64               `json:"updated_at"`
 }
 
 // DriveFileEntryDTO 表示单盘文件列表项（路径严格为盘内相对路径，不含内部 vfs_path）。
@@ -161,6 +178,16 @@ func (s *Server) routeDrivesAPI(w http.ResponseWriter, r *http.Request) {
 	case "preview":
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			s.handlePreviewDriveFile(w, r, driveID)
+			return
+		}
+	case "stat":
+		if r.Method == http.MethodGet {
+			s.handleStatDriveEntry(w, r, driveID)
+			return
+		}
+	case "rename-volume":
+		if r.Method == http.MethodPost {
+			s.handleRenameDriveVolume(w, r, driveID)
 			return
 		}
 	default:
@@ -246,12 +273,13 @@ func (s *Server) ensureDrivePrimaryMount(ctx context.Context, acc store.Account)
 		return store.Mount{}, err
 	}
 	m := store.Mount{
-		ID:        "mnt-" + suf,
-		AccountID: acc.ID,
-		VFSPath:   defaultDriveVFSPath(acc.ID),
-		Profile:   vfs.ProfileStream,
-		LinkMode:  "auto",
-		CreatedAt: time.Now().Unix(),
+		ID:         "mnt-" + suf,
+		AccountID:  acc.ID,
+		VFSPath:    defaultDriveVFSPath(acc.ID),
+		Profile:    vfs.ProfileStream,
+		LinkMode:   "auto",
+		VolumeName: DefaultMountVolumeName(acc.Driver),
+		CreatedAt:  time.Now().Unix(),
 	}
 	if err := s.cfg.Store.SaveMount(ctx, m); err != nil {
 		return store.Mount{}, err
@@ -473,7 +501,7 @@ func (s *Server) buildAccountDriveDTO(ctx context.Context, acc store.Account, mo
 		cp := p
 		probePtr = &cp
 	}
-	return DriveEntityDTO{
+	dto := DriveEntityDTO{
 		ID:                acc.ID,
 		Name:              acc.Label,
 		Driver:            acc.Driver,
@@ -500,6 +528,9 @@ func (s *Server) buildAccountDriveDTO(ctx context.Context, acc store.Account, mo
 		MountIssueHint: hint,
 		UpdatedAt:      acc.UpdatedAt,
 	}
+	s.fillDrivePermissionsAndVolume(ctx, acc, m, &dto)
+	s.fillDriveProxyInfo(ctx, acc, &dto)
+	return dto
 }
 
 func (s *Server) handleListDrives(w http.ResponseWriter, r *http.Request) {
@@ -542,6 +573,7 @@ func (s *Server) handleListDrives(w http.ResponseWriter, r *http.Request) {
 		drives = append(drives, DriveEntityDTO{
 			ID:                ts.ID,
 			Name:              title,
+			VolumeName:        title,
 			Driver:            ts.Provider,
 			DriverTitle:       friendlyDriverTitle(ts.Provider),
 			Status:            "ok",
@@ -554,6 +586,8 @@ func (s *Server) handleListDrives(w http.ResponseWriter, r *http.Request) {
 			Profile:           vfs.ProfileTransfer,
 			LinkMode:          "proxy",
 			EffectiveLinkMode: "proxy",
+			ProxyMode:         ProxyModeDirect,
+			Permissions:       readOnlyDrivePermissions("临时分享挂载仅支持只读浏览"),
 			MountIssueHint:    hint,
 			UpdatedAt:         ts.CreatedAt,
 		})
@@ -770,14 +804,16 @@ func (s *Server) handlePatchDriveSettings(w http.ResponseWriter, r *http.Request
 	defer vault.WipeBytes(bodyBytes)
 
 	var req struct {
-		Name      *string             `json:"name"`
-		Letter    *string             `json:"letter"`
-		AutoMount *bool               `json:"auto_mount"`
-		ReadOnly  *bool               `json:"read_only"`
-		Profile   *string             `json:"profile"`
-		LinkMode  *string             `json:"link_mode"`
-		Proxy     *string             `json:"proxy"`
-		Crypt     *driveCryptPatchReq `json:"crypt"`
+		Name       *string             `json:"name"`
+		VolumeName *string             `json:"volume_name"`
+		Letter     *string             `json:"letter"`
+		AutoMount  *bool               `json:"auto_mount"`
+		ReadOnly   *bool               `json:"read_only"`
+		Profile    *string             `json:"profile"`
+		LinkMode   *string             `json:"link_mode"`
+		Proxy      *string             `json:"proxy"`
+		ProxyMode  *string             `json:"proxy_mode"`
+		Crypt      *driveCryptPatchReq `json:"crypt"`
 	}
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "网盘设置参数格式非法")
@@ -807,6 +843,7 @@ func (s *Server) handlePatchDriveSettings(w http.ResponseWriter, r *http.Request
 	letterChanged := false
 	readOnlyChanged := false
 	profileOrLinkChanged := false
+	volumeNameChanged := false
 
 	if req.Name != nil {
 		trimmed := strings.TrimSpace(*req.Name)
@@ -817,6 +854,18 @@ func (s *Server) handlePatchDriveSettings(w http.ResponseWriter, r *http.Request
 		if trimmed != acc.Label {
 			acc.Label = trimmed
 			accChanged = true
+		}
+	}
+
+	if req.VolumeName != nil {
+		cleanedVol, vErr := ValidateVolumeName(*req.VolumeName)
+		if vErr != nil {
+			writeJSONError(w, http.StatusBadRequest, vErr.Error())
+			return
+		}
+		if cleanedVol != m.VolumeName {
+			m.VolumeName = cleanedVol
+			volumeNameChanged = true
 		}
 	}
 
@@ -837,6 +886,17 @@ func (s *Server) handlePatchDriveSettings(w http.ResponseWriter, r *http.Request
 		if trimmedProxy != acc.Proxy {
 			acc.Proxy = trimmedProxy
 			accChanged = true
+			proxyChanged = true
+		}
+	}
+
+	if req.ProxyMode != nil {
+		modeChanged, pErr := s.applyDriveProxyPatch(ctx, &acc, req.ProxyMode)
+		if pErr != nil {
+			writeJSONError(w, http.StatusBadRequest, pErr.Error())
+			return
+		}
+		if modeChanged {
 			proxyChanged = true
 		}
 	}
@@ -946,9 +1006,9 @@ func (s *Server) handlePatchDriveSettings(w http.ResponseWriter, r *http.Request
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if proxyChanged && s.cfg.DriverMgr != nil {
-			_ = s.cfg.DriverMgr.CloseAccount(ctx, acc.ID)
-		}
+	}
+	if proxyChanged && s.cfg.DriverMgr != nil {
+		_ = s.cfg.DriverMgr.CloseAccount(ctx, acc.ID)
 	}
 
 	if err := s.cfg.Store.SaveMount(ctx, m); err != nil {
@@ -987,6 +1047,12 @@ func (s *Server) handlePatchDriveSettings(w http.ResponseWriter, r *http.Request
 	} else if profileOrLinkChanged && wasVFS && s.cfg.VFS != nil {
 		if _, pErr := s.cfg.VFS.UpdateMountProfile(m.VFSPath, m.Profile, m.LinkMode); pErr != nil && !errors.Is(pErr, errs.ErrNotFound) {
 			writeJSONError(w, errs.HTTPStatus(pErr), pErr.Error())
+			return
+		}
+	}
+	if volumeNameChanged && wasPlatform && !needsRebuild {
+		if rErr := s.applyLiveVolumeRename(ctx, m); rErr != nil {
+			writeJSONError(w, http.StatusBadGateway, "挂载名称已保存，但实时刷新本地磁盘卷标失败: "+rErr.Error())
 			return
 		}
 	}

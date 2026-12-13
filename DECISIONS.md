@@ -190,6 +190,31 @@
 - 理由：在保持切片 7 零新增第三方依赖（不改 `go.mod`）、零改动 `third_party/` 的前提下，提前在 `S7-00` 冻结数据库 Schema、Go 跨域接口、Android 桥接命令、`core/api/server.go` 路由与独占文件拆分，确保 `S7-01` ∥ `S7-02` ∥ `S7-03` 可在 3 个 `git worktree` 中以 0 文件冲突高效率并行实施。
 - 影响：新增 `003_backup_batch_index.sql`、`core/store/v21_types.go` 及 `core/api/{backup_v2_handlers,throttle_handlers,search_oplog_handlers,migration_handlers}.go`、`core/platform/android/{proxy_fd,network_bridge}.go`、`core/xfer/{throttle,backup_scheduler}.go`、`core/vault/migration.go` 冻结骨架与 `docs/slice-7-plan.md`、`docs/cards/S7-00.md`～`S7-05.md`。
 
+### D-021 切片 8（V2.2）多盘文件管理、免重挂改名、内置扫码去 OpenList、代理路由与资源管理器范式契约边界
+- 日期：2026-12-13
+- 状态：locked
+- 决定：
+  1. **多盘文件/文件夹完整编辑、行为统一与同步权限检查（`S8-01`）**：
+     - 在 `core/driver/types.go` 冻结可选 `driver.Copier` 接口并接入上游 `rockpanfacade.Copy`；由 `core/vfs` 统一补全单文件/递归文件夹同盘与跨盘复制/移动、新建空白文件（`POST /api/vfs/create-file`）、对 `AliyundriveOpen`/`WoPan` 等 `NoOverwriteUpload=true` 驱动统一解决覆写冲突以及 `BaiduNetdisk` 0 字节文件适配，确保九盘行为一致；
+     - 在 `DriveEntityDTO` 冻结 `DrivePermissionsDTO`（`can_mkdir`/`can_create_file`/`can_rename`/`can_move`/`can_copy`/`can_delete`/`can_upload`/`delete_gate_enabled`/`read_only_reason`）与属性详情接口 `GET /api/drives/{id}/stat`（含文件/目录项数与大小统计），前后端对无权限、只读挂载或未开删除开关操作给出明确原因拦截与提示。
+  2. **本地挂载盘默认名称与免重挂实时改名（`S8-01`/`S8-02`）**：
+     - 执行用户已批准的 `004_v22_mount_volume_name.sql` 迁移（为 `mount` 表增加 `volume_name TEXT NOT NULL DEFAULT ''`）；所有新建本地挂载默认命名锁定为 `「<友好网盘名> - <4位大写随机码>」`（如 `天翼云盘 - A3F9`），彻底规避同名磁盘冲突；
+     - 在 `core/platform/platform.go` 冻结可选 `VolumeRenamer` 接口；Windows 端通过 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\<escapedRemote>` 写入 `_LabelFromReg` 并调用 `shell32.dll!SHChangeNotify` 刷新，实现 `PATCH /api/drives/{id}/settings` 或 `POST /api/drives/{id}/rename-volume` 修改盘名后**实时在系统资源管理器生效且无需卸载重挂**。
+  3. **扫码登录内置化彻底移除独立弹窗与 OpenList 验证页（`S8-03`）**：
+     - 彻底移除所有引导跳转 `https://api.oplist.org/` 的公开认证通道、助记条与白名单源，不再弹出独立外部浏览器窗口完成扫码/OAuth 登录；
+     - 分盘闭环方案：`189CloudPC`/`Quark`/`UC`/`BaiduNetdisk`（Device QR）/`AliyundriveOpen`（接入官方 `openapi.alipan.com/oauth/authorize/qrcode`）纯 Go 原生生成二维码并在应用内 `AddDriveSheet` 面板展示轮询；`139Yun`/`WoPan`/`Thunder` 通过 `LoginHelperSpec.HeadlessQR` 启动后台离屏无可见窗口 WebView2 仅加载厂商官方登录页，提取实时二维码 `DataURL` 至应用内面板同时原生捕获 `HttpOnly` Cookie/`Authorization`/`refresh_token`；`GoogleDrive` 使用内置 `.env.release` 或应用内 Vault 加密保存的自建 OAuth 应用凭据（`oauth_app:<driver>`）直接生成官方 `accounts.google.com` 授权链接与二维码，全程在应用内闭环呈现。
+  4. **Google 网盘登录代理独立可选（`S8-03`）**：
+     - 取消 `GoogleDrive` 登录前校验中强制要求本地/显式代理的 HTTP 400 硬阻断，改为独立可选开关 `use_proxy`（默认不强制，由用户按需开启或跟随全局代理策略）。
+  5. **全局代理管理 + 单网盘精细化直连/代理路由（`S8-02`）**：
+     - 设置页新增顶层「网络与代理」模块（配置持久化于 `pref` `network.proxy.v1`，可选认证口令加密存入 Vault `proxy:global`），支持 `http`/`https`/`socks5`/`socks5h`、代理端口/凭据测试（`POST /api/settings/proxy/test`）以及按网盘精细化路由（`direct` 直连 / `global` 跟随全局代理 / `custom` 独立代理）；
+     - 升级 `driver.PolicyTransport` 增加动态 `ProxyResolver` 与 `RecalculateDomainFallbacks`，在单盘选定代理时精确路由（其余直连），并支持热切换立即生效而不重启应用。
+  6. **聚合搜索固定位于路径地址栏右侧且默认全盘检索（`S8-04`）**：
+     - `GlobalSearchBar` 常驻固定在工作区路径地址栏右侧，默认作用域锁定为 `'all'`（覆盖全部已挂载网盘），并修复 `handleCrossDriveSearch` 自动挂载纳管已保存但尚未点开的网盘以保证全盘覆盖无遗漏。
+  7. **工作区交互范式全面对齐 Windows 文件资源管理器（`S8-04`）**：
+     - 全面补齐空白处点击取消选中、虚拟滚动列表/网格内橡皮筋框选（支持 `Ctrl` 加选）、应用内拖放（文件/多选拖拽至文件夹/面包屑/侧边栏网盘，同盘默认移动、`Ctrl+拖拽`/跨盘默认复制、只读禁放视觉提示）、条目/多选/空白区完整右键菜单、云端剪贴板（`Ctrl+C`/`Ctrl+X`/`Ctrl+V`）、可编辑地址栏与完整 Windows 快捷键（`Enter`/`Backspace`/`Alt+↑`/`Alt+←/→`/`F2`/`Delete`/`F5`/`Ctrl+A`/`Ctrl+Shift+N`/`Alt+Enter`/`Esc`/`Ctrl+F`）。
+- 理由：响应 `v2.1.0` 桌面实机试跑后的 7 项核心体验与架构反馈，在不破坏内核稳定层（`third_party/openlist` 只读、零新增依赖、Vault 零明文落盘）的前提下，用契约先行与三路并行零冲突方式快速交付 V2.2。
+- 影响：新增 `004_v22_mount_volume_name.sql`、`core/api/{drive_ops_handlers,proxy_handlers,oauth_app_handlers}.go`、`docs/slice-8-plan.md` 与 `docs/cards/S8-00.md`～`S8-05.md`；Linux 桌面版按需顺延至切片 9（V2.3）。
+
 ---
 
 ## 新增格式

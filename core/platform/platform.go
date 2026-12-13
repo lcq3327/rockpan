@@ -86,6 +86,11 @@ type Platform interface {
 	ListActiveMounts() []ActiveMount
 }
 
+// VolumeRenamer 为支持无需卸载重挂、实时修改本地挂载盘显示名称的平台可选扩展接口（S8-01 Windows MountPoints2 + SHChangeNotify）。
+type VolumeRenamer interface {
+	RenameVolume(ctx context.Context, letter, newLabel string) error
+}
+
 // NormalizeDriveLetter 将 "z"、"Z"、"Z:"、"Z:\" 统一规范为大写 "Z:"，非法盘符返回错误。
 func NormalizeDriveLetter(raw string) (string, error) {
 	s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(raw), `\`), `/`))

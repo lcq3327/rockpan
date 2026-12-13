@@ -67,6 +67,11 @@ type Searcher interface {
 	Search(ctx context.Context, dirPath, keyword string, limit int) ([]Entry, error)
 }
 
+// Copier 为支持网盘服务端原生同盘复制的驱动可选扩展接口（S8-01 接入 rockpanfacade.Copy；未实现时由 VFS 自动回退流式/递归复制）。
+type Copier interface {
+	Copy(ctx context.Context, srcPath, dstDirPath string) error
+}
+
 // AdapterSpec 定义单个上游网盘驱动在 RockPan 中的合规清洗、直链策略与错误映射规则。
 type AdapterSpec struct {
 	// DriverName 对应上游 Config.Name（如 "139Yun"、"WoPan"、"189CloudPC"、"BaiduNetdisk"、"GoogleDrive"）。

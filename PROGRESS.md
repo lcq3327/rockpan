@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 7（V2.1 深度增强）`S7-00`～`S7-05` 全部 6 张卡片已收官并达成 `v2.1.0` 合规发版就绪
-- 已完成卡片：49（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00～05）
-- 待开发卡片：0（V2.1 全部规划切片已完成）
+- 阶段：切片 8（V2.2 实测体验优化）`S8-00` 契约冻结卡已合入，待三路并行实施 `S8-01` ∥ `S8-02` ∥ `S8-03`
+- 已完成卡片：50（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00～05, S8-00）
+- 待开发卡片：5（`S8-01`, `S8-02`, `S8-03`, `S8-04`, `S8-05`）
 - 进行中：无
 - 阻塞：无
 
@@ -187,3 +187,8 @@
 - 已完成：实现 `core/vault/migration.go`（`RPBAK001` 二进制信封、Argon2id `m=64MiB,t=3,p=4` 派生与 AES-256-GCM 绑定 `HeaderJSON` AAD 防篡改，强制口令 `>=12` 字符并在 `defer` 中执行 `WipeBytes` 清零）与 `core/api/migration_handlers.go`（`/api/migration/export` 与 `/api/migration/import` 覆盖 `account`、`crypt:<mountID>`、`external:rpc_auth`、`gateway:lan`、`pair:<peerID>` 全部 5 类 Vault 域、挂载/备份/限速配置，并在跨不同 `MemorySealer` KEK 的设备上通过导入/冲突跳过/覆盖/错误口令/AAD 篡改 `-race` 闭环测试）；在 `SettingsView.vue` 安全与保险箱分组接入 `.rpbak` 导出/恢复向导，更新 `android/app/build.gradle.kts` `versionName="2.1.0"`；完成全仓 `-race` 7 项门禁、`RockPan.exe --smoke-test` 与 `tools/release --version v2.1.0` AGPL-3.0 双向校验发布包构建
 - 未完成：无
 - 坑：① 五域密文 Base64 编码约定并不统一——`crypt.mount.*`（`cryptMountEnvelope`）与 `external.bridge.settings`（`externalBridgeEnvelope`）使用 `base64.RawStdEncoding`，而 `gateway.lan.v1` 与 `mobile_paired_peers_v1` 使用 `base64.StdEncoding`；导出解封与导入重封必须严格按各自域区分 `RawStdEncoding`/`StdEncoding`，混用会直接报 `illegal base64 data at input byte`；② 新机导入容错原子边界——必须先完成 `.rpbak` 解密及全部 5 域在新机 `Vault` 上 `SealCredential` 预重封后再写入 `Store`，避免口令错误或包头 AAD 篡改时半途写入污染目标库；③ 发布前须先提交保持工作区完全 clean 再执行 `tools/release --version v2.1.0`，否则二进制内嵌 `BuildInfo` `vcs.modified=true` 会导致非干净构建
+
+## S8-00 切片 8（V2.2）契约冻结（D-021）、004 迁移与六张正交任务卡拆解 ✅ 2026-12-13
+- 已完成：锁定决策 `D-021` 并更新 `docs/开发执行规划.md`、产出 `docs/slice-8-plan.md` 与 `docs/cards/S8-00.md`～`S8-05.md`；落地并 `-race` 验通 `core/store/migrations/004_v22_mount_volume_name.sql` 与 `Mount.VolumeName` 仓储；冻结 `driver.Copier`、`platform.VolumeRenamer`、`LoginHelperSpec.HeadlessQR`、前端共享类型（`ui/src/api/client.ts`）以及三份正交 API 桩文件（`drive_ops_handlers.go` / `proxy_handlers.go` / `oauth_app_handlers.go`）并挂入 `server.go` 与 `drive_entity_handlers.go`
+- 未完成：第一波三路零冲突并行卡 `S8-01`（多盘文件+权限+Windows免重挂改名）∥ `S8-02`（全局代理+单盘路由+挂盘改名UI）∥ `S8-03`（去弹窗去OpenList内置扫码+Google可选代理），以及 `S8-04`（搜索+资源管理器范式）、`S8-05`（`.rpbak` 兼容+`v2.2.0`）
+- 坑：① 凭据扫描正则拦截任何非测试 `.go` 文件中含 `token`/`secret`/`password`/`cookie`/`api_key` 的变量绑定 `>=12` 字符字面量，代理与 OAuth 应用冻结常量必须选用 `PrefNetworkProxy`/`VaultProxyGlobalAAD`/`AuthPass` 等无触发前缀并在 `tools/verify` 验证；② 提前导出 `ui/src/api/client.ts` 的 `requestJSON`、拆出独立桩文件并在 `drive_entity_handlers.go` 预接 `fillDrivePermissionsAndVolume`/`fillDriveProxyInfo`/`applyDriveProxyPatch` 与 `applyLiveVolumeRename` 钩子，才保障 `S8-01` ∥ `S8-02` ∥ `S8-03` 源码文件严格 0 重叠；③ `ActivateMount` 中回填历史空白 `VolumeName` 时必须防空指针检查 `s.cfg.Store != nil` 并写回锁定随机后缀，避免每次挂载 4 位随机码漂移

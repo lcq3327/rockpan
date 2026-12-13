@@ -40,6 +40,7 @@ type LoginHelperSpec struct {
 	ProxyURL       string   `json:"proxy_url,omitempty"`       // 独立出站代理
 	CaptureOrigins []string `json:"capture_origins,omitempty"` // 原生 CookieManager 巡检官方域列表
 	UseWebFallback bool     `json:"use_web_fallback,omitempty"`
+	HeadlessQR     bool     `json:"headless_qr,omitempty"` // 后台无可见窗口抓取官方二维码模式（S8-03）
 }
 
 type scanSession struct {
@@ -598,13 +599,14 @@ func (s *Server) sealAndMountAccount(ctx context.Context, p sealAccountParams) (
 				linkMode = "proxy"
 			}
 			m := store.Mount{
-				ID:        mntID,
-				AccountID: accID,
-				VFSPath:   "/" + strings.ToLower(strings.TrimSuffix(normL, ":")) + "-" + mSuf[:4],
-				Letter:    normL,
-				Profile:   profile,
-				AutoMount: true,
-				LinkMode:  linkMode,
+				ID:         mntID,
+				AccountID:  accID,
+				VFSPath:    "/" + strings.ToLower(strings.TrimSuffix(normL, ":")) + "-" + mSuf[:4],
+				Letter:     normL,
+				Profile:    profile,
+				AutoMount:  true,
+				LinkMode:   linkMode,
+				VolumeName: DefaultMountVolumeName(p.DriverName),
 			}
 			if saveErr := s.cfg.Store.SaveMount(ctx, m); saveErr == nil {
 				if actErr := s.ActivateMount(ctx, m); actErr == nil {

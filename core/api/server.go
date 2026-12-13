@@ -401,6 +401,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleSetVFSSettings(w, r)
 	case path == "/api/vfs/mkdir" && r.Method == http.MethodPost:
 		s.handleVFSMkdir(w, r)
+	case path == "/api/vfs/create-file" && r.Method == http.MethodPost:
+		s.handleVFSCreateFile(w, r)
 	case path == "/api/vfs/rename" && r.Method == http.MethodPost:
 		s.handleVFSRename(w, r)
 	case path == "/api/vfs/move" && r.Method == http.MethodPost:
@@ -510,6 +512,19 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleGetDeveloperMode(w, r)
 	case path == "/api/settings/developer-mode" && r.Method == http.MethodPost:
 		s.handleSetDeveloperMode(w, r)
+	case path == "/api/settings/proxy" && r.Method == http.MethodGet:
+		s.handleGetProxySettings(w, r)
+	case path == "/api/settings/proxy" && r.Method == http.MethodPost:
+		s.handleSaveProxySettings(w, r)
+	case path == "/api/settings/proxy/test" && r.Method == http.MethodPost:
+		s.handleTestProxySettings(w, r)
+	case path == "/api/settings/oauth-apps" && r.Method == http.MethodGet:
+		s.handleListOAuthApps(w, r)
+	case path == "/api/settings/oauth-apps" && r.Method == http.MethodPost:
+		s.handleSaveOAuthApp(w, r)
+	case strings.HasPrefix(path, "/api/settings/oauth-apps/") && r.Method == http.MethodDelete:
+		drv := strings.TrimPrefix(path, "/api/settings/oauth-apps/")
+		s.handleDeleteOAuthApp(w, r, drv)
 	case path == "/api/drives/connect/catalog" && r.Method == http.MethodGet:
 		s.handleDriveConnectCatalog(w, r)
 	case path == "/api/drives/connect/start" && r.Method == http.MethodPost:
@@ -1312,6 +1327,14 @@ func (s *Server) ActivateMount(ctx context.Context, m store.Mount) error {
 	if s.cfg.Platform == nil || s.cfg.Gateway == nil || m.Letter == "" {
 		return nil
 	}
+	volName := strings.TrimSpace(m.VolumeName)
+	if volName == "" {
+		volName = DefaultMountVolumeName(acc.Driver)
+		m.VolumeName = volName
+		if s.cfg.Store != nil {
+			_ = s.cfg.Store.SaveMount(ctx, m)
+		}
+	}
 	user, key := s.cfg.Gateway.Credentials()
 	_, err = s.cfg.Platform.Mount(ctx, platform.MountRequest{
 		MountID:          m.ID,
@@ -1322,7 +1345,7 @@ func (s *Server) ActivateMount(ctx context.Context, m store.Mount) error {
 		AuthKey:          key,
 		ReadOnly:         m.ReadOnly,
 		PreferredBackend: platform.BackendAuto,
-		VolumeName:       "RockPan-" + acc.Label,
+		VolumeName:       volName,
 		VFS:              s.cfg.VFS,
 	})
 	if err != nil {

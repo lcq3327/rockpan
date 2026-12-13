@@ -308,3 +308,65 @@ func TestMigrationV3BackupBatchIndexAndFTS5(t *testing.T) {
 		t.Fatalf("FTS5 trigram 英文 MATCH 失败: name=%q err=%v", matchedName, qErr)
 	}
 }
+
+func TestMigrationV4MountVolumeName(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "v4.db"))
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 验证连续重复 Migrate 3 次完全幂等且 schema_version 包含版本 4
+	for i := 0; i < 3; i++ {
+		if mErr := st.Migrate(ctx); mErr != nil {
+			t.Fatalf("重复 Migrate #%d 失败: %v", i+1, mErr)
+		}
+	}
+	var verCount int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_version WHERE version = 4;`).Scan(&verCount); qErr != nil || verCount != 1 {
+		t.Fatalf("schema_version 缺少版本 4: count=%d err=%v", verCount, qErr)
+	}
+
+	// 2. 验证 mount.volume_name 存取、中文卷标及更新后一致性
+	acc := Account{ID: "acc-v4-1", Driver: "189CloudPC", Label: "天翼云盘-a3f9", PrimaryDriver: "189CloudPC"}
+	if sErr := st.SaveAccountWithCredential(ctx, acc, Credential{
+		AccountID: acc.ID,
+		Cipher:    []byte{1, 2, 3},
+		Nonce:     []byte("123456789012"),
+	}); sErr != nil {
+		t.Fatal(sErr)
+	}
+
+	mnt := Mount{
+		ID:         "mnt-v4-1",
+		AccountID:  acc.ID,
+		VFSPath:    "/cloud189",
+		Letter:     "W:",
+		Profile:    "stream",
+		AutoMount:  true,
+		VolumeName: "天翼云盘 - A3F9",
+	}
+	if sErr := st.SaveMount(ctx, mnt); sErr != nil {
+		t.Fatalf("SaveMount V4 失败: %v", sErr)
+	}
+
+	got, gErr := st.GetMount(ctx, mnt.ID)
+	if gErr != nil || got.VolumeName != "天翼云盘 - A3F9" {
+		t.Fatalf("GetMount volume_name 读回不一致: got=%+v err=%v", got, gErr)
+	}
+	gotByPath, pErr := st.GetMountByPath(ctx, mnt.VFSPath)
+	if pErr != nil || gotByPath.VolumeName != "天翼云盘 - A3F9" {
+		t.Fatalf("GetMountByPath volume_name 读回不一致: got=%+v err=%v", gotByPath, pErr)
+	}
+
+	// 更新自定义名称
+	mnt.VolumeName = "我的工作云盘"
+	if sErr := st.SaveMount(ctx, mnt); sErr != nil {
+		t.Fatalf("更新 SaveMount volume_name 失败: %v", sErr)
+	}
+	all, lErr := st.ListMounts(ctx)
+	if lErr != nil || len(all) != 1 || all[0].VolumeName != "我的工作云盘" {
+		t.Fatalf("ListMounts 更新后 volume_name 不一致: all=%+v err=%v", all, lErr)
+	}
+}
