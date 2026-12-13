@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   FileArchive,
+  Gauge,
   KeyRound,
   Link2,
   Lock,
@@ -28,6 +29,7 @@ import {
   type DetectedPlayerItem,
   type ExternalRPCPresetItem,
   type LANGatewayStatus,
+  type NetworkPolicyDTO,
   type PairedPeerItem,
   type PairQRCreateResponse,
   type PreflightItem,
@@ -126,6 +128,26 @@ const extPresets = ref<ExternalRPCPresetItem[]>([
 ])
 const extOS = ref('windows')
 const extBusy = ref(false)
+
+// 传输限速与仅 Wi-Fi 守卫配置
+const globalDownKBs = ref(0)
+const globalUpKBs = ref(0)
+const limitsBusy = ref(false)
+const networkPolicy = ref<NetworkPolicyDTO>({
+  wifi_only: false,
+  network_type: 'unknown',
+  metered: false,
+  paused_by_network: false,
+  blocked: false
+})
+const networkPolicyBusy = ref(false)
+const throttleLimitPresets = [
+  { label: '不限速', kbps: 0 },
+  { label: '512 KB/s', kbps: 512 },
+  { label: '2 MB/s', kbps: 2048 },
+  { label: '10 MB/s', kbps: 10240 },
+  { label: '50 MB/s', kbps: 51200 }
+]
 
 // 云端轻维护防误删开关
 const vfsAllowDelete = ref(false)
@@ -417,6 +439,108 @@ async function loadExternalBridgeSettings() {
   }
 }
 
+function bytesPerSecToKBs(bps?: number): number {
+  if (!bps || bps <= 0) return 0
+  return Math.round(bps / 1024)
+}
+
+function kbsToBytesPerSec(kbs: number): number {
+  if (!Number.isFinite(kbs) || kbs <= 0) return 0
+  return Math.round(kbs) * 1024
+}
+
+function formatNetworkTypeText(pol: NetworkPolicyDTO): string {
+  const labels: Record<string, string> = {
+    wifi: 'Wi-Fi',
+    cellular: '蜂窝移动网络',
+    ethernet: '有线以太网',
+    none: '无网络连接',
+    unknown: '常规网络'
+  }
+  const base = labels[pol.network_type] || '常规网络'
+  return pol.metered ? `${base}（计费连接）` : base
+}
+
+async function loadThrottleAndNetworkPolicy() {
+  try {
+    const [limRes, polRes] = await Promise.all([
+      api.getXferLimits().catch(() => null),
+      api.getNetworkPolicy().catch(() => null)
+    ])
+    if (limRes && typeof limRes.global_download_bps === 'number') {
+      globalDownKBs.value = bytesPerSecToKBs(limRes.global_download_bps)
+      globalUpKBs.value = bytesPerSecToKBs(limRes.global_upload_bps)
+    }
+    if (polRes && typeof polRes.wifi_only === 'boolean') {
+      networkPolicy.value = {
+        wifi_only: polRes.wifi_only,
+        network_type: polRes.network_type || 'unknown',
+        metered: Boolean(polRes.metered),
+        paused_by_network: Boolean(polRes.paused_by_network),
+        blocked: Boolean(polRes.blocked ?? polRes.paused_by_network)
+      }
+    }
+  } catch {
+    // 保持设置页其余区块正常渲染
+  }
+}
+
+async function handleSaveGlobalLimits() {
+  if (limitsBusy.value) return
+  limitsBusy.value = true
+  try {
+    const res = await api.setXferLimits({
+      global_download_bps: kbsToBytesPerSec(globalDownKBs.value),
+      global_upload_bps: kbsToBytesPerSec(globalUpKBs.value)
+    })
+    globalDownKBs.value = bytesPerSecToKBs(res.global_download_bps)
+    globalUpKBs.value = bytesPerSecToKBs(res.global_upload_bps)
+    if (res.global_download_bps === 0 && res.global_upload_bps === 0) {
+      emit('notify', 'info', '已取消全局限速，恢复全速传输')
+    } else {
+      emit('notify', 'success', '全局上下行限速已保存并即时热生效')
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '保存全局限速失败')
+  } finally {
+    limitsBusy.value = false
+  }
+}
+
+async function applySettingsLimitPreset(kbps: number) {
+  globalDownKBs.value = kbps
+  globalUpKBs.value = kbps
+  await handleSaveGlobalLimits()
+}
+
+async function handleToggleWifiOnly(nextVal: boolean) {
+  if (networkPolicyBusy.value) return
+  networkPolicyBusy.value = true
+  try {
+    const res = await api.setNetworkPolicy(nextVal)
+    networkPolicy.value = {
+      wifi_only: res.wifi_only,
+      network_type: res.network_type || 'unknown',
+      metered: Boolean(res.metered),
+      paused_by_network: Boolean(res.paused_by_network),
+      blocked: Boolean(res.blocked ?? res.paused_by_network)
+    }
+    emit(
+      'notify',
+      res.wifi_only ? (res.paused_by_network ? 'warn' : 'success') : 'info',
+      res.wifi_only
+        ? res.paused_by_network
+          ? '已开启「仅 Wi-Fi」：当前处于计费或蜂窝网络，队列已自动挂起'
+          : '已开启「仅 Wi-Fi 自动传输与备份」'
+        : '已关闭「仅 Wi-Fi」网络守卫'
+    )
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '更新仅 Wi-Fi 策略失败')
+  } finally {
+    networkPolicyBusy.value = false
+  }
+}
+
 async function handleSaveExternalBridge() {
   extBusy.value = true
   try {
@@ -595,6 +719,7 @@ onMounted(async () => {
     loadVaultStatus(),
     loadPairingState(),
     loadExternalBridgeSettings(),
+    loadThrottleAndNetworkPolicy(),
     loadVFSSettings(),
     loadDiagnosticsAndGuides(),
     loadDeveloperMode()
@@ -1051,6 +1176,104 @@ onMounted(async () => {
 
         <!-- 分组四：下载与播放 -->
         <template v-else-if="activeGroup === 'external'">
+          <RpInsetList
+            title="传输限速与仅 Wi-Fi 网络守卫"
+            footer="全局令牌桶限速无需重启即可热生效（0 表示不限速）；在移动端或热点环境下开启「仅 Wi-Fi」可自动保护流量。"
+          >
+            <RpRow
+              title="仅 Wi-Fi 自动传输与备份"
+              :subtitle="
+                networkPolicy.paused_by_network
+                  ? `已触发网络保护并挂起队列 · 当前网络：${formatNetworkTypeText(networkPolicy)}`
+                  : `当前网络：${formatNetworkTypeText(networkPolicy)} · 开启后切至蜂窝或计费网络将自动挂起队列`
+              "
+              :status-dot="
+                networkPolicy.paused_by_network ? 'degraded' : networkPolicy.wifi_only ? 'ok' : 'idle'
+              "
+            >
+              <template #icon>
+                <Gauge :size="18" :stroke-width="1.6" />
+              </template>
+              <template #trailing>
+                <RpSwitch
+                  :model-value="networkPolicy.wifi_only"
+                  :disabled="networkPolicyBusy"
+                  label="仅 Wi-Fi 自动传输与备份"
+                  @update:model-value="handleToggleWifiOnly"
+                />
+              </template>
+            </RpRow>
+
+            <div class="rp-pair-panel">
+              <div class="rp-ext-presets">
+                <span class="rp-label">全局上下行限速预设</span>
+                <div class="rp-ext-presets__chips">
+                  <button
+                    v-for="p in throttleLimitPresets"
+                    :key="p.kbps"
+                    type="button"
+                    class="rp-chip-btn rp-tabular"
+                    :class="{
+                      'rp-chip-btn--active':
+                        globalDownKBs === p.kbps && globalUpKBs === p.kbps
+                    }"
+                    :disabled="limitsBusy"
+                    @click="applySettingsLimitPreset(p.kbps)"
+                  >
+                    {{ p.label }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="rp-pair-panel__row">
+                <div class="rp-pair-panel__field">
+                  <label class="rp-label" for="set-global-down-kb">全局下载限速 (KB/s，0 不限速)</label>
+                  <input
+                    id="set-global-down-kb"
+                    v-model.number="globalDownKBs"
+                    type="number"
+                    min="0"
+                    step="64"
+                    class="rp-input rp-input--mono rp-tabular"
+                    :disabled="limitsBusy"
+                  />
+                </div>
+                <div class="rp-pair-panel__field">
+                  <label class="rp-label" for="set-global-up-kb">全局上传限速 (KB/s，0 不限速)</label>
+                  <input
+                    id="set-global-up-kb"
+                    v-model.number="globalUpKBs"
+                    type="number"
+                    min="0"
+                    step="64"
+                    class="rp-input rp-input--mono rp-tabular"
+                    :disabled="limitsBusy"
+                  />
+                </div>
+              </div>
+
+              <div class="rp-pair-panel__actions">
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary"
+                  :disabled="limitsBusy"
+                  @click="applySettingsLimitPreset(0)"
+                >
+                  <span>恢复不限速</span>
+                </button>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--primary"
+                  :disabled="limitsBusy"
+                  @click="handleSaveGlobalLimits"
+                >
+                  <Save :size="15" :stroke-width="1.5" />
+                  <span>保存限速配置</span>
+                </button>
+              </div>
+            </div>
+          </RpInsetList>
+
           <RpInsetList
             title="外部下载器 RPC 与桌面播放器联动"
             footer="推送任务均经本机 127.0.0.1 6 小时签名中继流投递，由 RockPan 内核统一代持鉴权与限流退避，避免直链 403；RPC 密钥由保险箱加密存储。"

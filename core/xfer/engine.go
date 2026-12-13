@@ -75,10 +75,11 @@ type EnqueueOptions struct {
 }
 
 type runningEntry struct {
-	cancel      context.CancelFunc
-	paused      bool
-	mountPrefix string
-	doneCh      chan struct{}
+	cancel          context.CancelFunc
+	paused          bool
+	pausedByNetwork bool
+	mountPrefix     string
+	doneCh          chan struct{}
 }
 
 // Engine 调度上传与断点下载工作协程池。
@@ -100,9 +101,11 @@ type Engine struct {
 	stopCh chan struct{}
 	wg     sync.WaitGroup
 
-	mu      sync.Mutex
-	running map[string]*runningEntry
-	closed  bool
+	mu             sync.Mutex
+	running        map[string]*runningEntry
+	netPausedTasks map[string]struct{}
+	manualPaused   map[string]struct{}
+	closed         bool
 
 	speedTierMu sync.RWMutex
 	speedTier   string
@@ -186,11 +189,14 @@ func NewEngine(cfg Config) *Engine {
 		wakeCh:              make(chan struct{}, 1),
 		stopCh:              make(chan struct{}),
 		running:             make(map[string]*runningEntry),
+		netPausedTasks:      make(map[string]struct{}),
+		manualPaused:        make(map[string]struct{}),
 		speedTier:           initTier,
 		chunkStats:          make(map[string]*taskChunkState),
 		telemetry:           make(map[string]*taskRuntime),
 	}
 	eng.throttle = NewThrottleController(cfg.Store)
+	eng.throttle.SetNetworkHooks(eng.suspendForNetwork, eng.resumeFromNetwork)
 	eng.backupSched = NewBackupScheduler(eng)
 	return eng
 }
@@ -230,6 +236,9 @@ func (e *Engine) Start(ctx context.Context) error {
 				e.speedTierMu.Unlock()
 			}
 		}
+	}
+	if e.throttle != nil {
+		e.throttle.LoadPersisted(ctx)
 	}
 	for i := 0; i < e.maxConc; i++ {
 		e.wg.Add(1)
@@ -369,18 +378,55 @@ func (e *Engine) EnqueueWithOptions(ctx context.Context, opts EnqueueOptions) (s
 // Pause 暂停正在排队或传输中的任务（保留下载 `.part` 断点文件供后续 Resume）。
 func (e *Engine) Pause(ctx context.Context, taskID string) error {
 	e.mu.Lock()
+	if e.netPausedTasks != nil {
+		delete(e.netPausedTasks, taskID)
+	}
+	if e.manualPaused == nil {
+		e.manualPaused = make(map[string]struct{})
+	}
+	e.manualPaused[taskID] = struct{}{}
+	var waitDone chan struct{}
 	if r, ok := e.running[taskID]; ok {
 		r.paused = true
+		r.pausedByNetwork = false
 		r.cancel()
-		e.mu.Unlock()
-		return e.st.UpdateXferStatus(ctx, taskID, "paused", "")
+		waitDone = r.doneCh
 	}
 	e.mu.Unlock()
+
+	if waitDone != nil {
+		select {
+		case <-waitDone:
+		case <-time.After(1500 * time.Millisecond):
+		case <-ctx.Done():
+		}
+	}
 	return e.st.UpdateXferStatus(ctx, taskID, "paused", "")
 }
 
 // Resume 恢复已暂停或失败的任务继续从断点传输。
 func (e *Engine) Resume(ctx context.Context, taskID string) error {
+	e.mu.Lock()
+	if e.netPausedTasks != nil {
+		delete(e.netPausedTasks, taskID)
+	}
+	if e.manualPaused != nil {
+		delete(e.manualPaused, taskID)
+	}
+	var waitDone chan struct{}
+	if r, ok := e.running[taskID]; ok && r.paused && r.doneCh != nil {
+		waitDone = r.doneCh
+	}
+	e.mu.Unlock()
+
+	if waitDone != nil {
+		select {
+		case <-waitDone:
+		case <-time.After(1500 * time.Millisecond):
+		case <-ctx.Done():
+		}
+	}
+
 	t, err := e.st.GetXferTask(ctx, taskID)
 	if err != nil {
 		return err
@@ -407,9 +453,16 @@ func (e *Engine) DeleteTask(ctx context.Context, taskID string, deleteTemp bool)
 		return err
 	}
 	e.mu.Lock()
+	if e.netPausedTasks != nil {
+		delete(e.netPausedTasks, taskID)
+	}
+	if e.manualPaused != nil {
+		delete(e.manualPaused, taskID)
+	}
 	var waitDone chan struct{}
 	if r, ok := e.running[taskID]; ok {
 		r.paused = true
+		r.pausedByNetwork = false
 		r.cancel()
 		waitDone = r.doneCh
 	}
@@ -429,7 +482,174 @@ func (e *Engine) DeleteTask(ctx context.Context, taskID string, deleteTemp bool)
 	}
 	e.deleteRuntime(taskID)
 	e.deleteChunkStats(taskID)
+	if e.throttle != nil {
+		e.throttle.DeleteTaskLimit(taskID)
+	}
 	return e.st.DeleteXferTask(ctx, taskID)
+}
+
+// IsTaskPausedByNetwork 判断指定任务当前是否处于「仅 Wi-Fi 守卫」自动挂起状态。
+func (e *Engine) IsTaskPausedByNetwork(taskID string) bool {
+	if e == nil || taskID == "" {
+		return false
+	}
+	e.mu.Lock()
+	_, ok := e.netPausedTasks[taskID]
+	e.mu.Unlock()
+	return ok
+}
+
+func (e *Engine) checkTaskPaused(taskID string, entry *runningEntry) bool {
+	blocked := e.IsWifiOnlyBlocked()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if entry.paused {
+		return true
+	}
+	if blocked {
+		if _, mp := e.manualPaused[taskID]; mp {
+			return true
+		}
+		entry.paused = true
+		entry.pausedByNetwork = true
+		if e.netPausedTasks == nil {
+			e.netPausedTasks = make(map[string]struct{})
+		}
+		e.netPausedTasks[taskID] = struct{}{}
+		return true
+	}
+	return false
+}
+
+func (e *Engine) suspendForNetwork() {
+	var tasks []store.XferTask
+	if e.st != nil {
+		ctx, cancel := context.WithTimeout(context.TODO(), 5*time.Second)
+		listed, err := e.st.ListXferTasks(ctx, 500)
+		cancel()
+		if err == nil {
+			tasks = listed
+		}
+	}
+
+	e.mu.Lock()
+	if e.netPausedTasks == nil {
+		e.netPausedTasks = make(map[string]struct{})
+	}
+	var waitChans []chan struct{}
+	for id, r := range e.running {
+		if r.paused && !r.pausedByNetwork {
+			continue
+		}
+		if _, mp := e.manualPaused[id]; mp {
+			continue
+		}
+		r.paused = true
+		r.pausedByNetwork = true
+		e.netPausedTasks[id] = struct{}{}
+		r.cancel()
+		if r.doneCh != nil {
+			waitChans = append(waitChans, r.doneCh)
+		}
+	}
+	var toPause []string
+	for _, t := range tasks {
+		if t.Status != "queued" && t.Status != "running" {
+			continue
+		}
+		if _, mp := e.manualPaused[t.ID]; mp {
+			continue
+		}
+		if r, ok := e.running[t.ID]; ok && r.paused && !r.pausedByNetwork {
+			continue
+		}
+		e.netPausedTasks[t.ID] = struct{}{}
+		toPause = append(toPause, t.ID)
+	}
+	e.mu.Unlock()
+
+	if len(waitChans) > 0 {
+		deadline := time.NewTimer(1500 * time.Millisecond)
+		for _, ch := range waitChans {
+			select {
+			case <-ch:
+			case <-deadline.C:
+			}
+		}
+		deadline.Stop()
+	}
+
+	if e.st == nil || len(toPause) == 0 {
+		return
+	}
+	updCtx, updCancel := context.WithTimeout(context.TODO(), 5*time.Second)
+	defer updCancel()
+	for _, id := range toPause {
+		if !e.IsWifiOnlyBlocked() {
+			break
+		}
+		e.mu.Lock()
+		_, stillNet := e.netPausedTasks[id]
+		_, mp := e.manualPaused[id]
+		e.mu.Unlock()
+		if !stillNet || mp {
+			continue
+		}
+		_ = e.st.UpdateXferStatus(updCtx, id, "paused", "")
+	}
+}
+
+func (e *Engine) resumeFromNetwork() {
+	e.mu.Lock()
+	var waitChans []chan struct{}
+	for _, r := range e.running {
+		if r.pausedByNetwork && r.doneCh != nil {
+			waitChans = append(waitChans, r.doneCh)
+		}
+	}
+	var ids []string
+	for id := range e.netPausedTasks {
+		if _, mp := e.manualPaused[id]; !mp {
+			ids = append(ids, id)
+		}
+		delete(e.netPausedTasks, id)
+	}
+	e.mu.Unlock()
+
+	if len(waitChans) > 0 {
+		deadline := time.NewTimer(1500 * time.Millisecond)
+		for _, ch := range waitChans {
+			select {
+			case <-ch:
+			case <-deadline.C:
+			}
+		}
+		deadline.Stop()
+	}
+
+	if e.st != nil && len(ids) > 0 {
+		ctx, cancel := context.WithTimeout(context.TODO(), 5*time.Second)
+		for _, id := range ids {
+			if e.IsWifiOnlyBlocked() {
+				break
+			}
+			e.mu.Lock()
+			_, mp := e.manualPaused[id]
+			e.mu.Unlock()
+			if mp {
+				continue
+			}
+			t, err := e.st.GetXferTask(ctx, id)
+			if err != nil {
+				continue
+			}
+			if t.Status == "paused" {
+				_ = e.st.UpdateXferStatus(ctx, id, "queued", "")
+			}
+		}
+		cancel()
+	}
+	e.notifyWake()
 }
 
 func (e *Engine) workerLoop() {
@@ -456,6 +676,9 @@ func (e *Engine) workerLoop() {
 }
 
 func (e *Engine) pickAndExecuteOne() bool {
+	if e.IsWifiOnlyBlocked() {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	tasks, err := e.st.ListXferTasks(ctx, 100)
 	cancel()
@@ -480,6 +703,9 @@ func (e *Engine) pickAndExecuteOne() bool {
 	for i := range tasks {
 		t := &tasks[i]
 		if t.Status != "queued" {
+			continue
+		}
+		if _, mp := e.manualPaused[t.ID]; mp {
 			continue
 		}
 		if _, busy := e.running[t.ID]; busy {
@@ -536,6 +762,8 @@ func (e *Engine) pickAndExecuteOne() bool {
 
 	e.mu.Lock()
 	wasPaused := entry.paused
+	_, stillNetPaused := e.netPausedTasks[picked.ID]
+	_, isManualPaused := e.manualPaused[picked.ID]
 	delete(e.running, picked.ID)
 	e.mu.Unlock()
 	close(entry.doneCh)
@@ -550,9 +778,19 @@ func (e *Engine) pickAndExecuteOne() bool {
 	}
 
 	if wasPaused || errors.Is(runErr, errTaskPaused) {
+		if !isManualPaused && !stillNetPaused && !e.IsWifiOnlyBlocked() {
+			_ = e.st.UpdateXferStatus(finCtx, picked.ID, "queued", "")
+			e.notifyWake()
+			return true
+		}
 		_ = e.st.UpdateXferStatus(finCtx, picked.ID, "paused", "")
 		return true
 	}
+	e.mu.Lock()
+	if e.manualPaused != nil {
+		delete(e.manualPaused, picked.ID)
+	}
+	e.mu.Unlock()
 	if runErr != nil {
 		_ = e.st.UpdateXferStatus(finCtx, picked.ID, "failed", runErr.Error())
 		return true
@@ -578,6 +816,13 @@ func (e *Engine) executeDownload(ctx context.Context, task store.XferTask, entry
 	seqOffset := rt.seqOffset
 	reconnects := rt.reconnects
 	rt.mu.RUnlock()
+
+	isPausedFn := func() bool {
+		return e.checkTaskPaused(task.ID, entry)
+	}
+	if isPausedFn() {
+		return errTaskPaused
+	}
 
 	metaCtx, metaCancel := context.WithTimeout(ctx, 30*time.Second)
 	lk, _, err := e.vfs.ResolveLink(metaCtx, task.VFSPath, make(http.Header))
@@ -662,13 +907,6 @@ func (e *Engine) executeDownload(ctx context.Context, task store.XferTask, entry
 		return err
 	}
 
-	isPausedFn := func() bool {
-		e.mu.Lock()
-		p := entry.paused
-		e.mu.Unlock()
-		return p
-	}
-
 	rangeSupported := true
 	if seqPlay && !tailPrefetched && total > e.tailPrefetch && isVideoFile(task.VFSPath) {
 		tStart := total - e.tailPrefetch
@@ -676,7 +914,10 @@ func (e *Engine) executeDownload(ctx context.Context, task store.XferTask, entry
 		tailCtx, tailCancel := context.WithCancel(ctx)
 		tailRC, tErr := lk.OpenRange(tailCtx, tStart, tLen)
 		if tErr == nil {
-			wrappedTail := newIdleWatchReader(tailCtx, tailRC, e.idleTimeout, isPausedFn)
+			var wrappedTail io.Reader = newIdleWatchReader(tailCtx, tailRC, e.idleTimeout, isPausedFn)
+			if e.throttle != nil {
+				wrappedTail = e.throttle.WrapReader(tailCtx, wrappedTail, DirectionDownload, task.ID)
+			}
 			tailBuf, rErr := io.ReadAll(io.LimitReader(wrappedTail, tLen+1))
 			_ = tailRC.Close()
 			tailCancel()
@@ -764,11 +1005,14 @@ func (e *Engine) executeDownload(ctx context.Context, task store.XferTask, entry
 			wdWg.Add(1)
 			go func(cancelFn context.CancelFunc, connRC io.ReadCloser) {
 				defer wdWg.Done()
-				e.runSlowWatchdog(wdStop, &connBytes, &wdTriggered, cancelFn, connRC)
+				e.runSlowWatchdog(wdStop, &connBytes, &wdTriggered, cancelFn, connRC, task.ID, 1)
 			}(streamCancel, rc)
 		}
 
-		wrappedR := newIdleWatchReader(streamCtx, reader, e.idleTimeout, isPausedFn)
+		var wrappedR io.Reader = newIdleWatchReader(streamCtx, reader, e.idleTimeout, isPausedFn)
+		if e.throttle != nil {
+			wrappedR = e.throttle.WrapReader(streamCtx, wrappedR, DirectionDownload, task.ID)
+		}
 		var streamErr error
 		for {
 			n, rErr := wrappedR.Read(buf)
@@ -858,6 +1102,8 @@ func (e *Engine) runSlowWatchdog(
 	triggered *atomic.Bool,
 	cancelFn context.CancelFunc,
 	rc io.ReadCloser,
+	taskID string,
+	workerShare int,
 ) {
 	grace := e.watchdog.GracePeriod
 	window := e.watchdog.SlowWindow
@@ -916,6 +1162,17 @@ func (e *Engine) runSlowWatchdog(
 			}
 			speed := float64(delta) / dt.Seconds()
 			if speed < float64(minBPS) {
+				if e.throttle != nil {
+					if limBPS := e.throttle.EffectiveLimitBPS(DirectionDownload, taskID); limBPS > 0 {
+						shares := int64(workerShare)
+						if shares < 1 {
+							shares = 1
+						}
+						if limBPS <= minBPS*shares*2 {
+							continue
+						}
+					}
+				}
 				triggered.Store(true)
 				cancelFn()
 				if rc != nil {
@@ -999,6 +1256,13 @@ func (e *Engine) executeUpload(ctx context.Context, task store.XferTask, entry *
 	e.markTaskActive(task.ID, "upload")
 	defer e.markTaskInactive(task.ID)
 
+	isPausedFn := func() bool {
+		return e.checkTaskPaused(task.ID, entry)
+	}
+	if isPausedFn() {
+		return errTaskPaused
+	}
+
 	inFile, err := os.Open(task.LocalPath)
 	if err != nil {
 		return err
@@ -1016,21 +1280,29 @@ func (e *Engine) executeUpload(ctx context.Context, task store.XferTask, entry *
 		return err
 	}
 
-	wrappedR := newIdleWatchReader(ctx, inFile, e.idleTimeout, func() bool {
-		e.mu.Lock()
-		p := entry.paused
-		e.mu.Unlock()
-		return p
-	})
+	wrappedR := newIdleWatchReader(ctx, inFile, e.idleTimeout, isPausedFn)
+	var dst io.Writer = wh
+	if e.throttle != nil {
+		dst = e.throttle.WrapWriter(ctx, wh, DirectionUpload, task.ID)
+	}
 
 	var done int64
 	buf := make([]byte, 128*1024)
 	lastFlush := time.Now()
 	for {
-		n, rErr := wrappedR.Read(buf)
+		readBuf := buf
+		if e.throttle != nil {
+			if sl := e.throttle.suggestedSliceLen(DirectionUpload, task.ID, len(buf)); sl > 0 && sl < len(readBuf) {
+				readBuf = buf[:sl]
+			}
+		}
+		n, rErr := wrappedR.Read(readBuf)
 		if n > 0 {
-			if _, wErr := wh.Write(buf[:n]); wErr != nil {
+			if _, wErr := dst.Write(readBuf[:n]); wErr != nil {
 				_ = wh.Close()
+				if isPausedFn() {
+					return errTaskPaused
+				}
 				return wErr
 			}
 			done += int64(n)

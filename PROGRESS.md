@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 7（V2.1 深度增强）`S7-00` 契约冻结完成，待 3 路并行启动 `S7-01` ∥ `S7-02` ∥ `S7-03`
-- 已完成卡片：44（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00）
-- 待开发卡片：5（S7-01～S7-05）
+- 阶段：切片 7（V2.1 深度增强）`S7-01`～`S7-03` 已合并入 `main`，待执行 `S7-04`
+- 已完成卡片：47（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00～03）
+- 待开发卡片：2（S7-04～S7-05）
 - 进行中：无
 - 阻塞：无
 
@@ -172,3 +172,8 @@
 - 已完成：实现 `core/store/{backup_state,log_prune}.go`（`backup_state` CRUD/失败清单、`PruneOldLogs` 单事务 30/90 天清理与 `RecordBackupOpLog`）、`core/xfer/{backup_cron,backup_ignore}.go`（纯标准库 5 字段 Cron 与默认垃圾+`.gitignore`+自定义规则匹配预览）、升级 `core/xfer/{backup,backup_scheduler}.go`（`ExecuteBackupSpecV2` 流式 SHA-256 校验、仅 Wi-Fi 守卫、`keep|mirror`、`op_log`、3 次单文件重试及 Cron/24h 日志清理调度器），并完善 `core/api/backup_v2_handlers.go`（`schedule_cron`/`confirm_mirror` 强校验与 `state`/`failures`/`preview-ignore` 端点）及全套 `-race` 单测
 - 未完成：跨盘聚合搜索（`file_index_fts`）与 `op_log` 批量审计重试 UI 面板待 `S7-04` 承接
 - 坑：① `cmd/rockpan-core` 与 `core/platform/android/bridge.go` 会将带 30s 超时的启动 `bootCtx` 传入 `xfer.Engine.Start`，`BackupScheduler.Start` 必须忽略带 `Deadline` 的启动 `ctx` 而派生独立生命周期，仅由 `Stop()` 取消并 `wg.Wait()`；② `Engine` 挂载点在 `backup` 档下自带 `MaxRetries=3` 而其他档为 `1`，`BackupScheduler.ReconcilePending` 跟踪异步 `xfer_task` 失败重试时必须按 `ResolveTaskBudget` 返回的 `WorkerRetries` 计次，避免重复乘算或漏补足 3 次
+
+## S7-03 全局/单任务令牌桶上下行限速 + Android 仅 Wi-Fi 传输守卫 ✅ 2026-12-13
+- 已完成：基于已有 `golang.org/x/time/rate` 实现 `core/xfer/throttle.go`（全局+单任务双令牌桶串联、`burst` 步进 `WaitN`、`PrefXferLimits`/`PrefXferWifiOnly` 持久化及切蜂窝挂起/回非计费 Wi-Fi 精准恢复）并接入 `engine.go` 单流读写与 `chunk_download.go` 多线程分片下载；替换 `core/api/throttle_handlers.go` 6 个 `501` 桩并在 `xfer_handlers.go` `XferTaskDTO` 回显 `limit_bps`/`paused_by_network`；升级 `core/platform/android/network_bridge.go` 与 Android 壳（`AndroidManifest.xml` `ACCESS_NETWORK_STATE` + `NetworkMonitor.kt` + `CoreKeepAliveService.kt`）；完善 `ui/src/{api/client.ts,views/TransfersBackupView.vue,views/SettingsView.vue}` 限速与仅 Wi-Fi 守卫面板，全量 `-race` 单测与 Light/Dark 无障碍门禁通过
+- 未完成：无（`S7-04` 跨盘聚合搜索与 `op_log`、`S7-05` `.rpbak` 迁移与 `v2.1.0` 发版待后续卡片承接）
+- 坑：① 令牌桶不可变替换与流封装顺序——每次热调速率重建新 `rate.Limiter` 指针，且 `WrapReader` 须套在 `idleWatchReader` 外层避免低速限流触发 `30s` 空闲超时，同时 `runSlowWatchdog` 在有效限速 `<= 2×minBPS×shares` 时跳过假性重连；② 挂起/恢复与手动暂停并发收敛——`Engine` 独立追踪 `netPausedTasks` 与 `manualPaused`，并在 `Pause`/`Resume`/网络恢复处有界等待 `doneCh` 收尾且在回写前校验 `isManualPaused` 与阻断态，防止旧协程将已恢复任务覆写回 `paused`；③ 无障碍与门禁细节——`a11y-check.mjs` 未 mock 新增限速/策略路由返回 `{}`，前端需做字段容错，且拆分原生任务选择 `<button>` 后不可再设遗漏摘要可见文本的 `aria-label`（否则触发 `label-content-name-mismatch`）

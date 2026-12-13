@@ -125,6 +125,8 @@ export interface XferTaskItem {
   active_chunks?: number
   done_chunks?: number
   total_chunks?: number
+  limit_bps?: number
+  paused_by_network?: boolean
 }
 
 export type XferSpeedTier = 'eco' | 'normal' | 'turbo'
@@ -149,6 +151,20 @@ export interface XferEngineSummary {
   total_upload_bps: number
   active_downloads: number
   active_uploads: number
+}
+
+export interface RateLimitsDTO {
+  global_upload_bps: number
+  global_download_bps: number
+  task_limits?: Record<string, number>
+}
+
+export interface NetworkPolicyDTO {
+  wifi_only: boolean
+  network_type: string
+  metered: boolean
+  paused_by_network: boolean
+  blocked?: boolean
 }
 
 export interface BackupJobItem {
@@ -778,6 +794,45 @@ export const api = {
     return requestJSON('/api/xfer/speed-tier', {
       method: 'POST',
       body: JSON.stringify({ tier })
+    })
+  },
+  getXferLimits(): Promise<RateLimitsDTO> {
+    return requestJSON('/api/xfer/limits')
+  },
+  setXferLimits(body: {
+    global_upload_bps?: number
+    global_download_bps?: number
+  }): Promise<RateLimitsDTO> {
+    return requestJSON('/api/xfer/limits', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  setXferTaskLimit(
+    id: string,
+    limitBPS: number
+  ): Promise<{ ok: boolean; task_id: string; limit_bps: number; limits: RateLimitsDTO }> {
+    return requestJSON(`/api/xfer/tasks/${encodeURIComponent(id)}/limit`, {
+      method: 'POST',
+      body: JSON.stringify({ limit_bps: limitBPS })
+    })
+  },
+  getNetworkPolicy(): Promise<NetworkPolicyDTO> {
+    return requestJSON('/api/xfer/network-policy')
+  },
+  setNetworkPolicy(wifiOnly: boolean): Promise<NetworkPolicyDTO> {
+    return requestJSON('/api/xfer/network-policy', {
+      method: 'POST',
+      body: JSON.stringify({ wifi_only: wifiOnly })
+    })
+  },
+  reportNetworkState(body: {
+    network_type: string
+    metered?: boolean
+  }): Promise<NetworkPolicyDTO> {
+    return requestJSON('/api/xfer/network-state', {
+      method: 'POST',
+      body: JSON.stringify(body)
     })
   },
   createXferTask(body: {

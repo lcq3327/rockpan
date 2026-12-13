@@ -277,10 +277,10 @@ func (e *Engine) tryMultiChunkDownload(
 	partPath string,
 ) (bool, error) {
 	isPausedFn := func() bool {
-		e.mu.Lock()
-		p := entry.paused
-		e.mu.Unlock()
-		return p
+		return e.checkTaskPaused(task.ID, entry)
+	}
+	if isPausedFn() {
+		return true, errTaskPaused
 	}
 
 	if !e.probeRangeSupport(ctx, lk, total, isPausedFn) {
@@ -504,6 +504,7 @@ func (e *Engine) tryMultiChunkDownload(
 					outFile,
 					chunk,
 					buf,
+					workers,
 					isPausedFn,
 					getLink,
 					refreshLink,
@@ -580,6 +581,7 @@ func (e *Engine) downloadSingleChunk(
 	outFile *os.File,
 	chunk store.XferChunk,
 	buf []byte,
+	workerShare int,
 	isPausedFn func() bool,
 	getLink func() *driver.ResolvedLink,
 	refreshLink func(prev *driver.ResolvedLink) (*driver.ResolvedLink, error),
@@ -639,11 +641,14 @@ func (e *Engine) downloadSingleChunk(
 			wdWg.Add(1)
 			go func(cancelFn context.CancelFunc, connRC io.ReadCloser) {
 				defer wdWg.Done()
-				e.runSlowWatchdog(wdStop, &connBytes, &wdTriggered, cancelFn, connRC)
+				e.runSlowWatchdog(wdStop, &connBytes, &wdTriggered, cancelFn, connRC, task.ID, workerShare)
 			}(streamCancel, rc)
 		}
 
-		wrappedR := newIdleWatchReader(streamCtx, reader, e.idleTimeout, isPausedFn)
+		var wrappedR io.Reader = newIdleWatchReader(streamCtx, reader, e.idleTimeout, isPausedFn)
+		if e.throttle != nil {
+			wrappedR = e.throttle.WrapReader(streamCtx, wrappedR, DirectionDownload, task.ID)
+		}
 		var streamErr error
 		for written < chunk.LengthBytes {
 			n, rErr := wrappedR.Read(buf)

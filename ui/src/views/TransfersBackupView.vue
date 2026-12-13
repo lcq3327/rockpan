@@ -9,7 +9,9 @@ import {
   Plus,
   RefreshCw,
   ShieldAlert,
+  SlidersHorizontal,
   Trash2,
+  Wifi,
   X
 } from 'lucide-vue-next'
 import {
@@ -18,6 +20,7 @@ import {
   type BackupJobItem,
   type DriveEntityDTO,
   type MountItem,
+  type NetworkPolicyDTO,
   type XferEngineSummary,
   type XferSpeedTier,
   type XferTaskItem
@@ -58,11 +61,42 @@ const busy = ref(false)
 const speedTier = ref<XferSpeedTier>('normal')
 const activeChunkWorkers = ref(0)
 const tierBusy = ref(false)
+const globalDownKBs = ref(0)
+const globalUpKBs = ref(0)
+const limitsBusy = ref(false)
+const networkPolicy = ref<NetworkPolicyDTO>({
+  wifi_only: false,
+  network_type: 'unknown',
+  metered: false,
+  paused_by_network: false,
+  blocked: false
+})
+const networkPolicyBusy = ref(false)
+const limitTargetTask = ref<XferTaskItem | null>(null)
+const taskLimitKBs = ref(0)
+const taskLimitBusy = ref(false)
 
 const speedTierOptions: SegmentedOption[] = [
   { value: 'eco', label: '省流 ×0.5' },
   { value: 'normal', label: '标准 ×1.0' },
   { value: 'turbo', label: '超载 ×3.0' }
+]
+
+const globalLimitPresets = [
+  { label: '不限速', kbps: 0 },
+  { label: '512 KB/s', kbps: 512 },
+  { label: '2 MB/s', kbps: 2048 },
+  { label: '10 MB/s', kbps: 10240 },
+  { label: '50 MB/s', kbps: 51200 }
+]
+
+const taskLimitPresets = [
+  { label: '跟随全局 (0)', kbps: 0 },
+  { label: '256 KB/s', kbps: 256 },
+  { label: '512 KB/s', kbps: 512 },
+  { label: '1 MB/s', kbps: 1024 },
+  { label: '5 MB/s', kbps: 5120 },
+  { label: '10 MB/s', kbps: 10240 }
 ]
 
 const showBackupSheet = ref(false)
@@ -210,22 +244,64 @@ function defaultMountPrefixForAccount(accId: string): string {
   return '/'
 }
 
+function bytesPerSecToKBs(bps?: number): number {
+  if (!bps || bps <= 0) return 0
+  return Math.round(bps / 1024)
+}
+
+function kbsToBytesPerSec(kbs: number): number {
+  if (!Number.isFinite(kbs) || kbs <= 0) return 0
+  return Math.round(kbs) * 1024
+}
+
+function formatNetworkStatusLabel(pol: NetworkPolicyDTO): string {
+  const typeMap: Record<string, string> = {
+    wifi: 'Wi-Fi',
+    cellular: '蜂窝移动网络',
+    ethernet: '有线网络',
+    none: '无网络连接',
+    unknown: '常规网络'
+  }
+  const base = typeMap[pol.network_type] || '常规网络'
+  return pol.metered ? `${base}（计费）` : base
+}
+
 async function loadData(silent = false) {
   if (!silent) loading.value = true
   try {
-    const [tRes, bRes] = await Promise.all([api.listXferTasks(), api.listBackupJobs()])
-    tasks.value = tRes.tasks
-    backupJobs.value = bRes.jobs
-    if (tRes.speed_tier) {
+    const [tRes, bRes, limRes, polRes] = await Promise.all([
+      api.listXferTasks(),
+      api.listBackupJobs(),
+      api.getXferLimits().catch(() => null),
+      api.getNetworkPolicy().catch(() => null)
+    ])
+    const taskList = Array.isArray(tRes?.tasks) ? tRes.tasks : []
+    const jobList = Array.isArray(bRes?.jobs) ? bRes.jobs : []
+    tasks.value = taskList
+    backupJobs.value = jobList
+    if (tRes?.speed_tier) {
       speedTier.value = tRes.speed_tier
     }
-    if (typeof tRes.active_chunk_workers === 'number') {
+    if (typeof tRes?.active_chunk_workers === 'number') {
       activeChunkWorkers.value = tRes.active_chunk_workers
+    }
+    if (limRes && typeof limRes.global_download_bps === 'number') {
+      globalDownKBs.value = bytesPerSecToKBs(limRes.global_download_bps)
+      globalUpKBs.value = bytesPerSecToKBs(limRes.global_upload_bps)
+    }
+    if (polRes && typeof polRes.wifi_only === 'boolean') {
+      networkPolicy.value = {
+        wifi_only: polRes.wifi_only,
+        network_type: polRes.network_type || 'unknown',
+        metered: Boolean(polRes.metered),
+        paused_by_network: Boolean(polRes.paused_by_network),
+        blocked: Boolean(polRes.blocked ?? polRes.paused_by_network)
+      }
     }
     emit('activeCount', runningOrQueuedCount.value)
     emit('telemetry', {
-      tasks: tRes.tasks,
-      summary: tRes.summary ?? null
+      tasks: taskList,
+      summary: tRes?.summary ?? null
     })
   } catch (err) {
     if (!silent) {
@@ -278,6 +354,99 @@ async function handleChangeSpeedTier(val: string) {
     emit('notify', 'error', err instanceof Error ? err.message : '切换分片并发倍率失败')
   } finally {
     tierBusy.value = false
+  }
+}
+
+async function handleSaveGlobalLimits() {
+  if (limitsBusy.value) return
+  limitsBusy.value = true
+  try {
+    const downBPS = kbsToBytesPerSec(globalDownKBs.value)
+    const upBPS = kbsToBytesPerSec(globalUpKBs.value)
+    const res = await api.setXferLimits({
+      global_download_bps: downBPS,
+      global_upload_bps: upBPS
+    })
+    globalDownKBs.value = bytesPerSecToKBs(res.global_download_bps)
+    globalUpKBs.value = bytesPerSecToKBs(res.global_upload_bps)
+    if (res.global_download_bps === 0 && res.global_upload_bps === 0) {
+      emit('notify', 'info', '已取消全局上下行限速，恢复全速传输')
+    } else {
+      emit(
+        'notify',
+        'success',
+        `全局限速已热更新：下载 ${res.global_download_bps > 0 ? formatSpeed(res.global_download_bps) : '不限速'} / 上传 ${res.global_upload_bps > 0 ? formatSpeed(res.global_upload_bps) : '不限速'}`
+      )
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '更新全局限速失败')
+  } finally {
+    limitsBusy.value = false
+  }
+}
+
+async function applyGlobalLimitPreset(kbps: number) {
+  globalDownKBs.value = kbps
+  globalUpKBs.value = kbps
+  await handleSaveGlobalLimits()
+}
+
+async function handleToggleWifiOnly(enabled: boolean) {
+  if (networkPolicyBusy.value) return
+  networkPolicyBusy.value = true
+  try {
+    const res = await api.setNetworkPolicy(enabled)
+    networkPolicy.value = {
+      wifi_only: res.wifi_only,
+      network_type: res.network_type || 'unknown',
+      metered: Boolean(res.metered),
+      paused_by_network: Boolean(res.paused_by_network),
+      blocked: Boolean(res.blocked ?? res.paused_by_network)
+    }
+    if (res.wifi_only) {
+      emit(
+        'notify',
+        res.paused_by_network ? 'warn' : 'success',
+        res.paused_by_network
+          ? '已开启「仅 Wi-Fi」：当前处于计费或移动网络，已自动挂起队列'
+          : '已开启「仅 Wi-Fi 自动传输与备份」守卫'
+      )
+    } else {
+      emit('notify', 'info', '已关闭「仅 Wi-Fi」限制，恢复当前网络下自动传输')
+    }
+    await loadData(true)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '切换仅 Wi-Fi 守卫失败')
+  } finally {
+    networkPolicyBusy.value = false
+  }
+}
+
+function openTaskLimitSheet(t: XferTaskItem) {
+  limitTargetTask.value = t
+  taskLimitKBs.value = bytesPerSecToKBs(t.limit_bps)
+}
+
+async function handleSaveTaskLimit() {
+  const t = limitTargetTask.value
+  if (!t || taskLimitBusy.value) return
+  taskLimitBusy.value = true
+  try {
+    const bps = kbsToBytesPerSec(taskLimitKBs.value)
+    await api.setXferTaskLimit(t.id, bps)
+    limitTargetTask.value = null
+    emit(
+      'notify',
+      bps > 0 ? 'success' : 'info',
+      bps > 0
+        ? `已将「${taskTitle(t)}」限速设置为 ${formatSpeed(bps)}`
+        : `已取消「${taskTitle(t)}」单任务限速，回退全局配额`
+    )
+    await loadData(true)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '设置单任务限速失败')
+  } finally {
+    taskLimitBusy.value = false
   }
 }
 
@@ -678,17 +847,26 @@ function taskTitle(t: XferTaskItem): string {
 function taskSummaryLine(t: XferTaskItem): string {
   const pct = `${progressPercent(t)}%`
   const driveName = readableDriveName(t.account_id, t.vfs_path)
+  const limitLabel = (t.limit_bps ?? 0) > 0 ? `限速 ${formatSpeed(t.limit_bps)}` : ''
   if (t.status === 'running') {
     const spd = formatSpeed(t.speed_bps)
     const eta = formatETA(t.eta_sec)
     const parts = [driveName, spd || `${pct} · 传输中`]
     if (eta) parts.push(eta)
+    if (limitLabel) parts.push(limitLabel)
     if ((t.active_chunks ?? 0) > 1) parts.push(`${t.active_chunks} 路分片`)
     if (t.direction === 'download' && t.playable) parts.push('边下边播就绪')
     return parts.join(' · ')
   }
-  if (t.status === 'queued') return `${driveName} · ${pct} · 排队中`
-  if (t.status === 'paused') return `${driveName} · ${pct} · 已暂停`
+  if (t.status === 'queued') {
+    return limitLabel ? `${driveName} · ${pct} · 排队中 · ${limitLabel}` : `${driveName} · ${pct} · 排队中`
+  }
+  if (t.status === 'paused') {
+    const base = t.paused_by_network
+      ? `${driveName} · ${pct} · 仅 Wi-Fi 自动挂起`
+      : `${driveName} · ${pct} · 已暂停`
+    return limitLabel ? `${base} · ${limitLabel}` : base
+  }
   if (t.status === 'done') return `${driveName} · ${formatBytes(t.total_bytes)} · 已完成`
   return `${driveName} · ${pct} · 失败（点此查看详情）`
 }
@@ -770,6 +948,96 @@ function taskSummaryLine(t: XferTaskItem): string {
       </div>
     </div>
 
+    <!-- S7-03：全局上下行令牌桶限速与仅 Wi-Fi 网络守卫 -->
+    <section v-if="activeSegment !== 'backup'" class="rp-throttle-card" aria-label="全局限速与仅 Wi-Fi 传输守卫">
+      <div v-if="networkPolicy.paused_by_network" class="rp-throttle-card__alert" role="status">
+        <ShieldAlert :size="15" :stroke-width="1.6" />
+        <span>
+          已自动挂起传输与备份队列：当前处于{{ formatNetworkStatusLabel(networkPolicy) }}，连回非计费 Wi-Fi 后将自动恢复。
+        </span>
+      </div>
+
+      <div class="rp-throttle-card__top">
+        <div class="rp-throttle-card__wifi">
+          <div class="rp-throttle-card__title">
+            <Wifi :size="16" :stroke-width="1.6" class="rp-speed-tier-card__icon" />
+            <span>仅 Wi-Fi 自动传输与备份</span>
+            <span
+              class="rp-throttle-card__net-badge rp-tabular"
+              :class="{ 'rp-throttle-card__net-badge--blocked': networkPolicy.paused_by_network }"
+            >
+              {{ formatNetworkStatusLabel(networkPolicy) }}
+            </span>
+          </div>
+          <p class="rp-speed-tier-card__desc">
+            开启后，检测到蜂窝移动网络或计费连接时自动暂停在途队列，连回非计费 Wi-Fi 仅恢复网络挂起任务。
+          </p>
+        </div>
+        <RpSwitch
+          :model-value="networkPolicy.wifi_only"
+          :disabled="networkPolicyBusy"
+          label="仅 Wi-Fi 自动传输与备份"
+          @update:model-value="handleToggleWifiOnly"
+        />
+      </div>
+
+      <div class="rp-throttle-card__limits">
+        <div class="rp-throttle-card__inputs">
+          <div class="rp-throttle-card__field">
+            <label class="rp-label" for="xfer-global-down-kb">全局下载限速 (KB/s，0 不限速)</label>
+            <input
+              id="xfer-global-down-kb"
+              v-model.number="globalDownKBs"
+              type="number"
+              min="0"
+              step="64"
+              class="rp-input rp-tabular"
+              :disabled="limitsBusy"
+            />
+          </div>
+          <div class="rp-throttle-card__field">
+            <label class="rp-label" for="xfer-global-up-kb">全局上传限速 (KB/s，0 不限速)</label>
+            <input
+              id="xfer-global-up-kb"
+              v-model.number="globalUpKBs"
+              type="number"
+              min="0"
+              step="64"
+              class="rp-input rp-tabular"
+              :disabled="limitsBusy"
+            />
+          </div>
+          <div class="rp-throttle-card__apply">
+            <button
+              type="button"
+              class="rp-btn rp-btn--primary"
+              :disabled="limitsBusy"
+              @click="handleSaveGlobalLimits"
+            >
+              应用限速
+            </button>
+          </div>
+        </div>
+
+        <div class="rp-throttle-card__presets" role="group" aria-label="全局上下行限速预设">
+          <button
+            v-for="preset in globalLimitPresets"
+            :key="preset.kbps"
+            type="button"
+            class="rp-limit-chip rp-tabular"
+            :class="{
+              'rp-limit-chip--active':
+                globalDownKBs === preset.kbps && globalUpKBs === preset.kbps
+            }"
+            :disabled="limitsBusy"
+            @click="applyGlobalLimitPreset(preset.kbps)"
+          >
+            {{ preset.label }}
+          </button>
+        </div>
+      </div>
+    </section>
+
     <!-- 本地 -> 网盘单向增量备份规则（D-003） -->
     <RpInsetList
       v-if="activeSegment === 'backup'"
@@ -825,39 +1093,50 @@ function taskSummaryLine(t: XferTaskItem): string {
         :key="t.id"
         class="rp-task-item"
         :class="{ 'rp-task-item--selected': selectedTaskId === t.id }"
-        role="button"
-        tabindex="0"
-        :aria-label="`查看任务详情：${taskTitle(t)}`"
-        @click="emit('selectTask', t)"
-        @keydown.enter="emit('selectTask', t)"
-        @keydown.space.prevent="emit('selectTask', t)"
       >
-        <div class="rp-task-item__lead" aria-hidden="true">
-          <ArrowUpFromLine
-            v-if="t.direction === 'upload'"
-            :size="18"
-            :stroke-width="1.6"
-            class="rp-task-item__icon"
-          />
-          <ArrowDownToLine
-            v-else
-            :size="18"
-            :stroke-width="1.6"
-            class="rp-task-item__icon"
-          />
-        </div>
-
-        <div class="rp-task-item__info">
-          <div class="rp-task-item__name">{{ taskTitle(t) }}</div>
-          <div
-            class="rp-task-item__meta rp-tabular"
-            :class="{ 'rp-task-item__meta--err': t.status === 'failed' }"
-          >
-            {{ taskSummaryLine(t) }}
+        <button
+          type="button"
+          class="rp-task-item__select"
+          @click="emit('selectTask', t)"
+        >
+          <div class="rp-task-item__lead" aria-hidden="true">
+            <ArrowUpFromLine
+              v-if="t.direction === 'upload'"
+              :size="18"
+              :stroke-width="1.6"
+              class="rp-task-item__icon"
+            />
+            <ArrowDownToLine
+              v-else
+              :size="18"
+              :stroke-width="1.6"
+              class="rp-task-item__icon"
+            />
           </div>
-        </div>
 
-        <div class="rp-task-item__actions" @click.stop>
+          <div class="rp-task-item__info">
+            <div class="rp-task-item__name">{{ taskTitle(t) }}</div>
+            <div
+              class="rp-task-item__meta rp-tabular"
+              :class="{ 'rp-task-item__meta--err': t.status === 'failed' }"
+            >
+              {{ taskSummaryLine(t) }}
+            </div>
+          </div>
+        </button>
+
+        <div class="rp-task-item__actions">
+          <button
+            v-if="t.status !== 'done'"
+            type="button"
+            class="rp-task-item__tool"
+            :class="{ 'rp-task-item__tool--active': (t.limit_bps ?? 0) > 0 }"
+            :disabled="busy"
+            :aria-label="`调节单任务限速：${taskTitle(t)}`"
+            @click="openTaskLimitSheet(t)"
+          >
+            <SlidersHorizontal :size="16" :stroke-width="1.6" />
+          </button>
           <RpProgressRing
             :percent="progressPercent(t)"
             :status="t.status"
@@ -1221,6 +1500,61 @@ function taskSummaryLine(t: XferTaskItem): string {
       </template>
     </RpSheet>
 
+    <!-- 单任务令牌桶限速调整 Sheet -->
+    <RpSheet
+      :open="Boolean(limitTargetTask)"
+      title="调整单任务传输限速"
+      @close="limitTargetTask = null"
+    >
+      <template v-if="limitTargetTask">
+        <p class="rp-del-sheet__desc">
+          为「{{ taskTitle(limitTargetTask) }}」（{{
+            limitTargetTask.direction === 'upload' ? '上传' : '下载'
+          }}）设定独立速率上限。设为 0 时跟随全局限速，实际速率取单任务与全局中的较小值。
+        </p>
+
+        <div>
+          <label class="rp-label" for="tk-single-limit-kb">单任务限速 (KB/s，0 表示跟随全局)</label>
+          <input
+            id="tk-single-limit-kb"
+            v-model.number="taskLimitKBs"
+            type="number"
+            min="0"
+            step="64"
+            class="rp-input rp-tabular"
+            :disabled="taskLimitBusy"
+          />
+        </div>
+
+        <div class="rp-throttle-card__presets" role="group" aria-label="单任务限速快捷预设">
+          <button
+            v-for="preset in taskLimitPresets"
+            :key="preset.kbps"
+            type="button"
+            class="rp-limit-chip rp-tabular"
+            :class="{ 'rp-limit-chip--active': taskLimitKBs === preset.kbps }"
+            :disabled="taskLimitBusy"
+            @click="taskLimitKBs = preset.kbps"
+          >
+            {{ preset.label }}
+          </button>
+        </div>
+      </template>
+      <template #footer>
+        <button type="button" class="rp-btn rp-btn--ghost" @click="limitTargetTask = null">
+          取消
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary"
+          :disabled="taskLimitBusy"
+          @click="handleSaveTaskLimit"
+        >
+          保存单任务限速
+        </button>
+      </template>
+    </RpSheet>
+
     <!-- 可复用云端 / 本地安全目录与多文件选择器 Sheet -->
     <RpFileBrowserSheet
       :open="pickerState.open"
@@ -1280,11 +1614,10 @@ function taskSummaryLine(t: XferTaskItem): string {
 .rp-task-item {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2);
   min-height: 4rem;
-  padding: var(--space-3) var(--space-4);
+  padding: var(--space-2) var(--space-3);
   border-bottom: 1px solid var(--color-separator);
-  cursor: pointer;
   transition: background-color var(--dur-fast) var(--ease-press);
 }
 
@@ -1300,7 +1633,23 @@ function taskSummaryLine(t: XferTaskItem): string {
   background-color: var(--color-accent-tint);
 }
 
-.rp-task-item:focus-visible {
+.rp-task-item__select {
+  flex: 1;
+  min-width: 0;
+  min-height: 3rem;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-1);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-task-item__select:focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: -2px;
 }
@@ -1351,7 +1700,8 @@ function taskSummaryLine(t: XferTaskItem): string {
   flex-shrink: 0;
 }
 
-.rp-task-item__del {
+.rp-task-item__del,
+.rp-task-item__tool {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1366,12 +1716,19 @@ function taskSummaryLine(t: XferTaskItem): string {
     color var(--dur-fast) var(--ease-press);
 }
 
+.rp-task-item__tool:hover:not(:disabled),
+.rp-task-item__tool--active {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
 .rp-task-item__del:hover:not(:disabled) {
   background-color: var(--color-red-tint);
   color: var(--color-red-text);
 }
 
-.rp-task-item__del:disabled {
+.rp-task-item__del:disabled,
+.rp-task-item__tool:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -1574,5 +1931,118 @@ function taskSummaryLine(t: XferTaskItem): string {
   color: var(--color-orange-text);
   font-size: var(--text-caption);
   font-weight: 500;
+}
+
+.rp-throttle-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: 0 0 var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-throttle-card__alert {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.rp-throttle-card__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.rp-throttle-card__wifi {
+  flex: 1;
+  min-width: 15rem;
+}
+
+.rp-throttle-card__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-subheadline);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-throttle-card__net-badge {
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.rp-throttle-card__net-badge--blocked {
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
+}
+
+.rp-throttle-card__limits {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-separator);
+}
+
+.rp-throttle-card__inputs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+}
+
+.rp-throttle-card__field {
+  flex: 1;
+  min-width: 12rem;
+}
+
+.rp-throttle-card__apply {
+  display: flex;
+  align-items: flex-end;
+}
+
+.rp-throttle-card__presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.rp-limit-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.75rem;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-label-secondary);
+  font-size: var(--text-footnote);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.rp-limit-chip--active {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+  font-weight: 600;
 }
 </style>

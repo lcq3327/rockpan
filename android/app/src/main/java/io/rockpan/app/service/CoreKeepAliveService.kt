@@ -28,6 +28,7 @@ class CoreKeepAliveService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val consecutiveFailures = AtomicInteger(0)
     private var wakeLock: PowerManager.WakeLock? = null
+    private var networkMonitor: NetworkMonitor? = null
 
     private val healthTickRunnable = object : Runnable {
         override fun run() {
@@ -41,11 +42,13 @@ class CoreKeepAliveService : Service() {
         ensureChannel()
         startForeground(NOTIFICATION_ID, buildNotification(0, "正在初始化加密保险箱与挂载核心..."))
         acquireLightWakeLock()
+        networkMonitor = NetworkMonitor(applicationContext, worker).also { it.start() }
 
         worker.execute {
             runCatching {
                 CoreBridge.ensureStarted(applicationContext, foregroundRunning = true)
                 CoreBridge.syncRuntimeHints(applicationContext, foregroundRunning = true)
+                networkMonitor?.pushCurrentState(force = true)
                 checkHealthAndSelfHeal()
             }
         }
@@ -61,6 +64,8 @@ class CoreKeepAliveService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(healthTickRunnable)
+        networkMonitor?.stop()
+        networkMonitor = null
         releaseWakeLock()
         worker.shutdownNow()
         super.onDestroy()
@@ -89,6 +94,7 @@ class CoreKeepAliveService : Service() {
                 consecutiveFailures.set(0)
                 runCatching {
                     CoreBridge.restartCore(applicationContext, foregroundRunning = true)
+                    networkMonitor?.pushCurrentState(force = true)
                     updateNotification(0, "已完成核心自动自愈重连")
                 }
             }

@@ -1,8 +1,6 @@
 package android
 
 import (
-	"strings"
-
 	"github.com/lcq3327/rockpan/core/xfer"
 )
 
@@ -21,21 +19,11 @@ type NetworkStateSnapshot struct {
 	NetworkType     string `json:"network_type"`
 	Metered         bool   `json:"metered"`
 	PausedByNetwork bool   `json:"paused_by_network"`
+	Blocked         bool   `json:"blocked"`
 }
 
 func normalizeAndroidNetType(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case NetworkTypeWiFi, "wi-fi":
-		return NetworkTypeWiFi
-	case NetworkTypeCellular, "mobile", "4g", "5g":
-		return NetworkTypeCellular
-	case NetworkTypeEthernet, "eth":
-		return NetworkTypeEthernet
-	case NetworkTypeNone, "offline":
-		return NetworkTypeNone
-	default:
-		return NetworkTypeUnknown
-	}
+	return xfer.NormalizeNetworkType(raw)
 }
 
 func handleSetNetworkBridge(eng *xfer.Engine, req BridgeRequest) string {
@@ -56,5 +44,6 @@ func handleSetNetworkBridge(eng *xfer.Engine, req BridgeRequest) string {
 		NetworkType:     pol.NetworkType,
 		Metered:         pol.Metered,
 		PausedByNetwork: pol.PausedByNetwork,
+		Blocked:         eng.IsWifiOnlyBlocked(),
 	})
 }

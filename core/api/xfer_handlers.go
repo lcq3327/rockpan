@@ -23,9 +23,11 @@ type XferTaskDTO struct {
 	Playable       bool  `json:"playable"`
 	PlayableBytes  int64 `json:"playable_bytes"`
 	TailPrefetched bool  `json:"tail_prefetched"`
-	ActiveChunks   int   `json:"active_chunks"`
-	DoneChunks     int   `json:"done_chunks"`
-	TotalChunks    int   `json:"total_chunks"`
+	ActiveChunks    int   `json:"active_chunks"`
+	DoneChunks      int   `json:"done_chunks"`
+	TotalChunks     int   `json:"total_chunks"`
+	LimitBPS        int64 `json:"limit_bps,omitempty"`
+	PausedByNetwork bool  `json:"paused_by_network,omitempty"`
 }
 
 func (s *Server) handleListXferTasks(w http.ResponseWriter, r *http.Request) {
@@ -51,21 +53,27 @@ func (s *Server) handleListXferTasks(w http.ResponseWriter, r *http.Request) {
 	for i, t := range tasks {
 		tel := telMap[t.ID]
 		var totC, doneC, actC int
+		var limitBPS int64
+		var pausedByNet bool
 		if s.cfg.Xfer != nil {
 			totC, doneC, actC = s.cfg.Xfer.TaskChunkStats(t.ID)
+			limitBPS = s.cfg.Xfer.GetTaskRateLimit(t.ID)
+			pausedByNet = t.Status == "paused" && s.cfg.Xfer.IsTaskPausedByNetwork(t.ID)
 		}
 		dtos[i] = XferTaskDTO{
-			XferTask:       t,
-			SpeedBPS:       tel.SpeedBPS,
-			ETASec:         tel.ETASec,
-			Reconnects:     tel.Reconnects,
-			SequentialPlay: tel.SequentialPlay,
-			Playable:       tel.Playable,
-			PlayableBytes:  tel.PlayableBytes,
-			TailPrefetched: tel.TailPrefetched,
-			ActiveChunks:   actC,
-			DoneChunks:     doneC,
-			TotalChunks:    totC,
+			XferTask:        t,
+			SpeedBPS:        tel.SpeedBPS,
+			ETASec:          tel.ETASec,
+			Reconnects:      tel.Reconnects,
+			SequentialPlay:  tel.SequentialPlay,
+			Playable:        tel.Playable,
+			PlayableBytes:   tel.PlayableBytes,
+			TailPrefetched:  tel.TailPrefetched,
+			ActiveChunks:    actC,
+			DoneChunks:      doneC,
+			TotalChunks:     totC,
+			LimitBPS:        limitBPS,
+			PausedByNetwork: pausedByNet,
 		}
 	}
 	speedTier := xfer.SpeedTierNormal
