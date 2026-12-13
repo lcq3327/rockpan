@@ -304,11 +304,12 @@ static const IID RP_IID_WebRespReceived = {0x7DE9898A,0x24F5,0x40C3,{0xA2,0xDE,0
 static const IID RP_IID_GetContentCompleted = {0x875738E1,0x9FA2,0x40E3,{0x8B,0x74,0x2E,0x89,0x72,0xDD,0x6F,0xE7}};
 static const IID RP_IID_WebMsgReceived = {0x57213F19,0x00E6,0x49FA,{0x8E,0x07,0x89,0x8E,0xA0,0x1E,0xCB,0xD2}};
 
-#define RP_WM_CLOSE_OK   (WM_APP + 1)
-#define RP_WM_INIT_FAIL  (WM_APP + 2)
-#define RP_TIMER_COOKIES 1
-#define RP_MAX_ORIGINS   16
-#define RP_MAX_BODY_CAP  (256 * 1024)
+#define RP_WM_CLOSE_OK        (WM_APP + 1)
+#define RP_WM_INIT_FAIL       (WM_APP + 2)
+#define RP_TIMER_COOKIES      1
+#define RP_TIMER_HEADLESS_TTL 2
+#define RP_MAX_ORIGINS        16
+#define RP_MAX_BODY_CAP       (256 * 1024)
 
 typedef struct RP_CaptureState RP_CaptureState;
 
@@ -328,6 +329,7 @@ struct RP_CaptureState {
 	LPWSTR initScript;
 	LPWSTR origins[RP_MAX_ORIGINS];
 	int originCount;
+	int headless;
 	int initFailed;
 	int closing;
 	RP_ICoreWebView2Controller *ctrl;
@@ -713,6 +715,9 @@ static HRESULT STDMETHODCALLTYPE rp_ctrl_completed_invoke(void *This, HRESULT re
 	}
 
 	SetTimer(st->hwnd, RP_TIMER_COOKIES, 750, NULL);
+	if (st->headless) {
+		SetTimer(st->hwnd, RP_TIMER_HEADLESS_TTL, 300000, NULL);
+	}
 	goWV2OnReady(st->sessID, (uintptr_t)st->hwnd);
 	return S_OK;
 }
@@ -823,6 +828,9 @@ static LRESULT CALLBACK rp_wv2_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 	case WM_TIMER:
 		if (wParam == RP_TIMER_COOKIES && st) {
 			rp_poll_all_cookies(st);
+		} else if (wParam == RP_TIMER_HEADLESS_TTL && st) {
+			st->closing = 1;
+			DestroyWindow(hwnd);
 		}
 		return 0;
 	case RP_WM_INIT_FAIL:
@@ -839,6 +847,7 @@ static LRESULT CALLBACK rp_wv2_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 		return 0;
 	case WM_DESTROY:
 		KillTimer(hwnd, RP_TIMER_COOKIES);
+		KillTimer(hwnd, RP_TIMER_HEADLESS_TTL);
 		if (st) {
 			st->closing = 1;
 			if (st->cookieMgr) {
@@ -879,6 +888,7 @@ static int rp_wv2_run(
 	const char *userDataUTF8,
 	const char *scriptUTF8,
 	const char *originsUTF8,
+	int headless,
 	uintptr_t *outHWND
 ) {
 	HRESULT comHr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -897,6 +907,7 @@ static int rp_wv2_run(
 	RP_CaptureState st;
 	ZeroMemory(&st, sizeof(st));
 	st.sessID = sessID;
+	st.headless = headless ? 1 : 0;
 	st.targetURL = rp_utf8_to_wide(urlUTF8);
 	st.initScript = rp_utf8_to_wide(scriptUTF8);
 	LPWSTR wTitle = rp_utf8_to_wide(titleUTF8);
@@ -919,12 +930,27 @@ static int rp_wv2_run(
 		}
 	}
 
+	DWORD exStyle = 0;
+	DWORD winStyle = WS_OVERLAPPEDWINDOW;
+	int winX = CW_USEDEFAULT;
+	int winY = CW_USEDEFAULT;
+	int winW = 980;
+	int winH = 720;
+	if (st.headless) {
+		exStyle = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+		winStyle = WS_POPUP;
+		winX = -32000;
+		winY = -32000;
+		winW = 1024;
+		winH = 768;
+	}
+
 	HWND hwnd = CreateWindowExW(
-		0,
+		exStyle,
 		clsName,
 		wTitle ? wTitle : L"RockPan Login",
-		WS_OVERLAPPEDWINDOW,
-		CW_USEDEFAULT, CW_USEDEFAULT, 980, 720,
+		winStyle,
+		winX, winY, winW, winH,
 		NULL, NULL, hInst, NULL
 	);
 	if (wTitle) free(wTitle);
@@ -956,8 +982,10 @@ static int rp_wv2_run(
 	}
 	rp_release(envHandler);
 
-	ShowWindow(hwnd, SW_SHOW);
-	UpdateWindow(hwnd);
+	if (!st.headless) {
+		ShowWindow(hwnd, SW_SHOW);
+		UpdateWindow(hwnd);
+	}
 
 	MSG msg;
 	while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -979,6 +1007,8 @@ import "C"
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -995,14 +1025,17 @@ import (
 )
 
 type nativeCaptureRuntime struct {
-	mu           sync.Mutex
-	spec         api.LoginHelperSpec
-	hwnd         atomic.Uintptr
-	ready        atomic.Bool
-	delivered    sync.Once
-	cookies      map[string]api.NativeCapturedCookie
-	pendingResps map[uintptr]*pendingRespMeta
-	deliverDone  chan struct{}
+	mu            sync.Mutex
+	qrMu          sync.Mutex
+	lastQRHash    string
+	spec          api.LoginHelperSpec
+	hwnd          atomic.Uintptr
+	ready         atomic.Bool
+	credDelivered atomic.Bool
+	delivered     sync.Once
+	cookies       map[string]api.NativeCapturedCookie
+	pendingResps  map[uintptr]*pendingRespMeta
+	deliverDone   chan struct{}
 }
 
 type pendingRespMeta struct {
@@ -1055,7 +1088,7 @@ func runNativeWebView2Capture(spec api.LoginHelperSpec) error {
 	cTitle := C.CString(spec.Title)
 	cURL := C.CString(spec.TargetURL)
 	cUserData := C.CString(userDataDir)
-	cScript := C.CString(buildCaptureScript(spec.Provider))
+	cScript := C.CString(buildCaptureScript(spec.Provider, spec.HeadlessQR))
 	cOrigins := C.CString(strings.Join(origins, "\n"))
 	defer func() {
 		C.free(unsafe.Pointer(cTitle))
@@ -1065,6 +1098,11 @@ func runNativeWebView2Capture(spec api.LoginHelperSpec) error {
 		C.free(unsafe.Pointer(cOrigins))
 	}()
 
+	var headlessFlag C.int
+	if spec.HeadlessQR {
+		headlessFlag = 1
+	}
+
 	var hwndVal C.uintptr_t
 	rc := C.rp_wv2_run(
 		C.uintptr_t(sessID),
@@ -1073,6 +1111,7 @@ func runNativeWebView2Capture(spec api.LoginHelperSpec) error {
 		cUserData,
 		cScript,
 		cOrigins,
+		headlessFlag,
 		&hwndVal,
 	)
 	rt.hwnd.Store(uintptr(hwndVal))
@@ -1268,8 +1307,54 @@ func goWV2OnWebMessage(sessID C.uintptr_t, msgUTF8 *C.char) {
 	if json.Unmarshal(raw, &m) != nil || len(m) == 0 {
 		return
 	}
+	if ev, _ := m["event"].(string); ev == "qr_update" {
+		qrDataURL, _ := m["qr_data_url"].(string)
+		scanState, _ := m["scan_state"].(string)
+		if !strings.HasPrefix(strings.ToLower(qrDataURL), "data:image/") || len(qrDataURL) > 384*1024 {
+			return
+		}
+		sum := sha256.Sum256([]byte(qrDataURL + "|" + scanState))
+		hashHex := hex.EncodeToString(sum[:])
+
+		rt.qrMu.Lock()
+		if hashHex == rt.lastQRHash || rt.credDelivered.Load() {
+			rt.qrMu.Unlock()
+			return
+		}
+		rt.lastQRHash = hashHex
+		rt.qrMu.Unlock()
+
+		go rt.postQRUpdate(qrDataURL, scanState)
+		return
+	}
 	m["capture_source"] = "webview2_webmessage"
 	rt.deliverRawMap(m)
+}
+
+func (rt *nativeCaptureRuntime) postQRUpdate(qrDataURL, scanState string) {
+	if rt.credDelivered.Load() {
+		return
+	}
+	payload, err := json.Marshal(map[string]any{
+		"event":       "qr_update",
+		"qr_data_url": qrDataURL,
+		"scan_state":  scanState,
+	})
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, rt.spec.DeliverURL, bytes.NewReader(payload))
+	if reqErr != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-RockPan-IPC", rt.spec.IPCKey)
+	resp, doErr := (&http.Client{Timeout: 8 * time.Second}).Do(req)
+	if doErr == nil {
+		_ = resp.Body.Close()
+	}
 }
 
 func shouldInspectResponseBody(rawURL string, statusCode int, respHdrs map[string]string) bool {
@@ -1351,6 +1436,7 @@ func (rt *nativeCaptureRuntime) processEventAndCheck(ev api.NativeCaptureEvent) 
 
 func (rt *nativeCaptureRuntime) deliverRawMap(payload map[string]any) {
 	rt.delivered.Do(func() {
+		rt.credDelivered.Store(true)
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			return

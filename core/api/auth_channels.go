@@ -389,7 +389,7 @@ type oauthLinkSession struct {
 	mu           sync.Mutex
 	id           string
 	driverName   string
-	mode         string // local_oauth | public_portal | official_web
+	mode         string // local_oauth | official_web
 	authURL      string
 	redirectURI  string
 	qrDataURL    string
@@ -437,6 +437,7 @@ type oauthLinkStartRequest struct {
 	Driver       string `json:"driver"`
 	Label        string `json:"label"`
 	Proxy        string `json:"proxy"`
+	UseProxy     *bool  `json:"use_proxy"`
 	UseOnlineAPI bool   `json:"use_online_api"`
 	EnableBackup bool   `json:"enable_backup"`
 	AutoMount    bool   `json:"auto_mount"`
@@ -474,14 +475,12 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 	if req.Yun139Type == "" || req.Yun139Type == "personal" {
 		req.Yun139Type = "personal_new"
 	}
+	effectiveProxy, forceDirect := s.resolveEffectiveLoginProxy(r.Context(), drvName, req.Proxy, req.UseProxy)
 	proxyAutoDetected := false
-	if drvName == gdrive.DriverName && strings.TrimSpace(req.Proxy) == "" {
+	if drvName == gdrive.DriverName && effectiveProxy == "" && !forceDirect {
 		if det := s.detectLocalProxies(r.Context()); det.Found && strings.TrimSpace(det.Recommended) != "" {
-			req.Proxy = det.Recommended
+			effectiveProxy = det.Recommended
 			proxyAutoDetected = true
-		} else {
-			writeJSONError(w, http.StatusBadRequest, "未探测到可用的本机代理，请先启动代理软件或手动填写 HTTP/SOCKS5 代理地址")
-			return
 		}
 	}
 
@@ -490,7 +489,7 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 		id:                "olink-" + sidSuffix,
 		driverName:        drvName,
 		label:             strings.TrimSpace(req.Label),
-		proxyURL:          strings.TrimSpace(req.Proxy),
+		proxyURL:          effectiveProxy,
 		proxyAutoDetected: proxyAutoDetected,
 		useOnlineAPI:      req.UseOnlineAPI,
 		enableBackup:      req.EnableBackup,
@@ -502,28 +501,15 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 		state:             "waiting",
 	}
 
-	cid := strings.TrimSpace(req.ClientID)
-	csec := strings.TrimSpace(req.ClientSec)
-	workerURL := ""
-	usedPrivate := false
-	if (drvName == baidu.DriverName || drvName == gdrive.DriverName) && cid == "" && csec == "" && !req.UseOnlineAPI {
-		defaults := auth.CurrentOAuthDefaults()
-		var appCfg auth.OAuthAppConfig
-		if drvName == baidu.DriverName {
-			appCfg = defaults.Baidu
-		} else {
-			appCfg = defaults.Google
-		}
-		switch {
-		case appCfg.HasDirectCredentials():
-			cid = appCfg.ClientID
-			csec = appCfg.ClientSecret
-			usedPrivate = true
-		case appCfg.HasWorkerFlow():
-			cid = appCfg.ClientID
-			workerURL = appCfg.WorkerURL
-			usedPrivate = true
-		}
+	var cid, csec, workerURL string
+	var usedPrivate bool
+	if drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == aliyundrive.DriverName {
+		resolved := s.resolveOAuthAppCredentials(r.Context(), drvName, req.ClientID, req.ClientSec)
+		defer resolved.Wipe()
+		cid = resolved.ClientID
+		csec = string(resolved.ClientSecBuf)
+		workerURL = resolved.WorkerURL
+		usedPrivate = resolved.Source == "builtin" || resolved.Source == "vault"
 	}
 
 	switch {
@@ -560,7 +546,7 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 			sess.authURL = gdrive.BuildAuthorizeURL(cid, redirectURI, stateNonce, challenge)
 		}
 		sess.qrDataURL = encodeQRDataURL(sess.authURL)
-		sess.message = "请复制认证链接或在浏览器打开完成授权；若浏览器未能自动跳回，可直接把跳转后的地址栏链接粘贴到下方完成绑定"
+		sess.message = "请扫描上方二维码或复制官方授权链接完成授权；若页面未能自动返回，可将跳转后的完整回调地址粘贴到下方"
 
 		cbMux := http.NewServeMux()
 		cbMux.HandleFunc("/callback", func(cw http.ResponseWriter, cr *http.Request) {
@@ -592,21 +578,19 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 		time.AfterFunc(8*time.Minute, sess.closeCallbackServer)
 
 	case drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == aliyundrive.DriverName:
-		if !req.UseOnlineAPI {
-			writeJSONError(w, http.StatusBadRequest, "请先勾选同意使用 OpenList 官方公共授权通道，或填入自建应用的 Client ID 与 Client Secret")
-			return
-		}
-		sess.mode = "public_portal"
-		sess.authURL = "https://api.oplist.org/"
-		sess.qrDataURL = encodeQRDataURL(sess.authURL)
-		sess.message = "请复制下方链接到任意浏览器（或手机扫码）打开，选择对应网盘完成授权后，将页面生成的 refresh_token 粘贴到下方即可挂盘"
+		writeJSONError(w, http.StatusBadRequest, "请先在面板中配置该网盘的自建 OAuth 应用 Client ID 与 Client Secret")
+		return
 
 	default:
 		targetURL, _ := resolveEmbeddedLoginTarget(drvName)
+		if targetURL == "" {
+			writeJSONError(w, http.StatusBadRequest, "不支持的认证链接网盘类型")
+			return
+		}
 		sess.mode = "official_web"
 		sess.authURL = targetURL
 		sess.qrDataURL = encodeQRDataURL(targetURL)
-		sess.message = "可在系统浏览器中打开官方网页版登录，将获取到的令牌粘贴到下方直接挂盘"
+		sess.message = "请扫描上方二维码或复制官方链接登录，将获取到的令牌粘贴到下方直接挂盘"
 	}
 
 	s.oauthSessions.Store(sess.id, sess)
@@ -969,6 +953,12 @@ func (s *Server) handleOpenURL(w http.ResponseWriter, r *http.Request) {
 	u, err := url.Parse(strings.TrimSpace(req.URL))
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		writeJSONError(w, http.StatusBadRequest, "仅允许在系统浏览器打开合法的 https:// 认证链接")
+		return
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "oplist.org" || strings.HasSuffix(host, ".oplist.org") ||
+		host == "extscreen.com" || strings.HasSuffix(host, ".extscreen.com") {
+		writeJSONError(w, http.StatusBadRequest, "已禁用第三方公共授权站点跳转，请使用应用内官方授权通道")
 		return
 	}
 	if err := s.cfg.OpenURLFn(u.String()); err != nil {

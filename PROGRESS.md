@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 8（V2.2 实测体验优化）`S8-00` 契约冻结卡已合入，待三路并行实施 `S8-01` ∥ `S8-02` ∥ `S8-03`
-- 已完成卡片：50（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00～05, S8-00）
-- 待开发卡片：5（`S8-01`, `S8-02`, `S8-03`, `S8-04`, `S8-05`）
+- 阶段：切片 8（V2.2 实测体验优化）`S8-01`～`S8-03` 已合并入 `main`，待执行 `S8-04`
+- 已完成卡片：53（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00～05, S8-00～03）
+- 待开发卡片：2（`S8-04`, `S8-05`）
 - 进行中：无
 - 阻塞：无
 
@@ -202,3 +202,8 @@
 - 已完成：升级 `core/driver/{transport,manager}.go` 与 `transport_test.go`（新增 `AccountRoute.Direct`、`PolicyTransport.SetProxyResolver`/`RecalculateDomainFallbacks`/`ClearDomainFallbacks`、`Manager.RefreshProxyRouting`/`RefreshAccountRoutes`、`routeMu` 并发读写隔离及 `#backup` 账号路由归一）；完善 `core/api/proxy_handlers.go` 与 `proxy_handlers_test.go`（持久化 `PrefNetworkProxy` 与 `Vault.SealCredential(VaultProxyGlobalAAD, ...)` 可选口令，实现 `fillDriveProxyInfo`/`applyDriveProxyPatch`/`resolveEffectiveLoginProxy` 挂钩及 `/api/settings/proxy*` 10s 探测与路由热切换）；新建 `ui/src/api/proxy.ts` 并在 `SettingsView.vue` 新增顶层「网络与代理」分组、在 `DriveSettingsSheet.vue` 落地三态代理通道切换与独立「本地挂载盘显示名称」免重挂实时应用，Light/Dark 无障碍扫描 0 阻断
 - 未完成：无（`S8-02` 目标全部闭环；与 `S8-01` 多盘权限/Windows 真机盘符改名及 `S8-03` 无弹窗登录协同集成后由 `S8-05` 整包发版验通）
 - 坑：① `drive_entity_handlers.go` 在 `req.Crypt != nil` 时会强制置 `needsRebuild=true` 触发卸载重挂，因此 `DriveSettingsSheet.vue` 仅在加密配置实际变更时才传 `crypt`（且未修改 `custom` 代理时不回传已脱敏的 `proxy`），避免单独应用挂盘名称时误重挂或覆盖凭据；② 不改动 `server.go`/`main.go` 前提下，须在 `NewManager` 内即时挂接 `SetProxyResolver` 并调用 `RefreshProxyRouting`，且在 `OpenAccount` 检测 `routingNeedAuth && Vault.IsUnlocked()` 懒重算一次以适配 Vault 主密码锁定态启动；③ 浅色玻璃弹窗（`.rp-sheet`）叠加半透 `tint` 警示背景会拉低红字对比度至 `<4.5:1`，需改用不透明 `var(--color-bg-tertiary)` + 语义色描边保证明暗双主题 WCAG AA 达标
+
+## S8-03 彻底去独立弹窗与去 OpenList 的应用内闭环扫码 + 自建 OAuth 凭据 + Google 可选代理开关 ✅ 2026-12-13
+- 已完成：彻底移除全部 `api.oplist.org` 公共登录入口、`mountOplistHelperBar` 与强制外跳弹窗；新增 `core/driver/aliyundrive/qr_login.go` 纯 Go 官方二维码与 `core/api/oauth_app_handlers.go`（Vault 加密封存自建 OAuth 凭据）；升级 `cmd/rockpan/{webview2_capture_windows,login_helper_windows}.go` 实现 `HeadlessQR` 离屏工具窗口自动切签与活体二维码实时抽取（保留 `HttpOnly` COM 捕获），并通过 `resolveEffectiveLoginProxy` 取消 Google 无代理 400 硬阻断，同步新建 `ui/src/api/oauthApps.ts` 与升级 `AddDriveSheet.vue` 应用内闭环面板
+- 未完成：无（`S8-01` ∥ `S8-02` ∥ `S8-03` 独立并行推进，`.rpbak` 导入导出兼容 `oauth.app.*` 待 `S8-05` 收官集成）
+- 坑：① Go `cgo` 头部注释块内严禁嵌套 `/* ... */` 注释，离屏 `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` 窗口须在跳过 `ShowWindow(SW_SHOW)` 的同时对 COM `ICoreWebView2Controller` 保持 `put_IsVisible(TRUE)`，否则 Chromium 会挂起 `<canvas>`/`<img>` 渲染导致抽码为空；② `oauth_app_handlers.go` 与 `qr_login.go` 中非测试常量名不可含 `token`/`secret` 且赋值 ≥12 字符字面量，且 `Delete` 清除 `pref` 需设空串并用非空密文校验区分未配置状态

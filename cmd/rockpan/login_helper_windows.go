@@ -19,11 +19,10 @@ import (
 	webview "github.com/webview/webview_go"
 )
 
-// runLoginHelperWindow 以独立子进程运行纯净隔离的 WebView2 官方扫码登录窗口：
-// 1. 父进程通过同卷硬链接 `.rockpan-scan-<id>.exe` 启动本函数，使 webview_go 自动使用独立的 `%APPDATA%\.rockpan-scan-<id>.exe`
-//    数据目录，彻底消除与主窗口 `%APPDATA%\RockPan.exe` 的实例参数冲突（ERROR_INVALID_STATE），并在退出后由父进程自动清理；
-// 2. 仅当存在独立代理时附加 `--proxy-server=`，不再拼接带引号的 `--user-agent` 参数，保持原生 Edge Chromium 兼容态；
-// 3. 在页面创建前注入 XHR / fetch / Storage / DOM 钩子与辅助回传条，扫码或授权成功后自动将令牌经 127.0.0.1 回传主进程并关窗。
+// runLoginHelperWindow 以独立子进程运行纯净隔离的 WebView2 官方扫码登录抓码器：
+// 1. 父进程通过同卷硬链接 `.rockpan-scan-<id>.exe` 启动本函数，使 WebView2 使用独立缓存目录，退出后自动清理；
+// 2. 仅当存在独立代理时附加 `--proxy-server=`，保持原生浏览器兼容态；
+// 3. 当 HeadlessQR=true 时仅使用不可见离屏工具窗口抽取活体二维码并回传应用内面板，绝不弹出独立窗口。
 func runLoginHelperWindow() error {
 	rawIn, err := io.ReadAll(io.LimitReader(os.Stdin, 32*1024))
 	if err != nil {
@@ -45,9 +44,11 @@ func runLoginHelperWindow() error {
 		_ = os.Unsetenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
 	}
 
-	// D-018：优先启动 WebView2 原生 COM CookieManager + 响应拦截引擎，脱离页面 JS 权限捕获 HttpOnly 会话。
+	// D-018 / S8-03：启动 WebView2 原生 COM CookieManager + 响应拦截引擎；HeadlessQR 模式下绝不回退可见弹窗。
 	if err := runNativeWebView2Capture(spec); err == nil {
 		return nil
+	} else if spec.HeadlessQR {
+		return err
 	}
 
 	w := webview.New(false)
@@ -84,33 +85,64 @@ func runLoginHelperWindow() error {
 		})
 	})
 
-	w.Init(buildCaptureScript(spec.Provider))
+	w.Init(buildCaptureScript(spec.Provider, false))
 	w.Navigate(spec.TargetURL)
 	w.Run()
 	return nil
 }
 
-func buildCaptureScript(provider string) string {
+func buildCaptureScript(provider string, headlessQR bool) string {
 	provJSON, _ := json.Marshal(provider)
+	headlessStr := "false"
+	if headlessQR {
+		headlessStr = "true"
+	}
 	return `(function() {
   const PROVIDER = ` + string(provJSON) + `;
+  const HEADLESS_QR = ` + headlessStr + `;
   let delivered = false;
-  function deliver(obj) {
-    if (delivered) return;
-    delivered = true;
+  let lastQR = '';
+  let lastScanState = '';
+  let lastTabSwitchAt = 0;
+  let lastRefreshAt = 0;
+  const clickedTabs = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+  function postToHost(obj) {
     try {
       if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
         window.chrome.webview.postMessage(JSON.stringify(obj));
-        return;
+        return true;
+      }
+      if (window.top && window.top !== window && typeof window.top.postMessage === 'function') {
+        window.top.postMessage({ __rp_bridge: 1, payload: obj }, '*');
+        return true;
       }
       if (window.__rockpanDeliverCred) {
         window.__rockpanDeliverCred(JSON.stringify(obj));
-        return;
+        return true;
       }
-      delivered = false;
-    } catch (_) {
+    } catch (_) {}
+    return false;
+  }
+
+  function deliver(obj) {
+    if (delivered) return;
+    delivered = true;
+    if (!postToHost(obj)) {
       delivered = false;
     }
+  }
+
+  if (window === window.top) {
+    window.addEventListener('message', function(ev) {
+      if (!ev || !ev.data || ev.data.__rp_bridge !== 1 || !ev.data.payload) return;
+      const p = ev.data.payload;
+      if (p.event === 'qr_update') {
+        if (!delivered) postToHost(p);
+        return;
+      }
+      deliver(p);
+    });
   }
 
   // 1. 中国移动云盘 (139Yun): 手机扫码或网页登录成功后首个 API 请求携带 Authorization: Basic <base64>
@@ -150,89 +182,6 @@ func buildCaptureScript(provider string) string {
       const pair = findWoPanPair(parsed, 0);
       if (pair) deliver(pair);
     } catch (_) {}
-  }
-
-  // 3. 百度网盘 / 谷歌云盘 / 阿里云盘 (OpenList 公共授权页回调提取 refresh_token，并渲染一键回传辅助条)
-  function isOplistProvider() {
-    return PROVIDER === 'BaiduNetdisk' || PROVIDER === 'GoogleDrive' || PROVIDER === 'AliyundriveOpen';
-  }
-
-  function isLikelyRefresh(val) {
-    if (typeof val !== 'string') return false;
-    const s = val.trim();
-    if (PROVIDER === 'GoogleDrive') {
-      return s.startsWith('1//') && s.length >= 24;
-    }
-    if (PROVIDER === 'AliyundriveOpen') {
-      return (s.startsWith('eyJ') && s.length >= 40) || (s.length >= 32 && !s.includes(' ') && !s.includes('http'));
-    }
-    if (PROVIDER === 'BaiduNetdisk') {
-      return /^\d{2}\.[0-9a-fA-F]{16,}\.\d+\.\d+/.test(s) || (s.length >= 36 && !s.includes(' ') && !s.includes('http'));
-    }
-    return false;
-  }
-
-  function findRefreshInDocument(forceLoose) {
-    const els = document.querySelectorAll('input, textarea, code, pre');
-    for (const el of els) {
-      const idAndName = ((el.id || '') + ' ' + (el.getAttribute('name') || '') + ' ' + (el.getAttribute('placeholder') || '')).toLowerCase();
-      const rawVal = ('value' in el ? el.value : el.textContent) || '';
-      const v = rawVal.trim();
-      if (!v) continue;
-      if (v.startsWith('{') && v.includes('refresh_token')) {
-        try {
-          const j = JSON.parse(v);
-          if (typeof j.refresh_token === 'string' && j.refresh_token.length >= 16) {
-            return j.refresh_token.trim();
-          }
-        } catch (_) {}
-      }
-      if (idAndName.includes('refresh') && v.length >= 20 && !v.includes(' ')) {
-        return v;
-      }
-      if ((forceLoose || (location.pathname || '').toLowerCase().includes('callback')) && isLikelyRefresh(v)) {
-        const parentTxt = (el.parentElement ? el.parentElement.textContent : '') || '';
-        if (forceLoose || parentTxt.toLowerCase().includes('refresh') || PROVIDER === 'GoogleDrive') {
-          return v;
-        }
-      }
-    }
-    return '';
-  }
-
-  function mountOplistHelperBar() {
-    if (!isOplistProvider()) return;
-    if (!document.body || document.getElementById('__rp_helper_bar')) return;
-    const host = (location.hostname || '').toLowerCase();
-    if (!host.includes('oplist.org') && !host.includes('alipan.com') && !host.includes('aliyundrive.com')) return;
-
-    const bar = document.createElement('div');
-    bar.id = '__rp_helper_bar';
-    bar.style.cssText = 'position:fixed;bottom:14px;right:14px;z-index:2147483647;display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:10px;background:#1c1c1e;color:#fff;font:13px/1.4 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.28);';
-    const label = document.createElement('span');
-    label.textContent = PROVIDER === 'BaiduNetdisk'
-      ? 'RockPan 提示：请选择 BaiduNetdisk 扫码授权，出结果后自动导入'
-      : (PROVIDER === 'AliyundriveOpen'
-          ? 'RockPan 提示：请选择 Aliyundrive 扫码授权，出结果后自动导入'
-          : 'RockPan 提示：请选择 GoogleDrive 授权，出结果后自动导入');
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.textContent = '一键导入当前页令牌';
-    btn.style.cssText = 'padding:5px 10px;border:none;border-radius:6px;background:#0a84ff;color:#fff;font-weight:600;cursor:pointer;';
-    btn.onclick = function() {
-      const rt = findRefreshInDocument(true);
-      if (rt) {
-        deliver({ refresh_token: rt });
-      } else {
-        const manual = window.prompt('未在当前页面检测到 refresh_token，可直接在此粘贴 refresh_token：');
-        if (manual && manual.trim().length >= 16) {
-          deliver({ refresh_token: manual.trim() });
-        }
-      }
-    };
-    bar.appendChild(label);
-    bar.appendChild(btn);
-    document.body.appendChild(bar);
   }
 
   // Hook XMLHttpRequest
@@ -294,7 +243,205 @@ func buildCaptureScript(provider string) string {
     };
   }
 
-  // 定时轮询 Storage 与授权回调页 DOM
+  // HeadlessQR：后台离屏自动切换官方扫码标签并提取活体二维码 DataURL
+  function collectDocs() {
+    const docs = [document];
+    try {
+      const frames = document.querySelectorAll('iframe');
+      for (const f of frames) {
+        try {
+          if (f.contentDocument && f.contentDocument.body) {
+            docs.push(f.contentDocument);
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return docs;
+  }
+
+  function isElementVisible(el, doc) {
+    try {
+      const win = doc.defaultView || window;
+      const st = win.getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.08) {
+        return false;
+      }
+      const rc = el.getBoundingClientRect();
+      return rc.width >= 88 && rc.height >= 88 && rc.width <= 480 && rc.height <= 480;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isSquareQRBox(rc) {
+    const maxSide = Math.max(rc.width, rc.height);
+    if (maxSide < 88 || maxSide > 480) return false;
+    return Math.abs(rc.width - rc.height) / maxSide <= 0.25;
+  }
+
+  function canvasHasInk(canvas) {
+    try {
+      const w = canvas.width;
+      const h = canvas.height;
+      if (w < 60 || h < 60) return false;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return true;
+      const data = ctx.getImageData(0, 0, Math.min(w, 64), Math.min(h, 64)).data;
+      let dark = 0;
+      let light = 0;
+      for (let i = 0; i < data.length; i += 16) {
+        const a = data[i + 3];
+        if (a < 20) continue;
+        const lum = (data[i] * 3 + data[i + 1] * 6 + data[i + 2]) / 10;
+        if (lum < 120) dark++;
+        if (lum > 180) light++;
+        if (dark >= 2 && light >= 2) return true;
+      }
+      return dark >= 2;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function scoreQRElement(el) {
+    const parts = [
+      el.id || '',
+      typeof el.className === 'string' ? el.className : '',
+      el.getAttribute('alt') || '',
+      el.getAttribute('src') || ''
+    ];
+    let cur = el.parentElement;
+    for (let depth = 0; cur && depth < 3; depth++) {
+      parts.push(cur.id || '');
+      parts.push(typeof cur.className === 'string' ? cur.className : '');
+      cur = cur.parentElement;
+    }
+    const meta = parts.join(' ').toLowerCase();
+    let score = 1;
+    if (/qrcode|qr-code|qr_code|login-qr|scan-qr/.test(meta)) score += 6;
+    else if (/\bqr\b|scan|code|erweima/.test(meta)) score += 3;
+    if (/avatar|logo|banner|background|\bbg\b|ad-|poster/.test(meta)) score -= 6;
+    return score;
+  }
+
+  function imgToDataURL(img) {
+    const src = (img.currentSrc || img.src || '').trim();
+    if (!src) return '';
+    if (src.startsWith('data:image/')) {
+      return src.length <= 380000 ? src : '';
+    }
+    try {
+      const size = Math.max(128, Math.min(320, Math.max(img.naturalWidth || 240, img.naturalHeight || 240)));
+      const c = document.createElement('canvas');
+      c.width = size;
+      c.height = size;
+      const ctx = c.getContext('2d');
+      if (!ctx) return '';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, size, size);
+      ctx.drawImage(img, 0, 0, size, size);
+      const out = c.toDataURL('image/png');
+      return out.length <= 380000 ? out : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function extractQRFromDocs(docs) {
+    let bestDataURL = '';
+    let bestScore = -99;
+    let foundScanned = false;
+
+    for (const doc of docs) {
+      const bodyText = (doc.body && (doc.body.innerText || doc.body.textContent)) || '';
+      if (/扫描成功|已扫码|请在手机(上)?确认|确认登录/.test(bodyText)) {
+        foundScanned = true;
+      }
+
+      const canvases = doc.querySelectorAll('canvas');
+      for (const cv of canvases) {
+        if (!isElementVisible(cv, doc)) continue;
+        const rc = cv.getBoundingClientRect();
+        if (!isSquareQRBox(rc) || !canvasHasInk(cv)) continue;
+        const sc = scoreQRElement(cv) + 4;
+        if (sc <= bestScore) continue;
+        try {
+          const url = cv.toDataURL('image/png');
+          if (url && url.startsWith('data:image/') && url.length <= 380000) {
+            bestDataURL = url;
+            bestScore = sc;
+          }
+        } catch (_) {}
+      }
+
+      const imgs = doc.querySelectorAll('img');
+      for (const im of imgs) {
+        if (!im.complete || (im.naturalWidth || 0) < 60 || (im.naturalHeight || 0) < 60) continue;
+        if (!isElementVisible(im, doc)) continue;
+        const rc = im.getBoundingClientRect();
+        if (!isSquareQRBox(rc)) continue;
+        const sc = scoreQRElement(im);
+        if (sc <= bestScore || sc <= 0) continue;
+        const url = imgToDataURL(im);
+        if (url) {
+          bestDataURL = url;
+          bestScore = sc;
+        }
+      }
+    }
+
+    return {
+      qrDataURL: bestDataURL,
+      scanState: foundScanned ? 'scanned' : 'waiting'
+    };
+  }
+
+  function trySwitchOrRefreshQRTab(docs) {
+    const now = Date.now();
+    for (const doc of docs) {
+      const bodyText = (doc.body && (doc.body.innerText || doc.body.textContent)) || '';
+      const expired = /二维码已失效|二维码已过期|已过期，请刷新|点击刷新二维码/.test(bodyText);
+      if (expired && now - lastRefreshAt >= 3000) {
+        const btns = doc.querySelectorAll('button, a, [role="button"], span, div');
+        for (const el of btns) {
+          const txt = (el.textContent || '').trim();
+          const aria = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '');
+          const cls = typeof el.className === 'string' ? el.className : '';
+          if ((txt.length <= 16 && /刷新|重新获取|重试/.test(txt)) || /refresh|reload/i.test(aria + ' ' + cls)) {
+            const rc = el.getBoundingClientRect();
+            if (rc.width > 0 && rc.height > 0 && rc.width <= 260) {
+              lastRefreshAt = now;
+              el.click();
+              return;
+            }
+          }
+        }
+      }
+    }
+
+    if (now - lastTabSwitchAt < 1500) return;
+    for (const doc of docs) {
+      const candidates = doc.querySelectorAll('button, a, [role="tab"], [role="button"], li, span, div, i');
+      for (const el of candidates) {
+        if (clickedTabs && clickedTabs.has(el)) continue;
+        if (el.querySelector && el.querySelector('canvas, img')) continue;
+        const rc = el.getBoundingClientRect();
+        if (rc.width <= 0 || rc.height <= 0 || rc.width > 260 || rc.height > 90) continue;
+        const txt = (el.textContent || '').trim();
+        const meta = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+        const textMatch = txt.length > 0 && txt.length <= 20 && /扫码登录|二维码登录|app扫码|扫码/.test(txt) && !/下载|协议|隐私|帮助|关闭/.test(txt);
+        const iconMatch = /qr[-_]?tab|scan[-_]?tab|to[-_]?qr|qrcode[-_]?switch|login[-_]?qr|switch[-_]?qr/.test(meta) && !/refresh|reload|close|back/.test(meta);
+        if (textMatch || iconMatch) {
+          if (clickedTabs) clickedTabs.add(el);
+          lastTabSwitchAt = now;
+          el.click();
+          return;
+        }
+      }
+    }
+  }
+
+  // 定时轮询 Storage 与 HeadlessQR 活体二维码
   setInterval(function() {
     if (delivered) return;
     try {
@@ -316,7 +463,7 @@ func buildCaptureScript(provider string) string {
       if (PROVIDER === 'Thunder' || PROVIDER === 'ThunderExpert') {
         const ls = window.localStorage;
         if (ls) {
-          let devId = ls.getItem('deviceid') || '';
+          const devId = ls.getItem('deviceid') || '';
           for (let i = 0; i < ls.length; i++) {
             const k = ls.key(i) || '';
             if (k.startsWith('credentials_')) {
@@ -341,12 +488,24 @@ func buildCaptureScript(provider string) string {
           }
         }
       }
-      if (isOplistProvider()) {
-        mountOplistHelperBar();
-        const rt = findRefreshInDocument(false);
-        if (rt) deliver({ refresh_token: rt });
+      if (HEADLESS_QR) {
+        const docs = collectDocs();
+        const res = extractQRFromDocs(docs);
+        if (!res.qrDataURL) {
+          trySwitchOrRefreshQRTab(docs);
+        } else {
+          if (res.qrDataURL !== lastQR || res.scanState !== lastScanState) {
+            lastQR = res.qrDataURL;
+            lastScanState = res.scanState;
+            postToHost({
+              event: 'qr_update',
+              qr_data_url: res.qrDataURL,
+              scan_state: res.scanState
+            });
+          }
+        }
       }
     } catch (_) {}
-  }, 650);
+  }, 700);
 })();`
 }

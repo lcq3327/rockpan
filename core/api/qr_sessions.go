@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lcq3327/rockpan/core/auth"
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
 	"github.com/lcq3327/rockpan/core/driver/baidu"
@@ -25,6 +25,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/thunder"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
+	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/platform"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
@@ -71,10 +72,66 @@ type scanSession struct {
 	accountID     string
 	mountedLetter string
 
-	c189QR  *cloud189.QRSession
-	quarkQR *quarkuc.QRSession
-	baiduQR *baidu.DeviceQRSession
-	helper  *exec.Cmd
+	c189QR     *cloud189.QRSession
+	quarkQR    *quarkuc.QRSession
+	baiduQR    *baidu.DeviceQRSession
+	aliyunQR   *aliyundrive.QRSession
+	headlessQR bool
+	helper     *exec.Cmd
+	helperDone bool
+}
+
+var (
+	aliyunQREndpointsMu       sync.RWMutex
+	aliyunQREndpointsOverride *aliyundrive.QREndpoints
+)
+
+func setAliyunQREndpointsForTest(ep *aliyundrive.QREndpoints) func() {
+	aliyunQREndpointsMu.Lock()
+	prev := aliyunQREndpointsOverride
+	aliyunQREndpointsOverride = ep
+	aliyunQREndpointsMu.Unlock()
+	return func() {
+		aliyunQREndpointsMu.Lock()
+		aliyunQREndpointsOverride = prev
+		aliyunQREndpointsMu.Unlock()
+	}
+}
+
+func currentAliyunQREndpoints() *aliyundrive.QREndpoints {
+	aliyunQREndpointsMu.RLock()
+	defer aliyunQREndpointsMu.RUnlock()
+	return aliyunQREndpointsOverride
+}
+
+func (sess *scanSession) killHelper() {
+	if sess == nil {
+		return
+	}
+	sess.mu.Lock()
+	cmd := sess.helper
+	done := sess.helperDone
+	sess.helper = nil
+	sess.mu.Unlock()
+	if cmd != nil && !done && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+func (sess *scanSession) closeResources() {
+	if sess == nil {
+		return
+	}
+	sess.mu.Lock()
+	aliQR := sess.aliyunQR
+	sess.aliyunQR = nil
+	vault.WipeBytes(sess.clientSecBuf)
+	sess.clientSecBuf = nil
+	sess.mu.Unlock()
+	if aliQR != nil {
+		aliQR.Close()
+	}
+	sess.killHelper()
 }
 
 type scanStartRequest struct {
@@ -83,8 +140,10 @@ type scanStartRequest struct {
 	Label          string `json:"label"`
 	RootDir        string `json:"root_dir"`
 	Proxy          string `json:"proxy"`
+	UseProxy       *bool  `json:"use_proxy"`
 	UseOnlineAPI   bool   `json:"use_online_api"`
 	UseWebFallback bool   `json:"use_web_fallback"`
+	HeadlessQR     *bool  `json:"headless_qr"`
 	EnableBackup   bool   `json:"enable_backup"`
 	AutoMount      bool   `json:"auto_mount"`
 	Letter         string `json:"letter"`
@@ -154,6 +213,12 @@ func (s *Server) startScanSessionInternal(ctx context.Context, req scanStartRequ
 
 	sidSuffix, _ := randomHex(8)
 	ipcKey, _ := randomHex(20)
+	effectiveProxy, forceDirect := s.resolveEffectiveLoginProxy(ctx, drvName, req.Proxy, req.UseProxy)
+	if drvName == gdrive.DriverName && effectiveProxy == "" && !forceDirect {
+		if det := s.detectLocalProxies(ctx); det.Found && strings.TrimSpace(det.Recommended) != "" {
+			effectiveProxy = det.Recommended
+		}
+	}
 	sess := &scanSession{
 		id:             "scan-" + sidSuffix,
 		ipcKey:         ipcKey,
@@ -161,7 +226,7 @@ func (s *Server) startScanSessionInternal(ctx context.Context, req scanStartRequ
 		mode:           req.Mode,
 		label:          strings.TrimSpace(req.Label),
 		rootDir:        normRootDir,
-		proxyURL:       strings.TrimSpace(req.Proxy),
+		proxyURL:       effectiveProxy,
 		useOnlineAPI:   req.UseOnlineAPI,
 		useWebFallback: req.UseWebFallback,
 		enableBackup:   req.EnableBackup,
@@ -204,21 +269,18 @@ func (s *Server) startScanSessionInternal(ctx context.Context, req scanStartRequ
 			sess.message = "请打开手机「夸克 App」扫一扫上方二维码"
 		}
 
-	case drvName == baidu.DriverName && (req.Mode == "device_qr" || ((req.Mode == "" || req.Mode == "native_qr") && ((strings.TrimSpace(req.ClientID) != "" && strings.TrimSpace(req.ClientSec) != "") || (!req.UseOnlineAPI && auth.CurrentOAuthDefaults().Baidu.HasDirectCredentials())))):
-		cid := strings.TrimSpace(req.ClientID)
-		csec := strings.TrimSpace(req.ClientSec)
-		usedPrivate := false
-		if cid == "" && csec == "" && !req.UseOnlineAPI {
-			if bCfg := auth.CurrentOAuthDefaults().Baidu; bCfg.HasDirectCredentials() {
-				cid = bCfg.ClientID
-				csec = bCfg.ClientSecret
-				usedPrivate = true
-			}
+	case drvName == baidu.DriverName && (req.Mode == "device_qr" || req.Mode == "" || req.Mode == "native_qr"):
+		resolved := s.resolveOAuthAppCredentials(ctx, baidu.DriverName, req.ClientID, req.ClientSec)
+		defer resolved.Wipe()
+		if !resolved.HasDirect() || req.UseOnlineAPI {
+			sess.closeResources()
+			return nil, http.StatusBadRequest, fmt.Errorf("请先在面板中配置百度网盘开放平台应用的 Client ID 与 Client Secret，或切换为「网页授权链接」登录")
 		}
 		sess.mode = "native_qr"
-		sess.usedPrivate = usedPrivate
-		devSess, devErr := baidu.StartDeviceQR(ctx, cid, csec, s.cfg.BaiduDeviceEndpoint, s.cfg.BaiduTokenEndpoint)
+		sess.usedPrivate = resolved.Source == "builtin" || resolved.Source == "vault"
+		devSess, devErr := baidu.StartDeviceQR(ctx, resolved.ClientID, string(resolved.ClientSecBuf), s.cfg.BaiduDeviceEndpoint, s.cfg.BaiduTokenEndpoint)
 		if devErr != nil {
+			sess.closeResources()
 			return nil, http.StatusBadGateway, fmt.Errorf("%s", vault.Redact(devErr.Error()))
 		}
 		sess.baiduQR = devSess
@@ -229,19 +291,56 @@ func (s *Server) startScanSessionInternal(ctx context.Context, req scanStartRequ
 			sess.message = fmt.Sprintf("请打开手机「百度网盘 App」扫描上方设备授权码（确认码：%s）", devSess.UserCode)
 		}
 
-	case drvName == yun139.DriverName || drvName == wopan.DriverName || drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == cloud189.PrimaryDriverName || drvName == aliyundrive.DriverName || drvName == thunder.DriverName || drvName == thunder.ExpertDriverName || drvName == quarkuc.QuarkDriverName || drvName == quarkuc.UCDriverName:
-		hasSelfOAuth := strings.TrimSpace(req.ClientID) != "" && strings.TrimSpace(req.ClientSec) != ""
-		if (drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == aliyundrive.DriverName) && !req.UseOnlineAPI && !hasSelfOAuth {
-			return nil, http.StatusBadRequest, fmt.Errorf("免填密钥一键扫码需勾选同意使用 OpenList 官方公共授权通道，或切换到「网页授权 / 开发者模式」填入自建应用凭据")
+	case drvName == aliyundrive.DriverName && (req.Mode == "" || req.Mode == "native_qr"):
+		resolved := s.resolveOAuthAppCredentials(ctx, aliyundrive.DriverName, req.ClientID, req.ClientSec)
+		defer resolved.Wipe()
+		if !resolved.HasDirect() {
+			sess.closeResources()
+			return nil, http.StatusBadRequest, fmt.Errorf("请先在面板内配置阿里云盘开放平台应用的 Client ID 与 Client Secret 后再发起扫码")
 		}
-		if drvName == gdrive.DriverName && sess.proxyURL == "" {
-			if det := s.detectLocalProxies(ctx); det.Found && strings.TrimSpace(det.Recommended) != "" {
-				sess.proxyURL = det.Recommended
-			} else {
-				return nil, http.StatusBadRequest, fmt.Errorf("Google Drive 请先填写本机 HTTP/SOCKS5 代理地址")
+		aliSess, qrErr := aliyundrive.StartQRLogin(ctx, resolved.ClientID, string(resolved.ClientSecBuf), currentAliyunQREndpoints())
+		if qrErr != nil {
+			sess.closeResources()
+			code := errs.HTTPStatus(qrErr)
+			if code < 400 {
+				code = http.StatusBadGateway
+			}
+			return nil, code, fmt.Errorf("%s", vault.Redact(qrErr.Error()))
+		}
+		sess.mode = "native_qr"
+		sess.usedPrivate = true
+		sess.aliyunQR = aliSess
+		sess.qrDataURL = aliSess.QRDataURL
+		sess.authURL = aliSess.QRCodeURL
+		sess.clientID = resolved.ClientID
+		sess.clientSecBuf = append([]byte(nil), resolved.ClientSecBuf...)
+		sess.message = "请打开手机「阿里云盘 App」扫一扫上方二维码"
+
+	case drvName == yun139.DriverName || drvName == wopan.DriverName || drvName == cloud189.PrimaryDriverName || drvName == aliyundrive.DriverName || drvName == thunder.DriverName || drvName == thunder.ExpertDriverName || drvName == quarkuc.QuarkDriverName || drvName == quarkuc.UCDriverName || drvName == baidu.DriverName || drvName == gdrive.DriverName:
+		if drvName == baidu.DriverName || drvName == gdrive.DriverName {
+			sess.closeResources()
+			return nil, http.StatusBadRequest, fmt.Errorf("该网盘已升级为应用内直连授权，请在面板配置自建 OAuth 应用凭据后直接扫码或生成授权链接")
+		}
+		if drvName == aliyundrive.DriverName {
+			resolved := s.resolveOAuthAppCredentials(ctx, aliyundrive.DriverName, req.ClientID, req.ClientSec)
+			defer resolved.Wipe()
+			if !req.UseOnlineAPI && !resolved.HasDirect() {
+				sess.closeResources()
+				return nil, http.StatusBadRequest, fmt.Errorf("请先配置阿里云盘自建应用凭据，或开启官方安全续期通道后再继续")
+			}
+			if resolved.HasDirect() && sess.clientID == "" {
+				sess.clientID = resolved.ClientID
+				sess.clientSecBuf = append([]byte(nil), resolved.ClientSecBuf...)
 			}
 		}
+
+		s.expireExistingWebViewScans(drvName)
+		headless := true
+		if req.HeadlessQR != nil {
+			headless = *req.HeadlessQR
+		}
 		sess.mode = "webview_scan"
+		sess.headlessQR = headless
 		targetURL, title := resolveEmbeddedLoginTarget(drvName)
 		if drvName == aliyundrive.DriverName && req.UseWebFallback {
 			targetURL = "https://www.alipan.com/"
@@ -257,23 +356,36 @@ func (s *Server) startScanSessionInternal(ctx context.Context, req scanStartRequ
 			ProxyURL:       sess.proxyURL,
 			CaptureOrigins: NativeCaptureOrigins(drvName),
 			UseWebFallback: req.UseWebFallback,
+			HeadlessQR:     headless,
 		}
 		cmd, cleanupFn, spawnErr := s.spawnHelperProcess(spec)
 		if spawnErr != nil {
-			return nil, http.StatusInternalServerError, fmt.Errorf("启动独立扫码窗口失败: %v", spawnErr)
+			sess.closeResources()
+			return nil, http.StatusInternalServerError, fmt.Errorf("启动后台扫码抓取器失败: %v", spawnErr)
 		}
 		sess.helper = cmd
-		sess.message = "已弹出独立官方扫码窗口，请在弹窗内扫码或登录（完成后自动关窗并挂盘）"
+		if headless {
+			sess.message = "正在后台提取官方登录二维码，请稍候…"
+		} else {
+			sess.message = "正在加载官方登录页并等待扫码完成…"
+		}
 		if cmd != nil {
+			time.AfterFunc(5*time.Minute+5*time.Second, sess.killHelper)
 			go func() {
 				_ = cmd.Wait()
 				if cleanupFn != nil {
 					cleanupFn()
 				}
 				sess.mu.Lock()
+				sess.helperDone = true
+				sess.helper = nil
 				if sess.state == "waiting" || sess.state == "scanned" {
 					sess.state = "expired"
-					sess.message = "扫码登录窗口已关闭，如需继续可重新打开弹窗或切换其他登录方式"
+					if sess.headlessQR {
+						sess.message = "后台扫码抓取会话已结束，请点击刷新二维码重试"
+					} else {
+						sess.message = "扫码登录会话已关闭，请点击刷新重试"
+					}
 					vault.WipeBytes(sess.clientSecBuf)
 					sess.clientSecBuf = nil
 				}
@@ -326,18 +438,22 @@ func (s *Server) pollScanSession(ctx context.Context, sessionID string) (*scanSe
 	}
 	sess := val.(*scanSession)
 
+	expiredNow := false
 	sess.mu.Lock()
 	if time.Now().After(sess.expiresAt) && sess.state != "confirmed" {
 		sess.state = "expired"
 		sess.message = "扫码会话已超时，请重新发起"
-		vault.WipeBytes(sess.clientSecBuf)
-		sess.clientSecBuf = nil
+		expiredNow = true
 	}
 	curState := sess.state
 	c189QR := sess.c189QR
 	quarkQR := sess.quarkQR
 	baiduQR := sess.baiduQR
+	aliQR := sess.aliyunQR
 	sess.mu.Unlock()
+	if expiredNow {
+		sess.closeResources()
+	}
 
 	if curState == "waiting" || curState == "scanned" {
 		if c189QR != nil {
@@ -382,12 +498,88 @@ func (s *Server) pollScanSession(ctx context.Context, sessionID string) (*scanSe
 					sess.mu.Unlock()
 				}
 			}
+		} else if aliQR != nil {
+			res, err := aliQR.Poll(ctx)
+			if err != nil {
+				sess.setError(vault.Redact(err.Error()))
+				aliQR.Close()
+			} else if res != nil {
+				if res.State == "confirmed" {
+					s.finalizeScanSession(ctx, sess, res.Addition, res.LoginName)
+					aliQR.Close()
+				} else {
+					sess.mu.Lock()
+					if sess.state != "confirmed" {
+						sess.state = res.State
+						sess.message = vault.Redact(res.Message)
+					}
+					sess.mu.Unlock()
+					if res.State == "expired" || res.State == "error" {
+						aliQR.Close()
+					}
+				}
+			}
 		}
 	}
 	return sess, http.StatusOK, nil
 }
 
-// handleScanIPCDeliver 接收来自 --login-helper 子进程捕获到的令牌并立即加密入库。
+func (s *Server) expireExistingWebViewScans(drvName string) {
+	s.scanSessions.Range(func(_, v any) bool {
+		old, ok := v.(*scanSession)
+		if !ok || old == nil {
+			return true
+		}
+		old.mu.Lock()
+		match := old.driverName == drvName && old.mode == "webview_scan" && (old.state == "waiting" || old.state == "scanned")
+		if match {
+			old.state = "expired"
+			old.message = "已启动新的扫码会话，旧会话已关闭"
+		}
+		old.mu.Unlock()
+		if match {
+			old.closeResources()
+		}
+		return true
+	})
+}
+
+func isValidQRDataURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) < 32 || len(s) > 384*1024 {
+		return false
+	}
+	low := strings.ToLower(s)
+	allowedPrefix := false
+	for _, p := range []string{
+		"data:image/png;base64,",
+		"data:image/jpeg;base64,",
+		"data:image/jpg;base64,",
+		"data:image/webp;base64,",
+		"data:image/gif;base64,",
+		"data:image/svg+xml;base64,",
+	} {
+		if strings.HasPrefix(low, p) {
+			allowedPrefix = true
+			break
+		}
+	}
+	if !allowedPrefix {
+		return false
+	}
+	comma := strings.IndexByte(s, ',')
+	if comma < 0 || comma+1 >= len(s) {
+		return false
+	}
+	b64 := strings.TrimSpace(s[comma+1:])
+	if b64 == "" {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(b64)
+	return err == nil && len(decoded) > 0
+}
+
+// handleScanIPCDeliver 接收来自 --login-helper 子进程回传的实时二维码更新或认证凭据并加密入库。
 func (s *Server) handleScanIPCDeliver(w http.ResponseWriter, r *http.Request, sessionID string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -406,7 +598,7 @@ func (s *Server) handleScanIPCDeliver(w http.ResponseWriter, r *http.Request, se
 		return
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 128*1024))
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 512*1024))
 	if err != nil {
 		http.Error(w, "Bad Body", http.StatusBadRequest)
 		return
@@ -416,6 +608,30 @@ func (s *Server) handleScanIPCDeliver(w http.ResponseWriter, r *http.Request, se
 	var captured map[string]any
 	if err := json.Unmarshal(rawBody, &captured); err != nil || len(captured) == 0 {
 		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	if ev, _ := captured["event"].(string); ev == "qr_update" {
+		qrDataURL, _ := captured["qr_data_url"].(string)
+		scanState, _ := captured["scan_state"].(string)
+		if !isValidQRDataURL(qrDataURL) {
+			writeJSONError(w, http.StatusBadRequest, "无效的二维码图像载荷")
+			return
+		}
+		sess.mu.Lock()
+		if sess.state == "waiting" || sess.state == "scanned" {
+			sess.qrDataURL = strings.TrimSpace(qrDataURL)
+			title := friendlyDriverTitle(sess.driverName)
+			if strings.EqualFold(strings.TrimSpace(scanState), "scanned") {
+				sess.state = "scanned"
+				sess.message = fmt.Sprintf("手机已扫码，请在「%s App」确认登录", title)
+			} else {
+				sess.state = "waiting"
+				sess.message = fmt.Sprintf("请打开手机「%s App」扫一扫上方二维码", title)
+			}
+		}
+		sess.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "event": "qr_update"})
 		return
 	}
 
@@ -702,25 +918,25 @@ func copyExecutableFile(src, dst string) error {
 func resolveEmbeddedLoginTarget(drvName string) (targetURL, title string) {
 	switch drvName {
 	case yun139.DriverName:
-		return "https://yun.139.com/w/", "扫码登录 — 中国移动云盘（扫完自动关窗）"
+		return "https://yun.139.com/w/", "扫码登录 — 中国移动云盘"
 	case wopan.DriverName:
-		return "https://pan.wo.cn/", "扫码登录 — 中国联通云盘（扫完自动关窗）"
+		return "https://pan.wo.cn/", "扫码登录 — 中国联通云盘"
 	case cloud189.PrimaryDriverName:
-		return "https://cloud.189.cn/", "网页登录 — 天翼云盘"
+		return "https://cloud.189.cn/", "扫码登录 — 天翼云盘"
 	case quarkuc.QuarkDriverName:
-		return "https://pan.quark.cn/", "网页登录 — 夸克网盘"
+		return "https://pan.quark.cn/", "扫码登录 — 夸克网盘"
 	case quarkuc.UCDriverName:
-		return "https://drive.uc.cn/", "网页登录 — UC 网盘"
+		return "https://drive.uc.cn/", "扫码登录 — UC 网盘"
 	case baidu.DriverName:
-		return "https://api.oplist.org/", "扫码授权 — 百度网盘（选择 baiduyun 扫码后自动导入）"
+		return "https://pan.baidu.com/", "官方授权 — 百度网盘"
 	case gdrive.DriverName:
-		return "https://api.oplist.org/", "一键授权 — 谷歌云盘（选择 google 授权后自动导入）"
+		return "https://accounts.google.com/", "官方授权 — 谷歌云盘"
 	case aliyundrive.DriverName:
-		return "https://api.oplist.org/", "扫码授权 — 阿里云盘（选择 aliyundrive 扫码后自动导入）"
+		return "https://www.alipan.com/", "扫码登录 — 阿里云盘"
 	case thunder.DriverName, thunder.ExpertDriverName:
-		return "https://pan.xunlei.com/", "扫码登录 — 迅雷云盘（手机迅雷扫完自动关窗）"
+		return "https://pan.xunlei.com/", "扫码登录 — 迅雷云盘"
 	default:
-		return "https://api.oplist.org/", "RockPan 扫码授权"
+		return "", "RockPan 登录"
 	}
 }
 
