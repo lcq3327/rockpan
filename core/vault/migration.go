@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	// MigrationMagic 标识 RockPan V2.1 加密配置迁移包固定 8 字节文件头魔数。
+	// MigrationMagic 标识 RockPan 加密配置迁移包固定 8 字节文件头魔数（V2.1/V2.2 统一信封）。
 	MigrationMagic = "RPBAK001"
 	// MigrationFormatVersion 为当前 .rpbak 二进制信封版本号。
 	MigrationFormatVersion = 1
@@ -31,12 +31,14 @@ const (
 	maxMigrationBundleBytes = 32 * 1024 * 1024 // 32 MiB 迁移包体上限
 	gcmMinTagBytes          = 16
 
-	// 以下 5 类常量枚举导出与新设备导入重封时覆盖的全部 Vault 凭据域（D-020）：
+	// 以下 7 类常量枚举导出与新设备导入重封时覆盖的全部 Vault 凭据域（兼容 V2.1 五域 + V2.2 新增代理/OAuth 域）：
 	MigrationDomainAccount     = "account"
 	MigrationDomainCrypt       = "crypt"
 	MigrationDomainExternalRPC = "external_rpc"
 	MigrationDomainLANGateway  = "lan_gateway"
 	MigrationDomainPairedPeer  = "paired_peer"
+	MigrationDomainProxy       = "proxy"
+	MigrationDomainOAuthApp    = "oauth_app"
 )
 
 var (
@@ -100,7 +102,7 @@ func ValidateMigrationPassphrase(passphrase string) error {
 	return nil
 }
 
-// SealMigrationBundle 将配置与五域 Vault 明文载荷用 Argon2id + AES-256-GCM 封装为 RPBAK001 二进制流。
+// SealMigrationBundle 将配置与多域 Vault 明文载荷用 Argon2id + AES-256-GCM 封装为 RPBAK001 二进制流。
 func SealMigrationBundle(payload MigrationPayload, passphrase string, kdf KDFParams) ([]byte, error) {
 	if err := ValidateMigrationPassphrase(passphrase); err != nil {
 		return nil, err
@@ -121,7 +123,7 @@ func SealMigrationBundle(payload MigrationPayload, passphrase string, kdf KDFPar
 		return nil, err
 	}
 
-	domainSet := make(map[string]struct{}, 5)
+	domainSet := make(map[string]struct{}, 7)
 	for _, entry := range payload.VaultEntries {
 		d := strings.TrimSpace(entry.Domain)
 		if d != "" {

@@ -9,10 +9,14 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/baidu"
+	"github.com/lcq3327/rockpan/core/driver/gdrive"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
 	"github.com/lcq3327/rockpan/core/vfs"
@@ -403,5 +407,351 @@ func storeVaultEnvHelper(t *testing.T, ctx context.Context, st *store.Store) vau
 		WrappedDEK:   vm.WrappedDEK,
 		Nonce:        vm.Nonce,
 		Salt:         vm.Salt,
+	}
+}
+
+func newV22MigrationTestDevice(t *testing.T, sealer vault.PlatformSealer, masterPwd string) (*Server, *store.Store, *vault.Vault, *driver.Manager) {
+	t.Helper()
+	baidu.Register()
+	gdrive.Register()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "rockpan_v22.db"))
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	vlt := vault.New(sealer)
+	env, err := vlt.InitNew(masterPwd)
+	if err != nil {
+		t.Fatalf("InitNew failed: %v", err)
+	}
+	if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	}); err != nil {
+		t.Fatalf("SaveVaultMeta failed: %v", err)
+	}
+
+	mgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: tmp,
+		TempDir: tmp,
+		Store:   st,
+		Vault:   vlt,
+	})
+	if err != nil {
+		t.Fatalf("driver.NewManager failed: %v", err)
+	}
+
+	vfsInst := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "staging")})
+	xfEng := xfer.NewEngine(xfer.Config{Store: st, VFS: vfsInst})
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vlt,
+		DriverMgr:  mgr,
+		VFS:        vfsInst,
+		Xfer:       xfEng,
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	return srv, st, vlt, mgr
+}
+
+func TestMigrationV22SevenDomainsVolumeNameProxyAndOAuthAppClosure(t *testing.T) {
+	lightKDF := vault.KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+	prevKDF := migrationTestKDF
+	migrationTestKDF = &lightKDF
+	defer func() { migrationTestKDF = prevKDF }()
+
+	ctx := context.Background()
+	sealerA, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealerB, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvA, stA, vltA, _ := newV22MigrationTestDevice(t, sealerA, "DeviceA-V22-MasterPass!")
+
+	// 1. 域 1: account (BaiduNetdisk + GoogleDrive) + 自定义挂载 volume_name
+	accCipherA, accNonceA, _ := vltA.SealCredential("acc-baidu", []byte(`{"refresh_token":"v22_baidu_rt"}`))
+	if err := stA.SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-baidu",
+		Driver:        baidu.DriverName,
+		Label:         "工作主百度盘",
+		PrimaryDriver: baidu.DriverName,
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: "acc-baidu",
+		Cipher:    accCipherA,
+		Nonce:     accNonceA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gAccCipherA, gAccNonceA, _ := vltA.SealCredential("acc-gdrive", []byte(`{"refresh_token":"v22_gdrive_rt"}`))
+	if err := stA.SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-gdrive",
+		Driver:        gdrive.DriverName,
+		Label:         "海外资料盘",
+		PrimaryDriver: gdrive.DriverName,
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: "acc-gdrive",
+		Cipher:    gAccCipherA,
+		Nonce:     gAccNonceA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stA.SaveMount(ctx, store.Mount{
+		ID:         "mnt-baidu",
+		AccountID:  "acc-baidu",
+		VFSPath:    "/baidu-work",
+		Profile:    vfs.ProfileDocs,
+		AutoMount:  true,
+		VolumeName: "办公主云盘",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 域 2~5 同步写入
+	cryptCipherA, cryptNonceA, _ := vltA.SealCredential("crypt:mnt-baidu", []byte("crypt_v22_pass"))
+	cEnvRaw, _ := json.Marshal(cryptMountEnvelope{
+		Enabled:      true,
+		EncryptNames: true,
+		ScopePrefix:  "/保险箱",
+		SaltB64:      base64.RawStdEncoding.EncodeToString([]byte("0123456789abcdef")),
+		CipherB64:    base64.RawStdEncoding.EncodeToString(cryptCipherA),
+		NonceB64:     base64.RawStdEncoding.EncodeToString(cryptNonceA),
+	})
+	_ = stA.SetPref(ctx, prefCryptMountPrefix+"mnt-baidu", string(cEnvRaw))
+
+	rpcCipherA, rpcNonceA, _ := vltA.SealCredential(vaultExternalRPCAAD, []byte("rpc_sec_v22"))
+	extRaw, _ := json.Marshal(externalBridgeEnvelope{
+		RPCEndpoint:     "http://127.0.0.1:16800/jsonrpc",
+		SecretCipherB64: base64.RawStdEncoding.EncodeToString(rpcCipherA),
+		SecretNonceB64:  base64.RawStdEncoding.EncodeToString(rpcNonceA),
+	})
+	_ = stA.SetPref(ctx, prefExternalBridgeSettings, string(extRaw))
+
+	lanCipherA, lanNonceA, _ := vltA.SealCredential(lanGatewayCredAAD, []byte("lan_sec_v22"))
+	lanRaw, _ := json.Marshal(lanGatewayPref{
+		BindIP:    "127.0.0.1",
+		Port:      8730,
+		BasicUser: "rockpan",
+		CipherB64: base64.StdEncoding.EncodeToString(lanCipherA),
+		NonceB64:  base64.StdEncoding.EncodeToString(lanNonceA),
+	})
+	_ = stA.SetPref(ctx, prefGatewayLANState, string(lanRaw))
+
+	peerCipherA, peerNonceA, _ := vltA.SealCredential(pairCredAADPrefix+"peer-1", []byte("peer_sec_v22"))
+	peersRaw, _ := json.Marshal([]PairedPeerRecord{{
+		ID:        "peer-1",
+		Label:     "备份主机",
+		WebDAVURL: "http://192.168.1.9:8730",
+		Username:  "rockpan",
+		CipherB64: base64.StdEncoding.EncodeToString(peerCipherA),
+		NonceB64:  base64.StdEncoding.EncodeToString(peerNonceA),
+	}})
+	_ = stA.SetPref(ctx, prefMobilePairedPeers, string(peersRaw))
+
+	// 2. 域 6: 全局代理与可选认证口令 (proxy:global) + 单盘精细路由
+	proxyAuthPlain := "socks_auth_secret_v22!"
+	proxyCipherA, proxyNonceA, err := vltA.SealCredential(VaultProxyGlobalAAD, []byte(proxyAuthPlain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyEnvRaw, _ := json.Marshal(driver.NetworkProxyEnvelope{
+		Enabled:           true,
+		Type:              "socks5h",
+		Host:              "127.0.0.1",
+		Port:              7891,
+		Username:          "proxyuser",
+		AuthPassCipherB64: base64.RawStdEncoding.EncodeToString(proxyCipherA),
+		AuthPassNonceB64:  base64.RawStdEncoding.EncodeToString(proxyNonceA),
+		DriveModes: map[string]string{
+			"acc-baidu":  ProxyModeDirect,
+			"acc-gdrive": ProxyModeGlobal,
+		},
+		ProxiedDriveIDs: []string{"acc-gdrive"},
+		UpdatedAt:       1700000800,
+	})
+	if err := stA.SetPref(ctx, PrefNetworkProxy, string(proxyEnvRaw)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 域 7: 应用内自建 OAuth 凭据 (oauth_app:BaiduNetdisk & oauth_app:GoogleDrive)
+	baiduOAuthPlain, _ := json.Marshal(oauthAppSealedPayload{
+		ClientID:     "baidu_custom_cid_123456",
+		ClientSecret: "baidu_custom_secret_v22_xyz",
+	})
+	baiduOAuthCipherA, baiduOAuthNonceA, err := vltA.SealCredential(VaultOAuthAppAADPrefix+baidu.DriverName, baiduOAuthPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baiduOAuthPrefRaw, _ := json.Marshal(oauthAppPrefEnvelope{
+		Driver:       baidu.DriverName,
+		ClientIDMask: "ba****56",
+		CipherB64:    base64.RawStdEncoding.EncodeToString(baiduOAuthCipherA),
+		NonceB64:     base64.RawStdEncoding.EncodeToString(baiduOAuthNonceA),
+		UpdatedAt:    1700000810,
+	})
+	if err := stA.SetPref(ctx, PrefOAuthAppPrefix+baidu.DriverName, string(baiduOAuthPrefRaw)); err != nil {
+		t.Fatal(err)
+	}
+
+	gdriveOAuthPlain, _ := json.Marshal(oauthAppSealedPayload{
+		ClientID:     "google_custom_cid_999888.apps.googleusercontent.com",
+		ClientSecret: "google_custom_secret_v22_abc",
+	})
+	gdriveOAuthCipherA, gdriveOAuthNonceA, err := vltA.SealCredential(VaultOAuthAppAADPrefix+gdrive.DriverName, gdriveOAuthPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gdriveOAuthPrefRaw, _ := json.Marshal(oauthAppPrefEnvelope{
+		Driver:       gdrive.DriverName,
+		ClientIDMask: "go****om",
+		CipherB64:    base64.RawStdEncoding.EncodeToString(gdriveOAuthCipherA),
+		NonceB64:     base64.RawStdEncoding.EncodeToString(gdriveOAuthNonceA),
+		UpdatedAt:    1700000820,
+	})
+	if err := stA.SetPref(ctx, PrefOAuthAppPrefix+gdrive.DriverName, string(gdriveOAuthPrefRaw)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 导出 V2.2 .rpbak 并校验 0 明文泄漏
+	migPass := "V22-Migration-Strong-2026!"
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/migration/export", bytes.NewBufferString(`{"passphrase":"`+migPass+`"}`))
+	srvA.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("V2.2 export failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	v22Bundle := rec.Body.Bytes()
+	if bytes.Contains(v22Bundle, []byte(proxyAuthPlain)) ||
+		bytes.Contains(v22Bundle, []byte("baidu_custom_secret_v22_xyz")) ||
+		bytes.Contains(v22Bundle, []byte("google_custom_secret_v22_abc")) ||
+		bytes.Contains(v22Bundle, []byte("办公主云盘")) {
+		t.Fatalf("V2.2 .rpbak leaked plaintext secrets or volume labels")
+	}
+
+	// 导入至设备 B（不同 Sealer KEK + 带 DriverMgr）
+	srvB, stB, vltB, mgrB := newV22MigrationTestDevice(t, sealerB, "DeviceB-V22-MasterPass!")
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/migration/import", bytes.NewBufferString(`{"bundle_b64":"`+base64.StdEncoding.EncodeToString(v22Bundle)+`","passphrase":"`+migPass+`","conflict_policy":"overwrite"}`))
+	req.Header.Set("Content-Type", "application/json")
+	srvB.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("V2.2 import failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	var sum MigrationImportSummaryDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+		t.Fatal(err)
+	}
+	if sum.AccountsRestored != 2 || sum.MountsRestored != 1 || len(sum.VaultDomainsSealed) != 7 {
+		t.Fatalf("expected 7 vault domains sealed, 2 accounts and 1 mount restored, got %+v", sum)
+	}
+
+	// 1) 验证 Mount.VolumeName 完整恢复
+	mntB, err := stB.GetMount(ctx, "mnt-baidu")
+	if err != nil || mntB.VolumeName != "办公主云盘" {
+		t.Fatalf("expected restored mount volume_name '办公主云盘', got %+v err=%v", mntB, err)
+	}
+
+	// 2) 验证全局代理设置、单盘路由、新 KEK 重封的代理口令及 DriverMgr 热路由同步
+	proxyEnvB, err := srvB.loadProxyEnvelope(ctx)
+	if err != nil || !proxyEnvB.Enabled || proxyEnvB.Host != "127.0.0.1" || proxyEnvB.Port != 7891 {
+		t.Fatalf("restored proxy envelope mismatch on device B: %+v err=%v", proxyEnvB, err)
+	}
+	if proxyEnvB.DriveModes["acc-baidu"] != ProxyModeDirect || proxyEnvB.DriveModes["acc-gdrive"] != ProxyModeGlobal {
+		t.Fatalf("expected fine-grained drive modes restored, got %+v", proxyEnvB.DriveModes)
+	}
+	if proxyEnvB.AuthPassCipherB64 == base64.RawStdEncoding.EncodeToString(proxyCipherA) {
+		t.Fatalf("expected proxy password re-sealed under device B Vault")
+	}
+	unsealedProxyURL, _, uErr := driver.UnsealGlobalProxyURL(proxyEnvB, vltB)
+	if uErr != nil {
+		t.Fatalf("failed to unseal restored proxy URL on device B: err=%v", uErr)
+	}
+	parsedProxyB, pErr := url.Parse(unsealedProxyURL)
+	if pErr != nil || parsedProxyB.Scheme != "socks5h" || parsedProxyB.Host != "127.0.0.1:7891" || parsedProxyB.User == nil {
+		t.Fatalf("invalid restored proxy URL on device B: url=%q err=%v", unsealedProxyURL, pErr)
+	}
+	parsedAuthPass, _ := parsedProxyB.User.Password()
+	if parsedProxyB.User.Username() != "proxyuser" || parsedAuthPass != proxyAuthPlain {
+		t.Fatalf("proxy userinfo mismatch on device B: user=%q pass=%q", parsedProxyB.User.Username(), parsedAuthPass)
+	}
+	fallbacks := mgrB.Transport().DomainFallbacks()
+	if fallbacks["googleapis.com"] == "" {
+		t.Fatalf("expected DriverMgr proxy routing refreshed on device B after import, got %+v", fallbacks)
+	}
+
+	// 3) 验证应用内自建 OAuth 凭据按新 KEK 重封并可解密读取
+	bEnvB, okB := srvB.loadOAuthAppEnvelope(ctx, baidu.DriverName)
+	if !okB || bEnvB.CipherB64 == base64.RawStdEncoding.EncodeToString(baiduOAuthCipherA) {
+		t.Fatalf("expected re-sealed Baidu OAuth envelope on device B, ok=%v", okB)
+	}
+	bCID, bSec, bOK := srvB.loadVaultOAuthApp(ctx, baidu.DriverName)
+	if !bOK || bCID != "baidu_custom_cid_123456" || string(bSec) != "baidu_custom_secret_v22_xyz" {
+		t.Fatalf("restored Baidu OAuth mismatch: ok=%v cid=%q", bOK, bCID)
+	}
+	vault.WipeBytes(bSec)
+
+	gCID, gSec, gOK := srvB.loadVaultOAuthApp(ctx, gdrive.DriverName)
+	if !gOK || gCID != "google_custom_cid_999888.apps.googleusercontent.com" || string(gSec) != "google_custom_secret_v22_abc" {
+		t.Fatalf("restored Google OAuth mismatch: ok=%v cid=%q", gOK, gCID)
+	}
+	vault.WipeBytes(gSec)
+
+	// 4) 验证 skip 冲突策略下不覆盖设备 B 已有全局代理和自建 OAuth，同时验证 v2.1.0 五域老迁移包向后兼容
+	customProxyB, _ := json.Marshal(driver.NetworkProxyEnvelope{
+		Enabled: false,
+		Type:    "http",
+		Host:    "10.0.0.2",
+		Port:    8080,
+	})
+	_ = stB.SetPref(ctx, PrefNetworkProxy, string(customProxyB))
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/migration/import", bytes.NewBufferString(`{"bundle_b64":"`+base64.StdEncoding.EncodeToString(v22Bundle)+`","passphrase":"`+migPass+`","conflict_policy":"skip"}`))
+	req.Header.Set("Content-Type", "application/json")
+	srvB.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("V2.2 skip import failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	afterSkipProxy, _ := srvB.loadProxyEnvelope(ctx)
+	if afterSkipProxy.Host != "10.0.0.2" || afterSkipProxy.Port != 8080 {
+		t.Fatalf("skip policy must preserve existing PrefNetworkProxy on device B, got %+v", afterSkipProxy)
+	}
+
+	// 5) 构造无 VolumeName、无 proxy 域、无 oauth_app 域的 v2.1.0 旧式迁移包导入新设备 C
+	srvC, stC, _, _ := newV22MigrationTestDevice(t, sealerB, "DeviceC-Legacy-Compat!")
+	v21Payload := vault.MigrationPayload{
+		Accounts: []vault.MigrationAccount{{ID: "acc-legacy", Driver: baidu.DriverName, Label: "旧版网盘"}},
+		MountsJSON: `[{"ID":"mnt-legacy","AccountID":"acc-legacy","VFSPath":"/legacy","Profile":"stream","AutoMount":true}]`,
+		VaultEntries: []vault.MigrationVaultEntry{
+			{Domain: vault.MigrationDomainAccount, KeyID: "acc-legacy", ValueB64: base64.StdEncoding.EncodeToString([]byte(`{"refresh_token":"v21_rt"}`))},
+		},
+	}
+	v21Bundle, err := vault.SealMigrationBundle(v21Payload, migPass, lightKDF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/migration/import", bytes.NewBufferString(`{"bundle_b64":"`+base64.StdEncoding.EncodeToString(v21Bundle)+`","passphrase":"`+migPass+`","conflict_policy":"overwrite"}`))
+	req.Header.Set("Content-Type", "application/json")
+	srvC.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("v2.1.0 backward compat import failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	legacyMnt, err := stC.GetMount(ctx, "mnt-legacy")
+	if err != nil || legacyMnt.VolumeName != "" {
+		t.Fatalf("expected legacy mount imported with empty volume_name cleanly, got %+v err=%v", legacyMnt, err)
 	}
 }

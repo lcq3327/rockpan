@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 8（V2.2 实测体验优化）`S8-01`～`S8-04` 已完成，待执行收官卡 `S8-05`（`v2.2.0` 合规发版）
-- 已完成卡片：54（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00～05, S8-00～04）
-- 待开发卡片：1（`S8-05`）
+- 阶段：切片 8（V2.2 实测体验优化）全部 6 张卡收官，`v2.2.0` 合规发版完成
+- 已完成卡片：55（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00～05, S8-00～05）
+- 待开发卡片：0
 - 进行中：无
 - 阻塞：无
 
@@ -212,3 +212,8 @@
 - 已完成：升级 `core/api/search_oplog_handlers.go`（新增 `ensureAllConfiguredDrivesBoundForSearch` 在 `scope=all` 与全局重建索引时按需激活未挂载账号/缓存并透传失活跳过状态）与 `search_oplog_handlers_test.go`（`-race` 覆盖未挂载账号全盘检索）；将 `GlobalSearchBar.vue` 默认 `scope` 设为 `'all'` 并固定至 `DriveWorkspaceView.vue` 首行可编辑路径地址栏右侧；全面重构 `RpVirtualFileList.vue`（虚拟滚动双视图橡皮筋框选、空白点击/右键、剪切态、`application/x-rockpan-entries` 内部拖拽）、`RpContextMenu.vue`（单条目/多选/空白四态菜单与权限禁用理由）、`RpSidebar.vue`（侧栏跨盘拖放）及 `DriveWorkspaceView.vue` / `RpInspector.vue` / `App.vue`（云端剪贴板、新建空白文件、`statDriveEntry` 深度统计与实时权限明细及全套 Windows 快捷键）
 - 未完成：无（仅剩收官卡 `S8-05` `.rpbak` 导入导出兼容 `volume_name`/全局代理/`oauth.app.*` 与 `v2.2.0` 合规发版）
 - 坑：① HTML5 `dragover` 阶段浏览器安全策略会屏蔽 `dataTransfer.getData()` 仅可读 `types`，应用内拖拽需同步维护 `activeInternalDrag` 镜像状态，且工作区上传层须显式过滤 `application/x-rockpan-entries` 避免误弹上传遮罩；② `scope=all` 在 `core/vfs/search.go` 对无 `driver.Searcher` 且 `fts=0` 的根目录仅读内存目录缓存而不主调 `List`，懒激活时须同步预热一次根目录缓存；③ 命令栏与右键菜单带可见文字的按钮绝不可额外附加不匹配的 `aria-label`，且浅色不透明卡片（`var(--color-bg-tertiary)`）+ 语义边框比半透 `tint` 更易通过 WCAG AA 对比度门禁
+
+## S8-05 .rpbak 迁移包兼容 V2.2 配置 + 全仓集成验证与 v2.2.0 合规发布 ✅ 2026-12-14
+- 已完成：升级 `core/vault/{migration,migration_test}.go` 与 `core/api/{migration_handlers,migration_handlers_test}.go`，将 `.rpbak` 迁移包扩展至七大 Vault 域（新增 `MigrationDomainProxy`/`proxy:global` 与 `MigrationDomainOAuthApp`/`oauth_app:<driver>`）并完整迁移 `Mount.VolumeName`、`network.proxy.v1`、`oauth.app.*` 且保留 `v2.1.0` 五域旧包平滑向后兼容及导入后 `DriverMgr.RefreshProxyRouting` 热同步；升级 `android/app/build.gradle.kts` 至 `versionCode = 220` / `versionName = "2.2.0"`；完成全仓 `-race` 测试、7 项 `tools/verify` 门禁、`RockPan.exe --smoke-test` 与 `v2.2.0` 全套 AGPL-3.0 合规发布包构建与 `--verify-zip` 双向校验
+- 未完成：无（切片 8 / V2.2 全部卡片完结）
+- 坑：① `proxy:global`（`AuthPassCipherB64`）与 `oauth_app:*`（`oauthAppPrefEnvelope.CipherB64`）均为 `base64.RawStdEncoding` 编码，而 `MigrationVaultEntry.ValueB64` 为 `StdEncoding`，导入阶段若在空认证代理下仍保留旧密码会导致宿主机凭据错配，必须在导出剥离并在导入覆写；② 执行 `tools/release` 构建发版包前须先 `git commit` + `git tag v2.2.0` 保证工作树无已跟踪文件变更，否则产物内嵌 `BuildInfo` 将带有 `vcs.modified=true` 污染溯源信息

@@ -12,11 +12,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
 	"github.com/lcq3327/rockpan/core/xfer"
 )
+
+func decodeMigrationB64(raw string) ([]byte, error) {
+	if b, err := base64.RawStdEncoding.DecodeString(raw); err == nil {
+		return b, nil
+	}
+	return base64.StdEncoding.DecodeString(raw)
+}
 
 const (
 	maxMigrationUploadBytes = 32 * 1024 * 1024
@@ -302,7 +310,75 @@ func (s *Server) buildMigrationExportPayload(ctx context.Context) (vault.Migrati
 		}
 	}
 
-	// 7. 其余非敏运行偏好（限速/仅 Wi-Fi/速率档/删保护/分享策略/开发者模式）
+	// 7. 域 6：全局代理设置与可选认证口令（proxy:global）
+	if rawProxy, pErr := s.cfg.Store.GetPref(ctx, PrefNetworkProxy); pErr == nil && strings.TrimSpace(rawProxy) != "" {
+		var proxyEnv driver.NetworkProxyEnvelope
+		if uErr := json.Unmarshal([]byte(rawProxy), &proxyEnv); uErr == nil {
+			if proxyEnv.AuthPassCipherB64 != "" && proxyEnv.AuthPassNonceB64 != "" {
+				cBlob, cErr := decodeMigrationB64(proxyEnv.AuthPassCipherB64)
+				if cErr != nil {
+					return vault.MigrationPayload{}, cErr
+				}
+				nonce, nErr := decodeMigrationB64(proxyEnv.AuthPassNonceB64)
+				if nErr != nil {
+					return vault.MigrationPayload{}, nErr
+				}
+				plain, oErr := s.cfg.Vault.OpenCredential(VaultProxyGlobalAAD, cBlob, nonce)
+				if oErr != nil {
+					return vault.MigrationPayload{}, fmt.Errorf("解封全局代理认证口令失败: %w", oErr)
+				}
+				payload.VaultEntries = append(payload.VaultEntries, vault.MigrationVaultEntry{
+					Domain:   vault.MigrationDomainProxy,
+					KeyID:    VaultProxyGlobalAAD,
+					ValueB64: base64.StdEncoding.EncodeToString(plain),
+				})
+				vault.WipeBytes(plain)
+			}
+			strippedProxy := proxyEnv
+			strippedProxy.AuthPassCipherB64 = ""
+			strippedProxy.AuthPassNonceB64 = ""
+			if rawStripped, mErr := json.Marshal(strippedProxy); mErr == nil {
+				payload.Prefs[PrefNetworkProxy] = string(rawStripped)
+			}
+		}
+	}
+
+	// 8. 域 7：应用内自建 OAuth 开放平台凭据（oauth_app:<driver>）
+	for _, drvName := range supportedOAuthAppDrivers {
+		appEnv, ok := s.loadOAuthAppEnvelope(ctx, drvName)
+		if !ok {
+			continue
+		}
+		if appEnv.CipherB64 != "" && appEnv.NonceB64 != "" {
+			cBlob, cErr := decodeMigrationB64(appEnv.CipherB64)
+			if cErr != nil {
+				return vault.MigrationPayload{}, cErr
+			}
+			nonce, nErr := decodeMigrationB64(appEnv.NonceB64)
+			if nErr != nil {
+				return vault.MigrationPayload{}, nErr
+			}
+			aad := VaultOAuthAppAADPrefix + drvName
+			plain, oErr := s.cfg.Vault.OpenCredential(aad, cBlob, nonce)
+			if oErr != nil {
+				return vault.MigrationPayload{}, fmt.Errorf("解封自建 OAuth 凭据 (%s) 失败: %w", drvName, oErr)
+			}
+			payload.VaultEntries = append(payload.VaultEntries, vault.MigrationVaultEntry{
+				Domain:   vault.MigrationDomainOAuthApp,
+				KeyID:    aad,
+				ValueB64: base64.StdEncoding.EncodeToString(plain),
+			})
+			vault.WipeBytes(plain)
+		}
+		strippedApp := appEnv
+		strippedApp.CipherB64 = ""
+		strippedApp.NonceB64 = ""
+		if rawApp, mErr := json.Marshal(strippedApp); mErr == nil {
+			payload.Prefs[PrefOAuthAppPrefix+drvName] = string(rawApp)
+		}
+	}
+
+	// 9. 其余非敏运行偏好（限速/仅 Wi-Fi/速率档/删保护/分享策略/开发者模式）
 	scalarPrefKeys := []string{
 		xfer.PrefXferSpeedTier,
 		xfer.PrefXferLimits,
@@ -445,8 +521,10 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 	sealedAccounts := make(map[string]resealedPair)
 	sealedCrypts := make(map[string]resealedPair)
 	sealedPeers := make(map[string]resealedPair)
+	sealedOAuthApps := make(map[string]resealedPair)
 	var sealedExt *resealedPair
 	var sealedLAN *resealedPair
+	var sealedProxy *resealedPair
 	sealedDomainSet := make(map[string]bool)
 
 	for _, entry := range payload.VaultEntries {
@@ -469,6 +547,14 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 				aad = entry.KeyID
 			} else {
 				aad = pairCredAADPrefix + entry.KeyID
+			}
+		case vault.MigrationDomainProxy:
+			aad = VaultProxyGlobalAAD
+		case vault.MigrationDomainOAuthApp:
+			if strings.HasPrefix(entry.KeyID, VaultOAuthAppAADPrefix) {
+				aad = entry.KeyID
+			} else {
+				aad = VaultOAuthAppAADPrefix + strings.TrimSpace(entry.KeyID)
 			}
 		default:
 			vault.WipeBytes(plain)
@@ -493,6 +579,10 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 			sealedLAN = &resealedPair{Cipher: cBlob, Nonce: nonce}
 		case vault.MigrationDomainPairedPeer:
 			sealedPeers[aad] = resealedPair{Cipher: cBlob, Nonce: nonce}
+		case vault.MigrationDomainProxy:
+			sealedProxy = &resealedPair{Cipher: cBlob, Nonce: nonce}
+		case vault.MigrationDomainOAuthApp:
+			sealedOAuthApps[aad] = resealedPair{Cipher: cBlob, Nonce: nonce}
 		}
 	}
 
@@ -674,6 +764,41 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
 			}
 			finalVal = string(b)
+
+		case k == PrefNetworkProxy:
+			var proxyEnv driver.NetworkProxyEnvelope
+			if uErr := json.Unmarshal([]byte(rawVal), &proxyEnv); uErr != nil {
+				return MigrationImportSummaryDTO{}, http.StatusBadRequest, uErr
+			}
+			if sealedProxy != nil {
+				proxyEnv.AuthPassCipherB64 = base64.RawStdEncoding.EncodeToString(sealedProxy.Cipher)
+				proxyEnv.AuthPassNonceB64 = base64.RawStdEncoding.EncodeToString(sealedProxy.Nonce)
+			}
+			b, err := json.Marshal(proxyEnv)
+			if err != nil {
+				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+			}
+			finalVal = string(b)
+
+		case strings.HasPrefix(k, PrefOAuthAppPrefix):
+			var appEnv oauthAppPrefEnvelope
+			if uErr := json.Unmarshal([]byte(rawVal), &appEnv); uErr != nil {
+				return MigrationImportSummaryDTO{}, http.StatusBadRequest, uErr
+			}
+			drvName := strings.TrimPrefix(k, PrefOAuthAppPrefix)
+			sp, ok := sealedOAuthApps[VaultOAuthAppAADPrefix+drvName]
+			if !ok && strings.TrimSpace(appEnv.Driver) != "" {
+				sp, ok = sealedOAuthApps[VaultOAuthAppAADPrefix+strings.TrimSpace(appEnv.Driver)]
+			}
+			if ok {
+				appEnv.CipherB64 = base64.RawStdEncoding.EncodeToString(sp.Cipher)
+				appEnv.NonceB64 = base64.RawStdEncoding.EncodeToString(sp.Nonce)
+			}
+			b, err := json.Marshal(appEnv)
+			if err != nil {
+				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+			}
+			finalVal = string(b)
 		}
 
 		if err := s.cfg.Store.SetPref(ctx, k, finalVal); err != nil {
@@ -697,6 +822,9 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 			trimmed := strings.TrimSpace(rawWifi)
 			_ = s.cfg.Xfer.SetWifiOnly(ctx, trimmed == "1" || strings.EqualFold(trimmed, "true"))
 		}
+	}
+	if s.cfg.DriverMgr != nil {
+		_ = s.cfg.DriverMgr.RefreshProxyRouting(ctx)
 	}
 
 	domains := make([]string, 0, len(sealedDomainSet))

@@ -115,3 +115,52 @@ func TestSealAndOpenMigrationBundleFiveDomainsAndTamperGuards(t *testing.T) {
 		t.Fatalf("exact min len passphrase should pass: %v", err)
 	}
 }
+
+func TestSealAndOpenMigrationBundleSevenDomainsV22AndBackwardCompat(t *testing.T) {
+	pass := "Migrate-V22-Passphrase-99"
+	testKDF := KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+
+	proxyAuthPass := "proxy_socks5_auth_secret_888"
+	oauthSecret := "oauth_client_secret_value_v22"
+
+	payload := MigrationPayload{
+		Accounts: []MigrationAccount{
+			{ID: "acc-1", Driver: "BaiduNetdisk", Label: "主力盘"},
+		},
+		MountsJSON: `[{"id":"m-1","account_id":"acc-1","vfs_path":"/work","volume_name":"自定义挂盘名称"}]`,
+		Prefs: map[string]string{
+			"network.proxy.v1":       `{"enabled":true,"type":"socks5h","host":"127.0.0.1","port":1080}`,
+			"oauth.app.BaiduNetdisk": `{"driver":"BaiduNetdisk","client_id_mask":"ab****cd"}`,
+		},
+		VaultEntries: []MigrationVaultEntry{
+			{Domain: MigrationDomainAccount, KeyID: "acc-1", ValueB64: base64.StdEncoding.EncodeToString([]byte("acc_tok_123"))},
+			{Domain: MigrationDomainCrypt, KeyID: "m-1", ValueB64: base64.StdEncoding.EncodeToString([]byte("crypt_pwd_123"))},
+			{Domain: MigrationDomainExternalRPC, KeyID: "external:rpc_auth", ValueB64: base64.StdEncoding.EncodeToString([]byte("rpc_123"))},
+			{Domain: MigrationDomainLANGateway, KeyID: "gateway:lan", ValueB64: base64.StdEncoding.EncodeToString([]byte("lan_123"))},
+			{Domain: MigrationDomainPairedPeer, KeyID: "peer:p1", ValueB64: base64.StdEncoding.EncodeToString([]byte("peer_123"))},
+			{Domain: MigrationDomainProxy, KeyID: "proxy:global", ValueB64: base64.StdEncoding.EncodeToString([]byte(proxyAuthPass))},
+			{Domain: MigrationDomainOAuthApp, KeyID: "oauth_app:BaiduNetdisk", ValueB64: base64.StdEncoding.EncodeToString([]byte(oauthSecret))},
+		},
+	}
+
+	bundle, err := SealMigrationBundle(payload, pass, testKDF)
+	if err != nil {
+		t.Fatalf("SealMigrationBundle V2.2 failed: %v", err)
+	}
+	if bytes.Contains(bundle, []byte(proxyAuthPass)) ||
+		bytes.Contains(bundle, []byte(oauthSecret)) ||
+		bytes.Contains(bundle, []byte("自定义挂盘名称")) {
+		t.Fatalf("V2.2 bundle must not contain plaintext proxy pass, oauth secret, or volume label")
+	}
+
+	gotPayload, gotHdr, err := OpenMigrationBundle(bundle, pass)
+	if err != nil {
+		t.Fatalf("OpenMigrationBundle V2.2 failed: %v", err)
+	}
+	if len(gotHdr.VaultDomains) != 7 || len(gotPayload.VaultEntries) != 7 {
+		t.Fatalf("expected 7 vault domains and 7 entries, got domains=%v entries=%d", gotHdr.VaultDomains, len(gotPayload.VaultEntries))
+	}
+	if !strings.Contains(gotPayload.MountsJSON, "自定义挂盘名称") {
+		t.Fatalf("expected volume_name preserved in MountsJSON, got %s", gotPayload.MountsJSON)
+	}
+}
