@@ -15,11 +15,24 @@ import {
 } from 'lucide-vue-next'
 import { formatByteSize, formatTimestampSec, type DriveFileEntryDTO } from '../api/client'
 
+const ROCKPAN_DRAG_MIME = 'application/x-rockpan-entries'
+
+export interface InternalDragPayload {
+  driveId: string
+  paths: string[]
+  names: string[]
+}
+
 const props = withDefaults(
   defineProps<{
     entries: DriveFileEntryDTO[]
     viewMode: 'list' | 'grid'
     selectedPaths: string[]
+    driveId?: string
+    canDrag?: boolean
+    canDropIntoFolder?: boolean
+    dropForbiddenReason?: string
+    cutPaths?: string[]
     loading?: boolean
     errorMessage?: string
     hasFilterQuery?: boolean
@@ -27,6 +40,11 @@ const props = withDefaults(
     emptyHint?: string
   }>(),
   {
+    driveId: '',
+    canDrag: true,
+    canDropIntoFolder: true,
+    dropForbiddenReason: '当前网盘为只读模式，禁止投放至此文件夹',
+    cutPaths: () => [],
     loading: false,
     errorMessage: '',
     hasFilterQuery: false,
@@ -37,19 +55,55 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   select: [payload: { entry: DriveFileEntryDTO; multi: boolean; range: boolean }]
+  selectSet: [paths: string[]]
+  clearSelection: []
   open: [entry: DriveFileEntryDTO]
   preview: [entry: DriveFileEntryDTO]
   contextmenu: [payload: { entry: DriveFileEntryDTO; x: number; y: number }]
+  blankContextmenu: [payload: { x: number; y: number }]
+  dragStartEntries: [payload: InternalDragPayload]
+  dragEndEntries: []
+  dropOnFolder: [
+    payload: {
+      targetFolder: DriveFileEntryDTO
+      sourceDriveId: string
+      paths: string[]
+      copy: boolean
+    }
+  ]
+  dropForbidden: [reason: string]
   retry: []
   clearFilter: []
 }>()
 
 const viewportEl = ref<HTMLElement | null>(null)
+const canvasEl = ref<HTMLElement | null>(null)
 const scrollTop = ref(0)
 const viewportHeight = ref(480)
 const viewportWidth = ref(800)
 const showSkeleton = ref(false)
 const focusedIndex = ref(0)
+
+// 应用内拖拽状态
+const activeDrag = ref<InternalDragPayload | null>(null)
+const hoverDropPath = ref('')
+const hoverDropForbidden = ref(false)
+
+// 虚拟滚动橡皮筋框选状态
+const marquee = ref({
+  active: false,
+  left: 0,
+  top: 0,
+  width: 0,
+  height: 0
+})
+
+let marqueeOrigin = { x: 0, y: 0, clientX: 0, clientY: 0 }
+let marqueeLatestClient = { x: 0, y: 0 }
+let marqueeAdditive = false
+let marqueeBasePaths: string[] = []
+let marqueeListening = false
+let marqueeAutoScrollRaf: number | null = null
 
 let skeletonTimer: number | null = null
 let rafId: number | null = null
@@ -87,12 +141,26 @@ watch(
   }
 )
 
+watch(
+  () => props.selectedPaths,
+  (paths) => {
+    if (paths.length === 1) {
+      const idx = props.entries.findIndex((e) => e.path === paths[0])
+      if (idx >= 0) {
+        focusedIndex.value = idx
+      }
+    }
+  }
+)
+
 const selectedSet = computed(() => new Set(props.selectedPaths))
+const cutSet = computed(() => new Set(props.cutPaths))
 
 const listRowHeight = computed(() => (props.isCoarsePointer ? 56 : 48))
 const gridRowHeight = 148
 const gridMinColWidth = 148
 const overscanRows = 4
+const bottomBlankHeight = 72
 
 const gridCols = computed(() => {
   if (props.viewMode !== 'grid') return 1
@@ -107,7 +175,7 @@ const totalRows = computed(() => {
   return Math.ceil(props.entries.length / gridCols.value)
 })
 
-const totalCanvasHeight = computed(() => totalRows.value * rowHeight.value)
+const totalCanvasHeight = computed(() => totalRows.value * rowHeight.value + bottomBlankHeight)
 
 const startRow = computed(() => {
   if (totalRows.value === 0) return 0
@@ -219,10 +287,302 @@ function handleItemDblClick(entry: DriveFileEntryDTO) {
 
 function handleContextMenu(entry: DriveFileEntryDTO, ev: MouseEvent) {
   ev.preventDefault()
+  ev.stopPropagation()
   if (!selectedSet.value.has(entry.path)) {
     emit('select', { entry, multi: false, range: false })
   }
   emit('contextmenu', { entry, x: ev.clientX, y: ev.clientY })
+}
+
+function handleViewportContextMenu(ev: MouseEvent) {
+  const target = ev.target as HTMLElement | null
+  if (target?.closest('.rp-vfl__row, .rp-vfl__card, button')) return
+  ev.preventDefault()
+  emit('blankContextmenu', { x: ev.clientX, y: ev.clientY })
+}
+
+function handleEmptyContextMenu(ev: MouseEvent) {
+  ev.preventDefault()
+  emit('blankContextmenu', { x: ev.clientX, y: ev.clientY })
+}
+
+function clientToCanvasPoint(clientX: number, clientY: number): { x: number; y: number } | null {
+  const canvas = canvasEl.value
+  if (!canvas) return null
+  const rect = canvas.getBoundingClientRect()
+  const maxW = Math.max(rect.width, 1)
+  const maxH = Math.max(totalCanvasHeight.value, canvas.clientHeight, 1)
+  return {
+    x: Math.max(0, Math.min(maxW, clientX - rect.left)),
+    y: Math.max(0, Math.min(maxH, clientY - rect.top))
+  }
+}
+
+function updateMarqueeSelection(curClientX: number, curClientY: number) {
+  const pt = clientToCanvasPoint(curClientX, curClientY)
+  if (!pt) return
+
+  const x1 = Math.min(marqueeOrigin.x, pt.x)
+  const y1 = Math.min(marqueeOrigin.y, pt.y)
+  const x2 = Math.max(marqueeOrigin.x, pt.x)
+  const y2 = Math.max(marqueeOrigin.y, pt.y)
+
+  marquee.value = {
+    active: true,
+    left: x1,
+    top: y1,
+    width: Math.max(1, x2 - x1),
+    height: Math.max(1, y2 - y1)
+  }
+
+  const canvas = canvasEl.value
+  const canvasW = Math.max(canvas?.clientWidth || viewportWidth.value - 16, 1)
+  const rootFont = canvas ? parseFloat(getComputedStyle(canvas).fontSize || '16') || 16 : 16
+  const hitPaths: string[] = []
+
+  if (props.viewMode === 'list') {
+    const rh = listRowHeight.value
+    for (let i = 0; i < props.entries.length; i++) {
+      const top = i * rh
+      const bottom = top + rh
+      if (x1 < canvasW && x2 > 0 && y1 < bottom && y2 > top) {
+        hitPaths.push(props.entries[i].path)
+      }
+    }
+  } else {
+    const cols = gridCols.value
+    const gapPx = rootFont * 0.75
+    const rowPadY = rootFont * 0.25
+    const colW = Math.max(1, (canvasW - gapPx * (cols - 1)) / cols)
+    for (let i = 0; i < props.entries.length; i++) {
+      const r = Math.floor(i / cols)
+      const c = i % cols
+      const left = c * (colW + gapPx)
+      const right = left + colW
+      const top = r * gridRowHeight + rowPadY
+      const bottom = (r + 1) * gridRowHeight - rowPadY
+      if (x1 < right && x2 > left && y1 < bottom && y2 > top) {
+        hitPaths.push(props.entries[i].path)
+      }
+    }
+  }
+
+  if (marqueeAdditive) {
+    const merged = new Set(marqueeBasePaths)
+    for (const p of hitPaths) merged.add(p)
+    emit('selectSet', Array.from(merged))
+  } else {
+    emit('selectSet', hitPaths)
+  }
+}
+
+function stepMarqueeAutoScroll() {
+  marqueeAutoScrollRaf = null
+  if (!marquee.value.active || !viewportEl.value) return
+  const vp = viewportEl.value
+  const rect = vp.getBoundingClientRect()
+  const edge = 36
+  let delta = 0
+  if (marqueeLatestClient.y < rect.top + edge) {
+    delta = -Math.ceil(((rect.top + edge - marqueeLatestClient.y) / edge) * 14)
+  } else if (marqueeLatestClient.y > rect.bottom - edge) {
+    delta = Math.ceil(((marqueeLatestClient.y - (rect.bottom - edge)) / edge) * 14)
+  }
+  if (delta !== 0) {
+    const nextTop = Math.max(0, Math.min(vp.scrollHeight - vp.clientHeight, vp.scrollTop + delta))
+    if (nextTop !== vp.scrollTop) {
+      vp.scrollTop = nextTop
+      scrollTop.value = nextTop
+      updateMarqueeSelection(marqueeLatestClient.x, marqueeLatestClient.y)
+    }
+  }
+  if (marquee.value.active) {
+    marqueeAutoScrollRaf = window.requestAnimationFrame(stepMarqueeAutoScroll)
+  }
+}
+
+function handleMarqueeMouseMove(ev: MouseEvent) {
+  marqueeLatestClient = { x: ev.clientX, y: ev.clientY }
+  if (!marquee.value.active) {
+    if (Math.hypot(ev.clientX - marqueeOrigin.clientX, ev.clientY - marqueeOrigin.clientY) < 4) {
+      return
+    }
+    marquee.value.active = true
+    if (marqueeAutoScrollRaf === null) {
+      marqueeAutoScrollRaf = window.requestAnimationFrame(stepMarqueeAutoScroll)
+    }
+  }
+  updateMarqueeSelection(ev.clientX, ev.clientY)
+}
+
+function stopMarqueeListeners() {
+  if (marqueeListening) {
+    window.removeEventListener('mousemove', handleMarqueeMouseMove)
+    window.removeEventListener('mouseup', handleMarqueeMouseUp)
+    marqueeListening = false
+  }
+  if (marqueeAutoScrollRaf !== null) {
+    window.cancelAnimationFrame(marqueeAutoScrollRaf)
+    marqueeAutoScrollRaf = null
+  }
+}
+
+function handleMarqueeMouseUp() {
+  const wasActive = marquee.value.active
+  stopMarqueeListeners()
+  marquee.value = { active: false, left: 0, top: 0, width: 0, height: 0 }
+  if (!wasActive && !marqueeAdditive) {
+    emit('clearSelection')
+  }
+}
+
+function handleViewportMouseDown(ev: MouseEvent) {
+  if (ev.button !== 0) return
+  const target = ev.target as HTMLElement | null
+  if (target?.closest('.rp-vfl__row, .rp-vfl__card, button')) return
+  const vp = viewportEl.value
+  if (!vp) return
+  const vpRect = vp.getBoundingClientRect()
+  // 忽略点击在原生滚动条上的事件
+  if (ev.clientX > vpRect.left + vp.clientWidth || ev.clientY > vpRect.top + vp.clientHeight) {
+    return
+  }
+  const pt = clientToCanvasPoint(ev.clientX, ev.clientY)
+  if (!pt) return
+  vp.focus({ preventScroll: true })
+  marqueeOrigin = { x: pt.x, y: pt.y, clientX: ev.clientX, clientY: ev.clientY }
+  marqueeLatestClient = { x: ev.clientX, y: ev.clientY }
+  marqueeAdditive = Boolean(ev.ctrlKey || ev.metaKey)
+  marqueeBasePaths = [...props.selectedPaths]
+  if (!marqueeListening) {
+    window.addEventListener('mousemove', handleMarqueeMouseMove)
+    window.addEventListener('mouseup', handleMarqueeMouseUp)
+    marqueeListening = true
+  }
+}
+
+function parseInternalDragPayload(dt: DataTransfer | null): InternalDragPayload | null {
+  if (dt) {
+    const raw = dt.getData(ROCKPAN_DRAG_MIME)
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as InternalDragPayload
+        if (parsed && Array.isArray(parsed.paths) && parsed.paths.length > 0) {
+          return parsed
+        }
+      } catch {
+        // 忽略损坏载荷
+      }
+    }
+  }
+  return activeDrag.value
+}
+
+function isInternalDragEvent(ev: DragEvent): boolean {
+  const types = Array.from(ev.dataTransfer?.types || [])
+  return types.includes(ROCKPAN_DRAG_MIME) || activeDrag.value !== null
+}
+
+function checkFolderDropValidity(
+  targetFolder: DriveFileEntryDTO,
+  payload: InternalDragPayload | null
+): { allowed: boolean; reason: string } {
+  if (!targetFolder.is_dir) return { allowed: false, reason: '' }
+  if (!props.canDropIntoFolder) {
+    return {
+      allowed: false,
+      reason: props.dropForbiddenReason || '当前网盘为只读模式，禁止投放至此文件夹'
+    }
+  }
+  if (payload && (!payload.driveId || payload.driveId === props.driveId)) {
+    for (const src of payload.paths) {
+      if (targetFolder.path === src || targetFolder.path.startsWith(`${src}/`)) {
+        return { allowed: false, reason: '不能将文件夹移动或复制到其自身或子目录中' }
+      }
+    }
+  }
+  return { allowed: true, reason: '' }
+}
+
+function handleEntryDragStart(entry: DriveFileEntryDTO, ev: DragEvent) {
+  if (!props.canDrag || props.isCoarsePointer) {
+    ev.preventDefault()
+    return
+  }
+  let paths = props.selectedPaths
+  let names: string[]
+  if (!selectedSet.value.has(entry.path)) {
+    emit('select', { entry, multi: false, range: false })
+    paths = [entry.path]
+    names = [entry.name]
+  } else {
+    const pathSet = new Set(paths)
+    const matched = props.entries.filter((e) => pathSet.has(e.path))
+    paths = matched.length > 0 ? matched.map((e) => e.path) : [entry.path]
+    names = matched.length > 0 ? matched.map((e) => e.name) : [entry.name]
+  }
+  const payload: InternalDragPayload = {
+    driveId: props.driveId,
+    paths,
+    names
+  }
+  activeDrag.value = payload
+  if (ev.dataTransfer) {
+    ev.dataTransfer.effectAllowed = 'copyMove'
+    ev.dataTransfer.setData(ROCKPAN_DRAG_MIME, JSON.stringify(payload))
+    ev.dataTransfer.setData('text/plain', names.join('\n'))
+  }
+  emit('dragStartEntries', payload)
+}
+
+function handleEntryDragEnd() {
+  activeDrag.value = null
+  hoverDropPath.value = ''
+  hoverDropForbidden.value = false
+  emit('dragEndEntries')
+}
+
+function handleFolderDragOver(entry: DriveFileEntryDTO, ev: DragEvent) {
+  if (!entry.is_dir || !isInternalDragEvent(ev)) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  const validity = checkFolderDropValidity(entry, activeDrag.value)
+  hoverDropPath.value = entry.path
+  hoverDropForbidden.value = !validity.allowed
+  if (ev.dataTransfer) {
+    ev.dataTransfer.dropEffect = !validity.allowed ? 'none' : ev.ctrlKey ? 'copy' : 'move'
+  }
+}
+
+function handleFolderDragLeave(entry: DriveFileEntryDTO, ev: DragEvent) {
+  if (!entry.is_dir || hoverDropPath.value !== entry.path) return
+  const rel = ev.relatedTarget as Node | null
+  const cur = ev.currentTarget as HTMLElement | null
+  if (cur && rel && cur.contains(rel)) return
+  hoverDropPath.value = ''
+  hoverDropForbidden.value = false
+}
+
+function handleFolderDrop(entry: DriveFileEntryDTO, ev: DragEvent) {
+  if (!entry.is_dir || !isInternalDragEvent(ev)) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  hoverDropPath.value = ''
+  hoverDropForbidden.value = false
+
+  const payload = parseInternalDragPayload(ev.dataTransfer)
+  const validity = checkFolderDropValidity(entry, payload)
+  if (!validity.allowed) {
+    if (validity.reason) emit('dropForbidden', validity.reason)
+    return
+  }
+  if (!payload || payload.paths.length === 0) return
+  emit('dropOnFolder', {
+    targetFolder: entry,
+    sourceDriveId: payload.driveId || props.driveId,
+    paths: payload.paths,
+    copy: Boolean(ev.ctrlKey)
+  })
 }
 
 function openMoreMenu(entry: DriveFileEntryDTO, ev: MouseEvent) {
@@ -283,6 +643,12 @@ function handleKeydown(ev: KeyboardEvent) {
       ev.preventDefault()
       handleItemDblClick(item)
     }
+  } else if (ev.key === 'Home') {
+    ev.preventDefault()
+    focusIndex(0)
+  } else if (ev.key === 'End') {
+    ev.preventDefault()
+    focusIndex(props.entries.length - 1)
   } else if (ev.key === ' ') {
     const item = props.entries[focusedIndex.value]
     if (item && !item.is_dir) {
@@ -304,6 +670,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   cancelLongPress()
+  stopMarqueeListeners()
   if (skeletonTimer !== null) window.clearTimeout(skeletonTimer)
   if (rafId !== null) window.cancelAnimationFrame(rafId)
   resizeObs?.disconnect()
@@ -325,7 +692,11 @@ onUnmounted(() => {
       <div v-for="n in 8" :key="n" class="rp-vfl__skeleton-row" />
     </div>
 
-    <div v-else-if="!loading && entries.length === 0" class="rp-vfl__state">
+    <div
+      v-else-if="!loading && entries.length === 0"
+      class="rp-vfl__state"
+      @contextmenu="handleEmptyContextMenu"
+    >
       <FolderOpen :size="36" :stroke-width="1.4" class="rp-vfl__empty-icon" />
       <p class="rp-vfl__state-title">
         {{ hasFilterQuery ? '没有匹配当前筛选条件的文件' : '此目录暂无文件' }}
@@ -352,8 +723,25 @@ onUnmounted(() => {
       aria-label="文件列表"
       @scroll.passive="handleScroll"
       @keydown="handleKeydown"
+      @mousedown="handleViewportMouseDown"
+      @contextmenu="handleViewportContextMenu"
     >
-      <div class="rp-vfl__canvas" :style="{ height: `${totalCanvasHeight}px` }">
+      <div
+        ref="canvasEl"
+        class="rp-vfl__canvas"
+        :style="{ minHeight: '100%', height: `${totalCanvasHeight}px` }"
+      >
+        <div
+          v-if="marquee.active"
+          class="rp-vfl__marquee"
+          aria-hidden="true"
+          :style="{
+            left: `${marquee.left}px`,
+            top: `${marquee.top}px`,
+            width: `${marquee.width}px`,
+            height: `${marquee.height}px`
+          }"
+        />
         <div
           class="rp-vfl__window"
           :style="{ transform: `translate3d(0, ${offsetY}px, 0)` }"
@@ -365,13 +753,24 @@ onUnmounted(() => {
               class="rp-vfl__row"
               :class="{
                 'rp-vfl__row--selected': selectedSet.has(row.items[0].path),
+                'rp-vfl__row--cut': cutSet.has(row.items[0].path),
+                'rp-vfl__row--drop-target':
+                  row.items[0].is_dir && hoverDropPath === row.items[0].path && !hoverDropForbidden,
+                'rp-vfl__row--drop-forbidden':
+                  row.items[0].is_dir && hoverDropPath === row.items[0].path && hoverDropForbidden,
                 'rp-vfl__row--touch': isCoarsePointer
               }"
               :style="{ height: `${listRowHeight}px` }"
               :data-selected="selectedSet.has(row.items[0].path)"
+              :draggable="canDrag && !isCoarsePointer"
               @click="handleItemClick(row.items[0], row.rowIndex, $event)"
               @dblclick="handleItemDblClick(row.items[0])"
               @contextmenu="handleContextMenu(row.items[0], $event)"
+              @dragstart="handleEntryDragStart(row.items[0], $event)"
+              @dragend="handleEntryDragEnd"
+              @dragover="handleFolderDragOver(row.items[0], $event)"
+              @dragleave="handleFolderDragLeave(row.items[0], $event)"
+              @drop="handleFolderDrop(row.items[0], $event)"
               @pointerdown="handlePointerDown(row.items[0], $event)"
               @pointermove="handlePointerMove"
               @pointerup="cancelLongPress"
@@ -467,11 +866,24 @@ onUnmounted(() => {
                 v-for="(item, colIdx) in row.items"
                 :key="item.path"
                 class="rp-vfl__card"
-                :class="{ 'rp-vfl__card--selected': selectedSet.has(item.path) }"
+                :class="{
+                  'rp-vfl__card--selected': selectedSet.has(item.path),
+                  'rp-vfl__card--cut': cutSet.has(item.path),
+                  'rp-vfl__card--drop-target':
+                    item.is_dir && hoverDropPath === item.path && !hoverDropForbidden,
+                  'rp-vfl__card--drop-forbidden':
+                    item.is_dir && hoverDropPath === item.path && hoverDropForbidden
+                }"
                 :data-selected="selectedSet.has(item.path)"
+                :draggable="canDrag && !isCoarsePointer"
                 @click="handleItemClick(item, row.rowIndex * gridCols + colIdx, $event)"
                 @dblclick="handleItemDblClick(item)"
                 @contextmenu="handleContextMenu(item, $event)"
+                @dragstart="handleEntryDragStart(item, $event)"
+                @dragend="handleEntryDragEnd"
+                @dragover="handleFolderDragOver(item, $event)"
+                @dragleave="handleFolderDragLeave(item, $event)"
+                @drop="handleFolderDrop(item, $event)"
                 @pointerdown="handlePointerDown(item, $event)"
                 @pointermove="handlePointerMove"
                 @pointerup="cancelLongPress"
@@ -579,6 +991,15 @@ onUnmounted(() => {
   width: 100%;
 }
 
+.rp-vfl__marquee {
+  position: absolute;
+  z-index: 6;
+  border: 1px solid var(--color-accent);
+  background-color: var(--color-accent-tint);
+  border-radius: var(--radius-xs);
+  pointer-events: none;
+}
+
 .rp-vfl__window {
   position: absolute;
   top: 0;
@@ -608,6 +1029,24 @@ onUnmounted(() => {
 
 .rp-vfl__row--selected:hover {
   background-color: var(--color-accent-tint);
+}
+
+.rp-vfl__row--cut {
+  opacity: 0.55;
+  border: 1px dashed var(--color-separator-high);
+}
+
+.rp-vfl__row--drop-target {
+  background-color: var(--color-accent-tint);
+  outline: 2px dashed var(--color-accent);
+  outline-offset: -2px;
+}
+
+.rp-vfl__row--drop-forbidden {
+  background-color: var(--color-red-tint);
+  outline: 2px dashed var(--color-red);
+  outline-offset: -2px;
+  cursor: not-allowed;
 }
 
 .rp-vfl__icon-cell {
@@ -735,6 +1174,23 @@ onUnmounted(() => {
 .rp-vfl__card--selected {
   background-color: var(--color-accent-tint);
   border-color: var(--color-accent);
+}
+
+.rp-vfl__card--cut {
+  opacity: 0.55;
+  border-style: dashed;
+  border-color: var(--color-separator-high);
+}
+
+.rp-vfl__card--drop-target {
+  background-color: var(--color-accent-tint);
+  border: 2px dashed var(--color-accent);
+}
+
+.rp-vfl__card--drop-forbidden {
+  background-color: var(--color-red-tint);
+  border: 2px dashed var(--color-red);
+  cursor: not-allowed;
 }
 
 .rp-vfl__card-more {

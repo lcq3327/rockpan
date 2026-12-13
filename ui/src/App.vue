@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
+  Copy,
   File as FileIcon,
   Folder,
   Lock,
@@ -25,7 +26,9 @@ import {
   type AccountItem,
   type DesktopHostState,
   type DriveEntityDTO,
+  type DriveEntryStatDTO,
   type DriveFileEntryDTO,
+  type DrivePermissionsDTO,
   type MountIssueHintDTO,
   type MountItem,
   type PreflightResponse,
@@ -49,6 +52,7 @@ import RpSheet from './components/RpSheet.vue'
 import RpSidebar, { type NavKey } from './components/RpSidebar.vue'
 import RpStatusPill, { type PillToastItem } from './components/RpStatusPill.vue'
 import RpTabBar from './components/RpTabBar.vue'
+import type { InternalDragPayload } from './components/RpVirtualFileList.vue'
 import DriveWorkspaceView from './views/DriveWorkspaceView.vue'
 import SettingsView, { type ThemeMode } from './views/SettingsView.vue'
 import ShareView from './views/ShareView.vue'
@@ -60,7 +64,7 @@ export interface IncomingShareIntent extends ShareTriggerPayload {
 
 type InspectorSelection =
   | { kind: 'task'; id: string }
-  | { kind: 'file'; driveId: string; entry: DriveFileEntryDTO }
+  | { kind: 'file'; driveId: string; entry: DriveFileEntryDTO; forceOpen?: boolean }
   | null
 
 const activeNav = ref<NavKey>('drives')
@@ -140,6 +144,14 @@ const minimizeToTray = ref(false)
 const inspectorSelection = ref<InspectorSelection>(null)
 const inspectorBusy = ref(false)
 const inspectorDeleteConfirmTask = ref<XferTaskItem | null>(null)
+const inspectedFileStat = ref<DriveEntryStatDTO | null>(null)
+const inspectedFileStatLoading = ref(false)
+const inspectedFileDeepBusy = ref(false)
+const inspectedFileStatError = ref('')
+let fileStatSeq = 0
+
+const internalDragState = ref<InternalDragPayload | null>(null)
+const driveWorkspaceRef = ref<InstanceType<typeof DriveWorkspaceView> | null>(null)
 
 function applyTheme(mode: ThemeMode) {
   const root = document.documentElement
@@ -243,6 +255,41 @@ const inspectedFileDrive = computed(() => {
 
 const inspectorOpen = computed(() => Boolean(inspectedTask.value || inspectedFile.value))
 
+const inspectedFilePermissions = computed<DrivePermissionsDTO | null>(
+  () => inspectedFileStat.value?.permissions ?? inspectedFileDrive.value?.permissions ?? null
+)
+
+const inspectorBadge = computed(() => {
+  if (inspectedFile.value) {
+    if (inspectedFile.value.entry.in_crypt_scope || inspectedFileStat.value?.in_crypt_scope) {
+      return '加密区'
+    }
+    if (inspectedFileDrive.value?.read_only || inspectedFilePermissions.value?.read_only_reason) {
+      return '只读'
+    }
+  }
+  return ''
+})
+
+const inspectedPermissionItems = computed(() => {
+  const p = inspectedFilePermissions.value
+  if (!p) return []
+  return [
+    { key: 'mkdir', label: '新建文件夹', allowed: p.can_mkdir, note: '' },
+    { key: 'create_file', label: '新建空白文件', allowed: p.can_create_file, note: '' },
+    { key: 'upload', label: '上传写入', allowed: p.can_upload, note: '' },
+    { key: 'rename', label: '重命名', allowed: p.can_rename, note: '' },
+    { key: 'move', label: '移动', allowed: p.can_move, note: '' },
+    { key: 'copy', label: '复制', allowed: p.can_copy, note: '' },
+    {
+      key: 'delete',
+      label: '安全删除',
+      allowed: p.can_delete,
+      note: !p.can_delete && !p.delete_gate_enabled && !p.read_only_reason ? '需开保护开关' : ''
+    }
+  ]
+})
+
 const inspectorTitle = computed(() => {
   if (inspectedTask.value) {
     const raw =
@@ -252,7 +299,7 @@ const inspectorTitle = computed(() => {
     return shortLeafName(raw) || inspectedTask.value.id
   }
   if (inspectedFile.value) {
-    return inspectedFile.value.entry.name
+    return inspectedFileStat.value?.name || inspectedFile.value.entry.name
   }
   return ''
 })
@@ -262,7 +309,9 @@ const inspectorSubtitle = computed(() => {
     return inspectedTask.value.direction === 'upload' ? '分片上传任务详情' : '断点下载任务详情'
   }
   if (inspectedFile.value) {
-    return inspectedFile.value.entry.is_dir ? '云端文件夹' : '云端文件属性'
+    const vol = inspectedFileDrive.value?.volume_name || inspectedFileDrive.value?.name || ''
+    const kind = inspectedFile.value.entry.is_dir ? '云端文件夹' : '云端文件属性'
+    return vol ? `${vol} · ${kind}` : kind
   }
   return ''
 })
@@ -382,11 +431,91 @@ function handleSelectFile(payload: { drive: DriveEntityDTO; entry: DriveFileEntr
     }
     return
   }
+  if (isWideDesktop.value || inspectorOpen.value) {
+    inspectorSelection.value = {
+      kind: 'file',
+      driveId: payload.drive.id,
+      entry: payload.entry
+    }
+  }
+}
+
+function handleOpenProperties(payload: { drive: DriveEntityDTO; entry: DriveFileEntryDTO }) {
   inspectorSelection.value = {
     kind: 'file',
     driveId: payload.drive.id,
-    entry: payload.entry
+    entry: payload.entry,
+    forceOpen: true
   }
+}
+
+async function loadInspectedFileStat(deep: boolean) {
+  const f = inspectedFile.value
+  if (!f) {
+    inspectedFileStat.value = null
+    inspectedFileStatError.value = ''
+    inspectedFileStatLoading.value = false
+    inspectedFileDeepBusy.value = false
+    return
+  }
+  const seq = ++fileStatSeq
+  if (deep) {
+    inspectedFileDeepBusy.value = true
+  } else {
+    inspectedFileStatLoading.value = true
+    inspectedFileStat.value = null
+  }
+  inspectedFileStatError.value = ''
+  try {
+    const res = await api.statDriveEntry(f.driveId, f.entry.path, deep)
+    if (seq !== fileStatSeq) return
+    if (res && typeof res.path === 'string') {
+      inspectedFileStat.value = res
+    }
+  } catch (err) {
+    if (seq !== fileStatSeq) return
+    if (!syncLockedOn423(err)) {
+      inspectedFileStatError.value = err instanceof Error ? err.message : '获取详细信息失败'
+    }
+  } finally {
+    if (seq === fileStatSeq) {
+      inspectedFileStatLoading.value = false
+      inspectedFileDeepBusy.value = false
+    }
+  }
+}
+
+watch(
+  () => (inspectedFile.value ? `${inspectedFile.value.driveId}::${inspectedFile.value.entry.path}` : ''),
+  (key) => {
+    fileStatSeq += 1
+    if (!key) {
+      inspectedFileStat.value = null
+      inspectedFileStatError.value = ''
+      inspectedFileStatLoading.value = false
+      inspectedFileDeepBusy.value = false
+      return
+    }
+    void loadInspectedFileStat(false)
+  }
+)
+
+async function copyInspectedFilePath(path: string) {
+  try {
+    await navigator.clipboard.writeText(path)
+    showBanner('success', '已复制云盘路径到剪贴板')
+  } catch {
+    showBanner('info', `云盘路径：${path}`)
+  }
+}
+
+function handleSidebarDropOnDrive(payload: {
+  targetDrive: DriveEntityDTO
+  sourceDriveId: string
+  paths: string[]
+  copy: boolean
+}) {
+  void driveWorkspaceRef.value?.handleExternalDropToDrive(payload)
 }
 
 function handleSelectTask(task: XferTaskItem) {
@@ -948,12 +1077,15 @@ onUnmounted(() => {
       :collapsed="sidebarCollapsed"
       :drawer-mode="layoutMode === 'tablet'"
       :drawer-open="drawerOpen"
+      :internal-drag="internalDragState"
       @select="selectNav"
       @select-drive="handleSelectDrive"
       @add-drive="openAddDrive()"
       @open-drive-settings="openDriveSettings"
       @toggle-collapse="sidebarCollapsed = !sidebarCollapsed"
       @close-drawer="drawerOpen = false"
+      @drop-on-drive="handleSidebarDropOnDrive"
+      @drop-forbidden="(msg) => showBanner('warn', msg)"
     />
 
     <div class="rp-stage">
@@ -1111,6 +1243,7 @@ onUnmounted(() => {
 
             <DriveWorkspaceView
               v-if="activeNav === 'drives'"
+              ref="driveWorkspaceRef"
               :drives="drives"
               :selected-drive-id="selectedDriveId"
               :mounts="mounts"
@@ -1124,6 +1257,8 @@ onUnmounted(() => {
               @open-drive-settings="openDriveSettings"
               @reload="loadAll"
               @select-file="handleSelectFile"
+              @open-properties="handleOpenProperties"
+              @internal-drag-change="(p) => (internalDragState = p)"
               @navigate-transfers="selectNav('transfers')"
               @notify="showBanner"
             />
@@ -1179,6 +1314,8 @@ onUnmounted(() => {
           :open="inspectorOpen"
           :title="inspectorTitle"
           :subtitle="inspectorSubtitle"
+          :badge="inspectorBadge"
+          :loading="inspectedFileStatLoading"
           :wide-desktop="isWideDesktop"
           @close="inspectorSelection = null"
         >
@@ -1248,10 +1385,26 @@ onUnmounted(() => {
               />
               <FileIcon v-else :size="36" :stroke-width="1.4" class="rp-insp-file-icon" />
             </div>
+
+            <div
+              v-if="inspectedFilePermissions?.read_only_reason"
+              class="rp-insp-ro-banner"
+              role="note"
+            >
+              <ShieldAlert :size="16" :stroke-width="1.6" class="rp-insp-ro-icon" />
+              <span>{{ inspectedFilePermissions.read_only_reason }}</span>
+            </div>
+
             <div class="rp-insp-grid">
               <div class="rp-insp-kv">
                 <span class="rp-insp-kv__k">所属网盘</span>
-                <span class="rp-insp-kv__v">{{ inspectedFileDrive?.name || '--' }}</span>
+                <span class="rp-insp-kv__v">
+                  {{ inspectedFileStat?.drive_name || inspectedFileDrive?.name || '--' }}
+                </span>
+              </div>
+              <div v-if="inspectedFileDrive?.volume_name" class="rp-insp-kv">
+                <span class="rp-insp-kv__k">挂载盘名</span>
+                <span class="rp-insp-kv__v">{{ inspectedFileDrive.volume_name }}</span>
               </div>
               <div class="rp-insp-kv">
                 <span class="rp-insp-kv__k">类型</span>
@@ -1261,29 +1414,98 @@ onUnmounted(() => {
               </div>
               <div v-if="!inspectedFile.entry.is_dir" class="rp-insp-kv">
                 <span class="rp-insp-kv__k">大小</span>
-                <span class="rp-insp-kv__v rp-tabular">{{ formatByteSize(inspectedFile.entry.size) }}</span>
+                <span class="rp-insp-kv__v rp-tabular">
+                  {{ formatByteSize(inspectedFileStat?.size ?? inspectedFile.entry.size) }}
+                  <span class="rp-insp-bytes">
+                    ({{ (inspectedFileStat?.size ?? inspectedFile.entry.size).toLocaleString() }} B)
+                  </span>
+                </span>
               </div>
+              <template v-else>
+                <div class="rp-insp-kv">
+                  <span class="rp-insp-kv__k">包含项目</span>
+                  <span class="rp-insp-kv__v rp-tabular">
+                    <template v-if="inspectedFileStat">
+                      {{ inspectedFileStat.item_count ?? 0 }} 项（{{ inspectedFileStat.folder_count ?? 0 }} 文件夹 /
+                      {{ inspectedFileStat.file_count ?? 0 }} 文件）
+                    </template>
+                    <template v-else>{{ inspectedFileStatLoading ? '查询中…' : '--' }}</template>
+                  </span>
+                </div>
+                <div v-if="inspectedFileStat?.deep_computed" class="rp-insp-kv">
+                  <span class="rp-insp-kv__k">递归总大小</span>
+                  <span class="rp-insp-kv__v rp-tabular">
+                    {{ formatByteSize(inspectedFileStat.total_size ?? 0) }}
+                  </span>
+                </div>
+              </template>
               <div class="rp-insp-kv">
                 <span class="rp-insp-kv__k">修改时间</span>
                 <span class="rp-insp-kv__v rp-tabular">
-                  {{ formatTimestampSec(inspectedFile.entry.mod_time) }}
+                  {{ formatTimestampSec(inspectedFileStat?.mod_time ?? inspectedFile.entry.mod_time) }}
                 </span>
               </div>
               <div class="rp-insp-kv">
                 <span class="rp-insp-kv__k">安全状态</span>
                 <span class="rp-insp-kv__v">
-                  {{ inspectedFile.entry.in_crypt_scope ? '私密保险箱加密' : '标准透明访问' }}
+                  {{
+                    inspectedFileStat?.in_crypt_scope || inspectedFile.entry.in_crypt_scope
+                      ? '私密保险箱加密'
+                      : '标准透明访问'
+                  }}
                 </span>
               </div>
             </div>
 
+            <button
+              v-if="inspectedFile.entry.is_dir && !inspectedFileStat?.deep_computed"
+              type="button"
+              class="rp-btn rp-btn--secondary rp-insp-deep-btn"
+              :disabled="inspectedFileDeepBusy || inspectedFileStatLoading"
+              @click="loadInspectedFileStat(true)"
+            >
+              <RefreshCw
+                :size="15"
+                :stroke-width="1.6"
+                :class="{ 'rp-insp-spin': inspectedFileDeepBusy }"
+              />
+              <span>{{ inspectedFileDeepBusy ? '正在统计子目录…' : '统计目录大小与项目数' }}</span>
+            </button>
+
             <div class="rp-insp-path">
               <div class="rp-insp-path__label">网盘内路径</div>
-              <div class="rp-insp-path__val">{{ inspectedFile.entry.path }}</div>
+              <div class="rp-insp-path__val">
+                {{ inspectedFileStat?.path || inspectedFile.entry.path }}
+              </div>
             </div>
-            <div v-if="inspectedFile.entry.hash" class="rp-insp-path">
+            <div v-if="inspectedFileStat?.hash || inspectedFile.entry.hash" class="rp-insp-path">
               <div class="rp-insp-path__label">内容摘要指纹</div>
-              <div class="rp-insp-path__val">{{ inspectedFile.entry.hash }}</div>
+              <div class="rp-insp-path__val">
+                {{ inspectedFileStat?.hash || inspectedFile.entry.hash }}
+              </div>
+            </div>
+
+            <div v-if="inspectedPermissionItems.length > 0" class="rp-insp-perms">
+              <div class="rp-insp-perms__title">实时操作权限明细</div>
+              <div class="rp-insp-perms__grid">
+                <div
+                  v-for="perm in inspectedPermissionItems"
+                  :key="perm.key"
+                  class="rp-insp-perm-row"
+                >
+                  <span class="rp-insp-perm-row__name">{{ perm.label }}</span>
+                  <span
+                    class="rp-insp-perm-row__val"
+                    :class="perm.allowed ? 'rp-insp-perm-row__val--ok' : 'rp-insp-perm-row__val--no'"
+                  >
+                    {{ perm.allowed ? '允许' : perm.note || '禁止' }}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="inspectedFileStatError" class="rp-insp-err">
+              {{ inspectedFileStatError }}
             </div>
           </template>
 
@@ -1341,6 +1563,16 @@ onUnmounted(() => {
               >
                 <Trash2 :size="15" :stroke-width="1.5" />
                 <span>移除</span>
+              </button>
+            </template>
+            <template v-else-if="inspectedFile">
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary"
+                @click="copyInspectedFilePath(inspectedFileStat?.path || inspectedFile.entry.path)"
+              >
+                <Copy :size="15" :stroke-width="1.5" />
+                <span>复制网盘路径</span>
               </button>
             </template>
           </template>
@@ -1698,6 +1930,92 @@ onUnmounted(() => {
 .rp-insp-del-btn {
   width: 100%;
   justify-content: center;
+}
+
+.rp-insp-ro-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-orange);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-orange-text);
+  font-size: var(--text-footnote);
+  line-height: 1.45;
+}
+
+.rp-insp-ro-icon {
+  flex-shrink: 0;
+  margin-top: 0.125rem;
+}
+
+.rp-insp-bytes {
+  font-weight: 400;
+  color: var(--color-label-secondary);
+}
+
+.rp-insp-deep-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.rp-insp-spin {
+  animation: rp-insp-rotate 1s linear infinite;
+}
+
+@keyframes rp-insp-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.rp-insp-perms {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-insp-perms__title {
+  font-size: var(--text-caption);
+  font-weight: 700;
+  color: var(--color-label-secondary);
+}
+
+.rp-insp-perms__grid {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.rp-insp-perm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-footnote);
+}
+
+.rp-insp-perm-row__name {
+  color: var(--color-label-primary);
+}
+
+.rp-insp-perm-row__val {
+  font-weight: 600;
+}
+
+.rp-insp-perm-row__val--ok {
+  color: var(--color-green-text);
+}
+
+.rp-insp-perm-row__val--no {
+  color: var(--color-red-text);
 }
 
 /* 迷你网速悬浮窗 */

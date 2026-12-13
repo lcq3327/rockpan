@@ -8,20 +8,27 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  ClipboardPaste,
   Cloud,
   Copy,
+  CornerLeftUp,
+  Edit3,
   ExternalLink,
+  FilePlus,
   FolderPlus,
   HardDrive,
   History,
+  Info,
   LayoutGrid,
   List,
   Lock,
   Plus,
   QrCode,
   RefreshCw,
+  Scissors,
   Settings,
   ShieldAlert,
+  Trash2,
   Upload,
   Wrench
 } from 'lucide-vue-next'
@@ -30,10 +37,12 @@ import {
   APIError,
   encodeVFSURLPath,
   formatByteSize,
+  requestJSON,
   type ConflictPolicy,
   type DriveConnectCatalogResponse,
   type DriveEntityDTO,
   type DriveFileEntryDTO,
+  type DrivePermissionsDTO,
   type MountIssueHintDTO,
   type MountItem,
   type SearchHitDTO,
@@ -45,7 +54,9 @@ import OpLogSheet from '../components/OpLogSheet.vue'
 import RpContextMenu, { type ContextMenuAction } from '../components/RpContextMenu.vue'
 import RpFileBrowserSheet, { type BrowserSelectedResult } from '../components/RpFileBrowserSheet.vue'
 import RpSheet from '../components/RpSheet.vue'
-import RpVirtualFileList from '../components/RpVirtualFileList.vue'
+import RpVirtualFileList, { type InternalDragPayload } from '../components/RpVirtualFileList.vue'
+
+const ROCKPAN_DRAG_MIME = 'application/x-rockpan-entries'
 
 interface FallbackProviderCard {
   driver: string
@@ -92,6 +103,8 @@ const emit = defineEmits<{
   openDriveSettings: [driveId: string]
   reload: []
   selectFile: [payload: { drive: DriveEntityDTO; entry: DriveFileEntryDTO } | null]
+  openProperties: [payload: { drive: DriveEntityDTO; entry: DriveFileEntryDTO }]
+  internalDragChange: [payload: InternalDragPayload | null]
   navigateTransfers: []
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
 }>()
@@ -106,6 +119,7 @@ const pairBusy = ref(false)
 
 // 当前工作区导航、列表、排序与视图模式状态
 const currentPath = ref('/')
+const parentPath = ref('/')
 const breadcrumbs = ref<Array<{ label: string; path: string }>>([])
 const rawEntries = ref<DriveFileEntryDTO[]>([])
 const selectedPaths = ref<string[]>([])
@@ -113,6 +127,24 @@ const loadingFiles = ref(false)
 const filesError = ref('')
 const allowDelete = ref(false)
 const workspaceMountBusy = ref(false)
+let dirFetchSeq = 0
+
+// 可编辑路径地址栏 & 面包屑拖拽高亮
+const addressEditing = ref(false)
+const addressInput = ref('/')
+const addressInputEl = ref<HTMLInputElement | null>(null)
+const hoverCrumbPath = ref('')
+const hoverCrumbForbidden = ref(false)
+
+// 云端剪贴板 & 应用内拖拽态
+interface CloudClipboardState {
+  mode: 'copy' | 'cut'
+  driveId: string
+  paths: string[]
+  names: string[]
+}
+const clipboard = ref<CloudClipboardState | null>(null)
+const internalDrag = ref<InternalDragPayload | null>(null)
 
 const sortBy = ref<'name' | 'size' | 'mtime'>('name')
 const sortOrder = ref<'asc' | 'desc'>('asc')
@@ -139,16 +171,18 @@ const isCoarsePointer = ref(
 const previewOpen = ref(false)
 const previewEntry = ref<DriveFileEntryDTO | null>(null)
 
-// 右键菜单
+// 右键菜单（支持单条目 / 多选 / 空白画布）
 const ctxMenu = reactive<{
   open: boolean
   x: number
   y: number
+  mode: 'entry' | 'multi' | 'blank'
   entry: DriveFileEntryDTO | null
 }>({
   open: false,
   x: 0,
   y: 0,
+  mode: 'entry',
   entry: null
 })
 
@@ -181,23 +215,28 @@ const conflictDialog = reactive<{
 const conflictCancelBtn = ref<HTMLButtonElement | null>(null)
 let conflictResolver: ((res: { action: ConflictPolicy | 'cancel'; applyAll: boolean }) => void) | null = null
 
-// 新建文件夹 / 重命名 / 安全删除弹窗
+// 新建文件夹 / 新建空白文件 / 重命名 / 安全删除弹窗
 const showMkdirSheet = ref(false)
 const mkdirName = ref('')
+const mkdirInputEl = ref<HTMLInputElement | null>(null)
+const showNewFileSheet = ref(false)
+const newFileName = ref('')
+const newFileInputEl = ref<HTMLInputElement | null>(null)
 const opBusy = ref(false)
 
 const showRenameSheet = ref(false)
 const renameTarget = ref<DriveFileEntryDTO | null>(null)
 const renameInput = ref('')
+const renameInputEl = ref<HTMLInputElement | null>(null)
 
 const deleteSheet = reactive<{
   open: boolean
-  entry: DriveFileEntryDTO | null
+  entries: DriveFileEntryDTO[]
   confirmInput: string
   enablingDelete: boolean
 }>({
   open: false,
-  entry: null,
+  entries: [],
   confirmInput: '',
   enablingDelete: false
 })
@@ -212,6 +251,7 @@ const pickerState = reactive<{
   title: string
   confirmLabel: string
   targetEntry: DriveFileEntryDTO | null
+  targetEntries: DriveFileEntryDTO[]
 }>({
   open: false,
   purpose: 'download',
@@ -219,7 +259,8 @@ const pickerState = reactive<{
   initialPath: '',
   title: '',
   confirmLabel: '',
-  targetEntry: null
+  targetEntry: null,
+  targetEntries: []
 })
 
 const activeDrive = computed<DriveEntityDTO | null>(() => {
@@ -259,6 +300,82 @@ const filteredEntries = computed(() => {
 
 const canGoBack = computed(() => historyIndex.value > 0)
 const canGoForward = computed(() => historyIndex.value < historyStack.value.length - 1)
+const canGoUp = computed(() => currentPath.value !== '/')
+
+const drivePerms = computed<DrivePermissionsDTO | null>(() => activeDrive.value?.permissions ?? null)
+const isHardReadOnly = computed(() =>
+  Boolean(
+    !activeDrive.value ||
+      activeDrive.value.read_only ||
+      activeDrive.value.is_temp_share ||
+      drivePerms.value?.read_only_reason
+  )
+)
+
+const canMkdir = computed(() => !isHardReadOnly.value && (drivePerms.value?.can_mkdir ?? true))
+const canCreateFile = computed(() => !isHardReadOnly.value && (drivePerms.value?.can_create_file ?? true))
+const canUpload = computed(() => !isHardReadOnly.value && (drivePerms.value?.can_upload ?? true))
+const canRename = computed(() => !isHardReadOnly.value && (drivePerms.value?.can_rename ?? true))
+const canMove = computed(() => !isHardReadOnly.value && (drivePerms.value?.can_move ?? true))
+const canCopyHere = computed(
+  () => !isHardReadOnly.value && ((drivePerms.value?.can_upload ?? true) || (drivePerms.value?.can_mkdir ?? true))
+)
+const canDeleteEntry = computed(() => {
+  if (isHardReadOnly.value) return false
+  const p = drivePerms.value
+  if (!p) return true
+  return p.delete_gate_enabled ? p.can_delete : true
+})
+
+function disabledReasonFor(op: 'mkdir' | 'create_file' | 'upload' | 'rename' | 'move' | 'delete' | 'paste'): string {
+  const drv = activeDrive.value
+  if (!drv) return '请先选择网盘'
+  if (drv.is_temp_share) return '临时分享挂载仅支持只读浏览，无法新建、编辑或删除'
+  if (drivePerms.value?.read_only_reason) return drivePerms.value.read_only_reason
+  if (drv.read_only) return '当前网盘已启用只读模式，可在网盘设置关闭后修改'
+  switch (op) {
+    case 'mkdir':
+      return '当前网盘不支持新建文件夹'
+    case 'create_file':
+      return '当前网盘不支持新建空白文件'
+    case 'upload':
+    case 'paste':
+      return '当前网盘不支持写入文件'
+    case 'rename':
+      return '当前网盘不支持重命名'
+    case 'move':
+      return '当前网盘不支持移动操作'
+    case 'delete':
+      return '当前网盘驱动不支持删除操作'
+  }
+}
+
+const selectedEntries = computed(() => {
+  const s = new Set(selectedPaths.value)
+  return filteredEntries.value.filter((e) => s.has(e.path))
+})
+
+const selectedFileTotalBytes = computed(() =>
+  selectedEntries.value.reduce((acc, e) => acc + (e.is_dir ? 0 : Math.max(0, e.size)), 0)
+)
+
+const activeCutPaths = computed(() => {
+  if (
+    clipboard.value &&
+    clipboard.value.mode === 'cut' &&
+    clipboard.value.driveId === activeDrive.value?.id
+  ) {
+    return clipboard.value.paths
+  }
+  return []
+})
+
+const deleteConfirmExpected = computed(() => {
+  if (deleteSheet.entries.length === 1) {
+    return deleteSheet.entries[0].name
+  }
+  return '删除'
+})
 
 const activeDriveQuotaText = computed(() => {
   const d = activeDrive.value
@@ -311,9 +428,11 @@ async function fetchDirectory(targetPath: string, pushHistory = false) {
   const drv = activeDrive.value
   if (!drv) return
 
+  const seq = ++dirFetchSeq
   loadingFiles.value = true
   filesError.value = ''
   selectedPaths.value = []
+  addressEditing.value = false
   emit('selectFile', null)
 
   try {
@@ -322,8 +441,9 @@ async function fetchDirectory(targetPath: string, pushHistory = false) {
       sort_by: sortBy.value,
       order: sortOrder.value
     })
-    if (activeDrive.value?.id !== drv.id) return
+    if (seq !== dirFetchSeq || activeDrive.value?.id !== drv.id) return
     currentPath.value = res.path || '/'
+    parentPath.value = res.parent_path || '/'
     breadcrumbs.value = res.breadcrumbs ?? [{ label: drv.name, path: '/' }]
     rawEntries.value = res.entries ?? []
     allowDelete.value = Boolean(res.allow_delete)
@@ -338,9 +458,12 @@ async function fetchDirectory(targetPath: string, pushHistory = false) {
     }
     virtualListRef.value?.scrollToTop()
   } catch (err) {
+    if (seq !== dirFetchSeq) return
     filesError.value = err instanceof Error ? err.message : '读取云端目录失败'
   } finally {
-    loadingFiles.value = false
+    if (seq === dirFetchSeq) {
+      loadingFiles.value = false
+    }
   }
 }
 
@@ -402,6 +525,53 @@ function goForward() {
   void fetchDirectory(historyStack.value[historyIndex.value], false)
 }
 
+function goUp() {
+  if (!canGoUp.value) return
+  const norm = currentPath.value.replace(/\/+$/, '')
+  const idx = norm.lastIndexOf('/')
+  const up = idx > 0 ? norm.slice(0, idx) : '/'
+  navigateToPath(up || parentPath.value || '/')
+}
+
+function enterAddressEdit() {
+  if (!activeDrive.value) return
+  addressInput.value = currentPath.value || '/'
+  addressEditing.value = true
+  void nextTick(() => {
+    addressInputEl.value?.focus()
+    addressInputEl.value?.select()
+  })
+}
+
+function cancelAddressEdit() {
+  addressEditing.value = false
+}
+
+function commitAddressEdit() {
+  if (!addressEditing.value) return
+  const raw = addressInput.value.trim().replace(/\\/g, '/')
+  if (!raw) {
+    addressEditing.value = false
+    return
+  }
+  const rawSegs = raw.split('/').filter(Boolean)
+  if (rawSegs.some((s) => s === '..')) {
+    emit('notify', 'warn', '路径不能包含越界上级目录符号 (..)')
+    return
+  }
+  const cleanSegs = rawSegs.filter((s) => s !== '.')
+  const normalized = cleanSegs.length === 0 ? '/' : `/${cleanSegs.join('/')}`
+  addressEditing.value = false
+  navigateToPath(normalized)
+}
+
+function handleAddressBarBackgroundClick(ev: MouseEvent) {
+  if (addressEditing.value) return
+  const target = ev.target as HTMLElement | null
+  if (target?.closest('button, input')) return
+  enterAddressEdit()
+}
+
 function toggleSortOrder() {
   sortOrder.value = sortOrder.value === 'asc' ? 'desc' : 'asc'
 }
@@ -460,10 +630,56 @@ function handleEntrySelect(payload: { entry: DriveFileEntryDTO; multi: boolean; 
   }
 
   if (drv && selectedPaths.value.length === 1) {
-    emit('selectFile', { drive: drv, entry: payload.entry })
+    const single = list.find((e) => e.path === selectedPaths.value[0]) ?? payload.entry
+    emit('selectFile', { drive: drv, entry: single })
   } else {
     emit('selectFile', null)
   }
+}
+
+function handleEntrySelectSet(paths: string[]) {
+  selectedPaths.value = paths
+  const drv = activeDrive.value
+  if (drv && paths.length === 1) {
+    const single = filteredEntries.value.find((e) => e.path === paths[0])
+    if (single) {
+      emit('selectFile', { drive: drv, entry: single })
+      return
+    }
+  }
+  emit('selectFile', null)
+}
+
+function handleClearSelection() {
+  if (selectedPaths.value.length === 0) return
+  selectedPaths.value = []
+  emit('selectFile', null)
+}
+
+function openPropertiesForEntry(preferred?: DriveFileEntryDTO | null) {
+  const drv = activeDrive.value
+  if (!drv) return
+  let target = preferred ?? null
+  if (!target && selectedEntries.value.length > 0) {
+    target = selectedEntries.value[0]
+  }
+  if (!target) {
+    const rel = currentPath.value || '/'
+    const leaf =
+      rel === '/'
+        ? drv.volume_name || drv.name || '根目录'
+        : rel.split('/').filter(Boolean).pop() || rel
+    target = {
+      name: leaf,
+      path: rel,
+      size: 0,
+      mod_time: 0,
+      is_dir: true,
+      category: 'folder',
+      in_crypt_scope: isCurrentPathInCryptScope.value
+    }
+  }
+  emit('openProperties', { drive: drv, entry: target })
 }
 
 function handleEntryOpen(entry: DriveFileEntryDTO) {
@@ -491,10 +707,409 @@ function stepPreview(delta: number) {
 
 function openEntryContextMenu(payload: { entry: DriveFileEntryDTO; x: number; y: number }) {
   ctxMenu.entry = payload.entry
+  ctxMenu.mode = selectedPaths.value.length > 1 ? 'multi' : 'entry'
   ctxMenu.x = payload.x
   ctxMenu.y = payload.y
   ctxMenu.open = true
 }
+
+function openBlankContextMenu(payload: { x: number; y: number }) {
+  ctxMenu.entry = null
+  ctxMenu.mode = 'blank'
+  ctxMenu.x = payload.x
+  ctxMenu.y = payload.y
+  ctxMenu.open = true
+}
+
+function openMkdirModal() {
+  if (!canMkdir.value) {
+    emit('notify', 'warn', disabledReasonFor('mkdir'))
+    return
+  }
+  mkdirName.value = ''
+  showMkdirSheet.value = true
+  void nextTick(() => mkdirInputEl.value?.focus())
+}
+
+function openNewFileModal() {
+  if (!canCreateFile.value) {
+    emit('notify', 'warn', disabledReasonFor('create_file'))
+    return
+  }
+  newFileName.value = ''
+  showNewFileSheet.value = true
+  void nextTick(() => newFileInputEl.value?.focus())
+}
+
+function openRenameForSelected() {
+  if (selectedEntries.value.length !== 1) return
+  if (!canRename.value) {
+    emit('notify', 'warn', disabledReasonFor('rename'))
+    return
+  }
+  renameTarget.value = selectedEntries.value[0]
+  renameInput.value = selectedEntries.value[0].name
+  showRenameSheet.value = true
+  void nextTick(() => {
+    renameInputEl.value?.focus()
+    renameInputEl.value?.select()
+  })
+}
+
+async function openDeleteForEntries(entries: DriveFileEntryDTO[]) {
+  if (entries.length === 0) return
+  if (isHardReadOnly.value || !canDeleteEntry.value) {
+    emit('notify', 'warn', disabledReasonFor('delete'))
+    return
+  }
+  deleteSheet.entries = entries
+  deleteSheet.confirmInput = ''
+  deleteSheet.open = true
+  await nextTick()
+  deleteCancelBtn.value?.focus()
+}
+
+function copySelectionToClipboard() {
+  const drv = activeDrive.value
+  if (!drv || selectedEntries.value.length === 0) return
+  clipboard.value = {
+    mode: 'copy',
+    driveId: drv.id,
+    paths: selectedEntries.value.map((e) => e.path),
+    names: selectedEntries.value.map((e) => e.name)
+  }
+  emit('notify', 'info', `已复制 ${clipboard.value.paths.length} 个项目（Ctrl+V 可粘贴）`)
+}
+
+function cutSelectionToClipboard() {
+  const drv = activeDrive.value
+  if (!drv || selectedEntries.value.length === 0) return
+  if (!canMove.value) {
+    emit('notify', 'warn', disabledReasonFor('move'))
+    return
+  }
+  clipboard.value = {
+    mode: 'cut',
+    driveId: drv.id,
+    paths: selectedEntries.value.map((e) => e.path),
+    names: selectedEntries.value.map((e) => e.name)
+  }
+  emit('notify', 'info', `已剪切 ${clipboard.value.paths.length} 个项目（Ctrl+V 移动至目标位置）`)
+}
+
+function handleDragStartEntries(payload: InternalDragPayload) {
+  internalDrag.value = payload
+  emit('internalDragChange', payload)
+}
+
+function handleDragEndEntries() {
+  internalDrag.value = null
+  hoverCrumbPath.value = ''
+  hoverCrumbForbidden.value = false
+  emit('internalDragChange', null)
+}
+
+function parentRelDir(p: string): string {
+  const clean = p.replace(/\/+$/, '') || '/'
+  if (clean === '/') return '/'
+  const idx = clean.lastIndexOf('/')
+  return idx > 0 ? clean.slice(0, idx) : '/'
+}
+
+function leafNameOf(p: string): string {
+  const clean = p.replace(/\/+$/, '')
+  const idx = clean.lastIndexOf('/')
+  return idx >= 0 ? clean.slice(idx + 1) : clean
+}
+
+function isInternalDragEvent(ev: DragEvent): boolean {
+  const types = Array.from(ev.dataTransfer?.types || [])
+  return types.includes(ROCKPAN_DRAG_MIME) || internalDrag.value !== null
+}
+
+function parseInternalDragPayload(dt: DataTransfer | null): InternalDragPayload | null {
+  if (dt) {
+    const raw = dt.getData(ROCKPAN_DRAG_MIME)
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as InternalDragPayload
+        if (parsed && Array.isArray(parsed.paths) && parsed.paths.length > 0) {
+          return parsed
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return internalDrag.value
+}
+
+function checkCrumbDropValidity(targetRelDir: string, payload: InternalDragPayload | null): { allowed: boolean; reason: string } {
+  if (isHardReadOnly.value) {
+    return { allowed: false, reason: disabledReasonFor('paste') }
+  }
+  if (payload && (!payload.driveId || payload.driveId === activeDrive.value?.id)) {
+    for (const src of payload.paths) {
+      if (targetRelDir === src || targetRelDir.startsWith(`${src}/`)) {
+        return { allowed: false, reason: '不能将文件夹移动或复制到其自身或子目录中' }
+      }
+    }
+  }
+  return { allowed: true, reason: '' }
+}
+
+function handleCrumbDragOver(crumbPath: string, ev: DragEvent) {
+  if (!isInternalDragEvent(ev)) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  const validity = checkCrumbDropValidity(crumbPath, internalDrag.value)
+  hoverCrumbPath.value = crumbPath
+  hoverCrumbForbidden.value = !validity.allowed
+  if (ev.dataTransfer) {
+    ev.dataTransfer.dropEffect = !validity.allowed ? 'none' : ev.ctrlKey ? 'copy' : 'move'
+  }
+}
+
+function handleCrumbDragLeave(crumbPath: string, ev: DragEvent) {
+  if (hoverCrumbPath.value !== crumbPath) return
+  const rel = ev.relatedTarget as Node | null
+  const cur = ev.currentTarget as HTMLElement | null
+  if (cur && rel && cur.contains(rel)) return
+  hoverCrumbPath.value = ''
+  hoverCrumbForbidden.value = false
+}
+
+async function handleCrumbDrop(crumbPath: string, ev: DragEvent) {
+  if (!isInternalDragEvent(ev) || !activeDrive.value) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  hoverCrumbPath.value = ''
+  hoverCrumbForbidden.value = false
+
+  const payload = parseInternalDragPayload(ev.dataTransfer)
+  const validity = checkCrumbDropValidity(crumbPath, payload)
+  if (!validity.allowed) {
+    emit('notify', 'warn', validity.reason)
+    return
+  }
+  if (!payload || payload.paths.length === 0) return
+  await executeBatchTransfer({
+    sourceDriveId: payload.driveId || activeDrive.value.id,
+    paths: payload.paths,
+    targetDrive: activeDrive.value,
+    targetRelDir: crumbPath,
+    mode: ev.ctrlKey ? 'copy' : 'move'
+  })
+}
+
+async function handleDropOnFolder(payload: {
+  targetFolder: DriveFileEntryDTO
+  sourceDriveId: string
+  paths: string[]
+  copy: boolean
+}) {
+  if (!activeDrive.value) return
+  await executeBatchTransfer({
+    sourceDriveId: payload.sourceDriveId || activeDrive.value.id,
+    paths: payload.paths,
+    targetDrive: activeDrive.value,
+    targetRelDir: payload.targetFolder.path,
+    mode: payload.copy ? 'copy' : 'move'
+  })
+}
+
+async function handleExternalDropToDrive(payload: {
+  targetDrive: DriveEntityDTO
+  sourceDriveId: string
+  paths: string[]
+  copy: boolean
+}) {
+  const srcDriveId = payload.sourceDriveId || activeDrive.value?.id || ''
+  if (!srcDriveId) return
+  await executeBatchTransfer({
+    sourceDriveId: srcDriveId,
+    paths: payload.paths,
+    targetDrive: payload.targetDrive,
+    targetRelDir: '/',
+    mode: payload.copy || srcDriveId !== payload.targetDrive.id ? 'copy' : 'move'
+  })
+}
+
+async function executeBatchTransfer(opts: {
+  sourceDriveId: string
+  paths: string[]
+  targetDrive: DriveEntityDTO
+  targetRelDir: string
+  mode: 'move' | 'copy'
+  explicitDstVFS?: string
+  fromClipboardCut?: boolean
+}) {
+  if (opts.paths.length === 0) return
+  const targetPerms = opts.targetDrive.permissions
+  if (
+    opts.targetDrive.is_temp_share ||
+    opts.targetDrive.read_only ||
+    Boolean(targetPerms?.read_only_reason) ||
+    (targetPerms && !targetPerms.can_upload && !targetPerms.can_mkdir)
+  ) {
+    emit(
+      'notify',
+      'warn',
+      targetPerms?.read_only_reason ||
+        (opts.targetDrive.is_temp_share ? '临时分享挂载仅支持只读浏览，禁止写入' : '目标网盘为只读模式，禁止移动或复制至此')
+    )
+    return
+  }
+
+  const srcDrv = props.drives.find((d) => d.id === opts.sourceDriveId) ?? activeDrive.value
+  if (!srcDrv) {
+    emit('notify', 'error', '未能定位源网盘')
+    return
+  }
+  if (opts.mode === 'move') {
+    if (srcDrv.is_temp_share || srcDrv.read_only || Boolean(srcDrv.permissions?.read_only_reason)) {
+      emit('notify', 'warn', srcDrv.permissions?.read_only_reason || '源网盘为只读模式，无法移动（可使用复制）')
+      return
+    }
+  }
+
+  let srcRootVFS = ''
+  let dstDirVFS = ''
+  try {
+    srcRootVFS = await resolveDriveVFSRoot(srcDrv)
+    if (opts.explicitDstVFS) {
+      dstDirVFS = opts.explicitDstVFS
+    } else {
+      const dstRootVFS = await resolveDriveVFSRoot(opts.targetDrive)
+      dstDirVFS = joinDriveVFSPath(dstRootVFS, opts.targetRelDir || '/')
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '解析云端路径失败')
+    return
+  }
+
+  let doneCount = 0
+  let skippedCount = 0
+  let failedCount = 0
+  let cancelled = false
+  let rememberedPolicy: ConflictPolicy | null = null
+  let lastErrorMsg = ''
+
+  for (const relPath of opts.paths) {
+    if (cancelled) break
+    const normSrcRel = relPath.startsWith('/') ? relPath : `/${relPath}`
+    const srcVFS = joinDriveVFSPath(srcRootVFS, normSrcRel)
+    const name = leafNameOf(normSrcRel)
+
+    if (dstDirVFS === srcVFS || dstDirVFS.startsWith(`${srcVFS}/`)) {
+      failedCount += 1
+      lastErrorMsg = `不能将「${name}」移动或复制到其自身或子目录中`
+      continue
+    }
+    if (
+      opts.mode === 'move' &&
+      !opts.explicitDstVFS &&
+      srcDrv.id === opts.targetDrive.id &&
+      parentRelDir(normSrcRel) === (opts.targetRelDir.replace(/\/+$/, '') || '/')
+    ) {
+      skippedCount += 1
+      continue
+    }
+
+    let policy: ConflictPolicy = rememberedPolicy ?? 'ask'
+    while (true) {
+      try {
+        if (opts.mode === 'move') {
+          const mvRes = await api.vfsMove(srcVFS, dstDirVFS, policy)
+          if (mvRes.skipped) skippedCount += 1
+          else doneCount += 1
+        } else {
+          const cpRes = await api.vfsCopy({
+            src_path: srcVFS,
+            dst_dir: dstDirVFS,
+            on_conflict: policy
+          })
+          if (cpRes.skipped) skippedCount += 1
+          else doneCount += 1
+        }
+        break
+      } catch (err) {
+        if (err instanceof APIError && err.status === 409) {
+          const conflictPath =
+            typeof err.details?.conflict_path === 'string' ? err.details.conflict_path : name
+          const suggested =
+            typeof err.details?.suggested_name === 'string'
+              ? err.details.suggested_name
+              : `${name} (1)`
+          const decision = await promptConflictDecision(conflictPath, suggested)
+          if (decision.action === 'cancel') {
+            cancelled = true
+            break
+          }
+          policy = decision.action
+          if (decision.applyAll) {
+            rememberedPolicy = decision.action
+          }
+          continue
+        }
+        if (err instanceof APIError && err.code === 'delete_gate_disabled') {
+          emit(
+            'notify',
+            'warn',
+            err.message || '跨盘移动需要删除源文件，请先到设置或删除确认框开启「云端删除保护开关」'
+          )
+          return
+        }
+        failedCount += 1
+        lastErrorMsg = err instanceof Error ? err.message : '传输操作失败'
+        break
+      }
+    }
+  }
+
+  if (opts.fromClipboardCut && doneCount > 0 && failedCount === 0 && !cancelled) {
+    clipboard.value = null
+  }
+  internalDrag.value = null
+  emit('internalDragChange', null)
+
+  const summaryParts: string[] = []
+  const verb = opts.mode === 'move' ? '移动' : '复制'
+  if (doneCount > 0) summaryParts.push(`成功${verb} ${doneCount} 项`)
+  if (skippedCount > 0) summaryParts.push(`跳过 ${skippedCount} 项`)
+  if (failedCount > 0) summaryParts.push(`失败 ${failedCount} 项`)
+  if (cancelled) summaryParts.push('其余已取消')
+
+  if (failedCount > 0) {
+    emit('notify', doneCount > 0 ? 'warn' : 'error', `${summaryParts.join('，')}${lastErrorMsg ? `：${lastErrorMsg}` : ''}`)
+  } else if (summaryParts.length > 0) {
+    emit('notify', doneCount > 0 ? 'success' : 'info', summaryParts.join('，'))
+  }
+
+  if (activeDrive.value?.id === srcDrv.id || activeDrive.value?.id === opts.targetDrive.id) {
+    await fetchDirectory(currentPath.value, false)
+  }
+}
+
+async function pasteClipboardToDir(targetRelDir: string) {
+  const cb = clipboard.value
+  const drv = activeDrive.value
+  if (!cb || cb.paths.length === 0 || !drv) return
+  if (isHardReadOnly.value || !canCopyHere.value) {
+    emit('notify', 'warn', disabledReasonFor('paste'))
+    return
+  }
+  await executeBatchTransfer({
+    sourceDriveId: cb.driveId,
+    paths: cb.paths,
+    targetDrive: drv,
+    targetRelDir,
+    mode: cb.mode === 'cut' ? 'move' : 'copy',
+    fromClipboardCut: cb.mode === 'cut'
+  })
+}
+
+defineExpose({ handleExternalDropToDrive })
 
 async function handleToggleWorkspaceMount() {
   const drv = activeDrive.value
@@ -711,7 +1326,8 @@ async function executeUploadQueue(items: DroppedUploadItem[], dirsToCreate: stri
 }
 
 function handleDragEnter(ev: DragEvent) {
-  if (!activeDrive.value || activeDrive.value.read_only || activeDrive.value.is_temp_share) return
+  if (isInternalDragEvent(ev)) return
+  if (!canUpload.value) return
   if (ev.dataTransfer?.types?.includes('Files')) {
     ev.preventDefault()
     workspaceDragDepth.value += 1
@@ -719,22 +1335,25 @@ function handleDragEnter(ev: DragEvent) {
 }
 
 function handleDragOver(ev: DragEvent) {
-  if (!activeDrive.value || activeDrive.value.read_only || activeDrive.value.is_temp_share) return
+  if (isInternalDragEvent(ev)) return
+  if (!canUpload.value) return
   if (ev.dataTransfer?.types?.includes('Files')) {
     ev.preventDefault()
   }
 }
 
-function handleDragLeave() {
+function handleDragLeave(ev: DragEvent) {
+  if (isInternalDragEvent(ev)) return
   workspaceDragDepth.value = Math.max(0, workspaceDragDepth.value - 1)
 }
 
 async function handleWorkspaceDrop(ev: DragEvent) {
+  if (isInternalDragEvent(ev)) return
   workspaceDragDepth.value = 0
   const drv = activeDrive.value
   if (!drv) return
-  if (drv.is_temp_share || drv.read_only) {
-    emit('notify', 'warn', '当前网盘处于只读状态，不能拖放上传')
+  if (!canUpload.value) {
+    emit('notify', 'warn', disabledReasonFor('upload'))
     return
   }
 
@@ -766,6 +1385,10 @@ async function handleWorkspaceDrop(ev: DragEvent) {
 }
 
 function triggerFileUploadInput() {
+  if (!canUpload.value) {
+    emit('notify', 'warn', disabledReasonFor('upload'))
+    return
+  }
   fileInputEl.value?.click()
 }
 
@@ -780,31 +1403,88 @@ async function handleFileInputPicked(ev: Event) {
   )
 }
 
-// 右键 / 预览触发的动作处理
-async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntryDTO) {
+// 右键 / 命令栏 / 预览触发的动作处理
+async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntryDTO | null) {
   const drv = activeDrive.value
   if (!drv) return
 
+  if (action === 'new_folder') {
+    openMkdirModal()
+    return
+  }
+  if (action === 'new_file') {
+    openNewFileModal()
+    return
+  }
+  if (action === 'upload') {
+    triggerFileUploadInput()
+    return
+  }
+  if (action === 'refresh') {
+    await fetchDirectory(currentPath.value, false)
+    return
+  }
+  if (action === 'paste_clipboard') {
+    await pasteClipboardToDir(currentPath.value)
+    return
+  }
+  if (action === 'paste_into_folder' && entry?.is_dir) {
+    await pasteClipboardToDir(entry.path)
+    return
+  }
+  if (action === 'copy_clipboard') {
+    if (selectedEntries.value.length === 0 && entry) {
+      selectedPaths.value = [entry.path]
+    }
+    copySelectionToClipboard()
+    return
+  }
+  if (action === 'cut_clipboard') {
+    if (selectedEntries.value.length === 0 && entry) {
+      selectedPaths.value = [entry.path]
+    }
+    cutSelectionToClipboard()
+    return
+  }
+  if (action === 'properties') {
+    openPropertiesForEntry(entry)
+    return
+  }
+
+  const batchTargets =
+    ctxMenu.mode === 'multi' && selectedEntries.value.length > 1
+      ? selectedEntries.value
+      : entry
+        ? [entry]
+        : selectedEntries.value
+
+  if (batchTargets.length === 0) return
+  const primary = batchTargets[0]
+
   if (action === 'open') {
-    navigateToPath(entry.path)
+    navigateToPath(primary.path)
     return
   }
   if (action === 'preview') {
-    openPreviewForEntry(entry)
+    openPreviewForEntry(primary)
     return
   }
   if (action === 'rename') {
-    renameTarget.value = entry
-    renameInput.value = entry.name
+    if (!canRename.value) {
+      emit('notify', 'warn', disabledReasonFor('rename'))
+      return
+    }
+    renameTarget.value = primary
+    renameInput.value = primary.name
     showRenameSheet.value = true
+    void nextTick(() => {
+      renameInputEl.value?.focus()
+      renameInputEl.value?.select()
+    })
     return
   }
   if (action === 'delete') {
-    deleteSheet.entry = entry
-    deleteSheet.confirmInput = ''
-    deleteSheet.open = true
-    await nextTick()
-    deleteCancelBtn.value?.focus()
+    await openDeleteForEntries(batchTargets)
     return
   }
 
@@ -812,7 +1492,7 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
   let rootVFS = ''
   try {
     rootVFS = await resolveDriveVFSRoot(drv)
-    vfsPath = joinDriveVFSPath(rootVFS, entry.path)
+    vfsPath = joinDriveVFSPath(rootVFS, primary.path)
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '无法解析云端路径')
     return
@@ -822,9 +1502,13 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
     pickerState.purpose = 'download'
     pickerState.source = 'local'
     pickerState.initialPath = ''
-    pickerState.title = `选择「${entry.name}」保存位置`
+    pickerState.title =
+      batchTargets.length > 1
+        ? `选择「${batchTargets.length} 个选中项」保存位置`
+        : `选择「${primary.name}」保存位置`
     pickerState.confirmLabel = '开始下载到此目录'
-    pickerState.targetEntry = entry
+    pickerState.targetEntry = primary
+    pickerState.targetEntries = batchTargets
     pickerState.open = true
     return
   }
@@ -832,9 +1516,10 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
     pickerState.purpose = 'stream_play'
     pickerState.source = 'local'
     pickerState.initialPath = ''
-    pickerState.title = `选择「${entry.name}」边下边播缓存目录`
+    pickerState.title = `选择「${primary.name}」边下边播缓存目录`
     pickerState.confirmLabel = '启动边下边播'
-    pickerState.targetEntry = entry
+    pickerState.targetEntry = primary
+    pickerState.targetEntries = [primary]
     pickerState.open = true
     return
   }
@@ -858,8 +1543,8 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
   }
   if (action === 'push_aria2') {
     try {
-      const res = await api.pushExternalRPC({ vfs_path: vfsPath, out: entry.name })
-      emit('notify', 'success', `已推送「${entry.name}」至 Aria2 / Motrix (${res.endpoint})`)
+      const res = await api.pushExternalRPC({ vfs_path: vfsPath, out: primary.name })
+      emit('notify', 'success', `已推送「${primary.name}」至 Aria2 / Motrix (${res.endpoint})`)
     } catch (err) {
       emit('notify', 'error', err instanceof Error ? err.message : '推送 Aria2 / Motrix 失败')
     }
@@ -877,12 +1562,18 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
     return
   }
   if (action === 'move') {
+    if (!canMove.value) {
+      emit('notify', 'warn', disabledReasonFor('move'))
+      return
+    }
     pickerState.purpose = 'move'
     pickerState.source = 'vfs'
     pickerState.initialPath = rootVFS
-    pickerState.title = `将「${entry.name}」移动到…`
+    pickerState.title =
+      batchTargets.length > 1 ? `将 ${batchTargets.length} 项移动到…` : `将「${primary.name}」移动到…`
     pickerState.confirmLabel = '移动到此处'
-    pickerState.targetEntry = entry
+    pickerState.targetEntry = primary
+    pickerState.targetEntries = batchTargets
     pickerState.open = true
     return
   }
@@ -890,9 +1581,13 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
     pickerState.purpose = 'copy_to'
     pickerState.source = 'vfs'
     pickerState.initialPath = '/'
-    pickerState.title = `将「${entry.name}」跨盘复制到…`
+    pickerState.title =
+      batchTargets.length > 1
+        ? `将 ${batchTargets.length} 项跨盘复制到…`
+        : `将「${primary.name}」跨盘复制到…`
     pickerState.confirmLabel = '复制到此网盘目录'
-    pickerState.targetEntry = entry
+    pickerState.targetEntry = primary
+    pickerState.targetEntries = batchTargets
     pickerState.open = true
   }
 }
@@ -900,13 +1595,17 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
 async function handlePickerConfirm(res: BrowserSelectedResult) {
   pickerState.open = false
   const drv = activeDrive.value
-  const entry = pickerState.targetEntry
-  if (!drv || !entry) return
+  const targets =
+    pickerState.targetEntries.length > 0
+      ? pickerState.targetEntries
+      : pickerState.targetEntry
+        ? [pickerState.targetEntry]
+        : []
+  if (!drv || targets.length === 0) return
 
-  let vfsPath = ''
+  let rootVFS = ''
   try {
-    const root = await resolveDriveVFSRoot(drv)
-    vfsPath = joinDriveVFSPath(root, entry.path)
+    rootVFS = await resolveDriveVFSRoot(drv)
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '解析路径失败')
     return
@@ -916,10 +1615,11 @@ async function handlePickerConfirm(res: BrowserSelectedResult) {
     const dir = res.currentPath || res.paths[0]
     if (!dir) return
     try {
+      const vfsPaths = targets.map((t) => joinDriveVFSPath(rootVFS, t.path))
       const batch = await api.createXferBatch({
         account_id: drv.id,
         direction: 'download',
-        vfs_paths: [vfsPath],
+        vfs_paths: vfsPaths,
         target_local_dir: dir
       })
       emit('notify', 'success', `已加入下载队列（${batch.enqueued_count} 项），正在极速传输`)
@@ -930,6 +1630,8 @@ async function handlePickerConfirm(res: BrowserSelectedResult) {
   }
 
   if (pickerState.purpose === 'stream_play') {
+    const entry = targets[0]
+    const vfsPath = joinDriveVFSPath(rootVFS, entry.path)
     const dir = res.currentPath || res.paths[0]
     if (!dir) return
     const sep = dir.includes('\\') ? '\\' : '/'
@@ -956,43 +1658,28 @@ async function handlePickerConfirm(res: BrowserSelectedResult) {
       emit('notify', 'warn', '请选择具体网盘内的目标文件夹')
       return
     }
-    let policy: ConflictPolicy = 'ask'
-    while (true) {
-      try {
-        if (pickerState.purpose === 'move') {
-          const mvRes = await api.vfsMove(vfsPath, dstDir, policy)
-          emit('notify', mvRes.skipped ? 'info' : 'success', mvRes.skipped ? '已跳过同名文件' : '移动完成')
-          await fetchDirectory(currentPath.value, false)
-        } else {
-          const cpRes = await api.vfsCopy({
-            src_path: vfsPath,
-            dst_dir: dstDir,
-            on_conflict: policy
-          })
-          emit(
-            'notify',
-            cpRes.skipped ? 'info' : 'success',
-            cpRes.skipped ? '目标目录已存在同名文件，已跳过' : `已复制到目标网盘（${formatByteSize(cpRes.bytes_copied)}）`
-          )
-        }
-        return
-      } catch (err) {
-        if (err instanceof APIError && err.status === 409) {
-          const conflictPath =
-            typeof err.details?.conflict_path === 'string' ? err.details.conflict_path : entry.name
-          const suggested =
-            typeof err.details?.suggested_name === 'string'
-              ? err.details.suggested_name
-              : `${entry.name} (1)`
-          const decision = await promptConflictDecision(conflictPath, suggested)
-          if (decision.action === 'cancel') return
-          policy = decision.action
-          continue
-        }
-        emit('notify', 'error', err instanceof Error ? err.message : '操作失败')
-        return
+    // 根据 dstDir 反向识别目标网盘（若能匹配挂载根路径则准确做只读校验）
+    let matchedTargetDrive: DriveEntityDTO = drv
+    let matchedRelDir = '/'
+    for (const cand of props.drives) {
+      const mnt = cand.is_temp_share
+        ? props.tempMounts.find((t) => t.id === cand.id)
+        : props.mounts.find((m) => m.account_id === cand.id)
+      const root = mnt?.vfs_path?.replace(/\/+$/, '') || ''
+      if (root && (dstDir === root || dstDir.startsWith(`${root}/`))) {
+        matchedTargetDrive = cand
+        matchedRelDir = dstDir === root ? '/' : dstDir.slice(root.length) || '/'
+        break
       }
     }
+    await executeBatchTransfer({
+      sourceDriveId: drv.id,
+      paths: targets.map((t) => t.path),
+      targetDrive: matchedTargetDrive,
+      targetRelDir: matchedRelDir,
+      explicitDstVFS: dstDir,
+      mode: pickerState.purpose === 'move' ? 'move' : 'copy'
+    })
   }
 }
 
@@ -1011,6 +1698,54 @@ async function handleCreateFolder() {
     await fetchDirectory(currentPath.value, false)
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '新建文件夹失败')
+  } finally {
+    opBusy.value = false
+  }
+}
+
+async function handleCreateEmptyFile() {
+  const drv = activeDrive.value
+  const name = newFileName.value.trim()
+  if (!drv || !name || opBusy.value) return
+  if (name.includes('/') || name.includes('\\') || name === '.' || name === '..') {
+    emit('notify', 'warn', '文件名不能包含路径分隔符或相对目录段')
+    return
+  }
+  opBusy.value = true
+  try {
+    const rootVFS = await resolveDriveVFSRoot(drv)
+    const relTarget = currentPath.value === '/' ? `/${name}` : `${currentPath.value}/${name}`
+    const targetVFS = joinDriveVFSPath(rootVFS, relTarget)
+    try {
+      await api.createVFSFile({ path: targetVFS })
+      showNewFileSheet.value = false
+      newFileName.value = ''
+      emit('notify', 'success', `已新建空白文件「${name}」`)
+      await fetchDirectory(currentPath.value, false)
+    } catch (err) {
+      if (err instanceof APIError && err.status === 409) {
+        const conflictPath =
+          typeof err.details?.conflict_path === 'string' ? err.details.conflict_path : relTarget
+        const suggested =
+          typeof err.details?.suggested_name === 'string'
+            ? err.details.suggested_name
+            : `${name} (1)`
+        const choice = await promptConflictDecision(conflictPath, suggested)
+        if (choice.action === 'cancel') return
+        const res = await requestJSON<{ ok: boolean; path: string; skipped?: boolean }>('/api/vfs/create-file', {
+          method: 'POST',
+          body: JSON.stringify({ path: targetVFS, on_conflict: choice.action })
+        })
+        showNewFileSheet.value = false
+        newFileName.value = ''
+        emit('notify', res.skipped ? 'info' : 'success', res.skipped ? '已跳过同名文件' : '已新建空白文件')
+        await fetchDirectory(currentPath.value, false)
+        return
+      }
+      throw err
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '新建空白文件失败')
   } finally {
     opBusy.value = false
   }
@@ -1051,19 +1786,38 @@ async function handleEnableAllowDelete() {
 
 async function handleExecuteDelete() {
   const drv = activeDrive.value
-  const entry = deleteSheet.entry
-  if (!drv || !entry || opBusy.value) return
-  if (deleteSheet.confirmInput.trim() !== entry.name) return
+  const items = deleteSheet.entries
+  if (!drv || items.length === 0 || opBusy.value) return
+  if (deleteSheet.confirmInput.trim() !== deleteConfirmExpected.value) return
   opBusy.value = true
+  let deleted = 0
+  let lastErr = ''
   try {
     const rootVFS = await resolveDriveVFSRoot(drv)
-    const targetVFS = joinDriveVFSPath(rootVFS, entry.path)
-    await api.vfsDelete(targetVFS, entry.name)
+    for (const ent of items) {
+      try {
+        const targetVFS = joinDriveVFSPath(rootVFS, ent.path)
+        await api.vfsDelete(targetVFS, ent.name)
+        deleted += 1
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : '删除失败'
+      }
+    }
     deleteSheet.open = false
-    emit('notify', 'info', `已从云端永久删除「${entry.name}」`)
+    if (lastErr && deleted === 0) {
+      emit('notify', 'error', lastErr)
+    } else if (lastErr) {
+      emit('notify', 'warn', `已删除 ${deleted}/${items.length} 项：${lastErr}`)
+    } else {
+      emit(
+        'notify',
+        'info',
+        items.length === 1
+          ? `已从云端永久删除「${items[0].name}」`
+          : `已从云端永久删除 ${deleted} 个项目`
+      )
+    }
     await fetchDirectory(currentPath.value, false)
-  } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '删除失败')
   } finally {
     opBusy.value = false
   }
@@ -1086,25 +1840,79 @@ async function handleImportPairSubmit() {
   }
 }
 
-// 工作区快捷键：Ctrl+F / Ctrl+1 / Ctrl+2 / Alt+← / Alt+→ / Space
+function isEditableInputEl(target: EventTarget | null): boolean {
+  const active = (target instanceof HTMLElement ? target : document.activeElement) as HTMLElement | null
+  if (!active) return false
+  const tag = active.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  return Boolean(active.isContentEditable)
+}
+
+function hasBlockingModalOpen(): boolean {
+  return Boolean(
+    previewOpen.value ||
+      ctxMenu.open ||
+      conflictDialog.open ||
+      showMkdirSheet.value ||
+      showNewFileSheet.value ||
+      showRenameSheet.value ||
+      deleteSheet.open ||
+      showMountHintSheet.value ||
+      pickerState.open ||
+      showImportPairSheet.value ||
+      showOpLogSheet.value
+  )
+}
+
+// 完整 Windows 文件资源管理器工作区快捷键
 function handleGlobalKeydown(ev: KeyboardEvent) {
   if (props.drives.length === 0) return
 
-  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f') {
+  const key = ev.key.toLowerCase()
+  const ctrlOrMeta = ev.ctrlKey || ev.metaKey
+  const inInput = isEditableInputEl(ev.target)
+  const modalOpen = hasBlockingModalOpen()
+
+  if (ctrlOrMeta && key === 'f') {
     ev.preventDefault()
     globalSearchRef.value?.focus()
     return
   }
-  if ((ev.ctrlKey || ev.metaKey) && ev.key === '1') {
-    ev.preventDefault()
-    viewMode.value = 'list'
+  if ((ev.altKey && key === 'd') || (ctrlOrMeta && key === 'l')) {
+    if (!modalOpen) {
+      ev.preventDefault()
+      enterAddressEdit()
+    }
     return
   }
-  if ((ev.ctrlKey || ev.metaKey) && ev.key === '2') {
-    ev.preventDefault()
-    viewMode.value = 'grid'
+  if (ev.key === 'Escape') {
+    if (addressEditing.value) {
+      ev.preventDefault()
+      cancelAddressEdit()
+      return
+    }
+    if (globalSearchRef.value?.closePopover()) {
+      ev.preventDefault()
+      return
+    }
+    if (!modalOpen && !inInput) {
+      if (selectedPaths.value.length > 0) {
+        ev.preventDefault()
+        handleClearSelection()
+        return
+      }
+      if (clipboard.value) {
+        ev.preventDefault()
+        clipboard.value = null
+        emit('notify', 'info', '已清空云端剪贴板')
+        return
+      }
+    }
     return
   }
+
+  if (modalOpen) return
+
   if (ev.altKey && ev.key === 'ArrowLeft') {
     ev.preventDefault()
     goBack()
@@ -1115,39 +1923,90 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
     goForward()
     return
   }
-  if (
-    ev.key === ' ' &&
-    !ev.defaultPrevented &&
-    !ev.ctrlKey &&
-    !ev.metaKey &&
-    !ev.altKey &&
-    !previewOpen.value &&
-    !ctxMenu.open &&
-    !conflictDialog.open &&
-    !showMkdirSheet.value &&
-    !showRenameSheet.value &&
-    !deleteSheet.open &&
-    !showMountHintSheet.value &&
-    !pickerState.open &&
-    !showImportPairSheet.value &&
-    !showOpLogSheet.value
-  ) {
-    const activeEl = document.activeElement as HTMLElement | null
-    const tag = activeEl?.tagName || ''
-    if (
-      tag !== 'INPUT' &&
-      tag !== 'TEXTAREA' &&
-      tag !== 'SELECT' &&
-      tag !== 'BUTTON' &&
-      tag !== 'A' &&
-      !activeEl?.isContentEditable &&
-      selectedPaths.value.length === 1
-    ) {
-      const target = filteredEntries.value.find((e) => e.path === selectedPaths.value[0])
-      if (target && !target.is_dir) {
-        ev.preventDefault()
-        openPreviewForEntry(target)
-      }
+  if (ev.altKey && ev.key === 'ArrowUp') {
+    ev.preventDefault()
+    goUp()
+    return
+  }
+
+  if (ctrlOrMeta && key === '1') {
+    ev.preventDefault()
+    viewMode.value = 'list'
+    return
+  }
+  if (ctrlOrMeta && key === '2') {
+    ev.preventDefault()
+    viewMode.value = 'grid'
+    return
+  }
+
+  if (inInput || addressEditing.value) return
+
+  if (ev.key === 'F5' || (ctrlOrMeta && key === 'r')) {
+    ev.preventDefault()
+    void fetchDirectory(currentPath.value, false)
+    return
+  }
+  if (ev.key === 'Backspace' && !ctrlOrMeta && !ev.altKey) {
+    ev.preventDefault()
+    goUp()
+    return
+  }
+  if (ctrlOrMeta && ev.shiftKey && key === 'n') {
+    ev.preventDefault()
+    openMkdirModal()
+    return
+  }
+  if (ctrlOrMeta && !ev.shiftKey && key === 'a') {
+    ev.preventDefault()
+    handleEntrySelectSet(filteredEntries.value.map((e) => e.path))
+    return
+  }
+  if (ctrlOrMeta && !ev.shiftKey && key === 'c' && selectedEntries.value.length > 0) {
+    ev.preventDefault()
+    copySelectionToClipboard()
+    return
+  }
+  if (ctrlOrMeta && !ev.shiftKey && key === 'x' && selectedEntries.value.length > 0) {
+    ev.preventDefault()
+    cutSelectionToClipboard()
+    return
+  }
+  if (ctrlOrMeta && !ev.shiftKey && key === 'v' && clipboard.value && clipboard.value.paths.length > 0) {
+    ev.preventDefault()
+    void pasteClipboardToDir(currentPath.value)
+    return
+  }
+  if (ev.key === 'F2' && !ctrlOrMeta && !ev.altKey && selectedEntries.value.length === 1) {
+    ev.preventDefault()
+    openRenameForSelected()
+    return
+  }
+  if (ev.key === 'Delete' && !ctrlOrMeta && !ev.altKey && selectedEntries.value.length > 0) {
+    ev.preventDefault()
+    void openDeleteForEntries(selectedEntries.value)
+    return
+  }
+  if (ev.altKey && ev.key === 'Enter') {
+    ev.preventDefault()
+    openPropertiesForEntry()
+    return
+  }
+
+  const activeEl = document.activeElement as HTMLElement | null
+  const tag = activeEl?.tagName || ''
+  if (tag === 'BUTTON' || tag === 'A') return
+
+  if (ev.key === 'Enter' && !ev.defaultPrevented && !ctrlOrMeta && !ev.altKey && selectedEntries.value.length === 1) {
+    ev.preventDefault()
+    handleEntryOpen(selectedEntries.value[0])
+    return
+  }
+  if (ev.key === ' ' && !ev.defaultPrevented && !ctrlOrMeta && !ev.altKey && selectedEntries.value.length === 1) {
+    const target = selectedEntries.value[0]
+    if (!target.is_dir) {
+      ev.preventDefault()
+      openPreviewForEntry(target)
     }
   }
 }
@@ -1400,9 +2259,9 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
       </div>
     </header>
 
-    <!-- 工具栏：前进/后退 + 面包屑 + 搜索 + 排序 + 视图切换 + 新建/上传 -->
-    <div class="rp-dw__toolbar">
-      <div class="rp-dw__nav-group">
+    <!-- 首行：Windows 资源管理器范式导航 [←/→/↑/↻] + 可编辑路径地址栏 + 右侧固定常驻全盘搜索 -->
+    <div class="rp-dw__address-row">
+      <div class="rp-dw__nav-btns">
         <button
           type="button"
           class="rp-dw__icon-btn"
@@ -1423,53 +2282,212 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
         >
           <ArrowRight :size="17" :stroke-width="1.6" />
         </button>
-
-        <nav class="rp-dw__breadcrumbs" aria-label="路径导航">
-          <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.path">
-            <ChevronRight v-if="idx > 0" :size="14" :stroke-width="1.6" class="rp-dw__crumb-sep" />
-            <button
-              type="button"
-              class="rp-dw__crumb"
-              :class="{ 'rp-dw__crumb--current': idx === breadcrumbs.length - 1 }"
-              @click="navigateToPath(crumb.path)"
-            >
-              {{ crumb.label }}
-            </button>
-          </template>
-        </nav>
-
+        <button
+          type="button"
+          class="rp-dw__icon-btn"
+          :disabled="!canGoUp"
+          aria-label="上级目录（Alt+↑ / Backspace）"
+          title="上级目录 (Alt+↑ / Backspace)"
+          @click="goUp"
+        >
+          <CornerLeftUp :size="16" :stroke-width="1.6" />
+        </button>
         <button
           type="button"
           class="rp-dw__icon-btn"
           :disabled="loadingFiles"
-          aria-label="刷新目录"
-          title="刷新当前目录"
+          aria-label="刷新目录（F5）"
+          title="刷新当前目录 (F5)"
           @click="fetchDirectory(currentPath, false)"
         >
           <RefreshCw :size="16" :stroke-width="1.6" :class="{ 'rp-dw__spin': loadingFiles }" />
         </button>
       </div>
 
-      <div class="rp-dw__tools-group">
-        <GlobalSearchBar
-          ref="globalSearchRef"
-          :active-drive-id="activeDrive.id"
-          :active-drive-name="activeDrive.name"
-          :current-path="currentPath"
-          :filter-query="filterQuery"
-          :crypt-enabled="Boolean(activeDrive.crypt?.enabled)"
-          :in-crypt-scope="isCurrentPathInCryptScope"
-          @update:filter-query="filterQuery = $event"
-          @jump="handleSearchJump"
-          @notify="(t, m) => emit('notify', t, m)"
+      <div
+        class="rp-dw__address-bar"
+        :class="{ 'rp-dw__address-bar--editing': addressEditing }"
+        @click="handleAddressBarBackgroundClick"
+      >
+        <input
+          v-if="addressEditing"
+          ref="addressInputEl"
+          v-model="addressInput"
+          type="text"
+          class="rp-dw__address-input"
+          aria-label="编辑目录路径（回车跳转，Esc 取消）"
+          placeholder="/目录路径"
+          @keydown.enter.prevent="commitAddressEdit"
+          @keydown.escape.prevent="cancelAddressEdit"
+          @blur="cancelAddressEdit"
         />
+        <template v-else>
+          <nav class="rp-dw__breadcrumbs" aria-label="路径导航">
+            <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.path">
+              <ChevronRight v-if="idx > 0" :size="14" :stroke-width="1.6" class="rp-dw__crumb-sep" />
+              <button
+                type="button"
+                class="rp-dw__crumb"
+                :class="{
+                  'rp-dw__crumb--current': idx === breadcrumbs.length - 1,
+                  'rp-dw__crumb--drop-target': hoverCrumbPath === crumb.path && !hoverCrumbForbidden,
+                  'rp-dw__crumb--drop-forbidden': hoverCrumbPath === crumb.path && hoverCrumbForbidden
+                }"
+                :title="`打开「${crumb.path}」（支持将条目拖放到此层级）`"
+                @click="navigateToPath(crumb.path)"
+                @dragover="handleCrumbDragOver(crumb.path, $event)"
+                @dragleave="handleCrumbDragLeave(crumb.path, $event)"
+                @drop="handleCrumbDrop(crumb.path, $event)"
+              >
+                {{ crumb.label }}
+              </button>
+            </template>
+          </nav>
+          <button
+            type="button"
+            class="rp-dw__addr-edit-btn"
+            aria-label="编辑路径 (Ctrl+L)"
+            title="点击或按 Ctrl+L 输入路径"
+            @click.stop="enterAddressEdit"
+          >
+            <Edit3 :size="14" :stroke-width="1.6" />
+          </button>
+        </template>
+      </div>
 
+      <GlobalSearchBar
+        ref="globalSearchRef"
+        :active-drive-id="activeDrive.id"
+        :active-drive-name="activeDrive.name"
+        :current-path="currentPath"
+        :filter-query="filterQuery"
+        :crypt-enabled="Boolean(activeDrive.crypt?.enabled)"
+        :in-crypt-scope="isCurrentPathInCryptScope"
+        @update:filter-query="filterQuery = $event"
+        @jump="handleSearchJump"
+        @notify="(t, m) => emit('notify', t, m)"
+      />
+    </div>
+
+    <!-- 次行：统一文件命令栏 + 排序/视图/操作记录 -->
+    <div class="rp-dw__command-bar">
+      <div class="rp-dw__cmd-group" role="toolbar" aria-label="文件命令栏">
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          :disabled="!canMkdir"
+          :title="canMkdir ? '新建文件夹 (Ctrl+Shift+N)' : disabledReasonFor('mkdir')"
+          @click="openMkdirModal"
+        >
+          <FolderPlus :size="15" :stroke-width="1.6" />
+          <span>新建文件夹</span>
+        </button>
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          :disabled="!canCreateFile"
+          :title="canCreateFile ? '新建空白文件' : disabledReasonFor('create_file')"
+          @click="openNewFileModal"
+        >
+          <FilePlus :size="15" :stroke-width="1.6" />
+          <span>新建文件</span>
+        </button>
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary rp-dw__tool-btn"
+          :disabled="!canUpload"
+          :title="canUpload ? '上传本地文件到当前目录' : disabledReasonFor('upload')"
+          @click="triggerFileUploadInput"
+        >
+          <Upload :size="15" :stroke-width="1.6" />
+          <span>上传</span>
+        </button>
+
+        <span class="rp-dw__cmd-sep" aria-hidden="true" />
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          :disabled="selectedEntries.length === 0"
+          title="复制选中项目 (Ctrl+C)"
+          @click="copySelectionToClipboard"
+        >
+          <Copy :size="15" :stroke-width="1.6" />
+          <span>复制</span>
+        </button>
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          :disabled="selectedEntries.length === 0 || !canMove"
+          :title="canMove ? '剪切选中项目 (Ctrl+X)' : disabledReasonFor('move')"
+          @click="cutSelectionToClipboard"
+        >
+          <Scissors :size="15" :stroke-width="1.6" />
+          <span>剪切</span>
+        </button>
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          :disabled="!clipboard || clipboard.paths.length === 0 || !canCopyHere"
+          :title="
+            !clipboard || clipboard.paths.length === 0
+              ? '云端剪贴板为空'
+              : canCopyHere
+                ? '粘贴到当前目录 (Ctrl+V)'
+                : disabledReasonFor('paste')
+          "
+          @click="pasteClipboardToDir(currentPath)"
+        >
+          <ClipboardPaste :size="15" :stroke-width="1.6" />
+          <span>
+            {{ clipboard && clipboard.paths.length > 0 ? `粘贴 (${clipboard.paths.length})` : '粘贴' }}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          :disabled="selectedEntries.length !== 1 || !canRename"
+          :title="canRename ? '重命名所选项目 (F2)' : disabledReasonFor('rename')"
+          @click="openRenameForSelected"
+        >
+          <Edit3 :size="15" :stroke-width="1.6" />
+          <span>重命名</span>
+        </button>
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn rp-dw__tool-btn--danger"
+          :disabled="selectedEntries.length === 0 || isHardReadOnly || !canDeleteEntry"
+          :title="isHardReadOnly || !canDeleteEntry ? disabledReasonFor('delete') : '安全删除所选项目 (Del)'"
+          @click="openDeleteForEntries(selectedEntries)"
+        >
+          <Trash2 :size="15" :stroke-width="1.6" />
+          <span>删除</span>
+        </button>
+
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-dw__tool-btn"
+          title="查看所选条目或当前目录详尽属性与权限 (Alt+Enter)"
+          @click="openPropertiesForEntry()"
+        >
+          <Info :size="15" :stroke-width="1.6" />
+          <span>属性</span>
+        </button>
+      </div>
+
+      <div class="rp-dw__tools-group">
         <button
           type="button"
           class="rp-btn rp-btn--ghost rp-dw__tool-btn"
           @click="showOpLogSheet = true"
         >
-          <History :size="16" :stroke-width="1.6" />
+          <History :size="15" :stroke-width="1.6" />
           <span>操作记录</span>
         </button>
 
@@ -1512,26 +2530,12 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
             <LayoutGrid :size="16" :stroke-width="1.6" />
           </button>
         </div>
-
-        <template v-if="!activeDrive.read_only && !activeDrive.is_temp_share">
-          <button
-            type="button"
-            class="rp-btn rp-btn--ghost rp-dw__tool-btn"
-            @click="showMkdirSheet = true"
-          >
-            <FolderPlus :size="16" :stroke-width="1.6" />
-            <span>新建文件夹</span>
-          </button>
-          <button
-            type="button"
-            class="rp-btn rp-btn--primary rp-dw__tool-btn"
-            @click="triggerFileUploadInput"
-          >
-            <Upload :size="16" :stroke-width="1.6" />
-            <span>上传</span>
-          </button>
-        </template>
       </div>
+    </div>
+
+    <div v-if="isHardReadOnly" class="rp-dw__ro-banner" role="note">
+      <ShieldAlert :size="15" :stroke-width="1.6" class="rp-dw__ro-icon" />
+      <span>{{ drivePerms?.read_only_reason || '当前网盘为只读或临时分享模式，新建、重命名、移动、上传与删除已禁用（可复制导出到其他可写网盘）。' }}</span>
     </div>
 
     <input
@@ -1550,23 +2554,48 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
       <span class="rp-tabular">{{ uploadProgress.done }} / {{ uploadProgress.total }}</span>
     </div>
 
-    <!-- 万级文件固定行高虚拟滚动区 -->
+    <!-- 万级文件固定行高虚拟滚动区（支持框选与内部拖拽） -->
     <RpVirtualFileList
       ref="virtualListRef"
       :entries="filteredEntries"
       :view-mode="viewMode"
       :selected-paths="selectedPaths"
+      :drive-id="activeDrive.id"
+      :can-drag="true"
+      :can-drop-into-folder="canCopyHere"
+      :drop-forbidden-reason="disabledReasonFor('paste')"
+      :cut-paths="activeCutPaths"
       :loading="loadingFiles"
       :error-message="filesError"
       :has-filter-query="Boolean(filterQuery.trim())"
       :is-coarse-pointer="isCoarsePointer || layoutMode !== 'desktop'"
       @select="handleEntrySelect"
+      @select-set="handleEntrySelectSet"
+      @clear-selection="handleClearSelection"
       @open="handleEntryOpen"
       @preview="openPreviewForEntry"
       @contextmenu="openEntryContextMenu"
+      @blank-contextmenu="openBlankContextMenu"
+      @drag-start-entries="handleDragStartEntries"
+      @drag-end-entries="handleDragEndEntries"
+      @drop-on-folder="handleDropOnFolder"
+      @drop-forbidden="(msg) => emit('notify', 'warn', msg)"
       @retry="fetchDirectory(currentPath, false)"
       @clear-filter="filterQuery = ''"
     />
+
+    <!-- 底部状态栏 -->
+    <footer class="rp-dw__statusbar" aria-label="目录状态信息">
+      <span class="rp-tabular">
+        共 {{ rawEntries.length }} 个项目<template v-if="filterQuery.trim()">（已筛选 {{ filteredEntries.length }}）</template>
+      </span>
+      <span v-if="selectedEntries.length > 0" class="rp-dw__status-sep rp-tabular">
+        已选中 {{ selectedEntries.length }} 项<template v-if="selectedFileTotalBytes > 0">（{{ formatByteSize(selectedFileTotalBytes) }}）</template>
+      </span>
+      <span v-if="clipboard && clipboard.paths.length > 0" class="rp-dw__status-clip">
+        剪贴板：{{ clipboard.mode === 'cut' ? '已剪切' : '已复制' }} {{ clipboard.paths.length }} 项（Ctrl+V 粘贴 / Esc 清除）
+      </span>
+    </footer>
 
     <!-- 拖放上传高光提示层 -->
     <div v-if="isWorkspaceDragging" class="rp-dw__drop-overlay" aria-hidden="true">
@@ -1582,9 +2611,15 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
       :open="ctxMenu.open"
       :x="ctxMenu.x"
       :y="ctxMenu.y"
+      :mode="ctxMenu.mode"
       :entry="ctxMenu.entry"
+      :selected-count="selectedPaths.length"
       :read-only="activeDrive.read_only"
       :is-temp-share="activeDrive.is_temp_share"
+      :permissions="drivePerms"
+      :has-clipboard="Boolean(clipboard && clipboard.paths.length > 0)"
+      :clipboard-mode="clipboard?.mode ?? null"
+      :clipboard-count="clipboard?.paths.length ?? 0"
       @close="ctxMenu.open = false"
       @action="handleMenuAction"
     />
@@ -1711,6 +2746,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
         <label class="rp-label" for="mkdir-name">文件夹名称</label>
         <input
           id="mkdir-name"
+          ref="mkdirInputEl"
           v-model="mkdirName"
           class="rp-input"
           type="text"
@@ -1733,12 +2769,42 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
       </template>
     </RpSheet>
 
+    <!-- 新建空白文件弹窗 -->
+    <RpSheet :open="showNewFileSheet" title="新建云端空白文件" @close="showNewFileSheet = false">
+      <div class="rp-dw__field">
+        <label class="rp-label" for="new-file-name">文件名称（含扩展名）</label>
+        <input
+          id="new-file-name"
+          ref="newFileInputEl"
+          v-model="newFileName"
+          class="rp-input"
+          type="text"
+          placeholder="例如 备忘录.md 或 notes.txt"
+          @keydown.enter="handleCreateEmptyFile"
+        />
+      </div>
+      <template #footer>
+        <button type="button" class="rp-btn rp-btn--ghost" @click="showNewFileSheet = false">
+          取消
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary"
+          :disabled="opBusy || !newFileName.trim()"
+          @click="handleCreateEmptyFile"
+        >
+          {{ opBusy ? '创建中…' : '创建文件' }}
+        </button>
+      </template>
+    </RpSheet>
+
     <!-- 重命名弹窗 -->
     <RpSheet :open="showRenameSheet" title="重命名" @close="showRenameSheet = false">
       <div class="rp-dw__field">
         <label class="rp-label" for="rename-input">新名称</label>
         <input
           id="rename-input"
+          ref="renameInputEl"
           v-model="renameInput"
           class="rp-input"
           type="text"
@@ -1760,9 +2826,9 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
       </template>
     </RpSheet>
 
-    <!-- 安全删除二次确认弹窗（默认焦点落在取消，显式使用「永久删除」） -->
-    <RpSheet :open="deleteSheet.open" title="确认永久删除云端文件" @close="deleteSheet.open = false">
-      <template v-if="deleteSheet.entry">
+    <!-- 安全删除二次确认弹窗（支持单选与多选，默认焦点落在取消） -->
+    <RpSheet :open="deleteSheet.open" title="确认永久删除云端项目" @close="deleteSheet.open = false">
+      <template v-if="deleteSheet.entries.length > 0">
         <div v-if="!allowDelete" class="rp-dw__warn-box">
           <ShieldAlert :size="17" :stroke-width="1.6" />
           <div class="rp-dw__warn-body">
@@ -1777,17 +2843,32 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
             </button>
           </div>
         </div>
-        <p class="rp-dw__sheet-desc">
-          删除后将不可恢复。请在下方准确输入条目名称「<strong>{{ deleteSheet.entry.name }}</strong>」确认：
-        </p>
+        <template v-if="deleteSheet.entries.length === 1">
+          <p class="rp-dw__sheet-desc">
+            删除后将不可恢复。请在下方准确输入条目名称「<strong>{{ deleteSheet.entries[0].name }}</strong>」确认：
+          </p>
+        </template>
+        <template v-else>
+          <p class="rp-dw__sheet-desc">
+            即将永久删除以下 {{ deleteSheet.entries.length }} 个项目（不可恢复）。请在下方输入「<strong>删除</strong>」确认：
+          </p>
+          <ul class="rp-dw__del-list">
+            <li v-for="dItem in deleteSheet.entries.slice(0, 5)" :key="dItem.path">
+              {{ dItem.name }}
+            </li>
+            <li v-if="deleteSheet.entries.length > 5">
+              …等共 {{ deleteSheet.entries.length }} 项
+            </li>
+          </ul>
+        </template>
         <div class="rp-dw__field">
-          <label class="rp-label" for="del-confirm-name">输入名称以解锁删除</label>
+          <label class="rp-label" for="del-confirm-name">输入确认口令以解锁删除</label>
           <input
             id="del-confirm-name"
             v-model="deleteSheet.confirmInput"
             class="rp-input"
             type="text"
-            :placeholder="deleteSheet.entry.name"
+            :placeholder="deleteConfirmExpected"
           />
         </div>
       </template>
@@ -1807,8 +2888,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
           :disabled="
             opBusy ||
             !allowDelete ||
-            !deleteSheet.entry ||
-            deleteSheet.confirmInput.trim() !== deleteSheet.entry.name
+            deleteSheet.entries.length === 0 ||
+            deleteSheet.confirmInput.trim() !== deleteConfirmExpected
           "
           @click="handleExecuteDelete"
         >
@@ -2056,20 +3137,69 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
   color: var(--color-orange-text);
 }
 
-.rp-dw__toolbar {
+.rp-dw__address-row {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  justify-content: space-between;
   gap: var(--space-2);
 }
 
-.rp-dw__nav-group {
+.rp-dw__nav-btns {
+  display: flex;
+  align-items: center;
+  gap: 0.125rem;
+  flex-shrink: 0;
+}
+
+.rp-dw__address-bar {
+  flex: 1;
+  min-width: 11rem;
+  min-height: 2.25rem;
   display: flex;
   align-items: center;
   gap: var(--space-1);
-  min-width: 0;
-  flex: 1 1 18rem;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  cursor: text;
+}
+
+.rp-dw__address-bar--editing {
+  border-color: var(--color-accent);
+  padding: 0;
+}
+
+.rp-dw__address-input {
+  width: 100%;
+  min-height: 2.125rem;
+  padding: 0 var(--space-3);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-label-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-footnote);
+  outline: none;
+}
+
+.rp-dw__addr-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.875rem;
+  min-height: 1.875rem;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.rp-dw__addr-edit-btn:hover {
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-primary);
 }
 
 .rp-dw__breadcrumbs {
@@ -2078,10 +3208,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
   display: flex;
   align-items: center;
   overflow-x: auto;
-  padding: var(--space-1) var(--space-2);
-  border-radius: var(--radius-sm);
-  background-color: var(--color-bg-tertiary);
-  border: 1px solid var(--color-separator);
+  padding: var(--space-1) 0;
 }
 
 .rp-dw__crumb-sep {
@@ -2090,18 +3217,19 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
 }
 
 .rp-dw__crumb {
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--color-label-secondary);
   font-size: var(--text-footnote);
   font-weight: 500;
-  padding: 0.125rem var(--space-1);
+  padding: 0.125rem var(--space-2);
   border-radius: var(--radius-xs);
   white-space: nowrap;
   cursor: pointer;
 }
 
 .rp-dw__crumb:hover {
+  background-color: var(--color-bg-secondary);
   color: var(--color-label-primary);
 }
 
@@ -2110,11 +3238,109 @@ onUnmounted(() => window.removeEventListener('keydown', handleGlobalKeydown))
   font-weight: 700;
 }
 
+.rp-dw__crumb--drop-target {
+  background-color: var(--color-accent-tint);
+  border-color: var(--color-accent);
+  color: var(--color-accent-text);
+}
+
+.rp-dw__crumb--drop-forbidden {
+  background-color: var(--color-red-tint);
+  border-color: var(--color-red);
+  color: var(--color-red-text);
+}
+
+.rp-dw__command-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rp-dw__cmd-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.rp-dw__cmd-sep {
+  width: 1px;
+  height: 1.25rem;
+  margin: 0 var(--space-1);
+  background-color: var(--color-separator);
+}
+
 .rp-dw__tools-group {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
+}
+
+.rp-dw__tool-btn--danger:not(:disabled) {
+  color: var(--color-red-text);
+}
+
+.rp-dw__ro-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-orange);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-orange-text);
+  font-size: var(--text-footnote);
+}
+
+.rp-dw__ro-icon {
+  flex-shrink: 0;
+}
+
+.rp-dw__statusbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-label-secondary);
+  font-size: var(--text-caption);
+}
+
+.rp-dw__status-sep {
+  color: var(--color-label-primary);
+  font-weight: 600;
+}
+
+.rp-dw__status-clip {
+  margin-left: auto;
+  color: var(--color-accent-text);
+  font-weight: 600;
+}
+
+.rp-dw__del-list {
+  margin: 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-footnote);
+  color: var(--color-label-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+@media (max-width: 767px) {
+  .rp-dw__address-row {
+    flex-wrap: wrap;
+  }
+  .rp-dw__address-bar {
+    flex: 1 1 100%;
+    order: 2;
+  }
 }
 
 .rp-dw__sort-select {

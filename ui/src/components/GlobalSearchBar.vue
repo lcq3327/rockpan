@@ -30,7 +30,7 @@ const emit = defineEmits<{
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
 }>()
 
-const scope = ref<SearchScope>('dir')
+const scope = ref<SearchScope>('all')
 const queryText = ref(props.filterQuery)
 const searching = ref(false)
 const reindexing = ref(false)
@@ -107,7 +107,10 @@ function sourceLabel(src: string): string {
 function sourceStatusText(st: SearchSourceStatusDTO): string {
   if (st.skipped) {
     if (st.reason === 'vault_locked') return '未解锁已跳过'
-    return '私密保险箱已隔离'
+    if (st.reason === 'encrypted_vault') return '私密保险箱已隔离'
+    if (st.reason === 'need_relogin') return '授权失效已跳过'
+    if (st.reason === 'account_disabled') return '账号已停用'
+    return st.reason ? '暂不可用已跳过' : '已跳过'
   }
   if (st.degraded) {
     return `${sourceLabel(st.source)}降级`
@@ -248,7 +251,13 @@ function focus() {
   inputEl.value?.select()
 }
 
-defineExpose({ focus })
+function closePopover(): boolean {
+  if (!popoverOpen.value) return false
+  popoverOpen.value = false
+  return true
+}
+
+defineExpose({ focus, closePopover })
 
 onMounted(() => document.addEventListener('mousedown', handleDocumentMouseDown))
 onUnmounted(() => {
@@ -261,9 +270,9 @@ onUnmounted(() => {
   <div ref="rootEl" class="rp-gsb">
     <div class="rp-gsb__bar">
       <select v-model="scope" class="rp-select rp-gsb__scope" aria-label="搜索范围">
-        <option value="dir">当前目录</option>
-        <option value="drive">当前网盘</option>
         <option value="all">全部网盘</option>
+        <option value="drive">当前网盘</option>
+        <option value="dir">当前目录</option>
       </select>
 
       <div class="rp-gsb__input-wrap">
@@ -339,7 +348,7 @@ onUnmounted(() => {
       </div>
 
       <div v-else-if="!queryText.trim()" class="rp-gsb__empty">
-        输入至少 1 个关键词以在{{ scope === 'all' ? '所有已挂载网盘' : '当前网盘' }}中聚合检索；支持中文与任意子串匹配。
+        输入至少 1 个关键词以在{{ scope === 'all' ? '全部已配置网盘' : '当前网盘' }}中聚合检索；支持中文与任意子串匹配。
       </div>
 
       <div v-else-if="searching && hits.length === 0" class="rp-gsb__empty">
@@ -384,6 +393,7 @@ onUnmounted(() => {
   position: relative;
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
 }
 
 .rp-gsb__bar {
@@ -394,7 +404,8 @@ onUnmounted(() => {
 
 .rp-gsb__scope {
   width: auto;
-  min-height: 2.375rem;
+  min-height: 2.25rem;
+  max-width: 6.75rem;
   font-size: var(--text-footnote);
 }
 
@@ -402,7 +413,8 @@ onUnmounted(() => {
   position: relative;
   display: flex;
   align-items: center;
-  min-width: 13.5rem;
+  width: 14.5rem;
+  min-width: 11rem;
 }
 
 .rp-gsb__icon {
@@ -414,13 +426,24 @@ onUnmounted(() => {
 
 .rp-gsb__input {
   width: 100%;
-  min-height: 2.375rem;
+  min-height: 2.25rem;
   padding: var(--space-1) 2rem var(--space-1) 1.85rem;
   border-radius: var(--radius-sm);
   border: 1px solid var(--color-separator);
   background-color: var(--color-bg-tertiary);
   color: var(--color-label-primary);
   font-size: var(--text-footnote);
+}
+
+@media (max-width: 767px) {
+  .rp-gsb {
+    width: 100%;
+  }
+  .rp-gsb__input-wrap {
+    width: auto;
+    min-width: 0;
+    flex: 1;
+  }
 }
 
 .rp-gsb__clear {

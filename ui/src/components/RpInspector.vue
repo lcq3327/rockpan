@@ -6,6 +6,8 @@ defineProps<{
   open: boolean
   title: string
   subtitle?: string
+  badge?: string
+  loading?: boolean
   wideDesktop: boolean
 }>()
 
@@ -22,7 +24,10 @@ const emit = defineEmits<{
   >
     <header class="rp-inspector__header">
       <div class="rp-inspector__heading">
-        <h2 class="rp-inspector__title">{{ title }}</h2>
+        <div class="rp-inspector__title-row">
+          <h2 class="rp-inspector__title">{{ title }}</h2>
+          <span v-if="badge" class="rp-inspector__badge">{{ badge }}</span>
+        </div>
         <p v-if="subtitle" class="rp-inspector__subtitle">{{ subtitle }}</p>
       </div>
       <button
@@ -35,7 +40,7 @@ const emit = defineEmits<{
       </button>
     </header>
 
-    <div class="rp-inspector__body">
+    <div class="rp-inspector__body" :aria-busy="loading || undefined">
       <slot />
     </div>
 
@@ -83,6 +88,13 @@ const emit = defineEmits<{
   flex: 1;
 }
 
+.rp-inspector__title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
 .rp-inspector__title {
   margin: 0;
   font-size: var(--text-title-3);
@@ -91,6 +103,17 @@ const emit = defineEmits<{
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.rp-inspector__badge {
+  padding: 0.0625rem var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-accent-text);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  flex-shrink: 0;
 }
 
 .rp-inspector__subtitle {

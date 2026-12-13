@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
   ArrowUpDown,
   Clock,
@@ -15,8 +15,11 @@ import {
   X
 } from 'lucide-vue-next'
 import type { DriveEntityDTO, XferEngineSummary } from '../api/client'
+import type { InternalDragPayload } from './RpVirtualFileList.vue'
 
 export type NavKey = 'drives' | 'transfers' | 'share' | 'settings'
+
+const ROCKPAN_DRAG_MIME = 'application/x-rockpan-entries'
 
 const props = withDefaults(
   defineProps<{
@@ -28,13 +31,15 @@ const props = withDefaults(
     collapsed?: boolean
     drawerMode?: boolean
     drawerOpen?: boolean
+    internalDrag?: InternalDragPayload | null
   }>(),
   {
     activeTransfersCount: 0,
     xferSummary: null,
     collapsed: false,
     drawerMode: false,
-    drawerOpen: false
+    drawerOpen: false,
+    internalDrag: null
   }
 )
 
@@ -45,7 +50,19 @@ const emit = defineEmits<{
   openDriveSettings: [driveId: string]
   toggleCollapse: []
   closeDrawer: []
+  dropOnDrive: [
+    payload: {
+      targetDrive: DriveEntityDTO
+      sourceDriveId: string
+      paths: string[]
+      copy: boolean
+    }
+  ]
+  dropForbidden: [reason: string]
 }>()
+
+const dropDriveId = ref('')
+const dropDriveForbidden = ref(false)
 
 const regularDrives = computed(() => props.drives.filter((d) => !d.is_temp_share))
 const tempShareDrives = computed(() => props.drives.filter((d) => d.is_temp_share))
@@ -103,6 +120,96 @@ function handleWindowKeydown(ev: KeyboardEvent) {
   if (props.drawerMode && props.drawerOpen && ev.key === 'Escape') {
     emit('closeDrawer')
   }
+}
+
+function isInternalDrag(ev: DragEvent): boolean {
+  const types = Array.from(ev.dataTransfer?.types || [])
+  return types.includes(ROCKPAN_DRAG_MIME) || Boolean(props.internalDrag)
+}
+
+function parseDragPayload(dt: DataTransfer | null): InternalDragPayload | null {
+  if (dt) {
+    const raw = dt.getData(ROCKPAN_DRAG_MIME)
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as InternalDragPayload
+        if (parsed && Array.isArray(parsed.paths) && parsed.paths.length > 0) {
+          return parsed
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return props.internalDrag ?? null
+}
+
+function checkDriveDropValidity(drv: DriveEntityDTO): { allowed: boolean; reason: string } {
+  if (drv.is_temp_share) {
+    return { allowed: false, reason: '临时分享挂载仅支持只读浏览，禁止拖入文件或文件夹' }
+  }
+  if (drv.read_only) {
+    return {
+      allowed: false,
+      reason: drv.permissions?.read_only_reason || '目标网盘为只读模式，禁止拖入文件'
+    }
+  }
+  if (drv.permissions?.read_only_reason) {
+    return { allowed: false, reason: drv.permissions.read_only_reason }
+  }
+  if (drv.permissions && !drv.permissions.can_upload && !drv.permissions.can_mkdir) {
+    return { allowed: false, reason: '目标网盘不支持写入，无法接受拖入文件' }
+  }
+  return { allowed: true, reason: '' }
+}
+
+function handleDriveDragOver(drv: DriveEntityDTO, ev: DragEvent) {
+  if (!isInternalDrag(ev)) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  const validity = checkDriveDropValidity(drv)
+  dropDriveId.value = drv.id
+  dropDriveForbidden.value = !validity.allowed
+  if (ev.dataTransfer) {
+    if (!validity.allowed) {
+      ev.dataTransfer.dropEffect = 'none'
+    } else {
+      const srcDriveId = props.internalDrag?.driveId || ''
+      const willCopy = Boolean(ev.ctrlKey || (srcDriveId && srcDriveId !== drv.id))
+      ev.dataTransfer.dropEffect = willCopy ? 'copy' : 'move'
+    }
+  }
+}
+
+function handleDriveDragLeave(drv: DriveEntityDTO, ev: DragEvent) {
+  if (dropDriveId.value !== drv.id) return
+  const rel = ev.relatedTarget as Node | null
+  const cur = ev.currentTarget as HTMLElement | null
+  if (cur && rel && cur.contains(rel)) return
+  dropDriveId.value = ''
+  dropDriveForbidden.value = false
+}
+
+function handleDriveDrop(drv: DriveEntityDTO, ev: DragEvent) {
+  if (!isInternalDrag(ev)) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  dropDriveId.value = ''
+  dropDriveForbidden.value = false
+
+  const validity = checkDriveDropValidity(drv)
+  if (!validity.allowed) {
+    emit('dropForbidden', validity.reason)
+    return
+  }
+  const payload = parseDragPayload(ev.dataTransfer)
+  if (!payload || payload.paths.length === 0) return
+  emit('dropOnDrive', {
+    targetDrive: drv,
+    sourceDriveId: payload.driveId || '',
+    paths: payload.paths,
+    copy: Boolean(ev.ctrlKey || (payload.driveId && payload.driveId !== drv.id))
+  })
 }
 
 onMounted(() => window.addEventListener('keydown', handleWindowKeydown))
@@ -164,8 +271,13 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
           :key="drv.id"
           class="rp-sidebar__drive-row"
           :class="{
-            'rp-sidebar__drive-row--active': active === 'drives' && selectedDriveId === drv.id
+            'rp-sidebar__drive-row--active': active === 'drives' && selectedDriveId === drv.id,
+            'rp-sidebar__drive-row--drop-target': dropDriveId === drv.id && !dropDriveForbidden,
+            'rp-sidebar__drive-row--drop-forbidden': dropDriveId === drv.id && dropDriveForbidden
           }"
+          @dragover="handleDriveDragOver(drv, $event)"
+          @dragleave="handleDriveDragLeave(drv, $event)"
+          @drop="handleDriveDrop(drv, $event)"
         >
           <button
             type="button"
@@ -212,8 +324,13 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
             :key="ts.id"
             class="rp-sidebar__drive-row"
             :class="{
-              'rp-sidebar__drive-row--active': active === 'drives' && selectedDriveId === ts.id
+              'rp-sidebar__drive-row--active': active === 'drives' && selectedDriveId === ts.id,
+              'rp-sidebar__drive-row--drop-target': dropDriveId === ts.id && !dropDriveForbidden,
+              'rp-sidebar__drive-row--drop-forbidden': dropDriveId === ts.id && dropDriveForbidden
             }"
+            @dragover="handleDriveDragOver(ts, $event)"
+            @dragleave="handleDriveDragLeave(ts, $event)"
+            @drop="handleDriveDrop(ts, $event)"
           >
             <button
               type="button"
@@ -448,6 +565,18 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 
 .rp-sidebar__drive-row--active {
   background-color: var(--color-accent-tint);
+}
+
+.rp-sidebar__drive-row--drop-target {
+  background-color: var(--color-accent-tint);
+  outline: 2px dashed var(--color-accent);
+  outline-offset: -2px;
+}
+
+.rp-sidebar__drive-row--drop-forbidden {
+  background-color: var(--color-red-tint);
+  outline: 2px dashed var(--color-red);
+  outline-offset: -2px;
 }
 
 .rp-sidebar__drive-btn {

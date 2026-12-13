@@ -433,3 +433,232 @@ func TestOpLogBatchRecordingAndRetryClosure(t *testing.T) {
 		t.Fatalf("expected 400 retrying already-ok op_log, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+type s804SearchableMemDriver struct {
+	*s704MemDriver
+}
+
+func (d *s804SearchableMemDriver) Search(_ context.Context, _ string, keyword string, limit int) ([]driver.Entry, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	kw := strings.ToLower(strings.TrimSpace(keyword))
+	var out []driver.Entry
+	for p, f := range d.files {
+		if p == "/" {
+			continue
+		}
+		name := stdpath.Base(p)
+		if kw != "" && !strings.Contains(strings.ToLower(name), kw) {
+			continue
+		}
+		out = append(out, driver.Entry{
+			ID:      p,
+			Path:    p,
+			Name:    name,
+			Size:    int64(len(f.content)),
+			ModTime: f.modTime,
+			IsDir:   f.isDir,
+		})
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+func setupS804SearchTestServer(t *testing.T) (*Server, *store.Store, *driver.Manager, *vfs.VFS) {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sealer, _ := vault.NewMemorySealer()
+	vlt := vault.New(sealer)
+	env, err := vlt.InitNew("")
+	if err != nil {
+		t.Fatalf("InitNew failed: %v", err)
+	}
+	if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	}); err != nil {
+		t.Fatalf("SaveVaultMeta failed: %v", err)
+	}
+
+	mgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: tmp,
+		TempDir: tmp,
+		Store:   st,
+		Vault:   vlt,
+	})
+	if err != nil {
+		t.Fatalf("driver.NewManager failed: %v", err)
+	}
+
+	vfsInst := vfs.New(vfs.Config{StagingDir: tmp})
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vlt,
+		DriverMgr:  mgr,
+		VFS:        vfsInst,
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	return srv, st, mgr, vfsInst
+}
+
+func TestCrossDriveSearchAllAutoActivatesUnmountedConfiguredDrives(t *testing.T) {
+	srv, st, mgr, vfsInst := setupS804SearchTestServer(t)
+	ctx := context.Background()
+
+	// 1. 已激活挂载到 VFS 的网盘
+	drvMounted := newS704MemDriver("acc-mounted", "Quark")
+	drvMounted.files["/报告"] = s704MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drvMounted.files["/报告/季度总结.md"] = s704MemFile{content: []byte("summary"), modTime: time.Unix(1700000400, 0)}
+	seedS704AccountMount(t, st, vfsInst, "acc-mounted", "已挂夸克盘", "/mounted", drvMounted, nil)
+	if _, err := vfsInst.List(ctx, "/mounted/报告"); err != nil {
+		t.Fatalf("warm mounted cache failed: %v", err)
+	}
+
+	// 2. 仅存 Store 账号+凭据、连 Mount 行和 VFS 挂载都没有（模拟刚添加或未点开）
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:     "acc-lazy-plain",
+		Driver: "WebDAV",
+		Label:  "未点开日常盘",
+		Status: "ok",
+	}, store.Credential{
+		AccountID: "acc-lazy-plain",
+		Cipher:    []byte("cipher"),
+		Nonce:     []byte("0123456789ab"),
+	}); err != nil {
+		t.Fatalf("save acc-lazy-plain failed: %v", err)
+	}
+	drvLazyPlain := newS704MemDriver("acc-lazy-plain", "WebDAV")
+	drvLazyPlain.files["/季度预算.xlsx"] = s704MemFile{content: []byte("budget"), modTime: time.Unix(1700000500, 0)}
+	mgr.RegisterCustomDriver("acc-lazy-plain", drvLazyPlain)
+
+	// 3. 存有 AutoMount=false 的 DB Mount 但从未挂载到内存 VFS、带原生 Searcher 的网盘
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:     "acc-lazy-native",
+		Driver: "AliyunDrive",
+		Label:  "未挂原生盘",
+		Status: "ok",
+	}, store.Credential{
+		AccountID: "acc-lazy-native",
+		Cipher:    []byte("cipher"),
+		Nonce:     []byte("0123456789ab"),
+	}); err != nil {
+		t.Fatalf("save acc-lazy-native failed: %v", err)
+	}
+	if err := st.SaveMount(ctx, store.Mount{
+		ID:        "mnt-lazy-native",
+		AccountID: "acc-lazy-native",
+		VFSPath:   "/lazy-native",
+		Profile:   vfs.ProfileStream,
+		AutoMount: false,
+	}); err != nil {
+		t.Fatalf("save lazy mount failed: %v", err)
+	}
+	drvLazyNativeBase := newS704MemDriver("acc-lazy-native", "AliyunDrive")
+	drvLazyNativeBase.files["/项目"] = s704MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drvLazyNativeBase.files["/项目/季度规划.pdf"] = s704MemFile{content: []byte("roadmap"), modTime: time.Unix(1700000600, 0)}
+	mgr.RegisterCustomDriver("acc-lazy-native", &s804SearchableMemDriver{s704MemDriver: drvLazyNativeBase})
+
+	// 4. 状态为 need_relogin 的未挂载账号，应安全跳过并在 Sources 报告
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:     "acc-relogin",
+		Driver: "BaiduNetdisk",
+		Label:  "失效百度盘",
+		Status: "need_relogin",
+	}, store.Credential{
+		AccountID: "acc-relogin",
+		Cipher:    []byte("cipher"),
+		Nonce:     []byte("0123456789ab"),
+	}); err != nil {
+		t.Fatalf("save acc-relogin failed: %v", err)
+	}
+
+	// 验证省略 scope 参数时默认走 scope=all 并自动纳管所有健康未激活网盘
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/search?q=季度", nil)
+	srv.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/search default scope failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp SearchResponseDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response failed: %v", err)
+	}
+	if resp.Scope != vfs.SearchScopeAll {
+		t.Fatalf("expected default search scope=all, got %q", resp.Scope)
+	}
+
+	hitByDrive := make(map[string]SearchHitDTO, len(resp.Hits))
+	for _, h := range resp.Hits {
+		hitByDrive[h.DriveID] = h
+	}
+	if h, ok := hitByDrive["acc-mounted"]; !ok || h.Path != "/报告/季度总结.md" || h.Drive != "已挂夸克盘" {
+		t.Fatalf("missing or invalid hit from acc-mounted: %+v (all=%+v)", h, resp.Hits)
+	}
+	if h, ok := hitByDrive["acc-lazy-plain"]; !ok || h.Path != "/季度预算.xlsx" || h.Drive != "未点开日常盘" {
+		t.Fatalf("missing or invalid hit from acc-lazy-plain: %+v (all=%+v)", h, resp.Hits)
+	}
+	if h, ok := hitByDrive["acc-lazy-native"]; !ok || h.Path != "/项目/季度规划.pdf" || h.Drive != "未挂原生盘" {
+		t.Fatalf("missing or invalid hit from acc-lazy-native: %+v (all=%+v)", h, resp.Hits)
+	}
+
+	var reloginSrc SearchSourceStatusDTO
+	for _, sItem := range resp.Sources {
+		if sItem.DriveID == "acc-relogin" {
+			reloginSrc = sItem
+		}
+	}
+	if !reloginSrc.Skipped || reloginSrc.Reason != "need_relogin" {
+		t.Fatalf("expected acc-relogin skipped with need_relogin reason, got %+v (all=%+v)", reloginSrc, resp.Sources)
+	}
+	if len(vfsInst.ListMounts()) != 3 {
+		t.Fatalf("expected 3 active VFS mounts after lazy activation, got %d", len(vfsInst.ListMounts()))
+	}
+
+	// 新开服务实例测试全盘 /api/search/reindex ({}) 自动激活未挂载账号并建立 FTS 索引
+	srv2, st2, mgr2, vfs2 := setupS804SearchTestServer(t)
+	if err := st2.SaveAccountWithCredential(ctx, store.Account{
+		ID:     "acc-reindex-lazy",
+		Driver: "WebDAV",
+		Label:  "待索引未挂盘",
+		Status: "ok",
+	}, store.Credential{
+		AccountID: "acc-reindex-lazy",
+		Cipher:    []byte("cipher"),
+		Nonce:     []byte("0123456789ab"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drvReindex := newS704MemDriver("acc-reindex-lazy", "WebDAV")
+	drvReindex.files["/研发文档"] = s704MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drvReindex.files["/研发文档/全盘索引验证.txt"] = s704MemFile{content: []byte("indexed"), modTime: time.Unix(1700000700, 0)}
+	mgr2.RegisterCustomDriver("acc-reindex-lazy", drvReindex)
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/search/reindex", bytes.NewBufferString(`{}`))
+	srv2.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("global reindex failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(vfs2.ListMounts()) != 1 {
+		t.Fatalf("expected acc-reindex-lazy mounted during global reindex, got %d mounts", len(vfs2.ListMounts()))
+	}
+	ftsRows, err := st2.SearchFileIndex(ctx, store.FileIndexQuery{Keyword: "全盘索引验证", AccountID: "acc-reindex-lazy"})
+	if err != nil || len(ftsRows) != 1 {
+		t.Fatalf("expected lazy drive indexed in FTS5 after global reindex, got %+v err=%v", ftsRows, err)
+	}
+}

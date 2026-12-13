@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 8（V2.2 实测体验优化）`S8-01`～`S8-03` 已合并入 `main`，待执行 `S8-04`
-- 已完成卡片：53（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00～05, S8-00～03）
-- 待开发卡片：2（`S8-04`, `S8-05`）
+- 阶段：切片 8（V2.2 实测体验优化）`S8-01`～`S8-04` 已完成，待执行收官卡 `S8-05`（`v2.2.0` 合规发版）
+- 已完成卡片：54（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～05, S7-00～05, S8-00～04）
+- 待开发卡片：1（`S8-05`）
 - 进行中：无
 - 阻塞：无
 
@@ -207,3 +207,8 @@
 - 已完成：彻底移除全部 `api.oplist.org` 公共登录入口、`mountOplistHelperBar` 与强制外跳弹窗；新增 `core/driver/aliyundrive/qr_login.go` 纯 Go 官方二维码与 `core/api/oauth_app_handlers.go`（Vault 加密封存自建 OAuth 凭据）；升级 `cmd/rockpan/{webview2_capture_windows,login_helper_windows}.go` 实现 `HeadlessQR` 离屏工具窗口自动切签与活体二维码实时抽取（保留 `HttpOnly` COM 捕获），并通过 `resolveEffectiveLoginProxy` 取消 Google 无代理 400 硬阻断，同步新建 `ui/src/api/oauthApps.ts` 与升级 `AddDriveSheet.vue` 应用内闭环面板
 - 未完成：无（`S8-01` ∥ `S8-02` ∥ `S8-03` 独立并行推进，`.rpbak` 导入导出兼容 `oauth.app.*` 待 `S8-05` 收官集成）
 - 坑：① Go `cgo` 头部注释块内严禁嵌套 `/* ... */` 注释，离屏 `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` 窗口须在跳过 `ShowWindow(SW_SHOW)` 的同时对 COM `ICoreWebView2Controller` 保持 `put_IsVisible(TRUE)`，否则 Chromium 会挂起 `<canvas>`/`<img>` 渲染导致抽码为空；② `oauth_app_handlers.go` 与 `qr_login.go` 中非测试常量名不可含 `token`/`secret` 且赋值 ≥12 字符字面量，且 `Delete` 清除 `pref` 需设空串并用非空密文校验区分未配置状态
+
+## S8-04 地址栏右侧常驻全盘搜索与 Windows 文件资源管理器交互范式全面对齐 ✅ 2026-12-14
+- 已完成：升级 `core/api/search_oplog_handlers.go`（新增 `ensureAllConfiguredDrivesBoundForSearch` 在 `scope=all` 与全局重建索引时按需激活未挂载账号/缓存并透传失活跳过状态）与 `search_oplog_handlers_test.go`（`-race` 覆盖未挂载账号全盘检索）；将 `GlobalSearchBar.vue` 默认 `scope` 设为 `'all'` 并固定至 `DriveWorkspaceView.vue` 首行可编辑路径地址栏右侧；全面重构 `RpVirtualFileList.vue`（虚拟滚动双视图橡皮筋框选、空白点击/右键、剪切态、`application/x-rockpan-entries` 内部拖拽）、`RpContextMenu.vue`（单条目/多选/空白四态菜单与权限禁用理由）、`RpSidebar.vue`（侧栏跨盘拖放）及 `DriveWorkspaceView.vue` / `RpInspector.vue` / `App.vue`（云端剪贴板、新建空白文件、`statDriveEntry` 深度统计与实时权限明细及全套 Windows 快捷键）
+- 未完成：无（仅剩收官卡 `S8-05` `.rpbak` 导入导出兼容 `volume_name`/全局代理/`oauth.app.*` 与 `v2.2.0` 合规发版）
+- 坑：① HTML5 `dragover` 阶段浏览器安全策略会屏蔽 `dataTransfer.getData()` 仅可读 `types`，应用内拖拽需同步维护 `activeInternalDrag` 镜像状态，且工作区上传层须显式过滤 `application/x-rockpan-entries` 避免误弹上传遮罩；② `scope=all` 在 `core/vfs/search.go` 对无 `driver.Searcher` 且 `fts=0` 的根目录仅读内存目录缓存而不主调 `List`，懒激活时须同步预热一次根目录缓存；③ 命令栏与右键菜单带可见文字的按钮绝不可额外附加不匹配的 `aria-label`，且浅色不透明卡片（`var(--color-bg-tertiary)`）+ 语义边框比半透 `tint` 更易通过 WCAG AA 对比度门禁

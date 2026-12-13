@@ -9,8 +9,10 @@ import (
 	stdpath "path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vfs"
@@ -129,6 +131,156 @@ func (s *Server) buildDriveSearchMeta(ctx context.Context) (byMount map[string]d
 	return
 }
 
+func (s *Server) ensureAllConfiguredDrivesBoundForSearch(ctx context.Context, warmRootCache bool) []SearchSourceStatusDTO {
+	if s.cfg.Store == nil || s.cfg.VFS == nil {
+		return nil
+	}
+
+	activeMounts := s.cfg.VFS.ListMounts()
+	activeByAcc := make(map[string]bool, len(activeMounts))
+	activeByPath := make(map[string]bool, len(activeMounts))
+	for _, b := range activeMounts {
+		if strings.TrimSpace(b.Mount.AccountID) != "" {
+			activeByAcc[b.Mount.AccountID] = true
+		}
+		if strings.TrimSpace(b.Mount.VFSPath) != "" {
+			activeByPath[b.Mount.VFSPath] = true
+		}
+	}
+
+	accs, _ := s.cfg.Store.ListAccounts(ctx)
+	mounts, _ := s.cfg.Store.ListMounts(ctx)
+	mountByAcc := make(map[string]store.Mount, len(mounts))
+	for _, m := range mounts {
+		if _, ok := mountByAcc[m.AccountID]; !ok {
+			mountByAcc[m.AccountID] = m
+		}
+	}
+
+	type bindCandidate struct {
+		driveID   string
+		driveName string
+	}
+
+	vaultLocked := s.isVaultLocked()
+	candidates := make([]bindCandidate, 0, len(accs))
+	extraSources := make([]SearchSourceStatusDTO, 0)
+
+	for _, acc := range accs {
+		name := strings.TrimSpace(acc.Label)
+		if name == "" {
+			name = friendlyDriverTitle(acc.Driver)
+		}
+		m, hasMount := mountByAcc[acc.ID]
+		if activeByAcc[acc.ID] || (hasMount && activeByPath[m.VFSPath]) {
+			continue
+		}
+		if hasMount {
+			env, _ := s.loadCryptMountEnvelope(ctx, m.ID)
+			if env.Enabled && env.ScopePrefix == "" && vaultLocked {
+				continue
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(acc.Status)) {
+		case "disabled":
+			extraSources = append(extraSources, SearchSourceStatusDTO{
+				DriveID: acc.ID,
+				Drive:   name,
+				Source:  vfs.SearchSourceIndex,
+				Skipped: true,
+				Reason:  "account_disabled",
+			})
+			continue
+		case "need_relogin":
+			extraSources = append(extraSources, SearchSourceStatusDTO{
+				DriveID: acc.ID,
+				Drive:   name,
+				Source:  vfs.SearchSourceIndex,
+				Skipped: true,
+				Reason:  "need_relogin",
+			})
+			continue
+		}
+		if s.cfg.DriverMgr == nil {
+			continue
+		}
+		candidates = append(candidates, bindCandidate{
+			driveID:   acc.ID,
+			driveName: name,
+		})
+	}
+
+	if s.cfg.DriverMgr != nil {
+		tempShares, _ := s.loadAndSweepTempShareMounts(ctx)
+		for _, ts := range tempShares {
+			if activeByPath[ts.VFSPath] {
+				continue
+			}
+			title := strings.TrimSpace(ts.Title)
+			if title == "" {
+				title = friendlyDriverTitle(ts.Provider) + " 临时分享"
+			}
+			candidates = append(candidates, bindCandidate{
+				driveID:   ts.ID,
+				driveName: title,
+			})
+		}
+	}
+
+	if len(candidates) == 0 {
+		return extraSources
+	}
+
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+
+	for _, cand := range candidates {
+		wg.Add(1)
+		go func(c bindCandidate) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+
+			bindCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			binding, _, _, bErr := s.ensureDriveVFSBinding(bindCtx, c.driveID)
+			if bErr != nil {
+				cancel()
+				mu.Lock()
+				extraSources = append(extraSources, SearchSourceStatusDTO{
+					DriveID:  c.driveID,
+					Drive:    c.driveName,
+					Source:   vfs.SearchSourceIndex,
+					Degraded: true,
+					Skipped:  true,
+					Reason:   bErr.Error(),
+				})
+				mu.Unlock()
+				return
+			}
+
+			if warmRootCache && binding.Driver != nil && !s.cfg.VFS.IsEncryptedPath(binding.Mount.VFSPath) {
+				rawDrv := vfs.UnwrapDriver(binding.Driver)
+				if _, hasNative := rawDrv.(driver.Searcher); !hasNative {
+					cnt, cErr := s.cfg.Store.CountFileIndexByAccount(bindCtx, binding.Mount.AccountID)
+					if cErr != nil || cnt == 0 {
+						warmCtx, wCancel := context.WithTimeout(bindCtx, 2*time.Second)
+						_, _ = s.cfg.VFS.List(warmCtx, binding.Mount.VFSPath)
+						wCancel()
+					}
+				}
+			}
+			cancel()
+		}(cand)
+	}
+	wg.Wait()
+	return extraSources
+}
+
 func (s *Server) handleCrossDriveSearch(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.VFS == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统尚未初始化")
@@ -144,7 +296,7 @@ func (s *Server) handleCrossDriveSearch(w http.ResponseWriter, r *http.Request) 
 	}
 	scope := strings.ToLower(strings.TrimSpace(q.Get("scope")))
 	if scope == "" {
-		scope = vfs.SearchScopeDir
+		scope = vfs.SearchScopeAll
 	}
 	if scope != vfs.SearchScopeDir && scope != vfs.SearchScopeDrive && scope != vfs.SearchScopeAll {
 		writeJSONError(w, http.StatusBadRequest, "scope 仅支持 dir / drive / all")
@@ -168,13 +320,18 @@ func (s *Server) handleCrossDriveSearch(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	var extraSources []SearchSourceStatusDTO
+	if scope == vfs.SearchScopeAll {
+		extraSources = s.ensureAllConfiguredDrivesBoundForSearch(ctx, true)
+	}
+
 	byMount, byAcc, lockedWholeVaults, _ := s.buildDriveSearchMeta(ctx)
 
 	currentVFSPath := "/"
 	driveID := strings.TrimSpace(q.Get("drive_id"))
 	if rawVFSPath != "" {
 		currentVFSPath = normalizeBrowserVFSPath(rawVFSPath)
-	} else if driveID != "" {
+	} else if scope != vfs.SearchScopeAll && driveID != "" {
 		relPath := normalizeBrowserVFSPath(rawPath)
 		binding, _, _, bErr := s.ensureDriveVFSBinding(ctx, driveID)
 		if bErr != nil {
@@ -257,7 +414,7 @@ func (s *Server) handleCrossDriveSearch(w http.ResponseWriter, r *http.Request) 
 		})
 	}
 
-	sources := make([]SearchSourceStatusDTO, 0, len(vfsResp.Sources)+len(lockedWholeVaults))
+	sources := make([]SearchSourceStatusDTO, 0, len(vfsResp.Sources)+len(extraSources)+len(lockedWholeVaults))
 	seenDrive := make(map[string]bool, len(vfsResp.Sources))
 	for _, st := range vfsResp.Sources {
 		dID, dName := resolveMeta(st.MountPath, st.AccountID, st.Driver)
@@ -272,10 +429,18 @@ func (s *Server) handleCrossDriveSearch(w http.ResponseWriter, r *http.Request) 
 		})
 	}
 	if scope == vfs.SearchScopeAll {
+		for _, es := range extraSources {
+			if seenDrive[es.DriveID] {
+				continue
+			}
+			seenDrive[es.DriveID] = true
+			sources = append(sources, es)
+		}
 		for _, lv := range lockedWholeVaults {
 			if seenDrive[lv.DriveID] {
 				continue
 			}
+			seenDrive[lv.DriveID] = true
 			sources = append(sources, SearchSourceStatusDTO{
 				DriveID: lv.DriveID,
 				Drive:   lv.DriveName,
@@ -318,6 +483,13 @@ func (s *Server) handleSearchReindex(w http.ResponseWriter, r *http.Request) {
 	if hasDotDotSegment(req.Path) || hasDotDotSegment(req.VFSPath) {
 		writeJSONError(w, http.StatusBadRequest, "禁止路径越界访问 (..)")
 		return
+	}
+
+	isGlobalReindex := strings.TrimSpace(req.VFSPath) == "" &&
+		strings.TrimSpace(req.DriveID) == "" &&
+		(strings.TrimSpace(req.Path) == "" || normalizeBrowserVFSPath(req.Path) == "/")
+	if isGlobalReindex {
+		_ = s.ensureAllConfiguredDrivesBoundForSearch(ctx, false)
 	}
 
 	_, byAcc, lockedWholeVaults, lockedScopedVaults := s.buildDriveSearchMeta(ctx)
