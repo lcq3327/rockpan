@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestScanSecurityContent(t *testing.T) {
 	badCode := `package demo
@@ -76,5 +80,40 @@ func TestWhitelistMatching(t *testing.T) {
 	out := findOutsideWhitelist(changedWithExtra, wl)
 	if len(out) != 1 || out[0] != "core/store/db.go" {
 		t.Fatalf("期望精准识别越界文件 core/store/db.go，实际: %v", out)
+	}
+}
+
+func TestHasPackageScriptAndSkipA11y(t *testing.T) {
+	tmp := t.TempDir()
+	resNoUI := runUIA11yCheck(6, tmp, false)
+	if resNoUI.Status != statusSkip {
+		t.Fatalf("缺少 package.json 时应跳过，实际=%s", resNoUI.Status)
+	}
+
+	uiDir := filepath.Join(tmp, "ui")
+	if err := os.MkdirAll(uiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pkgNoScript := filepath.Join(uiDir, "package.json")
+	if err := os.WriteFile(pkgNoScript, []byte(`{"name":"demo","scripts":{"build":"vite build"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := hasPackageScript(pkgNoScript, "test:a11y")
+	if err != nil || ok {
+		t.Fatalf("未定义 test:a11y 时应返回 false，ok=%v err=%v", ok, err)
+	}
+	if r := runUIA11yCheck(6, tmp, false); r.Status != statusSkip {
+		t.Fatalf("未配置 test:a11y 脚本时应跳过，实际=%s", r.Status)
+	}
+
+	if err := os.WriteFile(pkgNoScript, []byte(`{"name":"demo","scripts":{"test:a11y":"node ./scripts/a11y-check.mjs"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = hasPackageScript(pkgNoScript, "test:a11y")
+	if err != nil || !ok {
+		t.Fatalf("定义 test:a11y 后应返回 true，ok=%v err=%v", ok, err)
+	}
+	if r := runUIA11yCheck(6, tmp, true); r.Status != statusSkip {
+		t.Fatalf("显式 skip=true 时应跳过，实际=%s", r.Status)
 	}
 }

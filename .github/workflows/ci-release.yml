@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   verify-gate:
-    name: Six-Gate Verify & Race Tests
+    name: Seven-Gate Verify & Race Tests
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout with OpenList submodule
@@ -45,6 +45,12 @@ jobs:
         run: |
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
+
+      - name: Ensure headless browser available for axe-core a11y gate
+        run: |
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y chromium-browser || true
+          fi
 
       - name: Run full RockPan verify gate & release tests
         run: |

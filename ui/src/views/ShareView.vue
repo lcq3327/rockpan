@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
+  ArrowRight,
   Copy,
   Download,
+  FileText,
   Folder,
   FolderOpen,
-  FileText,
   HardDrive,
-  Lock,
   Play,
   QrCode,
   RefreshCw,
@@ -20,18 +20,28 @@ import {
   api,
   type AccountItem,
   type DetectedShare,
+  type DriveEntityDTO,
   type ExportBundle,
   type MountItem,
   type ShareNodeItem,
   type TempShareMountItem
 } from '../api/client'
-import RpFileBrowserSheet from '../components/RpFileBrowserSheet.vue'
+import RpFileBrowserSheet, { type BrowserSelectedResult } from '../components/RpFileBrowserSheet.vue'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpRow from '../components/RpRow.vue'
 import RpSheet from '../components/RpSheet.vue'
 import RpSwitch from '../components/RpSwitch.vue'
 
+interface SaveTargetOption {
+  accountId: string
+  driveName: string
+  driver: string
+  driverTitle: string
+  supportsShare: boolean
+}
+
 const props = defineProps<{
+  drives?: DriveEntityDTO[]
   accounts: AccountItem[]
   mounts: MountItem[]
   freeLetters: string[]
@@ -48,6 +58,7 @@ const emit = defineEmits<{
   reload: []
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
   consumeIncomingShare: [seq: number]
+  openTempDrive: [driveId: string]
 }>()
 
 const busy = ref(false)
@@ -58,21 +69,9 @@ let lastConsumedSeq = 0
 const directLinkOptIn = ref(false)
 const tempMounts = ref<TempShareMountItem[]>([])
 
-// 客户端透明加密视图状态
-const showCryptSheet = ref(false)
-const cryptForm = reactive({
-  mountId: '',
-  mountLabel: '',
-  enabled: true,
-  passphrase: '',
-  encryptNames: true
-})
-
-// 免转存知情同意确认弹窗
 const showOptInSheet = ref(false)
 const confirmToSRiskChecked = ref(false)
 
-// 分享解析表单与状态
 const shareForm = reactive({
   rawText: '',
   passcode: '',
@@ -88,16 +87,102 @@ const parsedAuthor = ref('')
 const parsedEntries = ref<ShareNodeItem[]>([])
 const dirBreadcrumbs = ref<Array<{ fid: string; name: string; path: string }>>([])
 
-// 直链 / curl / aria2c 导出与断点下载弹窗
 const showExportSheet = ref(false)
 const activeExport = ref<ExportBundle | null>(null)
 const activeShareNode = ref<ShareNodeItem | null>(null)
 const localSavePath = ref('')
-const tempBrowseOpen = ref(false)
-const tempBrowsePath = ref('/')
+const showLocalDirPicker = ref(false)
+const lastSaveDir = ref(localStorage.getItem('rockpan_last_dl_dir') || '')
 
-const quarkUcAccounts = computed(() =>
-  props.accounts.filter((a) => a.driver === 'Quark' || a.driver === 'UC')
+function friendlyProviderName(code: string): string {
+  switch (code) {
+    case 'quark':
+    case 'Quark':
+      return '夸克网盘'
+    case 'uc':
+    case 'UC':
+      return 'UC 网盘'
+    case 'baidu':
+    case 'BaiduNetdisk':
+      return '百度网盘'
+    case 'aliyun':
+    case 'AliyundriveOpen':
+      return '阿里云盘'
+    case '189':
+    case '189CloudPC':
+    case '189Cloud':
+      return '天翼云盘'
+    case '139':
+    case '139Yun':
+      return '移动云盘'
+    case 'wopan':
+    case 'WoPan':
+      return '联通云盘'
+    case 'google':
+    case 'GoogleDrive':
+      return 'Google 云盘'
+    case 'xunlei':
+    case 'Xunlei':
+      return '迅雷云盘'
+    default:
+      return code || '网盘'
+  }
+}
+
+const targetDriveOptions = computed<SaveTargetOption[]>(() => {
+  const result: SaveTargetOption[] = []
+  const seenAccount = new Set<string>()
+
+  for (const drv of props.drives ?? []) {
+    if (drv.is_temp_share || !drv.id || seenAccount.has(drv.id)) continue
+    seenAccount.add(drv.id)
+    result.push({
+      accountId: drv.id,
+      driveName: drv.name || drv.driver_title || friendlyProviderName(drv.driver),
+      driver: drv.driver,
+      driverTitle: drv.driver_title || friendlyProviderName(drv.driver),
+      supportsShare: drv.driver === 'Quark' || drv.driver === 'UC'
+    })
+  }
+
+  for (const acc of props.accounts) {
+    if (seenAccount.has(acc.id)) continue
+    seenAccount.add(acc.id)
+    result.push({
+      accountId: acc.id,
+      driveName: acc.label || friendlyProviderName(acc.driver),
+      driver: acc.driver,
+      driverTitle: friendlyProviderName(acc.driver),
+      supportsShare: acc.driver === 'Quark' || acc.driver === 'UC'
+    })
+  }
+  return result
+})
+
+const selectedTargetOption = computed(
+  () => targetDriveOptions.value.find((opt) => opt.accountId === shareForm.accountId) ?? null
+)
+
+function ensureDefaultTargetSelection() {
+  if (
+    shareForm.accountId &&
+    targetDriveOptions.value.some((o) => o.accountId === shareForm.accountId)
+  ) {
+    return
+  }
+  const preferred =
+    targetDriveOptions.value.find((o) => o.supportsShare) ?? targetDriveOptions.value[0]
+  if (preferred) {
+    shareForm.accountId = preferred.accountId
+  }
+}
+
+watch(
+  targetDriveOptions,
+  () => {
+    ensureDefaultTargetSelection()
+  },
+  { immediate: true }
 )
 
 async function loadShareSettings() {
@@ -106,9 +191,7 @@ async function loadShareSettings() {
     const res = await api.getShareSettings()
     directLinkOptIn.value = res.direct_link_opt_in
     tempMounts.value = res.temp_mounts
-    if (!shareForm.accountId && quarkUcAccounts.value.length > 0) {
-      shareForm.accountId = quarkUcAccounts.value[0].id
-    }
+    ensureDefaultTargetSelection()
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '读取分享配置失败')
   } finally {
@@ -125,11 +208,7 @@ async function processIncomingShareIfNeeded() {
   emit('consumeIncomingShare', incoming.seq)
 
   shareForm.rawText = incoming.rawText
-  if (incoming.passcode) {
-    shareForm.passcode = incoming.passcode
-  } else {
-    shareForm.passcode = ''
-  }
+  shareForm.passcode = incoming.passcode || ''
   await handleParseShare()
 }
 
@@ -174,55 +253,6 @@ async function handleQRFilePicked(ev: Event) {
     await handleParseShare()
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '识别分享二维码图片失败')
-  } finally {
-    busy.value = false
-  }
-}
-
-function openCryptConfig(m: MountItem) {
-  cryptForm.mountId = m.id
-  cryptForm.mountLabel = `${m.letter || m.vfs_path} · ${m.account_label || m.driver}`
-  cryptForm.enabled = true
-  cryptForm.passphrase = ''
-  cryptForm.encryptNames = m.crypt_encrypt_names ?? true
-  showCryptSheet.value = true
-}
-
-async function handleToggleMountCryptQuick(m: MountItem, nextEnabled: boolean) {
-  if (nextEnabled) {
-    openCryptConfig(m)
-    return
-  }
-  busy.value = true
-  try {
-    await api.configureMountCrypt(m.id, {
-      enabled: false,
-      encrypt_names: m.crypt_encrypt_names ?? true
-    })
-    emit('notify', 'info', `已关闭挂载 ${m.letter || m.vfs_path} 的透明加密视图（云端原加密文件保持不变）`)
-    emit('reload')
-  } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '切换加密状态失败')
-  } finally {
-    busy.value = false
-  }
-}
-
-async function handleSaveCryptConfig() {
-  if (!cryptForm.mountId) return
-  busy.value = true
-  try {
-    await api.configureMountCrypt(cryptForm.mountId, {
-      enabled: cryptForm.enabled,
-      passphrase: cryptForm.passphrase.trim(),
-      encrypt_names: cryptForm.encryptNames
-    })
-    cryptForm.passphrase = ''
-    showCryptSheet.value = false
-    emit('notify', 'success', '客户端透明加密视图已生效，密钥已封装入保险箱')
-    emit('reload')
-  } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '保存透明加密配置失败')
   } finally {
     busy.value = false
   }
@@ -346,7 +376,7 @@ async function handleJumpBreadcrumb(idx: number) {
 
 async function handleSaveNodeToCloud(node: ShareNodeItem) {
   if (!parsedSessionId.value || !shareForm.accountId) {
-    emit('notify', 'warn', '请先选择已登录的对应网盘账号')
+    emit('notify', 'warn', '请先选择已添加的目标网盘')
     return
   }
   busy.value = true
@@ -357,9 +387,10 @@ async function handleSaveNodeToCloud(node: ShareNodeItem) {
       to_pdir_fid: '0',
       fids: [node.fid]
     })
-    emit('notify', 'success', `已提交转存「${node.name}」至您的个人网盘根目录`)
+    const driveLabel = selectedTargetOption.value?.driveName || '目标网盘'
+    emit('notify', 'success', `已提交转存「${node.name}」至「${driveLabel}」根目录`)
   } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '转存至个人网盘失败')
+    emit('notify', 'error', err instanceof Error ? err.message : '转存至我的网盘失败')
   } finally {
     busy.value = false
   }
@@ -372,7 +403,7 @@ async function handleOpenDirectExport(node: ShareNodeItem) {
     return
   }
   if (!parsedSessionId.value || !shareForm.accountId) {
-    emit('notify', 'warn', '请先选择本机已登录的自有夸克或 UC 账号')
+    emit('notify', 'warn', '请先选择本机已登录的自有网盘账号')
     return
   }
   busy.value = true
@@ -384,18 +415,31 @@ async function handleOpenDirectExport(node: ShareNodeItem) {
     })
     activeShareNode.value = node
     activeExport.value = res.export
-    localSavePath.value = ''
+    localSavePath.value = lastSaveDir.value
+      ? `${lastSaveDir.value.replace(/[\\/]+$/, '')}\\${node.name}`
+      : ''
     showExportSheet.value = true
   } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '提取免转存直链失败')
+    emit('notify', 'error', err instanceof Error ? err.message : '提取免转存下载信息失败')
   } finally {
     busy.value = false
   }
 }
 
+function handlePickedSaveDir(res: BrowserSelectedResult) {
+  showLocalDirPicker.value = false
+  if (!res.currentPath) return
+  lastSaveDir.value = res.currentPath
+  localStorage.setItem('rockpan_last_dl_dir', res.currentPath)
+  const fileName = activeExport.value?.file_name || activeShareNode.value?.name || 'download.bin'
+  const cleanDir = res.currentPath.replace(/[\\/]+$/, '')
+  const sep = cleanDir.includes('\\') || /^[A-Za-z]:/.test(cleanDir) ? '\\' : '/'
+  localSavePath.value = `${cleanDir}${sep}${fileName}`
+}
+
 async function handleEnqueueShareDownload() {
   if (!activeShareNode.value || !parsedSessionId.value || !localSavePath.value.trim()) {
-    emit('notify', 'warn', '请填写本地保存完整文件路径')
+    emit('notify', 'warn', '请先选择或填写本地保存完整路径')
     return
   }
   busy.value = true
@@ -410,7 +454,7 @@ async function handleEnqueueShareDownload() {
     emit('notify', 'success', `已将「${activeShareNode.value.name}」加入断点续传下载队列`)
     await loadShareSettings()
   } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '投递下载队列失败')
+    emit('notify', 'error', err instanceof Error ? err.message : '加入下载队列失败')
   } finally {
     busy.value = false
   }
@@ -418,7 +462,7 @@ async function handleEnqueueShareDownload() {
 
 async function handleMountTempShare() {
   if (!shareForm.accountId) {
-    emit('notify', 'warn', '请先选择一个已登录的对应夸克或 UC 账号')
+    emit('notify', 'warn', '请先选择一个已添加的对应网盘')
     return
   }
   busy.value = true
@@ -433,12 +477,12 @@ async function handleMountTempShare() {
     emit(
       'notify',
       'success',
-      `已挂载为 7 天只读临时存储：${meta.letter ? meta.letter + ' (' + meta.vfs_path + ')' : meta.vfs_path}`
+      `已挂为 7 天只读临时盘：${meta.title || meta.share_id}${meta.letter ? ' (' + meta.letter + ')' : ''}，正在跳转查看`
     )
     await loadShareSettings()
-    emit('reload')
+    emit('openTempDrive', meta.id)
   } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '创建临时分享挂载失败')
+    emit('notify', 'error', err instanceof Error ? err.message : '创建临时分享盘失败')
   } finally {
     busy.value = false
   }
@@ -448,19 +492,14 @@ async function handleDeleteTempMount(item: TempShareMountItem) {
   busy.value = true
   try {
     await api.deleteTempShareMount(item.id)
-    emit('notify', 'info', `已卸载并清理临时分享挂载 ${item.vfs_path}`)
+    emit('notify', 'info', `已卸载并清理临时分享盘「${item.title || item.share_id}」`)
     await loadShareSettings()
     emit('reload')
   } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '移除临时挂载失败')
+    emit('notify', 'error', err instanceof Error ? err.message : '移除临时分享盘失败')
   } finally {
     busy.value = false
   }
-}
-
-function openTempMountBrowser(item: TempShareMountItem) {
-  tempBrowsePath.value = item.vfs_path || '/'
-  tempBrowseOpen.value = true
 }
 
 async function handlePushShareNodeRPC(node: ShareNodeItem) {
@@ -470,7 +509,7 @@ async function handlePushShareNodeRPC(node: ShareNodeItem) {
     return
   }
   if (!parsedSessionId.value || !shareForm.accountId) {
-    emit('notify', 'warn', '请先选择本机已登录的自有夸克或 UC 账号')
+    emit('notify', 'warn', '请先选择本机已登录的自有网盘账号')
     return
   }
   busy.value = true
@@ -481,7 +520,7 @@ async function handlePushShareNodeRPC(node: ShareNodeItem) {
       share_fid: node.fid,
       out: node.name
     })
-    emit('notify', 'success', `已通过本机 HMAC 流推送「${node.name}」至 ${res.endpoint}`)
+    emit('notify', 'success', `已推送「${node.name}」至 ${res.endpoint}`)
     await loadShareSettings()
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '推送 Aria2 / Motrix 失败')
@@ -497,7 +536,7 @@ async function handlePlayShareNode(node: ShareNodeItem) {
     return
   }
   if (!parsedSessionId.value || !shareForm.accountId) {
-    emit('notify', 'warn', '请先选择本机已登录的自有夸克或 UC 账号')
+    emit('notify', 'warn', '请先选择本机已登录的自有网盘账号')
     return
   }
   busy.value = true
@@ -508,7 +547,7 @@ async function handlePlayShareNode(node: ShareNodeItem) {
       share_fid: node.fid
     })
     if (!res.launched && res.stream_url) {
-      await copyText(res.stream_url, '本机 6 小时免密流地址')
+      await copyText(res.stream_url, '本机 6 小时直连流地址')
     } else {
       emit('notify', 'success', res.message)
     }
@@ -543,7 +582,7 @@ function formatBytes(bytes: number): string {
 
 function formatRemainDays(expiresAt: number): string {
   const diffSec = expiresAt - Math.floor(Date.now() / 1000)
-  if (diffSec <= 0) return '即将清理'
+  if (diffSec <= 0) return '即将到期清理'
   const days = Math.ceil(diffSec / 86400)
   return `剩余 ${days} 天自动清理`
 }
@@ -553,9 +592,9 @@ function formatRemainDays(expiresAt: number): string {
   <div class="rp-view">
     <header class="rp-view__header">
       <div>
-        <h1 class="rp-view__title">加密视图与分享免转存</h1>
+        <h1 class="rp-view__title">分享解析</h1>
         <p class="rp-view__subtitle">
-          Argon2id + AES-256-GCM 客户端透明文件加密（云端零明文），以及分享链接解析、转存与 7 天临时只读挂载
+          粘贴分享链接、口令或 Ctrl+V 二维码截图，浏览文件树后一键转存、免转存下载或挂为 7 天临时盘
         </p>
       </div>
       <div class="rp-view__actions">
@@ -571,48 +610,10 @@ function formatRemainDays(expiresAt: number): string {
       </div>
     </header>
 
-    <!-- 一、客户端透明加密视图 (VFS Crypt) -->
-    <RpInsetList
-      title="客户端透明加密视图 (VFS Crypt)"
-      footer="开启后写入该挂载点的文件在离开本机前即按 64KiB 分块完成 AES-256-GCM 认证加密，支持视频播放器任意拖动寻址，网盘服务端仅可见密文。"
-      :empty="mounts.length === 0"
-      empty-text="暂无本地盘符挂载 — 请先在「网盘账号与挂载」页面添加挂载盘后再为其开启透明加密"
-    >
-      <RpRow
-        v-for="m in mounts"
-        :key="m.id"
-        :title="`${m.letter || m.vfs_path}  ${m.account_label || m.driver}`"
-        :subtitle="
-          m.crypt_enabled
-            ? `已启用透明加密（${m.crypt_encrypt_names ? '文件名 + 内容双加密' : '仅内容加密 .rpcrypt'}） · VFS ${m.vfs_path}`
-            : `标准明文视图 · VFS ${m.vfs_path}`
-        "
-        :status-dot="m.crypt_enabled ? 'ok' : 'idle'"
-      >
-        <template #trailing>
-          <button
-            type="button"
-            class="rp-btn rp-btn--ghost"
-            @click="openCryptConfig(m)"
-          >
-            <Lock :size="15" :stroke-width="1.5" />
-            <span>{{ m.crypt_enabled ? '修改加密参数' : '配置加密' }}</span>
-          </button>
-          <RpSwitch
-            :model-value="Boolean(m.crypt_enabled)"
-            :disabled="busy"
-            :label="`切换挂载 ${m.letter || m.vfs_path} 透明加密视图`"
-            @update:model-value="(v) => handleToggleMountCryptQuick(m, v)"
-          />
-        </template>
-      </RpRow>
-    </RpInsetList>
-
-    <!-- 二、分享链接解析与免转存面板 -->
     <div class="rp-section-bar">
-      <span class="rp-section-bar__title">分享链接解析与免转存（支持自动识别提取码）</span>
+      <span class="rp-section-bar__title">链接解析与二维码识别</span>
       <div class="rp-inline-switch">
-        <span class="rp-inline-switch__label">免转存直链开关（默认关闭）</span>
+        <span class="rp-inline-switch__label">免转存直链（默认关闭）</span>
         <RpSwitch
           :model-value="directLinkOptIn"
           :disabled="busy"
@@ -626,18 +627,18 @@ function formatRemainDays(expiresAt: number): string {
       <div class="rp-form-grid">
         <div class="rp-form-grid__full">
           <label class="rp-label" for="sh-raw">
-            粘贴分享链接、口令文案或按 Ctrl+V 粘贴二维码截图（支持任意页面拖拽识别）
+            分享链接或口令文本（也可随时按 Ctrl+V 粘贴或拖入分享二维码截图）
           </label>
           <input
             id="sh-raw"
             v-model="shareForm.rawText"
             class="rp-input"
-            placeholder="例如：https://pan.quark.cn/s/xxxxxx 提取码：abcd（自动识别九大网盘能力矩阵）"
+            placeholder="例如：https://pan.quark.cn/s/xxxxxx 提取码：abcd"
           />
         </div>
 
         <div>
-          <label class="rp-label" for="sh-pwd">提取码（留空则从文本自动提取）</label>
+          <label class="rp-label" for="sh-pwd">提取码（留空时自动从文本提取）</label>
           <input
             id="sh-pwd"
             v-model="shareForm.passcode"
@@ -647,11 +648,15 @@ function formatRemainDays(expiresAt: number): string {
         </div>
 
         <div>
-          <label class="rp-label" for="sh-acc">执行账号（自有夸克 / UC 已登录账号）</label>
+          <label class="rp-label" for="sh-acc">转存目标网盘 / 访问账号</label>
           <select id="sh-acc" v-model="shareForm.accountId" class="rp-select">
-            <option value="">仅解析公开目录（转存/免转存需选账号）</option>
-            <option v-for="acc in quarkUcAccounts" :key="acc.id" :value="acc.id">
-              {{ acc.label }} ({{ acc.driver }})
+            <option value="">仅解析公开目录（转存/免转存需选已添加网盘）</option>
+            <option
+              v-for="opt in targetDriveOptions"
+              :key="opt.accountId"
+              :value="opt.accountId"
+            >
+              {{ opt.driveName }}（{{ opt.driverTitle }}{{ opt.supportsShare ? '' : ' · 仅基础连接' }}）
             </option>
           </select>
         </div>
@@ -663,7 +668,7 @@ function formatRemainDays(expiresAt: number): string {
           type="file"
           accept="image/png,image/jpeg,image/gif"
           class="rp-sr-only"
-          aria-label="上传分享二维码图片文件"
+          aria-label="选择分享二维码图片文件"
           @change="handleQRFilePicked"
         />
         <button
@@ -673,13 +678,12 @@ function formatRemainDays(expiresAt: number): string {
           @click="handleParseShare"
         >
           <Share2 :size="15" :stroke-width="1.5" />
-          <span>解析分享文件树</span>
+          <span>解析分享内容</span>
         </button>
         <button
           type="button"
           class="rp-btn rp-btn--secondary"
           :disabled="busy"
-          aria-label="选择本地或相册中的分享二维码图片进行识别"
           @click="triggerPickQRImage"
         >
           <QrCode :size="15" :stroke-width="1.5" />
@@ -690,11 +694,11 @@ function formatRemainDays(expiresAt: number): string {
           <select
             v-model="shareForm.mountLetter"
             class="rp-select rp-select--compact"
-            aria-label="临时挂载盘符"
+            aria-label="临时盘盘符选项"
           >
-            <option value="">仅挂入 VFS（不占盘符）</option>
+            <option value="">仅在应用内浏览（不占盘符）</option>
             <option v-for="ltr in freeLetters" :key="ltr" :value="ltr">
-              映射空闲盘符 {{ ltr }}
+              映射桌面盘符 {{ ltr }}
             </option>
           </select>
           <button
@@ -704,7 +708,7 @@ function formatRemainDays(expiresAt: number): string {
             @click="handleMountTempShare"
           >
             <HardDrive :size="15" :stroke-width="1.5" />
-            <span>挂为 7 天只读临时盘</span>
+            <span>挂为 7 天临时盘</span>
           </button>
         </template>
       </div>
@@ -714,10 +718,10 @@ function formatRemainDays(expiresAt: number): string {
       </p>
     </section>
 
-    <!-- 解析出的文件树 -->
+    <!-- 解析出的分享文件树 -->
     <RpInsetList
       v-if="parsedSupported && parsedSessionId"
-      :title="`分享内容 — ${parsedTitle}${parsedAuthor ? ' · 来自 ' + parsedAuthor : ''}`"
+      :title="`分享文件 — ${parsedTitle}${parsedAuthor ? ' · 来自 ' + parsedAuthor : ''}`"
       :empty="parsedEntries.length === 0"
       empty-text="该分享目录为空"
     >
@@ -747,7 +751,7 @@ function formatRemainDays(expiresAt: number): string {
               {{ node.name }}
             </button>
             <span v-else class="rp-share-node__name">{{ node.name }}</span>
-            <span class="rp-share-node__sub">
+            <span class="rp-share-node__sub rp-tabular">
               {{ node.is_dir ? '文件夹（点击进入）' : formatBytes(node.size) }}
             </span>
           </div>
@@ -760,7 +764,7 @@ function formatRemainDays(expiresAt: number): string {
             :disabled="busy"
             @click="handleSaveNodeToCloud(node)"
           >
-            <span>转存到我的盘</span>
+            <span>一键转存</span>
           </button>
           <button
             v-if="!node.is_dir"
@@ -782,7 +786,7 @@ function formatRemainDays(expiresAt: number): string {
             @click="handlePushShareNodeRPC(node)"
           >
             <Send :size="14" :stroke-width="1.5" />
-            <span>推送 Aria2</span>
+            <span>推送 RPC</span>
           </button>
           <button
             v-if="!node.is_dir"
@@ -792,23 +796,24 @@ function formatRemainDays(expiresAt: number): string {
             @click="handleOpenDirectExport(node)"
           >
             <Download :size="14" :stroke-width="1.5" />
-            <span>免转存 / 导出</span>
+            <span>免转存下载</span>
           </button>
         </div>
       </div>
     </RpInsetList>
 
-    <!-- 三、运行中的 7 天临时只读分享挂载 -->
+    <!-- 已挂载的 7 天临时分享盘 -->
     <RpInsetList
-      title="临时分享只读挂载（7 天到期自动清理）"
+      title="7 天只读临时盘"
+      footer="临时盘挂入后会自动出现在左侧「我的网盘」列表中，7 天到期后自动卸载清理，不占用个人云盘空间。"
       :empty="tempMounts.length === 0"
-      empty-text="暂无临时分享挂载 — 解析夸克或 UC 分享后可一键挂为本地只读存储"
+      empty-text="暂无临时分享盘 — 解析夸克或 UC 分享后点击「挂为 7 天临时盘」即可在左侧我的网盘直接浏览"
     >
       <RpRow
         v-for="tm in tempMounts"
         :key="tm.id"
-        :title="`${tm.letter ? tm.letter + '  ' : ''}${tm.title || tm.share_id} (${tm.provider})`"
-        :subtitle="`只读 VFS ${tm.vfs_path} · ${formatRemainDays(tm.expires_at)}`"
+        :title="`${tm.letter ? tm.letter + ' · ' : ''}${tm.title || tm.share_id}`"
+        :subtitle="`${friendlyProviderName(tm.provider)} 只读临时盘 · ${formatRemainDays(tm.expires_at)}`"
         :status-dot="tm.active ? 'ok' : 'idle'"
       >
         <template #trailing>
@@ -816,10 +821,10 @@ function formatRemainDays(expiresAt: number): string {
             type="button"
             class="rp-btn rp-btn--secondary"
             :disabled="busy"
-            @click="openTempMountBrowser(tm)"
+            @click="emit('openTempDrive', tm.id)"
           >
-            <FolderOpen :size="15" :stroke-width="1.5" />
-            <span>浏览与播放</span>
+            <ArrowRight :size="15" :stroke-width="1.5" />
+            <span>在我的网盘中查看</span>
           </button>
           <button
             type="button"
@@ -834,49 +839,7 @@ function formatRemainDays(expiresAt: number): string {
       </RpRow>
     </RpInsetList>
 
-    <!-- Sheet 1: 配置挂载点透明加密 -->
-    <RpSheet
-      :open="showCryptSheet"
-      :title="`配置透明加密 — ${cryptForm.mountLabel}`"
-      @close="showCryptSheet = false"
-    >
-      <div>
-        <label class="rp-label" for="crypt-pwd">加密主口令（至少 6 位，经本机保险箱加密保存）</label>
-        <input
-          id="crypt-pwd"
-          v-model="cryptForm.passphrase"
-          type="password"
-          class="rp-input"
-          placeholder="请输入用于派生 Argon2id 密钥的口令（留空则沿用已存口令）"
-        />
-      </div>
-
-      <div class="rp-inline-toggle">
-        <div>
-          <div class="rp-label">同时加密文件名与目录名（推荐）</div>
-          <div class="rp-hint">
-            开启后云端仅显示 rp1_ 密文标识；关闭则保留目录名并对加密文件附加 .rpcrypt 后缀
-          </div>
-        </div>
-        <RpSwitch v-model="cryptForm.encryptNames" label="加密文件名与目录名" />
-      </div>
-
-      <template #footer>
-        <button type="button" class="rp-btn rp-btn--ghost" @click="showCryptSheet = false">
-          取消
-        </button>
-        <button
-          type="button"
-          class="rp-btn rp-btn--primary"
-          :disabled="busy"
-          @click="handleSaveCryptConfig"
-        >
-          启用透明加密视图
-        </button>
-      </template>
-    </RpSheet>
-
-    <!-- Sheet 2: 免转存知情同意风险确认 -->
+    <!-- 免转存知情同意风险确认 -->
     <RpSheet
       :open="showOptInSheet"
       title="开启免转存直链风险确认"
@@ -914,10 +877,10 @@ function formatRemainDays(expiresAt: number): string {
       </template>
     </RpSheet>
 
-    <!-- Sheet 3: 导出直链 / curl / aria2c 与断点下载队列投递 -->
+    <!-- 免转存下载队列投递与命令行导出 -->
     <RpSheet
       :open="showExportSheet"
-      :title="`免转存下载与导出 — ${activeExport?.file_name ?? ''}`"
+      :title="`免转存下载 — ${activeExport?.file_name ?? ''}`"
       @close="showExportSheet = false"
     >
       <div v-if="activeExport" class="rp-export-stack">
@@ -929,7 +892,7 @@ function formatRemainDays(expiresAt: number): string {
             @click="handlePlayShareNode(activeShareNode)"
           >
             <Play :size="15" :stroke-width="1.5" />
-            <span>外部播放器播放 (HMAC 流)</span>
+            <span>外部播放器播放</span>
           </button>
           <button
             type="button"
@@ -938,33 +901,44 @@ function formatRemainDays(expiresAt: number): string {
             @click="handlePushShareNodeRPC(activeShareNode)"
           >
             <Send :size="15" :stroke-width="1.5" />
-            <span>一键推送至 Aria2 / Motrix</span>
+            <span>推送至 Aria2 / Motrix</span>
           </button>
         </div>
 
         <div>
-          <label class="rp-label" for="exp-local">方式一：直接投递到 RockPan 断点续传队列（推荐，不暴露 Cookie）</label>
+          <label class="rp-label" for="exp-local">
+            方式一：加入本机断点续传队列（推荐，由内核自动续传）
+          </label>
           <div class="rp-input-inline">
             <input
               id="exp-local"
               v-model="localSavePath"
               class="rp-input"
-              :placeholder="`例如：D:\\Downloads\\${activeExport.file_name}`"
+              :placeholder="`点击右侧选择保存文件夹，如 D:\\Downloads\\${activeExport.file_name}`"
             />
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary"
+              :disabled="busy"
+              @click="showLocalDirPicker = true"
+            >
+              <FolderOpen :size="15" :stroke-width="1.5" />
+              <span>选目录…</span>
+            </button>
             <button
               type="button"
               class="rp-btn rp-btn--primary"
               :disabled="busy"
               @click="handleEnqueueShareDownload"
             >
-              加入下载队列
+              立即下载
             </button>
           </div>
         </div>
 
         <div>
           <div class="rp-export-hdr">
-            <span class="rp-label">方式二：导出 curl 命令（含鉴权 Header，请勿公开分享）</span>
+            <span class="rp-label">方式二：导出 curl 下载命令（含鉴权头，勿公开分享）</span>
             <button
               type="button"
               class="rp-btn rp-btn--ghost"
@@ -974,12 +948,18 @@ function formatRemainDays(expiresAt: number): string {
               <span>复制 curl</span>
             </button>
           </div>
-          <textarea class="rp-code-box" readonly :value="activeExport.curl_command" rows="3" />
+          <textarea
+            class="rp-code-box"
+            readonly
+            aria-label="导出的 curl 下载命令"
+            :value="activeExport.curl_command"
+            rows="3"
+          />
         </div>
 
         <div>
           <div class="rp-export-hdr">
-            <span class="rp-label">方式三：导出 aria2c 多连接断点命令</span>
+            <span class="rp-label">方式三：导出 aria2c 多线程命令</span>
             <button
               type="button"
               class="rp-btn rp-btn--ghost"
@@ -989,7 +969,13 @@ function formatRemainDays(expiresAt: number): string {
               <span>复制 aria2c</span>
             </button>
           </div>
-          <textarea class="rp-code-box" readonly :value="activeExport.aria2c_command" rows="3" />
+          <textarea
+            class="rp-code-box"
+            readonly
+            aria-label="导出的 aria2c 下载命令"
+            :value="activeExport.aria2c_command"
+            rows="3"
+          />
         </div>
       </div>
 
@@ -1001,14 +987,14 @@ function formatRemainDays(expiresAt: number): string {
     </RpSheet>
 
     <RpFileBrowserSheet
-      :open="tempBrowseOpen"
-      source="vfs"
-      mode="multi"
-      :initial-path="tempBrowsePath"
-      title="浏览临时分享文件（支持外部播放与推送 Aria2）"
-      confirm-label="完成"
-      @close="tempBrowseOpen = false"
-      @confirm="tempBrowseOpen = false"
+      :open="showLocalDirPicker"
+      source="local"
+      mode="dir"
+      :initial-path="lastSaveDir"
+      title="选择分享文件保存文件夹"
+      confirm-label="保存到这里"
+      @close="showLocalDirPicker = false"
+      @confirm="handlePickedSaveDir"
     />
   </div>
 </template>
@@ -1042,17 +1028,18 @@ function formatRemainDays(expiresAt: number): string {
 
 .rp-section-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  margin: var(--space-6) 0 var(--space-2);
-  padding: 0 var(--space-2);
+  margin: 0 0 var(--space-2);
+  padding: 0 var(--space-1);
 }
 
 .rp-section-bar__title {
   font-size: var(--text-subheadline);
   font-weight: 600;
-  color: var(--color-label-secondary);
+  color: var(--color-label-group);
 }
 
 .rp-inline-switch {
@@ -1094,7 +1081,7 @@ function formatRemainDays(expiresAt: number): string {
 
 .rp-select--compact {
   width: auto;
-  min-width: 11rem;
+  min-width: 12rem;
 }
 
 .rp-notice {
@@ -1118,16 +1105,17 @@ function formatRemainDays(expiresAt: number): string {
 .rp-crumb-btn {
   border: none;
   background: transparent;
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-size: var(--text-footnote);
   font-weight: 600;
   cursor: pointer;
-  min-height: 2rem;
-  padding: 0 var(--space-1);
+  min-height: 2.25rem;
+  padding: 0 var(--space-2);
 }
 
 .rp-share-node {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
@@ -1148,7 +1136,7 @@ function formatRemainDays(expiresAt: number): string {
 }
 
 .rp-share-node__icon {
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   flex-shrink: 0;
 }
 
@@ -1171,7 +1159,7 @@ function formatRemainDays(expiresAt: number): string {
   border: none;
   padding: 0;
   background: transparent;
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-size: var(--text-body);
   font-weight: 600;
   text-align: left;
@@ -1185,15 +1173,9 @@ function formatRemainDays(expiresAt: number): string {
 
 .rp-share-node__actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
-}
-
-.rp-inline-toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
 }
 
 .rp-risk-box {
@@ -1208,7 +1190,7 @@ function formatRemainDays(expiresAt: number): string {
 }
 
 .rp-risk-box__icon {
-  color: var(--color-orange);
+  color: var(--color-orange-text);
   flex-shrink: 0;
   margin-top: var(--space-1);
 }
@@ -1245,8 +1227,14 @@ function formatRemainDays(expiresAt: number): string {
 
 .rp-input-inline {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
+}
+
+.rp-input-inline .rp-input {
+  flex: 1;
+  min-width: 12rem;
 }
 
 .rp-export-hdr {

@@ -16,6 +16,7 @@ import {
   api,
   type AccountItem,
   type BackupJobItem,
+  type DriveEntityDTO,
   type MountItem,
   type XferEngineSummary,
   type XferSpeedTier,
@@ -32,6 +33,7 @@ import RpSheet from '../components/RpSheet.vue'
 import RpSwitch from '../components/RpSwitch.vue'
 
 const props = defineProps<{
+  drives?: DriveEntityDTO[]
   accounts: AccountItem[]
   mounts: MountItem[]
   selectedTaskId?: string | null
@@ -72,6 +74,7 @@ const backupForm = reactive({
   label: '',
   localDir: '',
   remoteVFSDir: '',
+  extraSubdir: '',
   runNow: true
 })
 
@@ -132,6 +135,68 @@ const runningOrQueuedCount = computed(
 
 const hasDoneTasks = computed(() => doneTasks.value.length > 0)
 
+const backupCloudOptions = computed(() => {
+  const seen = new Set<string>()
+  const list: Array<{ accountId: string; displayName: string }> = []
+  for (const d of props.drives ?? []) {
+    if (d.is_temp_share || !d.id || seen.has(d.id)) continue
+    seen.add(d.id)
+    list.push({
+      accountId: d.id,
+      displayName: d.name || d.driver_title || d.driver
+    })
+  }
+  for (const a of props.accounts) {
+    if (seen.has(a.id)) continue
+    seen.add(a.id)
+    list.push({
+      accountId: a.id,
+      displayName: `${a.label} (${a.driver})`
+    })
+  }
+  return list
+})
+
+function readableDriveName(accId?: string, vfsPath?: string): string {
+  let matchedAccId = accId || ''
+  if (!matchedAccId && vfsPath) {
+    const clean = vfsPath.replace(/\\/g, '/')
+    const m = props.mounts.find(
+      (item) => clean === item.vfs_path || clean.startsWith(item.vfs_path + '/')
+    )
+    if (m) matchedAccId = m.account_id
+  }
+  if (matchedAccId) {
+    const drv = props.drives?.find((d) => !d.is_temp_share && d.id === matchedAccId)
+    if (drv) return drv.name || drv.driver_title || '我的网盘'
+    const acc = props.accounts.find((a) => a.id === matchedAccId)
+    if (acc) return acc.label || acc.driver
+  }
+  return '我的网盘'
+}
+
+function formatCloudLocation(vfsPath: string, accId?: string): string {
+  const raw = (vfsPath || '').replace(/\\/g, '/').trim()
+  const driveName = readableDriveName(accId, raw)
+  if (!raw || raw === '/') {
+    return `${driveName} / 根目录`
+  }
+  const sortedMounts = [...props.mounts].sort((a, b) => b.vfs_path.length - a.vfs_path.length)
+  for (const m of sortedMounts) {
+    const base = m.vfs_path.replace(/\/+$/, '')
+    if (!base) continue
+    if (raw === base) {
+      return `${readableDriveName(m.account_id || accId)} / 根目录`
+    }
+    if (raw.startsWith(base + '/')) {
+      const rel = raw.slice(base.length + 1)
+      return `${readableDriveName(m.account_id || accId)} / ${rel}`
+    }
+  }
+  const stripped = raw.replace(/^\/+/, '')
+  return stripped ? `${driveName} / ${stripped}` : `${driveName} / 根目录`
+}
+
 function mountRootForAccount(accId: string): string {
   const m = props.mounts.find((item) => item.account_id === accId && item.active)
   if (m) return m.vfs_path
@@ -141,8 +206,8 @@ function mountRootForAccount(accId: string): string {
 
 function defaultMountPrefixForAccount(accId: string): string {
   const m = props.mounts.find((item) => item.account_id === accId)
-  if (m) return `${m.vfs_path}/Backup`
-  return '/backup'
+  if (m) return m.vfs_path
+  return '/'
 }
 
 async function loadData(silent = false) {
@@ -222,6 +287,7 @@ function openNewBackup() {
   backupForm.label = ''
   backupForm.localDir = ''
   backupForm.remoteVFSDir = defaultMountPrefixForAccount(firstAcc)
+  backupForm.extraSubdir = 'Backup'
   backupForm.runNow = true
   showBackupSheet.value = true
 }
@@ -361,8 +427,11 @@ function shortLeafName(p: string): string {
 }
 
 async function handleSaveBackup() {
-  if (!backupForm.accountId || !backupForm.localDir.trim() || !backupForm.remoteVFSDir.trim()) {
-    emit('notify', 'warn', '请选择网盘账号并填写本地源文件夹与网盘挂载目标目录')
+  const baseRemote = backupForm.remoteVFSDir.trim().replace(/\/+$/, '') || '/'
+  const sub = backupForm.extraSubdir.trim().replace(/^[\\/]+|[\\/]+$/g, '')
+  const targetRemoteDir = sub ? (baseRemote === '/' ? `/${sub}` : `${baseRemote}/${sub}`) : baseRemote
+  if (!backupForm.accountId || !backupForm.localDir.trim() || !targetRemoteDir) {
+    emit('notify', 'warn', '请选择网盘与本地待备份源目录')
     return
   }
   busy.value = true
@@ -371,7 +440,7 @@ async function handleSaveBackup() {
       account_id: backupForm.accountId,
       label: backupForm.label.trim(),
       local_dir: backupForm.localDir.trim(),
-      remote_vfs_dir: backupForm.remoteVFSDir.trim(),
+      remote_vfs_dir: targetRemoteDir,
       enabled: true,
       run_now: backupForm.runNow
     })
@@ -608,19 +677,20 @@ function taskTitle(t: XferTaskItem): string {
 
 function taskSummaryLine(t: XferTaskItem): string {
   const pct = `${progressPercent(t)}%`
+  const driveName = readableDriveName(t.account_id, t.vfs_path)
   if (t.status === 'running') {
     const spd = formatSpeed(t.speed_bps)
     const eta = formatETA(t.eta_sec)
-    const parts = [spd || `${pct} · 传输中`]
+    const parts = [driveName, spd || `${pct} · 传输中`]
     if (eta) parts.push(eta)
     if ((t.active_chunks ?? 0) > 1) parts.push(`${t.active_chunks} 路分片`)
     if (t.direction === 'download' && t.playable) parts.push('边下边播就绪')
     return parts.join(' · ')
   }
-  if (t.status === 'queued') return `${pct} · 排队中`
-  if (t.status === 'paused') return `${pct} · 已暂停`
-  if (t.status === 'done') return `${formatBytes(t.total_bytes)} · 已完成`
-  return `${pct} · 失败（点此查看详情）`
+  if (t.status === 'queued') return `${driveName} · ${pct} · 排队中`
+  if (t.status === 'paused') return `${driveName} · ${pct} · 已暂停`
+  if (t.status === 'done') return `${driveName} · ${formatBytes(t.total_bytes)} · 已完成`
+  return `${driveName} · ${pct} · 失败（点此查看详情）`
 }
 </script>
 
@@ -681,7 +751,7 @@ function taskSummaryLine(t: XferTaskItem): string {
             </span>
           </div>
           <p class="rp-speed-tier-card__desc">
-            仅对 ≥16 MiB 非边下边播且支持 Range 的下载启用多线程分片共写，断点分片自动持久化至 xfer_chunk。
+            仅对 ≥16 MiB 非边下边播且支持 Range 的下载启用多线程分片共写，分片进度自动持久化支持断点续传。
           </p>
         </div>
         <RpSegmented
@@ -713,7 +783,7 @@ function taskSummaryLine(t: XferTaskItem): string {
         v-for="job in backupJobs"
         :key="job.id"
         :title="job.label"
-        :subtitle="`${job.local_dir}  →  ${job.remote_vfs_dir}${job.last_status ? ' · ' + job.last_status : ''}`"
+        :subtitle="`${job.local_dir}  →  ${formatCloudLocation(job.remote_vfs_dir, job.account_id)}${job.last_status ? ' · ' + job.last_status : ''}`"
         status-dot="ok"
       >
         <template #trailing>
@@ -780,7 +850,7 @@ function taskSummaryLine(t: XferTaskItem): string {
         <div class="rp-task-item__info">
           <div class="rp-task-item__name">{{ taskTitle(t) }}</div>
           <div
-            class="rp-task-item__meta"
+            class="rp-task-item__meta rp-tabular"
             :class="{ 'rp-task-item__meta--err': t.status === 'failed' }"
           >
             {{ taskSummaryLine(t) }}
@@ -814,15 +884,15 @@ function taskSummaryLine(t: XferTaskItem): string {
       @close="showBackupSheet = false"
     >
       <div>
-        <label class="rp-label" for="bk-acc">目标已挂载网盘账号</label>
+        <label class="rp-label" for="bk-acc">备份到我的网盘</label>
         <select
           id="bk-acc"
           v-model="backupForm.accountId"
           class="rp-select"
           @change="backupForm.remoteVFSDir = defaultMountPrefixForAccount(backupForm.accountId)"
         >
-          <option v-for="acc in accounts" :key="acc.id" :value="acc.id">
-            {{ acc.label }} ({{ acc.driver }})
+          <option v-for="opt in backupCloudOptions" :key="opt.accountId" :value="opt.accountId">
+            {{ opt.displayName }}
           </option>
         </select>
       </div>
@@ -858,14 +928,11 @@ function taskSummaryLine(t: XferTaskItem): string {
       </div>
 
       <div>
-        <label class="rp-label" for="bk-remote">网盘挂载目标目录（可浏览选择后在末尾追加新子目录名）</label>
+        <label class="rp-label" for="bk-remote">云端目标文件夹（可视化点选，可选附加子目录）</label>
         <div class="rp-picker-field">
-          <input
-            id="bk-remote"
-            v-model="backupForm.remoteVFSDir"
-            class="rp-input"
-            placeholder="例如：/z-a1b2/BackupNotes"
-          />
+          <div id="bk-remote" class="rp-location-pill" role="status">
+            {{ formatCloudLocation(backupForm.remoteVFSDir, backupForm.accountId) }}
+          </div>
           <button
             type="button"
             class="rp-btn rp-btn--secondary rp-picker-field__btn"
@@ -874,6 +941,15 @@ function taskSummaryLine(t: XferTaskItem): string {
             <FolderOpen :size="15" :stroke-width="1.5" />
             <span>浏览云端…</span>
           </button>
+        </div>
+        <div class="rp-subdir-row">
+          <label class="rp-label" for="bk-subdir">新建或指定子目录名（可选，留空直接存入所选目录）</label>
+          <input
+            id="bk-subdir"
+            v-model="backupForm.extraSubdir"
+            class="rp-input"
+            placeholder="例如：BackupNotes（留空则直接使用上方目录）"
+          />
         </div>
       </div>
 
@@ -916,17 +992,17 @@ function taskSummaryLine(t: XferTaskItem): string {
       </div>
 
       <div>
-        <label class="rp-label" for="tk-acc">所属网盘账号</label>
+        <label class="rp-label" for="tk-acc">所属网盘</label>
         <select id="tk-acc" v-model="taskForm.accountId" class="rp-select">
-          <option v-for="acc in accounts" :key="acc.id" :value="acc.id">
-            {{ acc.label }} ({{ acc.driver }})
+          <option v-for="opt in backupCloudOptions" :key="opt.accountId" :value="opt.accountId">
+            {{ opt.displayName }}
           </option>
         </select>
       </div>
 
       <template v-if="taskForm.direction === 'download'">
         <div>
-          <label class="rp-label" for="tk-vfs-dl">待下载的云端文件或单层目录</label>
+          <label class="rp-label" for="tk-vfs-dl">待下载的云端文件或目录</label>
           <div v-if="taskBatchPaths.length > 0" class="rp-picked-summary">
             <div class="rp-picked-summary__top">
               <span class="rp-picked-summary__count">
@@ -944,7 +1020,7 @@ function taskSummaryLine(t: XferTaskItem): string {
                 <button
                   type="button"
                   class="rp-btn rp-btn--ghost"
-                  aria-label="清空已选云端条目并改回手动输入"
+                  aria-label="清空已选云端条目"
                   @click="clearTaskBatchSelection"
                 >
                   <X :size="14" :stroke-width="1.5" />
@@ -965,12 +1041,9 @@ function taskSummaryLine(t: XferTaskItem): string {
             </div>
           </div>
           <div v-else class="rp-picker-field">
-            <input
-              id="tk-vfs-dl"
-              v-model="taskForm.vfsPath"
-              class="rp-input"
-              placeholder="点击右侧浏览多选云端文件，或手动输入 VFS 路径"
-            />
+            <div id="tk-vfs-dl" class="rp-location-pill" role="status">
+              {{ formatCloudLocation(taskForm.vfsPath, taskForm.accountId) }}
+            </div>
             <button
               type="button"
               class="rp-btn rp-btn--secondary rp-picker-field__btn"
@@ -983,7 +1056,7 @@ function taskSummaryLine(t: XferTaskItem): string {
         </div>
 
         <div>
-          <label class="rp-label" for="tk-local-dl">本地保存目录（高级模式也可手动填完整目标文件路径）</label>
+          <label class="rp-label" for="tk-local-dl">本地保存目录</label>
           <div class="rp-picker-field">
             <input
               id="tk-local-dl"
@@ -1074,15 +1147,11 @@ function taskSummaryLine(t: XferTaskItem): string {
         </div>
 
         <div>
-          <label class="rp-label" for="tk-vfs-up">网盘上传目标目录（VFS Path）</label>
+          <label class="rp-label" for="tk-vfs-up">网盘上传目标目录</label>
           <div class="rp-picker-field">
-            <input
-              id="tk-vfs-up"
-              v-model="taskForm.vfsPath"
-              class="rp-input"
-              placeholder="点击右侧选择云端目标目录"
-              @input="taskPickedDirMode = false"
-            />
+            <div id="tk-vfs-up" class="rp-location-pill" role="status">
+              {{ formatCloudLocation(taskForm.vfsPath, taskForm.accountId) }}
+            </div>
             <button
               type="button"
               class="rp-btn rp-btn--secondary rp-picker-field__btn"
@@ -1244,7 +1313,7 @@ function taskSummaryLine(t: XferTaskItem): string {
   height: 2.25rem;
   border-radius: var(--radius-sm);
   background-color: var(--color-accent-tint);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   flex-shrink: 0;
 }
 
@@ -1272,7 +1341,7 @@ function taskSummaryLine(t: XferTaskItem): string {
 }
 
 .rp-task-item__meta--err {
-  color: var(--color-red);
+  color: var(--color-red-text);
 }
 
 .rp-task-item__actions {
@@ -1299,7 +1368,7 @@ function taskSummaryLine(t: XferTaskItem): string {
 
 .rp-task-item__del:hover:not(:disabled) {
   background-color: var(--color-red-tint);
-  color: var(--color-red);
+  color: var(--color-red-text);
 }
 
 .rp-task-item__del:disabled {
@@ -1381,7 +1450,29 @@ function taskSummaryLine(t: XferTaskItem): string {
 .rp-picked-summary__count {
   font-size: var(--text-subheadline);
   font-weight: 600;
-  color: var(--color-accent);
+  color: var(--color-accent-text);
+}
+
+.rp-location-pill {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.75rem;
+  display: flex;
+  align-items: center;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-primary);
+  font-size: var(--text-callout);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-subdir-row {
+  margin-top: var(--space-2);
 }
 
 .rp-picked-summary__actions {
@@ -1414,7 +1505,7 @@ function taskSummaryLine(t: XferTaskItem): string {
   padding: 0.125rem var(--space-2);
   border-radius: var(--radius-pill);
   background-color: var(--color-green-tint);
-  color: var(--color-green);
+  color: var(--color-green-text);
   font-size: var(--text-caption);
   font-weight: 600;
 }
@@ -1454,7 +1545,7 @@ function taskSummaryLine(t: XferTaskItem): string {
 }
 
 .rp-speed-tier-card__icon {
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   flex-shrink: 0;
 }
 
@@ -1462,7 +1553,7 @@ function taskSummaryLine(t: XferTaskItem): string {
   padding: 0.125rem var(--space-2);
   border-radius: var(--radius-pill);
   background-color: var(--color-accent-tint);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-size: var(--text-caption);
   font-weight: 600;
 }
@@ -1480,7 +1571,7 @@ function taskSummaryLine(t: XferTaskItem): string {
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-sm);
   background-color: var(--color-orange-tint);
-  color: var(--color-orange);
+  color: var(--color-orange-text);
   font-size: var(--text-caption);
   font-weight: 500;
 }

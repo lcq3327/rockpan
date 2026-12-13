@@ -1,0 +1,403 @@
+import fs from 'node:fs'
+import http from 'node:http'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { chromium } from 'playwright-core'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const uiRoot = path.resolve(__dirname, '..')
+const distDir = path.join(uiRoot, 'dist')
+const require = createRequire(import.meta.url)
+const axeScriptPath = require.resolve('axe-core/axe.min.js')
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8'
+}
+
+function findBrowserExecutable() {
+  const envPath = process.env.ROCKPAN_A11Y_BROWSER || process.env.CHROME_PATH
+  if (envPath && fs.existsSync(envPath)) {
+    return envPath
+  }
+
+  const candidates = []
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || ''
+    candidates.push(
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+      'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+      path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe')
+    )
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+    )
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/microsoft-edge'
+    )
+  }
+
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) {
+      return p
+    }
+  }
+  return ''
+}
+
+function startStaticServer() {
+  if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+    throw new Error(`未找到前端构建产物: ${distDir}，请先执行 pnpm --dir ui run build`)
+  }
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      let rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '')
+      if (!rel) rel = 'index.html'
+      let target = path.resolve(distDir, rel)
+      if (!target.startsWith(distDir) || !fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+        target = path.join(distDir, 'index.html')
+      }
+      const ext = path.extname(target).toLowerCase()
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' })
+      fs.createReadStream(target).pipe(res)
+    })
+    server.on('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address()
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` })
+    })
+  })
+}
+
+function buildApiMockPayload(pathname) {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const drives = [
+    {
+      id: 'acc-baidu-1',
+      name: '工作文档',
+      driver: 'BaiduNetdisk',
+      driver_title: '百度网盘',
+      status: 'ok',
+      status_msg: '已连接',
+      is_temp_share: false,
+      letter: 'R:',
+      mounted: true,
+      auto_mount: true,
+      read_only: false,
+      profile: 'stream',
+      link_mode: 'auto',
+      effective_link_mode: 'proxy',
+      proxy: '',
+      quota: { total: 2199023255552, used: 429496729600 },
+      crypt: { enabled: false, encrypt_names: true, scope_prefix: '/私密保险箱', has_passphrase: false },
+      updated_at: nowSec
+    },
+    {
+      id: 'acc-quark-1',
+      name: '个人资料',
+      driver: 'Quark',
+      driver_title: '夸克网盘',
+      status: 'ok',
+      status_msg: '已连接',
+      is_temp_share: false,
+      letter: '',
+      mounted: false,
+      auto_mount: false,
+      read_only: false,
+      profile: 'transfer',
+      link_mode: 'auto',
+      effective_link_mode: 'direct',
+      proxy: '',
+      quota: { total: 1099511627776, used: 107374182400 },
+      crypt: { enabled: true, encrypt_names: true, scope_prefix: '/私密保险箱', has_passphrase: true },
+      updated_at: nowSec
+    },
+    {
+      id: 'shmnt-demo1',
+      name: '公开技术合集',
+      driver: 'quark',
+      driver_title: '夸克网盘',
+      status: 'ok',
+      is_temp_share: true,
+      expires_at: nowSec + 86400 * 6,
+      letter: '',
+      mounted: true,
+      auto_mount: false,
+      read_only: true,
+      profile: 'transfer',
+      link_mode: 'proxy',
+      effective_link_mode: 'proxy',
+      proxy: '',
+      quota: { total: 0, used: 0 },
+      crypt: { enabled: false, encrypt_names: false, scope_prefix: '', has_passphrase: false },
+      updated_at: nowSec
+    }
+  ]
+
+  if (pathname === '/api/vault/status') {
+    return { initialized: true, has_master_password: false, unlocked: true, locked: false, updated_at: nowSec }
+  }
+  if (pathname === '/api/drives') {
+    return {
+      drives,
+      free_letters: ['Y:', 'Z:'],
+      profiles: [
+        { name: 'stream', title: '流畅影音', description: '适合大视频直连播', dir_cache_ttl_sec: 120, default_link_mode: 'auto', force_proxy: false, max_connections: 4, chunk_bytes: 4194304, skip_post_verify: false, verify_each_file: false, max_retries: 3 },
+        { name: 'obsidian', title: '笔记强一致', description: '适合笔记与代码仓高频小文件', dir_cache_ttl_sec: 15, default_link_mode: 'proxy', force_proxy: true, max_connections: 2, chunk_bytes: 1048576, skip_post_verify: false, verify_each_file: true, max_retries: 4 }
+      ],
+      mount_issue_hint: null
+    }
+  }
+  if (pathname.startsWith('/api/drives/') && pathname.endsWith('/files')) {
+    return {
+      drive_id: 'acc-baidu-1',
+      path: '/',
+      parent_path: '/',
+      sort_by: 'name',
+      order: 'asc',
+      query: '',
+      read_only: false,
+      allow_delete: false,
+      crypt_enabled: false,
+      crypt_scope_prefix: '/私密保险箱',
+      breadcrumbs: [{ label: '根目录', path: '/' }],
+      entries: [
+        { name: '私密保险箱', path: '/私密保险箱', size: 0, mod_time: nowSec, is_dir: true, category: 'dir', in_crypt_scope: true },
+        { name: '项目设计与规范文档.pdf', path: '/项目设计与规范文档.pdf', size: 4280320, mod_time: nowSec - 1200, is_dir: false, category: 'doc', hash: 'sha256:demo', in_crypt_scope: false },
+        { name: '示例宣传短片.mp4', path: '/示例宣传短片.mp4', size: 536870912, mod_time: nowSec - 3600, is_dir: false, category: 'video', in_crypt_scope: false }
+      ]
+    }
+  }
+  if (pathname === '/api/accounts') {
+    return {
+      accounts: [
+        { id: 'acc-baidu-1', driver: 'BaiduNetdisk', label: '工作文档', proxy: '', primary_driver: 'BaiduNetdisk', backup_driver: '', status: 'ok', status_msg: '', updated_at: nowSec },
+        { id: 'acc-quark-1', driver: 'Quark', label: '个人资料', proxy: '', primary_driver: 'Quark', backup_driver: '', status: 'ok', status_msg: '', updated_at: nowSec }
+      ],
+      free_letters: ['Y:', 'Z:']
+    }
+  }
+  if (pathname === '/api/mounts') {
+    return {
+      mounts: [
+        { id: 'mnt-1', account_id: 'acc-baidu-1', account_label: '工作文档', driver: 'BaiduNetdisk', vfs_path: '/baidu-1', letter: 'R:', profile: 'stream', link_mode: 'auto', effective_link_mode: 'proxy', read_only: false, auto_mount: true, active: true }
+      ],
+      free_letters: ['Y:', 'Z:'],
+      profiles: []
+    }
+  }
+  if (pathname === '/api/share/settings') {
+    return {
+      direct_link_opt_in: false,
+      temp_mounts: [
+        { id: 'shmnt-demo1', account_id: 'acc-quark-1', provider: 'quark', share_id: 'demo1', clean_url: 'https://pan.quark.cn/s/demo1', title: '公开技术合集', vfs_path: '/share-demo1', created_at: nowSec - 3600, expires_at: nowSec + 86400 * 6, active: true }
+      ]
+    }
+  }
+  if (pathname === '/api/preflight') {
+    return {
+      os: 'windows',
+      ready: true,
+      backend: 'webdav',
+      winfsp_installed: false,
+      is_elevated: false,
+      gateway_addr: '127.0.0.1:8730',
+      accounts_count: 2,
+      active_mounts_count: 1,
+      items: [
+        { key: 'webclient_service', title: 'WebClient 系统服务', status: 'ok', current: 'Running', recommended: 'Running', message: '盘符挂载通道就绪' },
+        { key: 'winfsp_runtime', title: 'WinFsp 内核扩展（可选）', status: 'warn', current: '未安装', recommended: '推荐安装', message: '如需挂载超 4GB 大文件写入建议安装', fix_powershell: 'winget install WinFsp.WinFsp' }
+      ]
+    }
+  }
+  if (pathname === '/api/settings/developer-mode') {
+    return { enabled: false }
+  }
+  if (pathname === '/api/probes/summary') {
+    return { total: 2, alert_count: 0, running: false, items: [], alerts: [] }
+  }
+  if (pathname === '/api/xfer/tasks') {
+    return {
+      tasks: [
+        { id: 'xf-1', account_id: 'acc-baidu-1', direction: 'download', local_path: 'D:\\Downloads\\示例视频.mp4', vfs_path: '/baidu-1/示例宣传短片.mp4', total_bytes: 536870912, done_bytes: 268435456, status: 'running', err_msg: '', speed_bps: 10485760, eta_sec: 25, reconnects: 0, playable: true, sequential_play: true, active_chunks: 4, updated_at: nowSec },
+        { id: 'xf-2', account_id: 'acc-quark-1', direction: 'upload', local_path: 'D:\\Docs\\设计规范.pdf', vfs_path: '/quark-1/设计规范.pdf', total_bytes: 4280320, done_bytes: 4280320, status: 'done', err_msg: '', updated_at: nowSec - 600 }
+      ],
+      summary: { total_download_bps: 10485760, total_upload_bps: 0, active_count: 1 },
+      speed_tier: 'normal',
+      active_chunk_workers: 4
+    }
+  }
+  if (pathname === '/api/backup/jobs') {
+    return {
+      jobs: [
+        { id: 'bk-1', account_id: 'acc-baidu-1', label: '工作文档备份', local_dir: 'D:\\WorkDocs', remote_vfs_dir: '/baidu-1/Backup', enabled: true, last_run_at: nowSec - 1800, last_status: '已同步 12 个文件' }
+      ]
+    }
+  }
+  if (pathname === '/api/gateway/lan') {
+    return { enabled: false, active: false, bind_ip: '192.168.1.10', port: 8730, base_url: '', basic_user: 'rockpan', has_credential: true, candidate_ips: ['192.168.1.10'], source_code_path: '/SOURCE-CODE.txt', source_code_notice: '开启后将在根目录暴露只读 /SOURCE-CODE.txt。' }
+  }
+  if (pathname === '/api/mobile/lan-candidates') {
+    return { gateway_addr: '127.0.0.1:8730', candidates: ['http://192.168.1.10:8730/'], lan_notice: '仅限可信局域网访问' }
+  }
+  if (pathname === '/api/mobile/pair/peers') {
+    return { peers: [] }
+  }
+  if (pathname === '/api/external/settings') {
+    return {
+      rpc_endpoint: 'http://127.0.0.1:16800/jsonrpc',
+      has_rpc_secret: true,
+      default_dir: 'D:\\Downloads',
+      player_path: '',
+      detected_players: [{ name: 'PotPlayer', path: 'C:\\Program Files\\DAUM\\PotPlayer\\PotPlayerMini64.exe' }],
+      presets: [
+        { id: 'motrix', label: 'Motrix 默认 (16800)', rpc_endpoint: 'http://127.0.0.1:16800/jsonrpc' },
+        { id: 'aria2', label: 'Aria2 默认 (6800)', rpc_endpoint: 'http://127.0.0.1:6800/jsonrpc' }
+      ],
+      os: 'windows'
+    }
+  }
+  if (pathname === '/api/vfs/settings') {
+    return { allow_delete: false }
+  }
+  if (pathname === '/api/mobile/rom-guides') {
+    return {
+      matched: { vendor_key: 'xiaomi', display_name: '小米 / HyperOS', primary_intent: '', vendor_component: '', summary: '关闭神隐模式限制', steps: ['允许自启动', '省电策略选无限制'] },
+      guides: [{ vendor_key: 'xiaomi', display_name: '小米 / HyperOS', primary_intent: '', vendor_component: '', summary: '关闭神隐模式限制', steps: ['允许自启动', '省电策略选无限制'] }]
+    }
+  }
+  return {}
+}
+
+async function runAxeAudit(page, axeContent, label) {
+  await page.evaluate(() => {
+    window.__rockpanRunAxe = async () => {
+      return await window.axe.run(document, {
+        runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }
+      })
+    }
+  })
+  const res = await page.evaluate(async () => await window.__rockpanRunAxe())
+  const blocking = res.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical')
+  const minor = res.violations.length - blocking.length
+  console.log(`[a11y] ${label}: blocking=${blocking.length}, other=${minor}, passes=${res.passes.length}`)
+  return { label, blocking }
+}
+
+async function main() {
+  const browserExec = findBrowserExecutable()
+  if (!browserExec) {
+    throw new Error('未找到可用的 Chromium / Edge / Chrome 无头浏览器，可通过 ROCKPAN_A11Y_BROWSER 指定路径')
+  }
+
+  const { server, baseUrl } = await startStaticServer()
+  let browser = null
+  const failures = []
+
+  try {
+    browser = await chromium.launch({
+      executablePath: browserExec,
+      headless: true,
+      args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage']
+    })
+
+    const axeContent = fs.readFileSync(axeScriptPath, 'utf-8')
+    const context = await browser.newContext({ viewport: { width: 1280, height: 840 } })
+    const page = await context.newPage()
+
+    await page.route('**/api/**', async (route) => {
+      const u = new URL(route.request().url())
+      const payload = buildApiMockPayload(u.pathname)
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(payload)
+      })
+    })
+
+    await page.goto(baseUrl, { waitUntil: 'networkidle' })
+    await page.addScriptTag({ content: axeContent })
+
+    const themes = ['light', 'dark']
+    for (const theme of themes) {
+      await page.emulateMedia({ colorScheme: theme })
+      await page.evaluate((mode) => {
+        document.documentElement.setAttribute('data-theme', mode)
+      }, theme)
+      await page.waitForTimeout(180)
+
+      // 1. 我的网盘主文件工作区
+      await page.locator('aside .rp-sidebar__drive-btn', { hasText: '工作文档' }).first().click()
+      await page.waitForTimeout(150)
+      const rDrives = await runAxeAudit(page, axeContent, `${theme} / drives`)
+      if (rDrives.blocking.length > 0) failures.push(rDrives)
+
+      // 2. 传输与备份
+      await page.locator('aside .rp-sidebar__item[title="传输与备份"]').first().click()
+      await page.waitForTimeout(150)
+      const rTransfers = await runAxeAudit(page, axeContent, `${theme} / transfers`)
+      if (rTransfers.blocking.length > 0) failures.push(rTransfers)
+
+      // 3. 分享解析
+      await page.locator('aside .rp-sidebar__item[title="分享解析"]').first().click()
+      await page.waitForTimeout(150)
+      const rShare = await runAxeAudit(page, axeContent, `${theme} / share`)
+      if (rShare.blocking.length > 0) failures.push(rShare)
+
+      // 4. 分组统一设置页（遍历全部 6 大分组）
+      await page.locator('aside .rp-sidebar__item[title="系统设置"]').first().click()
+      await page.waitForTimeout(150)
+      const tabs = ['general', 'security', 'lan', 'external', 'diagnostics', 'advanced']
+      for (const tabKey of tabs) {
+        await page.locator(`#settings-tab-${tabKey}`).click()
+        await page.waitForTimeout(100)
+        const rTab = await runAxeAudit(page, axeContent, `${theme} / settings:${tabKey}`)
+        if (rTab.blocking.length > 0) failures.push(rTab)
+      }
+    }
+
+    if (failures.length > 0) {
+      console.error('\n发现阻断性无障碍对比度/ARIA 违例 (serious / critical):')
+      for (const f of failures) {
+        console.error(`\n--- ${f.label} ---`)
+        for (const v of f.blocking) {
+          console.error(`  [${v.impact}] ${v.id}: ${v.help} (${v.helpUrl})`)
+          for (const node of v.nodes) {
+            console.error(`    target: ${node.target.join(' ')}`)
+            console.error(`    summary: ${node.failureSummary}`)
+          }
+        }
+      }
+      process.exitCode = 1
+      return
+    }
+    console.log('\n[a11y] Light/Dark 全视图与 6 大设置分组校验通过，0 serious/critical 违例')
+  } finally {
+    if (browser) await browser.close().catch(() => {})
+    await new Promise((r) => server.close(r))
+  }
+}
+
+main().catch((err) => {
+  console.error('[a11y] 执行失败:', err)
+  process.exit(1)
+})

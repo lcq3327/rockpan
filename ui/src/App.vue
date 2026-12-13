@@ -49,9 +49,9 @@ import RpSheet from './components/RpSheet.vue'
 import RpSidebar, { type NavKey } from './components/RpSidebar.vue'
 import RpStatusPill, { type PillToastItem } from './components/RpStatusPill.vue'
 import RpTabBar from './components/RpTabBar.vue'
-import CryptShareView from './views/CryptShareView.vue'
 import DriveWorkspaceView from './views/DriveWorkspaceView.vue'
 import SettingsView, { type ThemeMode } from './views/SettingsView.vue'
+import ShareView from './views/ShareView.vue'
 import TransfersBackupView from './views/TransfersBackupView.vue'
 
 export interface IncomingShareIntent extends ShareTriggerPayload {
@@ -221,6 +221,15 @@ const inspectedTask = computed(() => {
   return liveTasks.value.find((t) => t.id === sel.id) ?? null
 })
 
+const inspectedTaskDriveName = computed(() => {
+  const t = inspectedTask.value
+  if (!t) return ''
+  const drv = drives.value.find((d) => !d.is_temp_share && d.id === t.account_id)
+  if (drv) return drv.name || drv.driver_title || '我的网盘'
+  const acc = accounts.value.find((a) => a.id === t.account_id)
+  return acc?.label || acc?.driver || '我的网盘'
+})
+
 const inspectedFile = computed(() => {
   if (inspectorSelection.value?.kind !== 'file') return null
   return inspectorSelection.value
@@ -354,6 +363,14 @@ async function handleDriveAdded(payload: {
   await loadAll()
   if (payload.accountId) {
     selectedDriveId.value = payload.accountId
+  }
+  selectNav('drives')
+}
+
+async function handleOpenTempDrive(tempDriveId: string) {
+  await loadAll()
+  if (tempDriveId) {
+    selectedDriveId.value = tempDriveId
   }
   selectNav('drives')
 }
@@ -1112,6 +1129,7 @@ onUnmounted(() => {
             />
             <TransfersBackupView
               v-else-if="activeNav === 'transfers'"
+              :drives="drives"
               :accounts="accounts"
               :mounts="mounts"
               :selected-task-id="inspectedTask?.id ?? null"
@@ -1122,13 +1140,15 @@ onUnmounted(() => {
               @select-task="handleSelectTask"
               @task-deleted="handleTaskDeleted"
             />
-            <CryptShareView
+            <ShareView
               v-else-if="activeNav === 'share'"
+              :drives="drives"
               :accounts="accounts"
               :mounts="mounts"
               :free-letters="freeLetters"
               :incoming-share="incomingShare"
               @consume-incoming-share="handleConsumeIncomingShare"
+              @open-temp-drive="handleOpenTempDrive"
               @reload="loadAll"
               @notify="showBanner"
             />
@@ -1137,6 +1157,17 @@ onUnmounted(() => {
               v-model:theme="theme"
               :gateway-addr="preflight?.gateway_addr ?? '127.0.0.1:8730'"
               :vault-status="vaultStatus"
+              :preflight="preflight"
+              :preflight-loading="loading"
+              :probe-summary="probeSummary"
+              :probe-running="probeRunning"
+              :desktop-bridge-ready="desktopBridgeReady"
+              :minimize-to-tray="minimizeToTray"
+              :developer-mode="developerMode"
+              @update:developer-mode="(v) => (developerMode = v)"
+              @toggle-minimize-to-tray="toggleMinimizeToTray"
+              @refresh-preflight="loadAll"
+              @run-probes="handleRunProbesFromBanner"
               @notify="showBanner"
               @vault-changed="handleVaultChanged"
             />
@@ -1153,6 +1184,10 @@ onUnmounted(() => {
         >
           <template v-if="inspectedTask">
             <div class="rp-insp-grid">
+              <div class="rp-insp-kv">
+                <span class="rp-insp-kv__k">所属网盘</span>
+                <span class="rp-insp-kv__v">{{ inspectedTaskDriveName }}</span>
+              </div>
               <div class="rp-insp-kv">
                 <span class="rp-insp-kv__k">当前状态</span>
                 <span class="rp-insp-kv__v">{{ taskStatusLabel(inspectedTask.status) }}</span>

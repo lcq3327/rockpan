@@ -1,17 +1,25 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch, type Component } from 'vue'
 import {
   Activity,
+  Check,
+  Code2,
   Copy,
+  Download,
+  ExternalLink,
+  FileArchive,
   KeyRound,
   Link2,
   Lock,
+  Palette,
   Play,
   QrCode,
   RefreshCw,
   Save,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
+  Stethoscope,
   Trash2,
   Wifi
 } from 'lucide-vue-next'
@@ -22,6 +30,10 @@ import {
   type LANGatewayStatus,
   type PairedPeerItem,
   type PairQRCreateResponse,
+  type PreflightItem,
+  type PreflightResponse,
+  type ProbesSummaryResponse,
+  type ROMGuideItem,
   type VaultStatusResponse
 } from '../api/client'
 import RpInsetList from '../components/RpInsetList.vue'
@@ -31,19 +43,50 @@ import RpSheet from '../components/RpSheet.vue'
 import RpSwitch from '../components/RpSwitch.vue'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
+type SettingsGroupKey = 'general' | 'security' | 'lan' | 'external' | 'diagnostics' | 'advanced'
+
+interface SettingsGroupSpec {
+  key: SettingsGroupKey
+  label: string
+  desc: string
+  icon: Component
+}
+
+const SETTINGS_GROUPS: SettingsGroupSpec[] = [
+  { key: 'general', label: '外观与通用', desc: '主题色阶、托盘常驻与开源许可', icon: Palette },
+  { key: 'security', label: '安全与保险箱', desc: '主密码双因子与云端防误删护栏', icon: ShieldCheck },
+  { key: 'lan', label: '跨端与局域网', desc: '私网共享开关与设备扫码配对', icon: Wifi },
+  { key: 'external', label: '下载与播放', desc: 'Aria2 / Motrix 与外部播放器', icon: Download },
+  { key: 'diagnostics', label: '系统体检与诊断', desc: '挂载自检、探针巡检与诊断包', icon: Stethoscope },
+  { key: 'advanced', label: '高级（开发者）', desc: '开发者模式与原始调试凭据入口', icon: Code2 }
+]
 
 const props = defineProps<{
   theme: ThemeMode
   gatewayAddr: string
   vaultStatus?: VaultStatusResponse | null
+  preflight?: PreflightResponse | null
+  preflightLoading?: boolean
+  probeSummary?: ProbesSummaryResponse | null
+  probeRunning?: boolean
+  desktopBridgeReady?: boolean
+  minimizeToTray?: boolean
+  developerMode?: boolean
 }>()
 
 const emit = defineEmits<{
   'update:theme': [mode: ThemeMode]
+  'update:developerMode': [enabled: boolean]
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
   vaultChanged: [status: VaultStatusResponse]
+  toggleMinimizeToTray: []
+  refreshPreflight: []
+  runProbes: []
 }>()
 
+const activeGroup = ref<SettingsGroupKey>('general')
+
+// 跨端局域网 WebDAV 与配对状态
 const lanCandidates = ref<string[]>([])
 const selectedTargetURL = ref('')
 const pairLabel = ref('我的电脑 RockPan')
@@ -54,7 +97,6 @@ const pairInputText = ref('')
 const pairedPeers = ref<PairedPeerItem[]>([])
 const busy = ref(false)
 
-// 可信局域网 WebDAV 动态开关与 AGPL SOURCE-CODE.txt 状态
 const lanStatus = ref<LANGatewayStatus | null>(null)
 const lanBindIP = ref('')
 const lanPort = ref(8730)
@@ -70,7 +112,7 @@ const lanBindCandidates = computed(() => {
   return ips
 })
 
-// 外部下载器 RPC 与桌面播放器联动配置
+// 外部下载器 RPC 与播放器配置
 const extEndpoint = ref('http://127.0.0.1:16800/jsonrpc')
 const extSecret = ref('')
 const extHasSecret = ref(false)
@@ -85,11 +127,11 @@ const extPresets = ref<ExternalRPCPresetItem[]>([
 const extOS = ref('windows')
 const extBusy = ref(false)
 
-// 云端轻维护删除二次门控开关 (D-017 默认关闭)
+// 云端轻维护防误删开关
 const vfsAllowDelete = ref(false)
 const vfsSettingBusy = ref(false)
 
-// 主密码双因子保险箱管理 (D-017)
+// 主密码双因子保险箱管理
 const localVaultStatus = ref<VaultStatusResponse | null>(null)
 const effectiveVaultStatus = computed(() => props.vaultStatus ?? localVaultStatus.value)
 const hasMasterPwd = computed(() => Boolean(effectiveVaultStatus.value?.has_master_password))
@@ -102,6 +144,63 @@ const vaultCurPwd = ref('')
 const vaultNewPwd = ref('')
 const vaultConfirmPwd = ref('')
 const vaultBusy = ref(false)
+
+// 系统体检、诊断包与 Android 保活指引
+const localPreflight = ref<PreflightResponse | null>(null)
+const effectivePreflight = computed(() => props.preflight ?? localPreflight.value)
+const copiedKey = ref('')
+const romGuides = ref<ROMGuideItem[]>([])
+const activeVendorKey = ref('xiaomi')
+const hasAndroidHost = computed(() => Boolean(window.RockPanAndroid))
+const selectedGuide = computed(
+  () => romGuides.value.find((g) => g.vendor_key === activeVendorKey.value) ?? romGuides.value[0]
+)
+const localProbeSummary = ref<ProbesSummaryResponse | null>(null)
+const effectiveProbeSummary = computed(() => props.probeSummary ?? localProbeSummary.value)
+const diagExportBusy = ref(false)
+const localProbeBusy = ref(false)
+
+const fixableScript = computed(() => {
+  const rep = effectivePreflight.value
+  if (!rep) return ''
+  return rep.items
+    .filter((i) => (i.status === 'error' || i.status === 'warn') && i.fix_powershell)
+    .map((i) => i.fix_powershell)
+    .join('\n')
+})
+
+// 高级（开发者模式）
+const localDevMode = ref(Boolean(props.developerMode))
+const devModeBusy = ref(false)
+
+watch(
+  () => props.developerMode,
+  (val) => {
+    if (typeof val === 'boolean') {
+      localDevMode.value = val
+    }
+  }
+)
+
+function mapDot(s: PreflightItem['status']): 'ok' | 'degraded' | 'error' | 'idle' {
+  if (s === 'ok') return 'ok'
+  if (s === 'warn') return 'degraded'
+  if (s === 'error') return 'error'
+  return 'idle'
+}
+
+async function copyDiagText(key: string, text: string, label = '修复命令') {
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedKey.value = key
+    emit('notify', 'success', `${label}已复制到剪贴板，请在管理员 PowerShell 中粘贴运行`)
+    setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = ''
+    }, 2000)
+  } catch {
+    emit('notify', 'warn', '当前环境剪贴板受限，请手动选中复制命令')
+  }
+}
 
 async function loadVaultStatus() {
   try {
@@ -148,7 +247,7 @@ async function handleSubmitMasterPassword() {
     if (action === 'enable') {
       emit('notify', 'success', '已开启主密码双因子保护，下次启动将进入锁定解锁屏')
     } else if (action === 'change') {
-      emit('notify', 'success', '主密码已更新并完成 O(1) 密钥信封重封装')
+      emit('notify', 'success', '主密码已更新并完成密匙信封重封装')
     } else {
       emit('notify', 'info', '已关闭主密码双因子保护，恢复平台硬件密钥自动解锁')
     }
@@ -279,8 +378,7 @@ async function handleImportPair() {
   try {
     const res = await api.importPairQR(pairInputText.value.trim())
     pairInputText.value = ''
-    const vfsHint = res.peer.mounted && res.peer.vfs_path ? ` · 已挂载至 ${res.peer.vfs_path}` : ''
-    emit('notify', 'success', `已加密配对至「${res.peer.label}」(${res.peer.dav_url})${vfsHint}`)
+    emit('notify', 'success', `已加密配对至「${res.peer.label}」(${res.peer.dav_url})`)
     await loadPairingState()
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '导入局域网配对码失败')
@@ -336,7 +434,7 @@ async function handleSaveExternalBridge() {
     extDefaultDir.value = res.default_dir
     extPlayerPath.value = res.player_path
     extDetectedPlayers.value = res.detected_players || []
-    emit('notify', 'success', '外部下载器 RPC 与播放器配置已保存（密钥已加密入保险箱）')
+    emit('notify', 'success', '外部下载器与播放器配置已保存（密钥已加密入保险箱）')
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '保存外部联动配置失败')
   } finally {
@@ -351,7 +449,7 @@ async function handleTestExternalRPC() {
       rpc_endpoint: extEndpoint.value.trim(),
       rpc_secret: extSecret.value.trim() || undefined
     })
-    emit('notify', 'success', `RPC 握手成功 (${res.endpoint}) · Aria2 核心版本 ${res.version || '未知'}`)
+    emit('notify', 'success', `RPC 握手成功 (${res.endpoint}) · 内核版本 ${res.version || '未知'}`)
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : 'RPC 连通性测试失败')
   } finally {
@@ -377,7 +475,7 @@ async function handleToggleVFSDelete(nextVal: boolean) {
       emit(
         'notify',
         'warn',
-        '已允许在云端文件浏览器执行删除（删除前仍需完整输入目标名称确认，并记录审计日志）'
+        '已允许在文件工作区执行云端删除（删除前仍须完整输入目标名称二次确认，并记录审计日志）'
       )
     } else {
       emit('notify', 'info', '已恢复关闭云端删除保护，仅保留新建/重命名/移动/复制')
@@ -389,17 +487,122 @@ async function handleToggleVFSDelete(nextVal: boolean) {
   }
 }
 
+async function loadDiagnosticsAndGuides() {
+  try {
+    const [pfRes, pbRes] = await Promise.all([
+      props.preflight ? Promise.resolve(props.preflight) : api.getPreflight().catch(() => null),
+      props.probeSummary
+        ? Promise.resolve(props.probeSummary)
+        : api.getProbesSummary().catch(() => null)
+    ])
+    if (pfRes) localPreflight.value = pfRes
+    if (pbRes) localProbeSummary.value = pbRes
+
+    let mfr = ''
+    let brand = ''
+    const rawDev = window.RockPanAndroid?.getDeviceInfo?.()
+    if (rawDev) {
+      const parsed = JSON.parse(rawDev) as { manufacturer?: string; brand?: string }
+      mfr = parsed.manufacturer || ''
+      brand = parsed.brand || ''
+    }
+    const romRes = await api.getROMGuides({ manufacturer: mfr, brand })
+    romGuides.value = romRes.guides
+    if (romRes.matched?.vendor_key) {
+      activeVendorKey.value = romRes.matched.vendor_key
+    }
+  } catch {
+    // 忽略加载异常
+  }
+}
+
+async function handleRefreshDiagnostics() {
+  emit('refreshPreflight')
+  try {
+    localPreflight.value = await api.getPreflight()
+  } catch {
+    // 交由主界面通知
+  }
+}
+
+async function handleTriggerProbeRun() {
+  emit('runProbes')
+  localProbeBusy.value = true
+  try {
+    localProbeSummary.value = await api.runProbes()
+  } catch {
+    // 主视图已有提示
+  } finally {
+    localProbeBusy.value = false
+  }
+}
+
+async function handleExportDiagnostics() {
+  diagExportBusy.value = true
+  try {
+    const res = await api.exportDiagnosticsZip()
+    emit('notify', 'success', `已导出脱敏诊断包：${res.filename}（${res.size_bytes} 字节）`)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '导出脱敏诊断包失败')
+  } finally {
+    diagExportBusy.value = false
+  }
+}
+
+function openAndroidKeepAliveSettings() {
+  const g = selectedGuide.value
+  if (!g || !window.RockPanAndroid?.openKeepAliveSettings) return
+  window.RockPanAndroid.hapticTick?.()
+  const ok = window.RockPanAndroid.openKeepAliveSettings(g.primary_intent, g.vendor_component)
+  if (!ok) {
+    emit('notify', 'info', '已打开系统应用设置页，请按下方分步指引调整省电策略')
+  }
+}
+
+async function loadDeveloperMode() {
+  if (typeof props.developerMode === 'boolean') {
+    localDevMode.value = props.developerMode
+    return
+  }
+  try {
+    const res = await api.getDeveloperMode()
+    localDevMode.value = Boolean(res.enabled)
+  } catch {
+    // 默认关闭
+  }
+}
+
+async function handleToggleDeveloperMode(nextVal: boolean) {
+  devModeBusy.value = true
+  try {
+    const res = await api.setDeveloperMode(nextVal)
+    localDevMode.value = Boolean(res.enabled)
+    emit('update:developerMode', localDevMode.value)
+    if (localDevMode.value) {
+      emit('notify', 'info', '已开启开发者模式，「添加网盘」现已允许使用手动填入 Token / JSON 入口')
+    } else {
+      emit('notify', 'info', '已恢复消费级简洁模式，已隐藏手动填入 Token 调试入口')
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '切换开发者模式失败')
+  } finally {
+    devModeBusy.value = false
+  }
+}
+
 onMounted(async () => {
   await Promise.all([
     loadVaultStatus(),
     loadPairingState(),
     loadExternalBridgeSettings(),
-    loadVFSSettings()
+    loadVFSSettings(),
+    loadDiagnosticsAndGuides(),
+    loadDeveloperMode()
   ])
-  // 支持 Android 系统相机扫码唤起 rockpan://pair 深链后经 URL Hash/Query 自动带入
   const params = new URLSearchParams(window.location.search)
   const incomingPair = params.get('pair_uri')
   if (incomingPair) {
+    activeGroup.value = 'lan'
     pairInputText.value = incomingPair
     await handleImportPair()
   }
@@ -410,510 +613,761 @@ onMounted(async () => {
   <div class="rp-view">
     <header class="rp-view__header">
       <div>
-        <h1 class="rp-view__title">偏好设置与安全</h1>
-        <p class="rp-view__subtitle">外观主题、跨端局域网扫码配对、本机隔离策略与开源许可说明</p>
+        <h1 class="rp-view__title">系统设置与安全</h1>
+        <p class="rp-view__subtitle">
+          分组管理外观主题、保险箱安全护栏、局域网协同、外部下载播放、系统体检及开发者模式
+        </p>
       </div>
     </header>
 
-    <RpInsetList title="外观显示">
-      <RpRow title="界面主题模式" subtitle="遵循 Apple HIG 浅色与暗色语义色阶，200ms 平滑过渡">
-        <template #trailing>
-          <select
-            class="rp-select rp-theme-select"
-            aria-label="选择界面主题模式"
-            :value="theme"
-            @change="emit('update:theme', ($event.target as HTMLSelectElement).value as ThemeMode)"
-          >
-            <option value="system">跟随系统 (自动)</option>
-            <option value="light">始终浅色</option>
-            <option value="dark">始终暗色</option>
-          </select>
-        </template>
-      </RpRow>
-    </RpInsetList>
+    <div class="rp-settings-layout">
+      <!-- 左侧分组导航（桌面双栏，窄屏自动折叠为横向分组条） -->
+      <nav class="rp-settings-nav" role="tablist" aria-label="设置分组导航">
+        <button
+          v-for="g in SETTINGS_GROUPS"
+          :id="`settings-tab-${g.key}`"
+          :key="g.key"
+          type="button"
+          role="tab"
+          class="rp-settings-tab"
+          :class="{ 'rp-settings-tab--active': activeGroup === g.key }"
+          :aria-selected="activeGroup === g.key"
+          :aria-controls="activeGroup === g.key ? 'settings-active-panel' : undefined"
+          @click="activeGroup = g.key"
+        >
+          <component :is="g.icon" :size="17" :stroke-width="1.6" class="rp-settings-tab__icon" />
+          <span class="rp-settings-tab__text">
+            <span class="rp-settings-tab__label">{{ g.label }}</span>
+            <span class="rp-settings-tab__desc">{{ g.desc }}</span>
+          </span>
+        </button>
+      </nav>
 
-    <!-- D-017：Vault 主密码双因子保险箱开关、O(1) 改密与立即锁定 -->
-    <RpInsetList
-      title="主密码双因子保险箱 (D-017)"
-      footer="开启后，每次启动 RockPan 需先输入主密码解封 DEK 后才激活自动挂载；修改主密码仅 O(1) 重封装 DEK，不重写账号凭据，主密码永不落盘。"
-    >
-      <RpRow
-        :title="hasMasterPwd ? '主密码双因子保护：已开启' : '主密码双因子保护：未开启'"
-        :subtitle="
-          hasMasterPwd
-            ? '重启或手动锁定后需输入主密码解锁；也支持通过环境变量 ROCKPAN_MASTER_PASSWORD 无头自动解封'
-            : '当前仅使用本机平台硬件密钥（DPAPI / Keystore / Keyfile）自动解锁，建议为高敏感网盘开启主密码'
-        "
-        :status-dot="hasMasterPwd ? 'ok' : 'idle'"
+      <!-- 右侧当前分组内容面板 -->
+      <div
+        id="settings-active-panel"
+        class="rp-settings-panel"
+        role="tabpanel"
+        :aria-labelledby="`settings-tab-${activeGroup}`"
       >
-        <template #icon>
-          <ShieldCheck :size="18" :stroke-width="1.6" />
-        </template>
-        <template v-if="hasMasterPwd" #trailing>
-          <button
-            type="button"
-            class="rp-btn rp-btn--secondary"
-            :disabled="vaultBusy"
-            aria-label="立即锁定保险箱"
-            @click="handleLockVaultNow"
-          >
-            <Lock :size="15" :stroke-width="1.5" />
-            <span>立即锁定</span>
-          </button>
-        </template>
-      </RpRow>
+        <!-- 分组一：外观与通用 -->
+        <template v-if="activeGroup === 'general'">
+          <RpInsetList title="外观显示与窗口行为">
+            <RpRow title="界面主题模式" subtitle="遵循原生级语义浅色与暗色对比色阶，200ms 平滑过渡">
+              <template #trailing>
+                <select
+                  class="rp-select rp-theme-select"
+                  aria-label="选择界面主题模式"
+                  :value="theme"
+                  @change="emit('update:theme', ($event.target as HTMLSelectElement).value as ThemeMode)"
+                >
+                  <option value="system">跟随系统（自动）</option>
+                  <option value="light">始终浅色</option>
+                  <option value="dark">始终暗色</option>
+                </select>
+              </template>
+            </RpRow>
 
-      <form class="rp-pair-panel" @submit.prevent="handleSubmitMasterPassword">
-        <div v-if="hasMasterPwd" class="rp-vault-seg-wrap">
-          <RpSegmented
-            :model-value="vaultActionTab"
-            :options="vaultSegOptions"
-            aria-label="选择主密码操作类型"
-            :disabled="vaultBusy"
-            @update:model-value="(val) => (vaultActionTab = val as 'change' | 'disable')"
-          />
-        </div>
-
-        <div class="rp-pair-panel__row">
-          <div v-if="hasMasterPwd" class="rp-pair-panel__field">
-            <label class="rp-label" for="vault-cur-pwd">当前主密码</label>
-            <input
-              id="vault-cur-pwd"
-              v-model="vaultCurPwd"
-              type="password"
-              class="rp-input"
-              autocomplete="current-password"
-              placeholder="请输入当前主密码"
-              :disabled="vaultBusy"
-            />
-          </div>
-
-          <template v-if="!hasMasterPwd || vaultActionTab === 'change'">
-            <div class="rp-pair-panel__field">
-              <label class="rp-label" for="vault-new-pwd">
-                {{ hasMasterPwd ? '新主密码（≥8 位）' : '设置主密码（≥8 位）' }}
-              </label>
-              <input
-                id="vault-new-pwd"
-                v-model="vaultNewPwd"
-                type="password"
-                class="rp-input"
-                autocomplete="new-password"
-                placeholder="至少 8 位字符（建议字母+数字+符号）"
-                :disabled="vaultBusy"
-              />
-            </div>
-            <div class="rp-pair-panel__field">
-              <label class="rp-label" for="vault-confirm-pwd">确认主密码</label>
-              <input
-                id="vault-confirm-pwd"
-                v-model="vaultConfirmPwd"
-                type="password"
-                class="rp-input"
-                autocomplete="new-password"
-                placeholder="再次输入以确认"
-                :disabled="vaultBusy"
-              />
-            </div>
-          </template>
-        </div>
-
-        <p v-if="hasMasterPwd && vaultActionTab === 'disable'" class="rp-hint rp-vault-warn">
-          关闭主密码后，本机将退回仅靠操作系统当前登录凭据自动解锁模式。
-        </p>
-
-        <div class="rp-pair-panel__actions">
-          <button
-            type="submit"
-            class="rp-btn"
-            :class="hasMasterPwd && vaultActionTab === 'disable' ? 'rp-btn--ghost' : 'rp-btn--primary'"
-            :disabled="vaultBusy"
-          >
-            <KeyRound :size="15" :stroke-width="1.5" />
-            <span>
-              {{
-                !hasMasterPwd
-                  ? '开启主密码保护'
-                  : vaultActionTab === 'change'
-                    ? '保存新主密码'
-                    : '确认关闭主密码'
-              }}
-            </span>
-          </button>
-        </div>
-      </form>
-    </RpInsetList>
-
-    <!-- D-016：本机网关 HMAC 免密流 → 外部下载器 RPC 与桌面播放器联动 -->
-    <RpInsetList
-      title="外部下载器与播放器联动 (D-016)"
-      footer="推送任务均通过本机 127.0.0.1 6 小时 HMAC 免密中继流投递，由 RockPan 内核代持 Cookie/UA 与限流退避，彻底避免直链 403；RPC 密钥由 Vault 加密存储。"
-    >
-      <div class="rp-pair-panel">
-        <div class="rp-ext-presets">
-          <span class="rp-label">快捷端口预设</span>
-          <div class="rp-ext-presets__chips">
-            <button
-              v-for="p in extPresets"
-              :key="p.id"
-              type="button"
-              class="rp-chip-btn"
-              :class="{ 'rp-chip-btn--active': extEndpoint.trim() === p.rpc_endpoint }"
-              @click="extEndpoint = p.rpc_endpoint"
+            <RpRow
+              v-if="desktopBridgeReady"
+              title="点击关闭按钮时收进系统托盘"
+              subtitle="开启后关闭主窗口将最小化到右下角托盘继续维持盘符挂载与断点传输"
+              :status-dot="minimizeToTray ? 'ok' : 'idle'"
             >
-              {{ p.label }}
-            </button>
-          </div>
-        </div>
+              <template #trailing>
+                <RpSwitch
+                  :model-value="Boolean(minimizeToTray)"
+                  label="切换关闭按钮最小化到系统托盘"
+                  @update:model-value="emit('toggleMinimizeToTray')"
+                />
+              </template>
+            </RpRow>
+          </RpInsetList>
 
-        <div class="rp-pair-panel__row">
-          <div class="rp-pair-panel__field">
-            <label class="rp-label" for="ext-rpc-url">Aria2 / Motrix JSON-RPC 地址</label>
-            <input
-              id="ext-rpc-url"
-              v-model="extEndpoint"
-              class="rp-input rp-input--mono"
-              placeholder="http://127.0.0.1:16800/jsonrpc"
+          <RpInsetList title="关于与开源合规">
+            <RpRow
+              title="RockPan 统一网盘挂载客户端 (Windows / Linux / Android)"
+              subtitle="许可证：GNU AGPL-3.0 · 底层驱动基于 OpenList v4.2.10 公开派生分支"
             />
-          </div>
-          <div class="rp-pair-panel__field">
-            <label class="rp-label" for="ext-rpc-secret">
-              RPC 密钥 (Token)
-              <span v-if="extHasSecret && !extClearSecret" class="rp-secret-badge">
-                已由 Vault 加密保存
-              </span>
-            </label>
-            <div class="rp-ext-secret-row">
-              <input
-                id="ext-rpc-secret"
-                v-model="extSecret"
-                type="password"
-                class="rp-input rp-input--mono"
-                :placeholder="extHasSecret ? '已加密留存（留空沿用原密钥，输入则覆盖）' : '可选，未设密钥请留空'"
-                @input="extClearSecret = false"
-              />
+          </RpInsetList>
+        </template>
+
+        <!-- 分组二：安全与保险箱 -->
+        <template v-else-if="activeGroup === 'security'">
+          <RpInsetList
+            title="主密码双因子保险箱"
+            footer="开启后，每次启动 RockPan 需先输入主密码解锁加密密钥才恢复自动挂载；修改主密码采用 O(1) 密匙信封重封装，主密码永不落盘。"
+          >
+            <RpRow
+              :title="hasMasterPwd ? '主密码双因子保护：已开启' : '主密码双因子保护：未开启'"
+              :subtitle="
+                hasMasterPwd
+                  ? '重启或手动锁定后需输入主密码解锁；也支持通过环境变量 ROCKPAN_MASTER_PASSWORD 无头解封'
+                  : '当前仅依赖本机系统硬件密钥（DPAPI / Android Keystore / 0600 Keyfile）自动解锁'
+              "
+              :status-dot="hasMasterPwd ? 'ok' : 'idle'"
+            >
+              <template #icon>
+                <ShieldCheck :size="18" :stroke-width="1.6" />
+              </template>
+              <template v-if="hasMasterPwd" #trailing>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary"
+                  :disabled="vaultBusy"
+                  aria-label="立即锁定保险箱"
+                  @click="handleLockVaultNow"
+                >
+                  <Lock :size="15" :stroke-width="1.5" />
+                  <span>立即锁定</span>
+                </button>
+              </template>
+            </RpRow>
+
+            <form class="rp-pair-panel" @submit.prevent="handleSubmitMasterPassword">
+              <div v-if="hasMasterPwd" class="rp-vault-seg-wrap">
+                <RpSegmented
+                  :model-value="vaultActionTab"
+                  :options="vaultSegOptions"
+                  aria-label="选择主密码操作类型"
+                  :disabled="vaultBusy"
+                  @update:model-value="(val) => (vaultActionTab = val as 'change' | 'disable')"
+                />
+              </div>
+
+              <div class="rp-pair-panel__row">
+                <div v-if="hasMasterPwd" class="rp-pair-panel__field">
+                  <label class="rp-label" for="vault-cur-pwd">当前主密码</label>
+                  <input
+                    id="vault-cur-pwd"
+                    v-model="vaultCurPwd"
+                    type="password"
+                    class="rp-input"
+                    autocomplete="current-password"
+                    placeholder="请输入当前主密码"
+                    :disabled="vaultBusy"
+                  />
+                </div>
+
+                <template v-if="!hasMasterPwd || vaultActionTab === 'change'">
+                  <div class="rp-pair-panel__field">
+                    <label class="rp-label" for="vault-new-pwd">
+                      {{ hasMasterPwd ? '新主密码（≥8 位）' : '设置主密码（≥8 位）' }}
+                    </label>
+                    <input
+                      id="vault-new-pwd"
+                      v-model="vaultNewPwd"
+                      type="password"
+                      class="rp-input"
+                      autocomplete="new-password"
+                      placeholder="至少 8 位字符（建议字母+数字+符号）"
+                      :disabled="vaultBusy"
+                    />
+                  </div>
+                  <div class="rp-pair-panel__field">
+                    <label class="rp-label" for="vault-confirm-pwd">确认主密码</label>
+                    <input
+                      id="vault-confirm-pwd"
+                      v-model="vaultConfirmPwd"
+                      type="password"
+                      class="rp-input"
+                      autocomplete="new-password"
+                      placeholder="再次输入以确认"
+                      :disabled="vaultBusy"
+                    />
+                  </div>
+                </template>
+              </div>
+
+              <p v-if="hasMasterPwd && vaultActionTab === 'disable'" class="rp-hint rp-vault-warn">
+                关闭主密码后，本机将退回仅靠当前系统登录凭据自动解锁模式。
+              </p>
+
+              <div class="rp-pair-panel__actions">
+                <button
+                  type="submit"
+                  class="rp-btn"
+                  :class="hasMasterPwd && vaultActionTab === 'disable' ? 'rp-btn--ghost' : 'rp-btn--primary'"
+                  :disabled="vaultBusy"
+                >
+                  <KeyRound :size="15" :stroke-width="1.5" />
+                  <span>
+                    {{
+                      !hasMasterPwd
+                        ? '开启主密码保护'
+                        : vaultActionTab === 'change'
+                          ? '保存新主密码'
+                          : '确认关闭主密码'
+                    }}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </RpInsetList>
+
+          <RpInsetList title="云端防误删护栏">
+            <RpRow
+              title="允许在软件内删除云端文件或文件夹"
+              :subtitle="
+                vfsAllowDelete
+                  ? '已开启（高风险）：执行删除前仍须完整输入目标名称二次确认，操作写入脱敏审计记录'
+                  : '默认关闭（防误删护栏）：仅允许在文件工作区执行新建、重命名、移动与跨盘复制'
+              "
+              :status-dot="vfsAllowDelete ? 'degraded' : 'ok'"
+            >
+              <template #icon>
+                <Trash2 :size="18" :stroke-width="1.6" />
+              </template>
+              <template #trailing>
+                <RpSwitch
+                  :model-value="vfsAllowDelete"
+                  :disabled="vfsSettingBusy"
+                  label="允许在文件工作区删除云端文件或文件夹"
+                  @update:model-value="handleToggleVFSDelete"
+                />
+              </template>
+            </RpRow>
+          </RpInsetList>
+
+          <RpInsetList title="安全与隐私红线（默认强锁定）">
+            <RpRow
+              title="三层凭据加密保险箱"
+              subtitle="Argon2id + 平台硬件密钥 + AES-256-GCM(AAD)，零明文落盘与日志脱敏"
+              status-dot="ok"
+            />
+            <RpRow
+              title="第三方在线令牌服务硬拦截"
+              subtitle="传输层默认阻断非授权外发与明文请求；官方通道仅使用构建注入或个人授权凭据"
+              status-dot="ok"
+            />
+            <RpRow
+              title="本机回环鉴权隔离"
+              :subtitle="`本机服务 (${gatewayAddr}) 与界面桥接层均绑定 127.0.0.1 并校验随机会话凭据`"
+              status-dot="ok"
+            />
+          </RpInsetList>
+        </template>
+
+        <!-- 分组三：跨端与局域网 -->
+        <template v-else-if="activeGroup === 'lan'">
+          <RpInsetList
+            title="跨端协同：局域网 WebDAV 与设备扫码配对"
+            footer="局域网共享仅允许绑定 RFC1918 私网或 Tailscale (100.64/10) IP，须配合 ≥12 位强共享口令。"
+          >
+            <RpRow
+              title="可信局域网 WebDAV 共享"
+              :subtitle="
+                lanEffectiveEnabled
+                  ? `运行中：${lanStatus?.base_url}（根目录已挂载只读 ${lanStatus?.source_code_path || '/SOURCE-CODE.txt'}）`
+                  : '当前仅允许本机 127.0.0.1 访问，开启后可供同局域网设备访问'
+              "
+              :status-dot="lanEffectiveEnabled ? 'ok' : 'idle'"
+            >
+              <template #icon>
+                <Wifi :size="18" :stroke-width="1.6" />
+              </template>
+              <template #trailing>
+                <RpSwitch
+                  :model-value="lanEffectiveEnabled"
+                  :disabled="lanBusy"
+                  label="切换可信局域网 WebDAV 共享"
+                  @update:model-value="handleToggleLAN"
+                />
+              </template>
+            </RpRow>
+
+            <div class="rp-agpl-notice" role="status" aria-live="polite">
+              <ShieldAlert :size="16" :stroke-width="1.6" class="rp-agpl-notice__icon" />
+              <div class="rp-agpl-notice__body">
+                <div class="rp-agpl-notice__title">AGPL-3.0 网络服务源码义务（固定提示）</div>
+                <p class="rp-agpl-notice__text">
+                  {{
+                    lanStatus?.source_code_notice ||
+                    '开启局域网 WebDAV 共享后，根目录将自动暴露只读文件 /SOURCE-CODE.txt（含仓库地址、开源许可与当前版本号）。'
+                  }}
+                </p>
+              </div>
+            </div>
+
+            <div class="rp-pair-panel">
+              <div class="rp-pair-panel__row">
+                <div class="rp-pair-panel__field">
+                  <label class="rp-label" for="lan-bind-ip">绑定私网 IP（仅限内网 / Tailscale）</label>
+                  <select
+                    id="lan-bind-ip"
+                    v-model="lanBindIP"
+                    class="rp-select rp-input--mono"
+                    :disabled="lanBusy"
+                    aria-label="选择局域网 WebDAV 绑定私网 IP"
+                  >
+                    <option v-if="lanBindCandidates.length === 0" value="">未检测到活跃私网网卡</option>
+                    <option v-for="ip in lanBindCandidates" :key="ip" :value="ip">{{ ip }}</option>
+                  </select>
+                </div>
+                <div class="rp-pair-panel__field">
+                  <label class="rp-label" for="lan-port-in">监听端口</label>
+                  <input
+                    id="lan-port-in"
+                    v-model.number="lanPort"
+                    type="number"
+                    min="1"
+                    max="65535"
+                    class="rp-input rp-input--mono"
+                    :disabled="lanBusy"
+                  />
+                </div>
+                <div class="rp-pair-panel__field">
+                  <label class="rp-label" for="lan-pass-in">
+                    共享访问口令（≥12 位）
+                    <span v-if="lanStatus?.has_credential" class="rp-secret-badge">
+                      已由保险箱托管
+                    </span>
+                  </label>
+                  <input
+                    id="lan-pass-in"
+                    v-model="lanPassphrase"
+                    type="password"
+                    class="rp-input rp-input--mono"
+                    :disabled="lanBusy"
+                    :placeholder="
+                      lanStatus?.has_credential
+                        ? '留空沿用当前强凭据（输入至少 12 位则更新）'
+                        : '留空自动生成 32 位高熵随机凭据'
+                    "
+                  />
+                </div>
+              </div>
+              <div class="rp-pair-panel__actions">
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary"
+                  :disabled="lanBusy || !lanBindIP"
+                  @click="applyLANGatewayConfig(true, false)"
+                >
+                  <Save :size="15" :stroke-width="1.5" />
+                  <span>{{ lanEffectiveEnabled ? '应用并重启局域网监听' : '按所选私网 IP 开启共享' }}</span>
+                </button>
+                <button
+                  v-if="lanEffectiveEnabled"
+                  type="button"
+                  class="rp-btn rp-btn--ghost"
+                  :disabled="lanBusy"
+                  @click="applyLANGatewayConfig(true, true)"
+                >
+                  <RefreshCw :size="15" :stroke-width="1.5" />
+                  <span>轮换随机强口令</span>
+                </button>
+              </div>
+
+              <div class="rp-pair-panel__divider" />
+
+              <div class="rp-pair-panel__row">
+                <div class="rp-pair-panel__field">
+                  <label class="rp-label" for="pair-url-in">配对二维码目标地址</label>
+                  <input
+                    id="pair-url-in"
+                    v-model="selectedTargetURL"
+                    list="lan-url-candidates"
+                    class="rp-input rp-input--mono"
+                    placeholder="http://192.168.1.x:8730/"
+                  />
+                  <datalist id="lan-url-candidates">
+                    <option v-for="u in lanCandidates" :key="u" :value="u" />
+                  </datalist>
+                </div>
+                <div class="rp-pair-panel__field">
+                  <label class="rp-label" for="pair-lbl-in">设备备注名称</label>
+                  <input
+                    id="pair-lbl-in"
+                    v-model="pairLabel"
+                    class="rp-input"
+                    placeholder="例如：书房台式机"
+                  />
+                </div>
+              </div>
+              <div class="rp-pair-panel__actions rp-pair-panel__actions--wrap">
+                <label class="rp-check-inline">
+                  <input v-model="pairReadOnly" type="checkbox" />
+                  <span>对端默认以只读接入（保护本机云盘防误改）</span>
+                </label>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--primary"
+                  :disabled="busy"
+                  @click="handleGeneratePairQR"
+                >
+                  <QrCode :size="16" :stroke-width="1.5" />
+                  <span>生成手机扫码配对二维码</span>
+                </button>
+              </div>
+
+              <div class="rp-pair-panel__divider" />
+
+              <div class="rp-pair-panel__import">
+                <label class="rp-label" for="pair-import-in">
+                  导入其他设备配对码（导入后直接出现在设备列表与工作区中）
+                </label>
+                <div class="rp-pair-panel__import-row">
+                  <input
+                    id="pair-import-in"
+                    v-model="pairInputText"
+                    class="rp-input rp-input--mono"
+                    placeholder="粘贴 rockpan://pair?v=1&..."
+                  />
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--secondary"
+                    :disabled="busy"
+                    @click="handleImportPair"
+                  >
+                    <Link2 :size="16" :stroke-width="1.5" />
+                    <span>验证并连接</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <RpRow
+              v-for="peer in pairedPeers"
+              :key="peer.id"
+              :title="peer.label"
+              :subtitle="`${peer.dav_url} · ${peer.read_only ? '只读' : '可读写'} · ${peer.mounted ? '已连接可用' : '离线待重连'}`"
+              :status-dot="peer.mounted ? 'ok' : 'idle'"
+            >
+              <template #trailing>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--danger-text"
+                  :aria-label="`移除配对设备 ${peer.label}`"
+                  @click="handleRemovePeer(peer)"
+                >
+                  <Trash2 :size="15" :stroke-width="1.5" />
+                  <span>移除</span>
+                </button>
+              </template>
+            </RpRow>
+          </RpInsetList>
+        </template>
+
+        <!-- 分组四：下载与播放 -->
+        <template v-else-if="activeGroup === 'external'">
+          <RpInsetList
+            title="外部下载器 RPC 与桌面播放器联动"
+            footer="推送任务均经本机 127.0.0.1 6 小时签名中继流投递，由 RockPan 内核统一代持鉴权与限流退避，避免直链 403；RPC 密钥由保险箱加密存储。"
+          >
+            <div class="rp-pair-panel">
+              <div class="rp-ext-presets">
+                <span class="rp-label">快捷端口预设</span>
+                <div class="rp-ext-presets__chips">
+                  <button
+                    v-for="p in extPresets"
+                    :key="p.id"
+                    type="button"
+                    class="rp-chip-btn"
+                    :class="{ 'rp-chip-btn--active': extEndpoint.trim() === p.rpc_endpoint }"
+                    @click="extEndpoint = p.rpc_endpoint"
+                  >
+                    {{ p.label }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="rp-pair-panel__row">
+                <div class="rp-pair-panel__field">
+                  <label class="rp-label" for="ext-rpc-url">Aria2 / Motrix JSON-RPC 地址</label>
+                  <input
+                    id="ext-rpc-url"
+                    v-model="extEndpoint"
+                    class="rp-input rp-input--mono"
+                    placeholder="http://127.0.0.1:16800/jsonrpc"
+                  />
+                </div>
+                <div class="rp-pair-panel__field">
+                  <label class="rp-label" for="ext-rpc-secret">
+                    RPC 密钥 (Token)
+                    <span v-if="extHasSecret && !extClearSecret" class="rp-secret-badge">
+                      已加密保存
+                    </span>
+                  </label>
+                  <div class="rp-ext-secret-row">
+                    <input
+                      id="ext-rpc-secret"
+                      v-model="extSecret"
+                      type="password"
+                      class="rp-input rp-input--mono"
+                      :placeholder="extHasSecret ? '已加密留存（留空沿用原密钥，输入则覆盖）' : '可选，未设密钥请留空'"
+                      @input="extClearSecret = false"
+                    />
+                    <button
+                      v-if="extHasSecret"
+                      type="button"
+                      class="rp-btn rp-btn--ghost"
+                      :disabled="extBusy"
+                      @click="extClearSecret = !extClearSecret"
+                    >
+                      {{ extClearSecret ? '撤销清空' : '清空密钥' }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="rp-pair-panel__row">
+                <div class="rp-pair-panel__field">
+                  <label class="rp-label" for="ext-default-dir">外部下载器默认保存目录（可选）</label>
+                  <input
+                    id="ext-default-dir"
+                    v-model="extDefaultDir"
+                    class="rp-input rp-input--mono"
+                    placeholder="留空则使用 Motrix / Aria2 自身默认下载目录"
+                  />
+                </div>
+                <div v-if="extOS !== 'android'" class="rp-pair-panel__field">
+                  <label class="rp-label" for="ext-player-path">首选桌面播放器路径（可选）</label>
+                  <input
+                    id="ext-player-path"
+                    v-model="extPlayerPath"
+                    class="rp-input rp-input--mono"
+                    placeholder="留空自动探测本机 PotPlayer / VLC / MPV"
+                  />
+                </div>
+              </div>
+
+              <div v-if="extOS !== 'android' && extDetectedPlayers.length > 0" class="rp-ext-presets">
+                <span class="rp-label">已探测到的本机播放器（点击填入）</span>
+                <div class="rp-ext-presets__chips">
+                  <button
+                    v-for="pl in extDetectedPlayers"
+                    :key="pl.path"
+                    type="button"
+                    class="rp-chip-btn"
+                    :class="{ 'rp-chip-btn--active': extPlayerPath.trim() === pl.path }"
+                    @click="extPlayerPath = pl.path"
+                  >
+                    <Play :size="13" :stroke-width="1.6" />
+                    <span>{{ pl.name }}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="rp-pair-panel__actions">
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary"
+                  :disabled="extBusy"
+                  @click="handleTestExternalRPC"
+                >
+                  <Activity :size="15" :stroke-width="1.5" />
+                  <span>测试 RPC 连通性</span>
+                </button>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--primary"
+                  :disabled="extBusy"
+                  @click="handleSaveExternalBridge"
+                >
+                  <Save :size="15" :stroke-width="1.5" />
+                  <span>保存外部联动配置</span>
+                </button>
+              </div>
+            </div>
+          </RpInsetList>
+        </template>
+
+        <!-- 分组五：系统体检与诊断 -->
+        <template v-else-if="activeGroup === 'diagnostics'">
+          <RpInsetList
+            title="运行体检与诊断导出"
+            footer="诊断包 .zip 已对所有密钥、Cookie、OAuth 令牌和完整路径进行自动脱敏，可安全用于排查问题。"
+          >
+            <div class="rp-diag-actions">
               <button
-                v-if="extHasSecret"
+                v-if="fixableScript"
                 type="button"
-                class="rp-btn rp-btn--ghost"
-                :disabled="extBusy"
-                @click="extClearSecret = !extClearSecret"
+                class="rp-btn rp-btn--secondary"
+                @click="copyDiagText('all', fixableScript, '全部修复命令')"
               >
-                {{ extClearSecret ? '撤销清空' : '清空密钥' }}
+                <Copy :size="15" :stroke-width="1.5" />
+                <span>一键复制管理员修复脚本</span>
+              </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary"
+                :disabled="preflightLoading"
+                @click="handleRefreshDiagnostics"
+              >
+                <RefreshCw :size="15" :stroke-width="1.5" />
+                <span>重新体检</span>
+              </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary"
+                :disabled="probeRunning || localProbeBusy"
+                @click="handleTriggerProbeRun"
+              >
+                <Activity :size="15" :stroke-width="1.5" />
+                <span>{{ probeRunning || localProbeBusy ? '巡检中…' : '一键巡检探针' }}</span>
+              </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--primary"
+                :disabled="diagExportBusy"
+                @click="handleExportDiagnostics"
+              >
+                <FileArchive :size="15" :stroke-width="1.5" />
+                <span>{{ diagExportBusy ? '正在打包…' : '导出脱敏诊断包 (.zip)' }}</span>
               </button>
             </div>
-          </div>
-        </div>
 
-        <div class="rp-pair-panel__row">
-          <div class="rp-pair-panel__field">
-            <label class="rp-label" for="ext-default-dir">外部下载器默认保存目录（可选）</label>
-            <input
-              id="ext-default-dir"
-              v-model="extDefaultDir"
-              class="rp-input rp-input--mono"
-              placeholder="留空则使用 Motrix / Aria2 自身默认下载目录"
-            />
-          </div>
-          <div v-if="extOS !== 'android'" class="rp-pair-panel__field">
-            <label class="rp-label" for="ext-player-path">首选桌面播放器路径（可选）</label>
-            <input
-              id="ext-player-path"
-              v-model="extPlayerPath"
-              class="rp-input rp-input--mono"
-              placeholder="留空自动探测本机 PotPlayer / VLC / MPV"
-            />
-          </div>
-        </div>
+            <template v-if="effectivePreflight">
+              <RpRow
+                title="本机鉴权服务"
+                :subtitle="`监听于 ${effectivePreflight.gateway_addr}（仅本机回环访问，随机会话保护）`"
+                status-dot="ok"
+              >
+                <template #trailing>
+                  <span class="rp-badge rp-badge--ok">运行中</span>
+                </template>
+              </RpRow>
+              <RpRow
+                title="网盘与本地盘符状态"
+                :subtitle="`已托管 ${effectivePreflight.accounts_count} 个网盘 · 当前已开启 ${effectivePreflight.active_mounts_count} 个本地盘符`"
+                :status-dot="effectivePreflight.active_mounts_count > 0 ? 'ok' : 'idle'"
+              />
+            </template>
 
-        <div v-if="extOS !== 'android' && extDetectedPlayers.length > 0" class="rp-ext-presets">
-          <span class="rp-label">已探测到的本机播放器（点击填入）</span>
-          <div class="rp-ext-presets__chips">
-            <button
-              v-for="pl in extDetectedPlayers"
-              :key="pl.path"
-              type="button"
-              class="rp-chip-btn"
-              :class="{ 'rp-chip-btn--active': extPlayerPath.trim() === pl.path }"
-              @click="extPlayerPath = pl.path"
-            >
-              <Play :size="13" :stroke-width="1.6" />
-              <span>{{ pl.name }}</span>
-            </button>
-          </div>
-        </div>
+            <template v-if="effectiveProbeSummary">
+              <RpRow
+                title="后台健康探针摘要"
+                :subtitle="
+                  effectiveProbeSummary.alert_count > 0
+                    ? `共监测 ${effectiveProbeSummary.items.length} 个网盘，发现 ${effectiveProbeSummary.alert_count} 个异常预警`
+                    : `共监测 ${effectiveProbeSummary.items.length} 个网盘，全部授权与网络连通正常`
+                "
+                :status-dot="effectiveProbeSummary.alert_count > 0 ? 'degraded' : 'ok'"
+              />
+            </template>
+          </RpInsetList>
 
-        <div class="rp-pair-panel__actions">
-          <button
-            type="button"
-            class="rp-btn rp-btn--secondary"
-            :disabled="extBusy"
-            @click="handleTestExternalRPC"
+          <RpInsetList
+            :title="effectivePreflight?.os === 'android' ? 'Android 挂载与保活检查' : '本机挂载前置检查'"
+            footer="超过 4GB 的原盘视频可直接点击工作区右侧「外部播放」，通过本机直连流流畅拖动无需等待下载完。"
+            :loading="Boolean(preflightLoading && !effectivePreflight)"
+            :empty="!effectivePreflight || effectivePreflight.items.length === 0"
+            empty-text="尚未获取到系统环境体检项"
           >
-            <Activity :size="15" :stroke-width="1.5" />
-            <span>测试 RPC 连通性</span>
-          </button>
-          <button
-            type="button"
-            class="rp-btn rp-btn--primary"
-            :disabled="extBusy"
-            @click="handleSaveExternalBridge"
+            <template v-if="effectivePreflight">
+              <RpRow
+                v-for="item in effectivePreflight.items"
+                :key="item.key"
+                :title="item.title"
+                :subtitle="`${item.message}（当前：${item.current}｜建议：${item.recommended}）`"
+                :status-dot="mapDot(item.status)"
+              >
+                <template #trailing>
+                  <button
+                    v-if="(item.status === 'error' || item.status === 'warn') && item.fix_powershell"
+                    type="button"
+                    class="rp-btn rp-btn--ghost"
+                    :aria-label="copiedKey === item.key ? `已复制：${item.title}` : `复制命令：${item.title}`"
+                    @click="copyDiagText(item.key, item.fix_powershell)"
+                  >
+                    <Check v-if="copiedKey === item.key" :size="16" :stroke-width="1.5" />
+                    <Copy v-else :size="16" :stroke-width="1.5" />
+                    <span>{{ copiedKey === item.key ? '已复制' : '复制命令' }}</span>
+                  </button>
+                  <span
+                    v-else
+                    class="rp-badge"
+                    :class="item.status === 'ok' ? 'rp-badge--ok' : 'rp-badge--neutral'"
+                  >
+                    {{ item.status === 'ok' ? '就绪' : '正常' }}
+                  </span>
+                </template>
+              </RpRow>
+            </template>
+          </RpInsetList>
+
+          <RpInsetList
+            v-if="romGuides.length > 0"
+            title="Android 分机型后台保活向导（WPS / 微信文件选择不断流）"
+            :footer="selectedGuide?.summary"
           >
-            <Save :size="15" :stroke-width="1.5" />
-            <span>保存外部联动配置</span>
-          </button>
-        </div>
-      </div>
-    </RpInsetList>
+            <div class="rp-vendor-bar" role="tablist" aria-label="选择手机厂商查看保活步骤">
+              <button
+                v-for="g in romGuides"
+                :key="g.vendor_key"
+                type="button"
+                role="tab"
+                class="rp-vendor-pill"
+                :class="{ 'rp-vendor-pill--active': activeVendorKey === g.vendor_key }"
+                :aria-selected="activeVendorKey === g.vendor_key"
+                @click="activeVendorKey = g.vendor_key"
+              >
+                <Smartphone :size="14" :stroke-width="1.6" />
+                <span>{{ g.display_name.split('（')[0] }}</span>
+              </button>
+            </div>
 
-    <!-- 设计方案 §11.5 & D-017：可信局域网 WebDAV 动态开关、AGPL SOURCE-CODE.txt 与配对挂入 VFS -->
-    <RpInsetList
-      title="跨端协同：局域网 WebDAV 与手机扫码配对 (D-017)"
-      footer="安全与合规：局域网共享严格绑定选定的 RFC1918 私网或 Tailscale (100.64/10) IP（严禁裸绑全网通配地址），需 ≥12 位强 BasicAuth 凭据；配对节点将自动以 WebDav 驱动挂入本机 VFS。"
-    >
-      <RpRow
-        title="可信局域网 WebDAV 共享"
-        :subtitle="
-          lanEffectiveEnabled
-            ? `运行中：${lanStatus?.base_url}（已自动挂载只读 ${lanStatus?.source_code_path || '/SOURCE-CODE.txt'}）`
-            : '当前仅允许本机 127.0.0.1 访问，开启后可供同局域网或 Tailscale 设备挂载读取'
-        "
-        :status-dot="lanEffectiveEnabled ? 'ok' : 'idle'"
-      >
-        <template #icon>
-          <Wifi :size="18" :stroke-width="1.6" />
+            <template v-if="selectedGuide">
+              <RpRow
+                v-for="(stepText, idx) in selectedGuide.steps"
+                :key="`${selectedGuide.vendor_key}-${idx}`"
+                :title="`第 ${idx + 1} 步`"
+                :subtitle="stepText"
+                status-dot="ok"
+              />
+              <RpRow
+                v-if="hasAndroidHost"
+                title="快捷跳转系统省电与自启动设置"
+                :subtitle="selectedGuide.display_name"
+              >
+                <template #trailing>
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--primary"
+                    aria-label="打开当前手机系统省电策略设置"
+                    @click="openAndroidKeepAliveSettings"
+                  >
+                    <ExternalLink :size="15" :stroke-width="1.5" />
+                    <span>去设置</span>
+                  </button>
+                </template>
+              </RpRow>
+            </template>
+          </RpInsetList>
         </template>
-        <template #trailing>
-          <RpSwitch
-            :model-value="lanEffectiveEnabled"
-            :disabled="lanBusy"
-            label="切换可信局域网 WebDAV 共享"
-            @update:model-value="handleToggleLAN"
-          />
-        </template>
-      </RpRow>
 
-      <!-- 不可关闭的 AGPL-3.0 §13 源码声明固定提示栏 -->
-      <div class="rp-agpl-notice" role="status" aria-live="polite">
-        <ShieldAlert :size="16" :stroke-width="1.6" class="rp-agpl-notice__icon" />
-        <div class="rp-agpl-notice__body">
-          <div class="rp-agpl-notice__title">AGPL-3.0 网络服务源码义务（固定提示）</div>
-          <p class="rp-agpl-notice__text">
-            {{
-              lanStatus?.source_code_notice ||
-              '开启局域网 WebDAV 共享后，根目录将自动暴露只读虚拟文件 /SOURCE-CODE.txt（含仓库地址、开源许可与当前版本号）。'
-            }}
-          </p>
-        </div>
-      </div>
-
-      <div class="rp-pair-panel">
-        <div class="rp-pair-panel__row">
-          <div class="rp-pair-panel__field">
-            <label class="rp-label" for="lan-bind-ip">绑定私网 IP（仅限内网 / Tailscale）</label>
-            <select
-              id="lan-bind-ip"
-              v-model="lanBindIP"
-              class="rp-select rp-input--mono"
-              :disabled="lanBusy"
-              aria-label="选择局域网 WebDAV 绑定私网 IP"
-            >
-              <option v-if="lanBindCandidates.length === 0" value="">未检测到活跃私网网卡</option>
-              <option v-for="ip in lanBindCandidates" :key="ip" :value="ip">{{ ip }}</option>
-            </select>
-          </div>
-          <div class="rp-pair-panel__field">
-            <label class="rp-label" for="lan-port-in">监听端口</label>
-            <input
-              id="lan-port-in"
-              v-model.number="lanPort"
-              type="number"
-              min="1"
-              max="65535"
-              class="rp-input rp-input--mono"
-              :disabled="lanBusy"
-            />
-          </div>
-          <div class="rp-pair-panel__field">
-            <label class="rp-label" for="lan-pass-in">
-              共享访问口令（≥12 位）
-              <span v-if="lanStatus?.has_credential" class="rp-secret-badge">
-                已由 Vault 加密托管
-              </span>
-            </label>
-            <input
-              id="lan-pass-in"
-              v-model="lanPassphrase"
-              type="password"
-              class="rp-input rp-input--mono"
-              :disabled="lanBusy"
-              :placeholder="
-                lanStatus?.has_credential
-                  ? '留空沿用当前强凭据（输入至少 12 位则更新）'
-                  : '留空自动生成 32 位高熵随机凭据'
+        <!-- 分组六：高级（开发者模式） -->
+        <template v-else>
+          <RpInsetList
+            title="开发者模式（高阶调试开关）"
+            footer="日常使用保持关闭即可，通过官方网页直登、扫码或内嵌网页自动抓取会话完成连接。"
+          >
+            <RpRow
+              title="启用开发者模式"
+              :subtitle="
+                localDevMode
+                  ? '已开启：在「添加网盘」窗口中显示“手动填 Token / Cookie / Raw JSON”兜底入口'
+                  : '默认关闭：隐藏手动抓取 Cookie、Refresh Token 与原始 JSON 调试表单'
               "
-            />
-          </div>
-        </div>
-        <div class="rp-pair-panel__actions">
-          <button
-            type="button"
-            class="rp-btn rp-btn--secondary"
-            :disabled="lanBusy || !lanBindIP"
-            @click="applyLANGatewayConfig(true, false)"
-          >
-            <Save :size="15" :stroke-width="1.5" />
-            <span>{{ lanEffectiveEnabled ? '应用并重启局域网监听' : '按所选私网 IP 开启共享' }}</span>
-          </button>
-          <button
-            v-if="lanEffectiveEnabled"
-            type="button"
-            class="rp-btn rp-btn--ghost"
-            :disabled="lanBusy"
-            @click="applyLANGatewayConfig(true, true)"
-          >
-            <RefreshCw :size="15" :stroke-width="1.5" />
-            <span>轮换随机强口令</span>
-          </button>
-        </div>
-
-        <div class="rp-pair-panel__divider" />
-
-        <div class="rp-pair-panel__row">
-          <div class="rp-pair-panel__field">
-            <label class="rp-label" for="pair-url-in">配对二维码目标地址</label>
-            <input
-              id="pair-url-in"
-              v-model="selectedTargetURL"
-              list="lan-url-candidates"
-              class="rp-input rp-input--mono"
-              placeholder="http://192.168.1.x:8730/"
-            />
-            <datalist id="lan-url-candidates">
-              <option v-for="u in lanCandidates" :key="u" :value="u" />
-            </datalist>
-          </div>
-          <div class="rp-pair-panel__field">
-            <label class="rp-label" for="pair-lbl-in">设备备注名称</label>
-            <input
-              id="pair-lbl-in"
-              v-model="pairLabel"
-              class="rp-input"
-              placeholder="例如：书房台式机"
-            />
-          </div>
-        </div>
-        <div class="rp-pair-panel__actions rp-pair-panel__actions--wrap">
-          <label class="rp-check-inline">
-            <input v-model="pairReadOnly" type="checkbox" />
-            <span>对端默认以只读挂载（/peer-*，保护电脑云盘防误改）</span>
-          </label>
-          <button
-            type="button"
-            class="rp-btn rp-btn--primary"
-            :disabled="busy"
-            @click="handleGeneratePairQR"
-          >
-            <QrCode :size="16" :stroke-width="1.5" />
-            <span>生成手机扫码配对二维码</span>
-          </button>
-        </div>
-
-        <div class="rp-pair-panel__divider" />
-
-        <div class="rp-pair-panel__import">
-          <label class="rp-label" for="pair-import-in">
-            导入其他设备配对码（导入后自动以 WebDav 驱动挂入本机 VFS /peer-* 与 Android SAF）
-          </label>
-          <div class="rp-pair-panel__import-row">
-            <input
-              id="pair-import-in"
-              v-model="pairInputText"
-              class="rp-input rp-input--mono"
-              placeholder="粘贴 rockpan://pair?v=1&..."
-            />
-            <button
-              type="button"
-              class="rp-btn rp-btn--secondary"
-              :disabled="busy"
-              @click="handleImportPair"
+              :status-dot="localDevMode ? 'degraded' : 'idle'"
             >
-              <Link2 :size="16" :stroke-width="1.5" />
-              <span>验证并挂载</span>
-            </button>
-          </div>
-        </div>
+              <template #icon>
+                <Code2 :size="18" :stroke-width="1.6" />
+              </template>
+              <template #trailing>
+                <RpSwitch
+                  :model-value="localDevMode"
+                  :disabled="devModeBusy"
+                  label="切换高级开发者模式开关"
+                  @update:model-value="handleToggleDeveloperMode"
+                />
+              </template>
+            </RpRow>
+          </RpInsetList>
+        </template>
       </div>
-
-      <RpRow
-        v-for="peer in pairedPeers"
-        :key="peer.id"
-        :title="`${peer.label} (${peer.vfs_path || '/' + peer.id})`"
-        :subtitle="`${peer.dav_url} · ${peer.read_only ? '只读' : '可读写'} · ${peer.mounted ? '已挂入 VFS（可在文件浏览器与 SAF 浏览）' : '未激活（待重连）'}`"
-        :status-dot="peer.mounted ? 'ok' : 'idle'"
-      >
-        <template #trailing>
-          <button
-            type="button"
-            class="rp-btn rp-btn--danger-text"
-            :aria-label="`移除配对设备 ${peer.label}`"
-            @click="handleRemovePeer(peer)"
-          >
-            <Trash2 :size="15" :stroke-width="1.5" />
-            <span>移除</span>
-          </button>
-        </template>
-      </RpRow>
-    </RpInsetList>
-
-    <RpInsetList title="云端文件维护保护 (D-017)">
-      <RpRow
-        title="允许在云端文件浏览器中删除文件或文件夹"
-        :subtitle="
-          vfsAllowDelete
-            ? '已开启（高风险）：执行删除前仍须完整输入目标名称二次确认，操作写入脱敏审计环'
-            : '默认关闭（防误删护栏）：仅允许在云端浏览器执行新建文件夹、重命名、移动与跨盘复制'
-        "
-        :status-dot="vfsAllowDelete ? 'degraded' : 'ok'"
-      >
-        <template #icon>
-          <Trash2 :size="18" :stroke-width="1.6" />
-        </template>
-        <template #trailing>
-          <RpSwitch
-            :model-value="vfsAllowDelete"
-            :disabled="vfsSettingBusy"
-            label="允许在云端文件浏览器中删除文件或文件夹"
-            @update:model-value="handleToggleVFSDelete"
-          />
-        </template>
-      </RpRow>
-    </RpInsetList>
-
-    <RpInsetList title="安全与隐私红线（已锁定启用）">
-      <RpRow
-        title="三层凭据加密保险箱"
-        subtitle="Argon2id + 平台硬件密钥（DPAPI / Android Keystore / 0600 Keyfile）+ AES-256-GCM(AAD)，零明文落盘"
-        status-dot="ok"
-      />
-      <RpRow
-        title="第三方在线令牌服务硬拦截 (D-010)"
-        subtitle="传输层默认阻断 api.oplist.org 与明文 api.extscreen.com；百度网盘硬锁官方开放平台接口"
-        status-dot="ok"
-      />
-      <RpRow
-        title="本机回环鉴权隔离 (D-013)"
-        :subtitle="`WebDAV 网关 (${gatewayAddr}) 与 UI 桥接层均绑定 127.0.0.1 并校验 Host/Origin 与随机会话凭据`"
-        status-dot="ok"
-      />
-    </RpInsetList>
-
-    <RpInsetList title="关于与开源合规">
-      <RpRow
-        title="RockPan 统一网盘挂载客户端 (Windows / Linux / Android)"
-        subtitle="许可证：GNU AGPL-3.0 · 驱动层基于 OpenList v4.2.10 公开 fork（增量 2 处 Hook + Facade）"
-      />
-    </RpInsetList>
+    </div>
 
     <RpSheet
       :open="showPairQRSheet"
@@ -939,7 +1393,7 @@ onMounted(async () => {
 
 <style scoped>
 .rp-view__header {
-  margin-bottom: var(--space-6);
+  margin-bottom: var(--space-4);
 }
 
 .rp-view__title {
@@ -954,8 +1408,149 @@ onMounted(async () => {
   color: var(--color-label-secondary);
 }
 
+.rp-settings-layout {
+  display: grid;
+  grid-template-columns: 14rem minmax(0, 1fr);
+  gap: var(--space-6);
+  align-items: start;
+}
+
+.rp-settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border-radius: var(--radius-md);
+  background-color: var(--color-bg-tertiary);
+  box-shadow: var(--shadow-card);
+  position: sticky;
+  top: 0;
+}
+
+.rp-settings-tab {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 2.75rem;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-label-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-press),
+    color var(--dur-fast) var(--ease-press);
+}
+
+.rp-settings-tab:hover {
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-primary);
+}
+
+.rp-settings-tab--active {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
+.rp-settings-tab__icon {
+  flex-shrink: 0;
+  margin-top: 0.125rem;
+}
+
+.rp-settings-tab__text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.rp-settings-tab__label {
+  font-size: var(--text-subheadline);
+  font-weight: 600;
+}
+
+.rp-settings-tab__desc {
+  margin-top: 0.125rem;
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-settings-tab--active .rp-settings-tab__desc {
+  color: var(--color-accent-text);
+}
+
+.rp-settings-panel {
+  min-width: 0;
+}
+
+@media (max-width: 859px) {
+  .rp-settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-4);
+  }
+
+  .rp-settings-nav {
+    position: static;
+    flex-direction: row;
+    overflow-x: auto;
+    gap: var(--space-2);
+  }
+
+  .rp-settings-tab {
+    width: auto;
+    flex-shrink: 0;
+    align-items: center;
+  }
+
+  .rp-settings-tab__desc {
+    display: none;
+  }
+}
+
 .rp-theme-select {
   width: 11rem;
+}
+
+.rp-diag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--color-separator);
+}
+
+.rp-vendor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--color-separator);
+}
+
+.rp-vendor-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 2.25rem;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-separator);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-secondary);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rp-vendor-pill--active {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
 }
 
 .rp-pair-panel {
@@ -980,6 +1575,7 @@ onMounted(async () => {
 
 .rp-pair-panel__actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
 }
@@ -1040,7 +1636,7 @@ onMounted(async () => {
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-sm);
   background-color: var(--color-orange-tint);
-  color: var(--color-orange);
+  color: var(--color-orange-text);
   font-size: var(--text-footnote);
 }
 
@@ -1074,7 +1670,7 @@ onMounted(async () => {
 .rp-chip-btn--active {
   border-color: var(--color-accent);
   background-color: var(--color-accent-tint);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-weight: 600;
 }
 
@@ -1083,7 +1679,7 @@ onMounted(async () => {
   padding: 0.125rem var(--space-2);
   border-radius: var(--radius-pill);
   background-color: var(--color-green-tint);
-  color: var(--color-green);
+  color: var(--color-green-text);
   font-size: var(--text-caption);
   font-weight: 600;
 }
@@ -1113,7 +1709,7 @@ onMounted(async () => {
 .rp-agpl-notice__icon {
   flex-shrink: 0;
   margin-top: 0.125rem;
-  color: var(--color-orange);
+  color: var(--color-orange-text);
 }
 
 .rp-agpl-notice__body {
@@ -1156,6 +1752,6 @@ onMounted(async () => {
 
 .rp-vault-warn {
   margin: 0;
-  color: var(--color-orange);
+  color: var(--color-orange-text);
 }
 </style>

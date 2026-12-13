@@ -3,6 +3,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -35,6 +36,7 @@ type options struct {
 	Whitelist              []string
 	AllowThirdPartyPointer bool
 	SkipUI                 bool
+	SkipA11y               bool
 }
 
 var (
@@ -57,7 +59,8 @@ func main() {
 		rootFlag      = flag.String("root", ".", "仓库根目录路径")
 		whitelistFlag = flag.String("whitelist", "", "逗号分隔的允许改动文件或目录前缀列表")
 		allowTPFlag   = flag.Bool("allow-third-party-pointer", false, "是否允许推进 third_party/openlist submodule 指针（仅限上游同步卡）")
-		skipUIFlag    = flag.Bool("skip-ui", false, "跳过 ui 目录下的 pnpm build")
+		skipUIFlag    = flag.Bool("skip-ui", false, "跳过 ui 目录下的 pnpm build 与无障碍门禁")
+		skipA11yFlag  = flag.Bool("skip-a11y", false, "跳过 ui 目录下的无障碍对比度门禁 (test:a11y)")
 	)
 	flag.Parse()
 
@@ -72,6 +75,7 @@ func main() {
 		Whitelist:              parseCSVPaths(*whitelistFlag),
 		AllowThirdPartyPointer: *allowTPFlag,
 		SkipUI:                 *skipUIFlag,
+		SkipA11y:               *skipA11yFlag,
 	}
 
 	goBin := resolveGoBinary()
@@ -81,7 +85,8 @@ func main() {
 		runUpstreamBoundary(3, opts.Root, opts.AllowThirdPartyPointer),
 		runSecurityScan(4, opts.Root),
 		runUIChecks(5, opts.Root, opts.SkipUI),
-		runWhitelistGate(6, opts.Root, opts.Whitelist),
+		runUIA11yCheck(6, opts.Root, opts.SkipUI || opts.SkipA11y),
+		runWhitelistGate(7, opts.Root, opts.Whitelist),
 	}
 
 	printReport(results)
@@ -378,18 +383,62 @@ func runUIChecks(idx int, root string, skipBuild bool) checkResult {
 
 	pkgJSON := filepath.Join(uiDir, "package.json")
 	if _, err := os.Stat(pkgJSON); err == nil && !skipBuild {
-		pnpmBin := "pnpm"
-		if runtime.GOOS == "windows" {
-			if p, lookErr := exec.LookPath("pnpm.cmd"); lookErr == nil {
-				pnpmBin = p
-			}
-		}
+		pnpmBin := resolvePnpmBinary()
 		if out, err := runCmd(uiDir, nil, pnpmBin, "build"); err != nil {
 			return checkResult{idx, "前端构建与 UI 规范", statusFail, "pnpm build 失败", out}
 		}
 		return checkResult{idx, "前端构建与 UI 规范", statusPass, "pnpm build 通过，0 字面色值/字号", ""}
 	}
 	return checkResult{idx, "前端构建与 UI 规范", statusPass, "0 字面色值/字号（跳过 pnpm build）", ""}
+}
+
+func resolvePnpmBinary() string {
+	if runtime.GOOS == "windows" {
+		if p, err := exec.LookPath("pnpm.cmd"); err == nil {
+			return p
+		}
+	}
+	return "pnpm"
+}
+
+func hasPackageScript(pkgPath, scriptName string) (bool, error) {
+	raw, err := os.ReadFile(pkgPath)
+	if err != nil {
+		return false, err
+	}
+	var pkg struct {
+		Scripts map[string]string `json:"scripts"`
+	}
+	if err := json.Unmarshal(raw, &pkg); err != nil {
+		return false, err
+	}
+	_, ok := pkg.Scripts[scriptName]
+	return ok, nil
+}
+
+// 6. 无障碍对比度与 ARIA 自动化门禁 (axe-core)
+func runUIA11yCheck(idx int, root string, skip bool) checkResult {
+	uiDir := filepath.Join(root, "ui")
+	pkgJSON := filepath.Join(uiDir, "package.json")
+	if _, err := os.Stat(pkgJSON); os.IsNotExist(err) {
+		return checkResult{idx, "无障碍对比度门禁", statusSkip, "ui/package.json 不存在", ""}
+	}
+	hasScript, err := hasPackageScript(pkgJSON, "test:a11y")
+	if err != nil {
+		return checkResult{idx, "无障碍对比度门禁", statusFail, "解析 package.json 失败", err.Error()}
+	}
+	if !hasScript {
+		return checkResult{idx, "无障碍对比度门禁", statusSkip, "未配置 test:a11y 脚本", ""}
+	}
+	if skip {
+		return checkResult{idx, "无障碍对比度门禁", statusSkip, "已跳过无障碍对比度检查", ""}
+	}
+
+	pnpmBin := resolvePnpmBinary()
+	if out, err := runCmd(uiDir, nil, pnpmBin, "run", "test:a11y"); err != nil {
+		return checkResult{idx, "无障碍对比度门禁", statusFail, "test:a11y 存在对比度/ARIA 违例或执行失败", out}
+	}
+	return checkResult{idx, "无障碍对比度门禁", statusPass, "Light/Dark 对比度与 ARIA 校验 0 serious/critical 违例", ""}
 }
 
 func scanUITokensContent(relSlash, content string) []string {

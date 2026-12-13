@@ -100,7 +100,7 @@ function handlePillClick() {
       { 'rp-pill--disabled': disabled }
     ]"
     :disabled="disabled"
-    :aria-label="hasToast ? '收起状态提示' : '查看进行中的传输队列'"
+    :aria-label="hasToast && toast ? `${toast.message}（点击收起）` : `${liveRateLabel}（点击查看传输队列）`"
     @click="handlePillClick"
   >
     <template v-if="hasToast && toast">
@@ -167,31 +167,31 @@ function handlePillClick() {
 .rp-pill--active {
   background-color: var(--color-accent-tint);
   border-color: var(--color-accent);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .rp-pill--toast-info {
   background-color: var(--color-accent-tint);
   border-color: var(--color-accent);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .rp-pill--toast-success {
   background-color: var(--color-green-tint);
   border-color: var(--color-green);
-  color: var(--color-green);
+  color: var(--color-green-text);
 }
 
 .rp-pill--toast-warn {
   background-color: var(--color-orange-tint);
   border-color: var(--color-orange);
-  color: var(--color-orange);
+  color: var(--color-orange-text);
 }
 
 .rp-pill--toast-error {
   background-color: var(--color-red-tint);
   border-color: var(--color-red);
-  color: var(--color-red);
+  color: var(--color-red-text);
 }
 
 .rp-pill__dot {
