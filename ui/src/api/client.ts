@@ -445,12 +445,14 @@ export interface ProbesSummaryResponse {
 export class APIError extends Error {
   status: number
   code?: string
+  details?: Record<string, unknown>
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, details?: Record<string, unknown>) {
     super(message)
     this.name = 'APIError'
     this.status = status
     this.code = code
+    this.details = details
   }
 }
 
@@ -497,7 +499,9 @@ async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   if (!resp.ok) {
     const msg = typeof payload?.error === 'string' ? payload.error : `请求失败 (${resp.status})`
     const code = typeof payload?.code === 'string' ? payload.code : undefined
-    throw new APIError(msg, resp.status, code)
+    const details =
+      payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : undefined
+    throw new APIError(msg, resp.status, code, details)
   }
   return payload as T
 }
@@ -813,17 +817,39 @@ export const api = {
       body: JSON.stringify({ path, new_name: newName })
     })
   },
-  vfsMove(srcPath: string, dstDir: string): Promise<{ ok: boolean; src_path?: string; path: string }> {
+  vfsMove(
+    srcPath: string,
+    dstDir: string,
+    onConflict?: ConflictPolicy
+  ): Promise<{
+    ok: boolean
+    src_path?: string
+    path: string
+    skipped?: boolean
+    conflict_action?: ConflictPolicy
+  }> {
     return requestJSON('/api/vfs/move', {
       method: 'POST',
-      body: JSON.stringify({ src_path: srcPath, dst_dir: dstDir })
+      body: JSON.stringify({
+        src_path: srcPath,
+        dst_dir: dstDir,
+        ...(onConflict ? { on_conflict: onConflict } : {})
+      })
     })
   },
   vfsCopy(body: {
     src_path: string
     dst_dir: string
     new_name?: string
-  }): Promise<{ ok: boolean; src_path: string; dst_path: string; bytes_copied: number }> {
+    on_conflict?: ConflictPolicy
+  }): Promise<{
+    ok: boolean
+    src_path: string
+    dst_path: string
+    bytes_copied: number
+    skipped?: boolean
+    conflict_action?: ConflictPolicy
+  }> {
     return requestJSON('/api/vfs/copy', {
       method: 'POST',
       body: JSON.stringify(body)
@@ -848,6 +874,7 @@ export const api = {
     target_local_dir?: string
     local_paths?: string[]
     target_vfs_dir?: string
+    on_conflict?: ConflictPolicy
   }): Promise<XferBatchResponse> {
     return requestJSON('/api/xfer/batch', {
       method: 'POST',
@@ -1160,6 +1187,96 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body)
     })
+  },
+  listDrives(): Promise<ListDrivesResponse> {
+    return requestJSON('/api/drives')
+  },
+  mountDrive(
+    id: string,
+    body?: { enable?: boolean; letter?: string }
+  ): Promise<DriveMountResponse> {
+    return requestJSON(`/api/drives/${encodeURIComponent(id)}/mount`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? {})
+    })
+  },
+  patchDriveSettings(
+    id: string,
+    body: DriveSettingsPatchRequest
+  ): Promise<{ ok: boolean; drive: DriveEntityDTO }> {
+    return requestJSON(`/api/drives/${encodeURIComponent(id)}/settings`, {
+      method: 'PATCH',
+      body: JSON.stringify(body)
+    })
+  },
+  deleteDrive(id: string): Promise<{ ok: boolean; id: string; is_temp_share?: boolean }> {
+    return requestJSON(`/api/drives/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    })
+  },
+  listDriveFiles(
+    id: string,
+    params?: {
+      path?: string
+      sort_by?: 'name' | 'size' | 'mtime'
+      order?: 'asc' | 'desc'
+      q?: string
+    }
+  ): Promise<DriveFilesResponse> {
+    const q = new URLSearchParams()
+    if (params?.path) q.set('path', params.path)
+    if (params?.sort_by) q.set('sort_by', params.sort_by)
+    if (params?.order) q.set('order', params.order)
+    if (params?.q) q.set('q', params.q)
+    const qs = q.toString()
+    return requestJSON(`/api/drives/${encodeURIComponent(id)}/files${qs ? '?' + qs : ''}`)
+  },
+  uploadDriveFile(
+    id: string,
+    params: { dir: string; file: File; onConflict?: ConflictPolicy }
+  ): Promise<DriveUploadResponse> {
+    const form = new FormData()
+    form.append('dir', params.dir || '/')
+    form.append('on_conflict', params.onConflict ?? 'ask')
+    form.append('file', params.file, params.file.name)
+    return requestJSON<DriveUploadResponse>(`/api/drives/${encodeURIComponent(id)}/upload`, {
+      method: 'POST',
+      body: form
+    })
+  },
+  async fetchDrivePreview(id: string, path: string): Promise<DrivePreviewResult> {
+    const q = new URLSearchParams({ path })
+    const resp = await fetch(`/api/drives/${encodeURIComponent(id)}/preview?${q.toString()}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {
+        'X-RockPan-Client': 'webview'
+      }
+    })
+    if (!resp.ok) {
+      const payload = await resp.json().catch(() => ({}))
+      const msg =
+        typeof payload?.error === 'string' ? payload.error : `预览请求失败 (${resp.status})`
+      const code = typeof payload?.code === 'string' ? payload.code : undefined
+      const details =
+        payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : undefined
+      throw new APIError(msg, resp.status, code, details)
+    }
+    const contentType = (resp.headers.get('Content-Type') || '').toLowerCase()
+    if (contentType.startsWith('image/')) {
+      const blob = await resp.blob()
+      return {
+        kind: 'image',
+        contentType,
+        blob
+      }
+    }
+    const text = await resp.text()
+    return {
+      kind: 'text',
+      contentType: contentType || 'text/plain; charset=utf-8',
+      text
+    }
   }
 }
 
@@ -1286,4 +1403,160 @@ export interface ValidatePresetDirResponse {
   exists?: boolean
   is_dir?: boolean
   message: string
+}
+
+export type ConflictPolicy = 'overwrite' | 'skip' | 'rename' | 'ask'
+
+export interface MountIssueHintDTO {
+  need_fix: boolean
+  title: string
+  summary: string
+  fix_powershell?: string
+  items?: PreflightItem[]
+}
+
+export interface DriveQuotaDTO {
+  total: number
+  used: number
+}
+
+export interface DriveCryptDTO {
+  enabled: boolean
+  encrypt_names: boolean
+  scope_prefix: string
+  has_passphrase: boolean
+}
+
+export interface DriveProbeDTO {
+  last_probe_ts: number
+  last_ok: boolean
+  last_latency_ms: number
+  last_err_code: string
+  alert_active: boolean
+  backup_active: boolean
+  advice: ProbeAdviceItem
+}
+
+export interface DriveEntityDTO {
+  id: string
+  name: string
+  driver: string
+  driver_title: string
+  status: string
+  status_msg?: string
+  is_temp_share: boolean
+  expires_at?: number
+  letter: string
+  mounted: boolean
+  auto_mount: boolean
+  read_only: boolean
+  profile: string
+  link_mode: string
+  effective_link_mode: string
+  proxy: string
+  quota: DriveQuotaDTO
+  crypt: DriveCryptDTO
+  probe?: DriveProbeDTO
+  mount_issue_hint?: MountIssueHintDTO
+  updated_at: number
+}
+
+export interface ListDrivesResponse {
+  drives: DriveEntityDTO[]
+  free_letters: string[]
+  profiles: ProfileSpecItem[]
+  mount_issue_hint?: MountIssueHintDTO | null
+}
+
+export interface DriveMountResponse {
+  ok: boolean
+  id: string
+  mounted: boolean
+  letter: string
+  mount_issue_hint?: MountIssueHintDTO | null
+}
+
+export interface DriveSettingsPatchRequest {
+  name?: string
+  letter?: string
+  auto_mount?: boolean
+  read_only?: boolean
+  profile?: string
+  link_mode?: string
+  proxy?: string
+  crypt?: {
+    enabled?: boolean
+    encrypt_names?: boolean
+    scope_prefix?: string
+    passphrase?: string
+  }
+}
+
+export interface DriveFileEntryDTO {
+  name: string
+  path: string
+  size: number
+  mod_time: number
+  is_dir: boolean
+  category: BrowserMediaCategory
+  hash?: string
+  in_crypt_scope: boolean
+}
+
+export interface DriveFilesResponse {
+  drive_id: string
+  path: string
+  parent_path: string
+  sort_by: 'name' | 'size' | 'mtime'
+  order: 'asc' | 'desc'
+  query: string
+  read_only: boolean
+  allow_delete: boolean
+  crypt_enabled: boolean
+  crypt_scope_prefix: string
+  breadcrumbs: BrowserBreadcrumbItem[]
+  entries: DriveFileEntryDTO[]
+}
+
+export interface DriveUploadResponse {
+  ok: boolean
+  skipped?: boolean
+  conflict_action: ConflictPolicy
+  name: string
+  path: string
+  size?: number
+}
+
+export interface DrivePreviewResult {
+  kind: 'image' | 'text'
+  contentType: string
+  blob?: Blob
+  text?: string
+}
+
+export function formatByteSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
+  let idx = 0
+  let val = bytes
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx++
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`
+}
+
+export function formatTimestampSec(unixSec?: number): string {
+  if (!unixSec || unixSec <= 0) return '--'
+  const d = new Date(unixSec * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+export function encodeVFSURLPath(vfsPath: string): string {
+  const clean = vfsPath.startsWith('/') ? vfsPath : `/${vfsPath}`
+  return clean
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/')
 }

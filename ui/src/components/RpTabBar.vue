@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { ArrowUpDown, HardDrive, Lock, Settings, ShieldCheck } from 'lucide-vue-next'
+import { ArrowUpDown, HardDrive, Settings, Share2 } from 'lucide-vue-next'
 import type { NavKey } from './RpSidebar.vue'
 
 defineProps<{
   active: NavKey
-  activeMountsCount: number
+  drivesCount?: number
   activeTransfersCount?: number
 }>()
 
@@ -13,11 +13,10 @@ const emit = defineEmits<{
 }>()
 
 const tabs: Array<{ key: NavKey; shortLabel: string; ariaLabel: string }> = [
-  { key: 'preflight', shortLabel: '体检', ariaLabel: '概览与环境体检' },
-  { key: 'mounts', shortLabel: '挂载', ariaLabel: '网盘账号与挂载' },
+  { key: 'drives', shortLabel: '网盘', ariaLabel: '我的网盘与文件工作区' },
   { key: 'transfers', shortLabel: '传输', ariaLabel: '断点传输与备份' },
-  { key: 'cryptshare', shortLabel: '加密分享', ariaLabel: '加密视图与分享' },
-  { key: 'settings', shortLabel: '设置', ariaLabel: '偏好设置与安全' }
+  { key: 'share', shortLabel: '分享', ariaLabel: '分享免转存解析' },
+  { key: 'settings', shortLabel: '设置', ariaLabel: '系统设置与安全' }
 ]
 
 function handleTap(key: NavKey) {
@@ -27,7 +26,7 @@ function handleTap(key: NavKey) {
 </script>
 
 <template>
-  <!-- 严格遵循 D-006 与 §20.3/§20.8：最多 5 项底部导航，触控目标 >=44px，绝不绘制 iOS 底部返回手势横线 -->
+  <!-- 严格保留 4 枚底部核心标签，触控目标 >=44px，四向安全区自适应，绝不自绘系统手势横线 -->
   <nav class="rp-tabbar" aria-label="移动端主导航">
     <button
       v-for="tab in tabs"
@@ -40,20 +39,19 @@ function handleTap(key: NavKey) {
       @click="handleTap(tab.key)"
     >
       <span class="rp-tabbar__icon-wrap">
-        <ShieldCheck v-if="tab.key === 'preflight'" :size="22" :stroke-width="1.5" />
-        <HardDrive v-else-if="tab.key === 'mounts'" :size="22" :stroke-width="1.5" />
-        <ArrowUpDown v-else-if="tab.key === 'transfers'" :size="22" :stroke-width="1.5" />
-        <Lock v-else-if="tab.key === 'cryptshare'" :size="22" :stroke-width="1.5" />
-        <Settings v-else :size="22" :stroke-width="1.5" />
+        <HardDrive v-if="tab.key === 'drives'" :size="22" :stroke-width="1.6" />
+        <ArrowUpDown v-else-if="tab.key === 'transfers'" :size="22" :stroke-width="1.6" />
+        <Share2 v-else-if="tab.key === 'share'" :size="22" :stroke-width="1.6" />
+        <Settings v-else :size="22" :stroke-width="1.6" />
         <span
-          v-if="tab.key === 'mounts' && activeMountsCount > 0"
-          class="rp-tabbar__badge"
+          v-if="tab.key === 'drives' && (drivesCount ?? 0) > 0"
+          class="rp-tabbar__badge rp-tabular"
         >
-          {{ activeMountsCount }}
+          {{ drivesCount }}
         </span>
         <span
           v-if="tab.key === 'transfers' && (activeTransfersCount ?? 0) > 0"
-          class="rp-tabbar__badge"
+          class="rp-tabbar__badge rp-tabular"
         >
           {{ activeTransfersCount }}
         </span>
@@ -66,10 +64,11 @@ function handleTap(key: NavKey) {
 <style scoped>
 .rp-tabbar {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   align-items: center;
-  min-height: 3.25rem;
-  padding: var(--space-1) var(--space-2) calc(var(--space-1) + env(safe-area-inset-bottom, 0px));
+  min-height: 3.5rem;
+  padding: var(--space-1) max(var(--space-2), var(--safe-right))
+    max(var(--space-1), var(--safe-bottom)) max(var(--space-2), var(--safe-left));
   background-color: var(--color-material-glass);
   backdrop-filter: blur(20px) saturate(180%);
   border-top: 1px solid var(--color-separator);
@@ -106,7 +105,7 @@ function handleTap(key: NavKey) {
 }
 
 .rp-tabbar__item--active {
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-weight: 600;
 }
 

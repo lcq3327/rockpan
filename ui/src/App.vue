@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
-  FolderOpen,
+  File as FileIcon,
+  Folder,
   Lock,
   Maximize2,
+  Menu,
   Minimize2,
   Pause,
   Pin,
@@ -11,23 +13,32 @@ import {
   RefreshCw,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
   Trash2,
   Unlock
 } from 'lucide-vue-next'
 import {
   api,
   APIError,
+  formatByteSize,
+  formatTimestampSec,
   type AccountItem,
   type DesktopHostState,
+  type DriveEntityDTO,
+  type DriveFileEntryDTO,
+  type MountIssueHintDTO,
   type MountItem,
   type PreflightResponse,
   type ProbeAccountSnapshot,
   type ProbesSummaryResponse,
   type ProfileSpecItem,
+  type TempShareMountItem,
   type VaultStatusResponse,
   type XferEngineSummary,
   type XferTaskItem
 } from './api/client'
+import AddDriveSheet from './components/AddDriveSheet.vue'
+import DriveSettingsSheet from './components/DriveSettingsSheet.vue'
 import RpBanner from './components/RpBanner.vue'
 import RpDropZone, {
   containsSupportedShareLink,
@@ -38,19 +49,32 @@ import RpSheet from './components/RpSheet.vue'
 import RpSidebar, { type NavKey } from './components/RpSidebar.vue'
 import RpStatusPill, { type PillToastItem } from './components/RpStatusPill.vue'
 import RpTabBar from './components/RpTabBar.vue'
-import AccountsMountsView from './views/AccountsMountsView.vue'
 import CryptShareView from './views/CryptShareView.vue'
-import PreflightView from './views/PreflightView.vue'
+import DriveWorkspaceView from './views/DriveWorkspaceView.vue'
 import SettingsView, { type ThemeMode } from './views/SettingsView.vue'
 import TransfersBackupView from './views/TransfersBackupView.vue'
 
-const activeNav = ref<NavKey>('mounts')
+export interface IncomingShareIntent extends ShareTriggerPayload {
+  seq: number
+}
+
+type InspectorSelection =
+  | { kind: 'task'; id: string }
+  | { kind: 'file'; driveId: string; entry: DriveFileEntryDTO }
+  | null
+
+const activeNav = ref<NavKey>('drives')
 const loading = ref(false)
 const theme = ref<ThemeMode>((localStorage.getItem('rockpan_theme') as ThemeMode) || 'system')
+
+const drives = ref<DriveEntityDTO[]>([])
+const selectedDriveId = ref<string>(localStorage.getItem('rockpan_selected_drive') || '')
+const mountIssueHint = ref<MountIssueHintDTO | null>(null)
 
 const preflight = ref<PreflightResponse | null>(null)
 const accounts = ref<AccountItem[]>([])
 const mounts = ref<MountItem[]>([])
+const tempMounts = ref<TempShareMountItem[]>([])
 const profiles = ref<ProfileSpecItem[]>([])
 const freeLetters = ref<string[]>([])
 
@@ -61,7 +85,7 @@ const xferRefreshTick = ref(0)
 let lastTelemetryAt = 0
 let telemetryTimer: number | null = null
 
-// Vault 主密码锁定态与后台健康探针预警状态 (D-017)
+// 主密码双因子锁定状态 (D-017)
 const vaultStatus = ref<VaultStatusResponse | null>(null)
 const vaultLocked = computed(() => Boolean(vaultStatus.value?.locked))
 const unlockPassInput = ref('')
@@ -73,14 +97,17 @@ const probeRunning = ref(false)
 const probeAlerts = computed<ProbeAccountSnapshot[]>(() => probeSummary.value?.alerts ?? [])
 let probePollTimer: number | null = null
 
-export interface IncomingShareIntent extends ShareTriggerPayload {
-  seq: number
-}
-
 const incomingShare = ref<IncomingShareIntent | null>(null)
 let incomingShareSeq = 0
 
-// 仅 error 级别保留持久横幅，其余瞬态反馈统一走顶栏灵动胶囊并在 3 秒后自动回缩
+// 添加网盘 / 单盘设置 Sheet 状态
+const addDriveOpen = ref(false)
+const addDriveInitialDriver = ref('')
+const driveSettingsOpen = ref(false)
+const settingsDriveId = ref('')
+const developerMode = ref(false)
+
+// 仅 error 级别保留持久横幅，其余瞬态反馈走顶栏状态胶囊并在 3 秒后自动回缩
 const banner = reactive<{
   tone: 'info' | 'success' | 'warn' | 'error'
   message: string
@@ -92,9 +119,13 @@ const banner = reactive<{
 const pillToast = ref<PillToastItem | null>(null)
 let toastSeq = 0
 
-const isAndroidHost = ref(Boolean(window.RockPanAndroid))
-const isNarrowViewport = ref(typeof window !== 'undefined' ? window.innerWidth <= 896 : false)
-const isWideDesktop = ref(typeof window !== 'undefined' ? window.innerWidth >= 1180 : true)
+// 三端响应式视口与指针判定：彻底解除 isAndroidHost 对 TabBar 的死锁
+const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280)
+const isCoarsePointer = ref(
+  typeof window !== 'undefined' ? window.matchMedia('(pointer: coarse)').matches : false
+)
+const sidebarCollapsed = ref(localStorage.getItem('rockpan_sidebar_collapsed') === '1')
+const drawerOpen = ref(false)
 const mainScrolled = ref(false)
 const mainEl = ref<HTMLElement | null>(null)
 
@@ -105,11 +136,6 @@ const miniMode = ref(
     : false
 )
 const minimizeToTray = ref(false)
-
-type InspectorSelection =
-  | { kind: 'task'; id: string }
-  | { kind: 'mount'; id: string }
-  | null
 
 const inspectorSelection = ref<InspectorSelection>(null)
 const inspectorBusy = ref(false)
@@ -127,6 +153,14 @@ function applyTheme(mode: ThemeMode) {
 
 watch(theme, (val) => applyTheme(val), { immediate: true })
 
+watch(sidebarCollapsed, (c) => {
+  localStorage.setItem('rockpan_sidebar_collapsed', c ? '1' : '0')
+})
+
+watch(selectedDriveId, (id) => {
+  if (id) localStorage.setItem('rockpan_selected_drive', id)
+})
+
 function showBanner(tone: 'info' | 'success' | 'warn' | 'error', msg: string) {
   if (!msg) return
   if (tone === 'error') {
@@ -142,46 +176,63 @@ function showBanner(tone: 'info' | 'success' | 'warn' | 'error', msg: string) {
   }
 }
 
-const activeMountsCount = computed(() => mounts.value.filter((m) => m.active).length)
+const layoutMode = computed<'desktop' | 'tablet' | 'phone'>(() => {
+  const w = viewportWidth.value
+  if (w < 768) return 'phone'
+  if (w < 960 || (w < 1180 && isCoarsePointer.value)) return 'tablet'
+  return 'desktop'
+})
 
-const useMobileParadigm = computed(
-  () => isAndroidHost.value || preflight.value?.os === 'android' || isNarrowViewport.value
+const isWideDesktop = computed(() => viewportWidth.value >= 1180 && layoutMode.value === 'desktop')
+
+watch(layoutMode, (nextMode) => {
+  if (nextMode !== 'tablet') {
+    drawerOpen.value = false
+  }
+})
+
+const activeDriveEntity = computed<DriveEntityDTO | null>(() => {
+  if (drives.value.length === 0) return null
+  return drives.value.find((d) => d.id === selectedDriveId.value) ?? drives.value[0]
+})
+
+const settingsTargetDrive = computed<DriveEntityDTO | null>(
+  () => drives.value.find((d) => d.id === settingsDriveId.value) ?? null
 )
-
-const effectiveWideDesktop = computed(() => !useMobileParadigm.value && isWideDesktop.value)
 
 const currentLargeTitle = computed(() => {
   switch (activeNav.value) {
-    case 'preflight':
-      return '概览与环境体检'
-    case 'mounts':
-      return '网盘账号与挂载'
+    case 'drives':
+      return activeDriveEntity.value
+        ? activeDriveEntity.value.name || activeDriveEntity.value.driver_title
+        : '我的网盘'
     case 'transfers':
-      return '断点传输与备份'
-    case 'cryptshare':
-      return '加密视图与分享'
+      return '传输与备份'
+    case 'share':
+      return '分享解析'
     default:
-      return '偏好设置与安全'
+      return '系统设置与安全'
   }
 })
 
 const inspectedTask = computed(() => {
-  if (inspectorSelection.value?.kind !== 'task') return null
-  return liveTasks.value.find((t) => t.id === inspectorSelection.value?.id) ?? null
+  const sel = inspectorSelection.value
+  if (sel?.kind !== 'task') return null
+  return liveTasks.value.find((t) => t.id === sel.id) ?? null
 })
 
-const inspectedMount = computed(() => {
-  if (inspectorSelection.value?.kind !== 'mount') return null
-  return mounts.value.find((m) => m.id === inspectorSelection.value?.id) ?? null
+const inspectedFile = computed(() => {
+  if (inspectorSelection.value?.kind !== 'file') return null
+  return inspectorSelection.value
 })
 
-const inspectedMountProfile = computed(() => {
-  const m = inspectedMount.value
-  if (!m) return null
-  return profiles.value.find((p) => p.name === m.profile) ?? null
+const inspectedFileDrive = computed(() => {
+  const f = inspectedFile.value
+  if (!f) return null
+  return drives.value.find((d) => d.id === f.driveId) ?? null
 })
 
-const inspectorOpen = computed(() => Boolean(inspectedTask.value || inspectedMount.value))
+const inspectorOpen = computed(() => Boolean(inspectedTask.value || inspectedFile.value))
 
 const inspectorTitle = computed(() => {
   if (inspectedTask.value) {
@@ -191,8 +242,8 @@ const inspectorTitle = computed(() => {
         : inspectedTask.value.vfs_path
     return shortLeafName(raw) || inspectedTask.value.id
   }
-  if (inspectedMount.value) {
-    return `${inspectedMount.value.letter} ${inspectedMount.value.account_label || inspectedMount.value.driver}`
+  if (inspectedFile.value) {
+    return inspectedFile.value.entry.name
   }
   return ''
 })
@@ -201,8 +252,8 @@ const inspectorSubtitle = computed(() => {
   if (inspectedTask.value) {
     return inspectedTask.value.direction === 'upload' ? '分片上传任务详情' : '断点下载任务详情'
   }
-  if (inspectedMount.value) {
-    return `${inspectedMount.value.driver} · ${inspectedMount.value.active ? '已挂载' : '未挂载'}`
+  if (inspectedFile.value) {
+    return inspectedFile.value.entry.is_dir ? '云端文件夹' : '云端文件属性'
   }
   return ''
 })
@@ -211,18 +262,6 @@ function shortLeafName(p: string): string {
   const norm = p.replace(/\\/g, '/').replace(/\/+$/, '')
   const idx = norm.lastIndexOf('/')
   return idx >= 0 ? norm.slice(idx + 1) : norm
-}
-
-function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 B'
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
-  let idx = 0
-  let val = bytes
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024
-    idx++
-  }
-  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`
 }
 
 function formatRate(bps?: number): string {
@@ -268,9 +307,13 @@ function taskPercent(t: XferTaskItem): number {
   return Math.min(100, Math.round((t.done_bytes / t.total_bytes) * 100))
 }
 
-function handleWindowResize() {
-  isNarrowViewport.value = window.innerWidth <= 896
-  isWideDesktop.value = window.innerWidth >= 1180
+let coarseMql: MediaQueryList | null = null
+
+function handleViewportUpdate() {
+  viewportWidth.value = window.innerWidth
+  if (coarseMql) {
+    isCoarsePointer.value = coarseMql.matches
+  }
 }
 
 function handleMainScroll(ev: Event) {
@@ -287,20 +330,54 @@ function selectNav(k: NavKey) {
   mainScrolled.value = false
 }
 
+function handleSelectDrive(driveId: string) {
+  selectedDriveId.value = driveId
+  inspectorSelection.value = null
+  activeNav.value = 'drives'
+}
+
+function openAddDrive(driver = '') {
+  addDriveInitialDriver.value = driver
+  addDriveOpen.value = true
+}
+
+function openDriveSettings(driveId: string) {
+  settingsDriveId.value = driveId
+  driveSettingsOpen.value = true
+}
+
+async function handleDriveAdded(payload: {
+  accountId: string
+  driver: string
+  mountedLetter?: string
+}) {
+  await loadAll()
+  if (payload.accountId) {
+    selectedDriveId.value = payload.accountId
+  }
+  selectNav('drives')
+}
+
+function handleSelectFile(payload: { drive: DriveEntityDTO; entry: DriveFileEntryDTO } | null) {
+  if (!payload) {
+    if (inspectorSelection.value?.kind === 'file') {
+      inspectorSelection.value = null
+    }
+    return
+  }
+  inspectorSelection.value = {
+    kind: 'file',
+    driveId: payload.drive.id,
+    entry: payload.entry
+  }
+}
+
 function handleSelectTask(task: XferTaskItem) {
   if (inspectorSelection.value?.kind === 'task' && inspectorSelection.value.id === task.id) {
     inspectorSelection.value = null
     return
   }
   inspectorSelection.value = { kind: 'task', id: task.id }
-}
-
-function handleSelectMount(mount: MountItem) {
-  if (inspectorSelection.value?.kind === 'mount' && inspectorSelection.value.id === mount.id) {
-    inspectorSelection.value = null
-    return
-  }
-  inspectorSelection.value = { kind: 'mount', id: mount.id }
 }
 
 function handleTaskDeleted(taskId: string) {
@@ -361,7 +438,7 @@ async function handleInspectorPlayTask(task: XferTaskItem) {
     if (!res.launched && res.stream_url) {
       try {
         await navigator.clipboard.writeText(res.stream_url)
-        showBanner('info', `${res.message}（已复制 6 小时 HMAC 流地址到剪贴板）`)
+        showBanner('info', `${res.message}（已复制 6 小时签名流地址到剪贴板）`)
       } catch {
         showBanner('info', `${res.message}：${res.stream_url}`)
       }
@@ -380,7 +457,7 @@ async function handleInspectorPushRPC(task: XferTaskItem) {
   inspectorBusy.value = true
   try {
     const res = await api.pushExternalRPC({ vfs_path: task.vfs_path })
-    showBanner('success', `已通过本机 HMAC 流推送至 ${res.endpoint}`)
+    showBanner('success', `已通过本机签名流推送至 ${res.endpoint}`)
   } catch (err) {
     showBanner('error', err instanceof Error ? err.message : '推送 Aria2 / Motrix RPC 失败')
   } finally {
@@ -414,27 +491,6 @@ async function executeInspectorDelete(task: XferTaskItem, deleteTemp: boolean) {
     showBanner('error', err instanceof Error ? err.message : '删除任务失败')
   } finally {
     inspectorBusy.value = false
-  }
-}
-
-async function handleInspectorToggleMount(mount: MountItem) {
-  inspectorBusy.value = true
-  try {
-    await api.toggleMount(mount.id, !mount.active)
-    showBanner('success', !mount.active ? `盘符 ${mount.letter} 已挂载` : `盘符 ${mount.letter} 已卸载`)
-    await loadAll()
-  } catch (err) {
-    showBanner('error', err instanceof Error ? err.message : '切换挂载失败')
-  } finally {
-    inspectorBusy.value = false
-  }
-}
-
-async function handleInspectorRevealMount(mount: MountItem) {
-  try {
-    await api.revealMount(mount.id)
-  } catch (err) {
-    showBanner('error', err instanceof Error ? err.message : '打开资源管理器失败')
   }
 }
 
@@ -487,7 +543,7 @@ function triggerIncomingShare(payload: ShareTriggerPayload) {
   if (miniMode.value) {
     void toggleMiniMode(false)
   }
-  selectNav('cryptshare')
+  selectNav('share')
 }
 
 function handleConsumeIncomingShare(seq: number) {
@@ -522,7 +578,6 @@ async function handleGlobalPaste(ev: ClipboardEvent) {
   const inEditable = isEditableTarget(ev.target)
   const plainText = cb.getData('text/plain') || ''
 
-  // 输入框内常规粘贴文字（含富文本附带位图快照的场景）绝不拦截，保证原生编辑零干扰
   if (inEditable && plainText.trim().length > 0) {
     return
   }
@@ -578,8 +633,10 @@ async function handleGlobalPaste(ev: ClipboardEvent) {
 }
 
 function clearUnlockedState() {
+  drives.value = []
   accounts.value = []
   mounts.value = []
+  tempMounts.value = []
   liveTasks.value = []
   xferSummary.value = null
   activeTransfersCount.value = 0
@@ -631,24 +688,50 @@ async function handleRunProbesFromBanner() {
   }
 }
 
+function handleFixAlertedDrive() {
+  const first = probeAlerts.value[0]
+  if (first?.account_id) {
+    openDriveSettings(first.account_id)
+  }
+}
+
 async function loadAll() {
   if (vaultLocked.value) return
   loading.value = true
   try {
-    const [pf, accRes, mntRes] = await Promise.all([
-      api.getPreflight(),
+    const [drvRes, accRes, mntRes, shareRes, pfRes, devRes] = await Promise.all([
+      api.listDrives(),
       api.listAccounts(),
-      api.listMounts()
+      api.listMounts(),
+      api.getShareSettings().catch(() => ({ direct_link_opt_in: false, temp_mounts: [] })),
+      api.getPreflight().catch(() => null),
+      api.getDeveloperMode().catch(() => ({ enabled: false }))
     ])
-    preflight.value = pf
-    accounts.value = accRes.accounts
-    mounts.value = mntRes.mounts
-    freeLetters.value = mntRes.free_letters
-    profiles.value = mntRes.profiles ?? []
+
+    drives.value = drvRes.drives ?? []
+    freeLetters.value = drvRes.free_letters ?? mntRes.free_letters ?? []
+    profiles.value = drvRes.profiles?.length ? drvRes.profiles : (mntRes.profiles ?? [])
+    mountIssueHint.value = drvRes.mount_issue_hint ?? null
+
+    accounts.value = accRes.accounts ?? []
+    mounts.value = mntRes.mounts ?? []
+    tempMounts.value = shareRes.temp_mounts ?? []
+    if (pfRes) preflight.value = pfRes
+    developerMode.value = Boolean(devRes.enabled)
+
+    if (
+      drives.value.length > 0 &&
+      !drives.value.some((d) => d.id === selectedDriveId.value)
+    ) {
+      selectedDriveId.value = drives.value[0].id
+    } else if (drives.value.length === 0) {
+      selectedDriveId.value = ''
+    }
+
     void loadProbesSummary()
   } catch (err) {
     if (!syncLockedOn423(err)) {
-      showBanner('error', err instanceof Error ? err.message : '加载核心状态失败')
+      showBanner('error', err instanceof Error ? err.message : '加载网盘状态失败')
     }
   } finally {
     loading.value = false
@@ -659,7 +742,7 @@ async function bootstrapVaultState() {
   try {
     vaultStatus.value = await api.getVaultStatus()
   } catch {
-    // 回落到常规 loadAll 报错展示
+    // 回落到常规加载
   }
   if (!vaultLocked.value) {
     await Promise.all([loadAll(), refreshTelemetry(true), loadProbesSummary()])
@@ -706,9 +789,12 @@ function handleVaultChanged(next: VaultStatusResponse) {
 }
 
 onMounted(() => {
-  window.addEventListener('resize', handleWindowResize)
+  coarseMql = window.matchMedia('(pointer: coarse)')
+  coarseMql.addEventListener?.('change', handleViewportUpdate)
+  window.addEventListener('resize', handleViewportUpdate)
   window.addEventListener('paste', handleGlobalPaste)
   window.addEventListener('rockpan:desktop-state', handleDesktopStateEvent)
+
   if (window.RockPanDesktop) {
     void window.RockPanDesktop.getState()
       .then((st) => applyDesktopHostState(st))
@@ -718,6 +804,7 @@ onMounted(() => {
     activeNav.value = 'settings'
   }
   void bootstrapVaultState()
+
   telemetryTimer = window.setInterval(() => {
     if (!vaultLocked.value) {
       void refreshTelemetry(false)
@@ -731,7 +818,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  window.removeEventListener('resize', handleWindowResize)
+  coarseMql?.removeEventListener?.('change', handleViewportUpdate)
+  window.removeEventListener('resize', handleViewportUpdate)
   window.removeEventListener('paste', handleGlobalPaste)
   window.removeEventListener('rockpan:desktop-state', handleDesktopStateEvent)
   if (telemetryTimer !== null) {
@@ -792,7 +880,7 @@ onUnmounted(() => {
       <div class="rp-mini-bar__title">
         <span class="rp-mini-dot" :class="activeTransfersCount > 0 ? 'rp-mini-dot--active' : ''" />
         <span>RockPan</span>
-        <span v-if="activeTransfersCount > 0" class="rp-mini-badge">
+        <span v-if="activeTransfersCount > 0" class="rp-mini-badge rp-tabular">
           {{ activeTransfersCount }} 项
         </span>
       </div>
@@ -810,11 +898,11 @@ onUnmounted(() => {
     <div class="rp-mini-speeds">
       <div class="rp-mini-metric">
         <span class="rp-mini-metric__label">下载</span>
-        <span class="rp-mini-metric__val">{{ formatRate(xferSummary?.total_download_bps) }}</span>
+        <span class="rp-mini-metric__val rp-tabular">{{ formatRate(xferSummary?.total_download_bps) }}</span>
       </div>
       <div class="rp-mini-metric">
         <span class="rp-mini-metric__label">上传</span>
-        <span class="rp-mini-metric__val">{{ formatRate(xferSummary?.total_upload_bps) }}</span>
+        <span class="rp-mini-metric__val rp-tabular">{{ formatRate(xferSummary?.total_upload_bps) }}</span>
       </div>
     </div>
 
@@ -831,20 +919,39 @@ onUnmounted(() => {
     />
   </div>
 
-  <!-- 主界面（桌面三栏 / 移动端 TabBar + Large Title） -->
-  <div v-else class="rp-shell" :class="{ 'rp-shell--mobile': useMobileParadigm }">
+  <!-- 主界面：桌面常驻侧栏 / 平板折叠抽屉 / 手机四页底栏 -->
+  <div v-else class="rp-shell" :class="`rp-shell--${layoutMode}`">
     <RpSidebar
-      v-if="!useMobileParadigm"
+      v-if="layoutMode !== 'phone'"
       :active="activeNav"
-      :active-mounts-count="activeMountsCount"
+      :drives="drives"
+      :selected-drive-id="selectedDriveId"
       :active-transfers-count="activeTransfersCount"
-      :ready="preflight?.ready ?? true"
+      :xfer-summary="xferSummary"
+      :collapsed="sidebarCollapsed"
+      :drawer-mode="layoutMode === 'tablet'"
+      :drawer-open="drawerOpen"
       @select="selectNav"
+      @select-drive="handleSelectDrive"
+      @add-drive="openAddDrive()"
+      @open-drive-settings="openDriveSettings"
+      @toggle-collapse="sidebarCollapsed = !sidebarCollapsed"
+      @close-drawer="drawerOpen = false"
     />
+
     <div class="rp-stage">
-      <!-- 桌面顶栏导航栏：承载灵动状态胶囊与托盘/迷你窗控制 -->
-      <header v-if="!useMobileParadigm" class="rp-toolbar">
+      <!-- 桌面端 & 平板端顶栏导航 -->
+      <header v-if="layoutMode !== 'phone'" class="rp-toolbar">
         <div class="rp-toolbar__left">
+          <button
+            v-if="layoutMode === 'tablet'"
+            type="button"
+            class="rp-toolbar__icon-btn"
+            aria-label="打开网盘导航侧栏"
+            @click="drawerOpen = true"
+          >
+            <Menu :size="19" :stroke-width="1.6" />
+          </button>
           <span class="rp-toolbar__title">{{ currentLargeTitle }}</span>
         </div>
 
@@ -894,9 +1001,9 @@ onUnmounted(() => {
         </div>
       </header>
 
-      <!-- 移动端 iOS HIG 可折叠导航栏：滚动超过 44px 后由 Large Title 收拢为毛玻璃紧凑标题，同时挂载灵动胶囊 -->
+      <!-- 手机竖屏可折叠大标题导航栏（适配顶部安全区） -->
       <header
-        v-if="useMobileParadigm"
+        v-if="layoutMode === 'phone'"
         class="rp-mobile-nav"
         :class="{ 'rp-mobile-nav--compact': mainScrolled }"
       >
@@ -912,9 +1019,12 @@ onUnmounted(() => {
 
       <div class="rp-workspace">
         <main ref="mainEl" class="rp-main" @scroll.passive="handleMainScroll">
-          <div class="rp-container">
+          <div
+            class="rp-container"
+            :class="{ 'rp-container--workspace': activeNav === 'drives' && drives.length > 0 }"
+          >
             <div
-              v-if="useMobileParadigm"
+              v-if="layoutMode === 'phone'"
               class="rp-large-title-bar"
               :class="{ 'rp-large-title-bar--collapsed': mainScrolled }"
             >
@@ -952,12 +1062,12 @@ onUnmounted(() => {
                     <span>{{ probeRunning ? '巡检中…' : '一键重试巡检' }}</span>
                   </button>
                   <button
-                    v-if="activeNav !== 'mounts'"
                     type="button"
                     class="rp-btn rp-btn--ghost"
-                    @click="selectNav('mounts')"
+                    @click="handleFixAlertedDrive"
                   >
-                    前往账号处理
+                    <SlidersHorizontal :size="15" :stroke-width="1.5" />
+                    <span>检查网盘设置</span>
                   </button>
                 </div>
               </div>
@@ -981,25 +1091,24 @@ onUnmounted(() => {
                 </div>
               </div>
             </section>
-            <PreflightView
-              v-if="activeNav === 'preflight'"
-              :report="preflight"
-              :loading="loading"
-              @refresh="loadAll"
-              @notify="showBanner"
-            />
-            <AccountsMountsView
-              v-else-if="activeNav === 'mounts'"
-              :accounts="accounts"
+
+            <DriveWorkspaceView
+              v-if="activeNav === 'drives'"
+              :drives="drives"
+              :selected-drive-id="selectedDriveId"
               :mounts="mounts"
-              :free-letters="freeLetters"
-              :loading="loading"
-              :selected-mount-id="inspectedMount?.id ?? null"
-              :probes="probeSummary?.items ?? []"
+              :temp-mounts="tempMounts"
+              :mount-issue-hint="mountIssueHint"
+              :gateway-addr="preflight?.gateway_addr ?? '127.0.0.1:8730'"
+              :layout-mode="layoutMode"
+              :loading-drives="loading"
+              @select-drive="handleSelectDrive"
+              @open-add-drive="openAddDrive"
+              @open-drive-settings="openDriveSettings"
               @reload="loadAll"
+              @select-file="handleSelectFile"
+              @navigate-transfers="selectNav('transfers')"
               @notify="showBanner"
-              @select-mount="handleSelectMount"
-              @probes-updated="(s) => (probeSummary = s)"
             />
             <TransfersBackupView
               v-else-if="activeNav === 'transfers'"
@@ -1014,7 +1123,7 @@ onUnmounted(() => {
               @task-deleted="handleTaskDeleted"
             />
             <CryptShareView
-              v-else-if="activeNav === 'cryptshare'"
+              v-else-if="activeNav === 'share'"
               :accounts="accounts"
               :mounts="mounts"
               :free-letters="freeLetters"
@@ -1034,12 +1143,12 @@ onUnmounted(() => {
           </div>
         </main>
 
-        <!-- 桌面宽屏三栏右侧 Inspector / 窄屏移动端自动降级为 RpSheet -->
+        <!-- 按需右侧属性面板 / 窄屏自动切换为抽屉弹窗 -->
         <RpInspector
           :open="inspectorOpen"
           :title="inspectorTitle"
           :subtitle="inspectorSubtitle"
-          :wide-desktop="effectiveWideDesktop"
+          :wide-desktop="isWideDesktop"
           @close="inspectorSelection = null"
         >
           <template v-if="inspectedTask">
@@ -1050,22 +1159,22 @@ onUnmounted(() => {
               </div>
               <div class="rp-insp-kv">
                 <span class="rp-insp-kv__k">传输进度</span>
-                <span class="rp-insp-kv__v">
-                  {{ formatBytes(inspectedTask.done_bytes) }} /
-                  {{ formatBytes(inspectedTask.total_bytes) }} ({{ taskPercent(inspectedTask) }}%)
+                <span class="rp-insp-kv__v rp-tabular">
+                  {{ formatByteSize(inspectedTask.done_bytes) }} /
+                  {{ formatByteSize(inspectedTask.total_bytes) }} ({{ taskPercent(inspectedTask) }}%)
                 </span>
               </div>
               <div class="rp-insp-kv">
                 <span class="rp-insp-kv__k">实时速率</span>
-                <span class="rp-insp-kv__v">{{ formatRate(inspectedTask.speed_bps) }}</span>
+                <span class="rp-insp-kv__v rp-tabular">{{ formatRate(inspectedTask.speed_bps) }}</span>
               </div>
               <div class="rp-insp-kv">
                 <span class="rp-insp-kv__k">预计剩余</span>
-                <span class="rp-insp-kv__v">{{ formatETA(inspectedTask.eta_sec) }}</span>
+                <span class="rp-insp-kv__v rp-tabular">{{ formatETA(inspectedTask.eta_sec) }}</span>
               </div>
               <div class="rp-insp-kv">
                 <span class="rp-insp-kv__k">看门狗重连</span>
-                <span class="rp-insp-kv__v">{{ inspectedTask.reconnects ?? 0 }} 次</span>
+                <span class="rp-insp-kv__v rp-tabular">{{ inspectedTask.reconnects ?? 0 }} 次</span>
               </div>
               <div v-if="inspectedTask.direction === 'download'" class="rp-insp-kv">
                 <span class="rp-insp-kv__k">边下边播</span>
@@ -1082,8 +1191,8 @@ onUnmounted(() => {
             </div>
 
             <div class="rp-insp-path">
-              <div class="rp-insp-path__label">VFS 云端路径</div>
-              <div class="rp-insp-path__val">{{ inspectedTask.vfs_path }}</div>
+              <div class="rp-insp-path__label">云端文件名</div>
+              <div class="rp-insp-path__val">{{ shortLeafName(inspectedTask.vfs_path) }}</div>
             </div>
             <div class="rp-insp-path">
               <div class="rp-insp-path__label">本地文件位置</div>
@@ -1094,61 +1203,52 @@ onUnmounted(() => {
             </div>
           </template>
 
-          <template v-else-if="inspectedMount">
+          <template v-else-if="inspectedFile">
+            <div class="rp-insp-file-hero">
+              <Folder
+                v-if="inspectedFile.entry.is_dir"
+                :size="36"
+                :stroke-width="1.4"
+                class="rp-insp-file-icon"
+              />
+              <FileIcon v-else :size="36" :stroke-width="1.4" class="rp-insp-file-icon" />
+            </div>
             <div class="rp-insp-grid">
               <div class="rp-insp-kv">
-                <span class="rp-insp-kv__k">挂载盘符</span>
-                <span class="rp-insp-kv__v">{{ inspectedMount.letter }}</span>
+                <span class="rp-insp-kv__k">所属网盘</span>
+                <span class="rp-insp-kv__v">{{ inspectedFileDrive?.name || '--' }}</span>
               </div>
               <div class="rp-insp-kv">
-                <span class="rp-insp-kv__k">场景配置档</span>
+                <span class="rp-insp-kv__k">类型</span>
                 <span class="rp-insp-kv__v">
-                  {{ inspectedMountProfile?.title || inspectedMount.profile }}
+                  {{ inspectedFile.entry.is_dir ? '文件夹' : inspectedFile.entry.category }}
                 </span>
+              </div>
+              <div v-if="!inspectedFile.entry.is_dir" class="rp-insp-kv">
+                <span class="rp-insp-kv__k">大小</span>
+                <span class="rp-insp-kv__v rp-tabular">{{ formatByteSize(inspectedFile.entry.size) }}</span>
               </div>
               <div class="rp-insp-kv">
-                <span class="rp-insp-kv__k">直链策略</span>
-                <span class="rp-insp-kv__v">
-                  {{
-                    inspectedMount.effective_link_mode === 'proxy'
-                      ? '本机中继代理（保 ETag）'
-                      : '智能直链 / 302 签发'
-                  }}
-                </span>
-              </div>
-              <div v-if="inspectedMountProfile" class="rp-insp-kv">
-                <span class="rp-insp-kv__k">目录缓存 TTL</span>
-                <span class="rp-insp-kv__v">
-                  {{
-                    inspectedMountProfile.dir_cache_ttl_sec === 0
-                      ? '0 秒（实时直通）'
-                      : `${inspectedMountProfile.dir_cache_ttl_sec} 秒`
-                  }}
-                </span>
-              </div>
-              <div v-if="inspectedMountProfile" class="rp-insp-kv">
-                <span class="rp-insp-kv__k">并发 / 分片</span>
-                <span class="rp-insp-kv__v">
-                  {{ inspectedMountProfile.max_connections }} 路 ·
-                  {{ formatBytes(inspectedMountProfile.chunk_bytes) }}
+                <span class="rp-insp-kv__k">修改时间</span>
+                <span class="rp-insp-kv__v rp-tabular">
+                  {{ formatTimestampSec(inspectedFile.entry.mod_time) }}
                 </span>
               </div>
               <div class="rp-insp-kv">
-                <span class="rp-insp-kv__k">安全属性</span>
+                <span class="rp-insp-kv__k">安全状态</span>
                 <span class="rp-insp-kv__v">
-                  {{ inspectedMount.crypt_enabled ? '端到端加密' : '标准透明映射' }}
-                  {{ inspectedMount.read_only ? ' · 只读' : '' }}
+                  {{ inspectedFile.entry.in_crypt_scope ? '私密保险箱加密' : '标准透明访问' }}
                 </span>
               </div>
             </div>
 
             <div class="rp-insp-path">
-              <div class="rp-insp-path__label">VFS 根路径</div>
-              <div class="rp-insp-path__val">{{ inspectedMount.vfs_path }}</div>
+              <div class="rp-insp-path__label">网盘内路径</div>
+              <div class="rp-insp-path__val">{{ inspectedFile.entry.path }}</div>
             </div>
-            <div v-if="inspectedMount.remote_unc" class="rp-insp-path">
-              <div class="rp-insp-path__label">Windows UNC 映射</div>
-              <div class="rp-insp-path__val">{{ inspectedMount.remote_unc }}</div>
+            <div v-if="inspectedFile.entry.hash" class="rp-insp-path">
+              <div class="rp-insp-path__label">内容摘要指纹</div>
+              <div class="rp-insp-path__val">{{ inspectedFile.entry.hash }}</div>
             </div>
           </template>
 
@@ -1208,42 +1308,44 @@ onUnmounted(() => {
                 <span>移除</span>
               </button>
             </template>
-
-            <template v-else-if="inspectedMount">
-              <button
-                v-if="inspectedMount.active"
-                type="button"
-                class="rp-btn rp-btn--secondary"
-                :disabled="inspectorBusy"
-                @click="handleInspectorRevealMount(inspectedMount)"
-              >
-                <FolderOpen :size="15" :stroke-width="1.5" />
-                <span>打开资源管理器</span>
-              </button>
-              <button
-                type="button"
-                class="rp-btn"
-                :class="inspectedMount.active ? 'rp-btn--ghost' : 'rp-btn--primary'"
-                :disabled="inspectorBusy"
-                @click="handleInspectorToggleMount(inspectedMount)"
-              >
-                <span>{{ inspectedMount.active ? '卸载盘符' : '立即挂载' }}</span>
-              </button>
-            </template>
           </template>
         </RpInspector>
       </div>
 
+      <!-- 手机端严格 4 枚底部标签 -->
       <RpTabBar
-        v-if="useMobileParadigm"
+        v-if="layoutMode === 'phone'"
         :active="activeNav"
-        :active-mounts-count="activeMountsCount"
+        :drives-count="drives.length"
         :active-transfers-count="activeTransfersCount"
         @select="selectNav"
       />
     </div>
 
-    <!-- Inspector 内删除未完成任务的双态确认 Sheet -->
+    <!-- 统一添加网盘登录向导 -->
+    <AddDriveSheet
+      :open="addDriveOpen"
+      :initial-driver="addDriveInitialDriver"
+      :developer-mode="developerMode"
+      @close="addDriveOpen = false"
+      @connected="handleDriveAdded"
+      @notify="showBanner"
+    />
+
+    <!-- 统一单盘设置弹窗（盘符/开关/私密保险箱/场景/代理/移除） -->
+    <DriveSettingsSheet
+      :open="driveSettingsOpen"
+      :drive="settingsTargetDrive"
+      :free-letters="freeLetters"
+      :profiles="profiles"
+      @close="driveSettingsOpen = false"
+      @saved="loadAll"
+      @deleted="loadAll"
+      @relogin="(drv) => openAddDrive(drv.driver)"
+      @notify="showBanner"
+    />
+
+    <!-- Inspector 内删除未完成任务的确认弹窗 -->
     <RpSheet
       :open="Boolean(inspectorDeleteConfirmTask)"
       title="移除未完成传输任务"
@@ -1251,7 +1353,7 @@ onUnmounted(() => {
     >
       <template v-if="inspectorDeleteConfirmTask">
         <p class="rp-insp-del-desc">
-          确定移除「{{ shortLeafName(inspectorDeleteConfirmTask.direction === 'upload' ? inspectorDeleteConfirmTask.local_path : inspectorDeleteConfirmTask.vfs_path) }}」？您可以保留本地
+          确认移除「{{ shortLeafName(inspectorDeleteConfirmTask.direction === 'upload' ? inspectorDeleteConfirmTask.local_path : inspectorDeleteConfirmTask.vfs_path) }}」？您可以保留本地
           <code>.part</code> 断点文件，或彻底删除任务及临时文件。
         </p>
         <div class="rp-insp-del-choices">
@@ -1280,7 +1382,9 @@ onUnmounted(() => {
       </template>
     </RpSheet>
 
+    <!-- 仅非工作区页面挂载全局拖拽监听，避免拦截网盘工作区内的直接文件拖放上传 -->
     <RpDropZone
+      v-if="activeNav !== 'drives' || drives.length === 0"
       :accounts="accounts"
       :mounts="mounts"
       @share-detected="triggerIncomingShare"
@@ -1299,7 +1403,7 @@ onUnmounted(() => {
   background-color: var(--color-bg-secondary);
 }
 
-.rp-shell--mobile {
+.rp-shell--phone {
   flex-direction: column;
 }
 
@@ -1316,8 +1420,9 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  min-height: 3.5rem;
-  padding: 0 var(--space-4);
+  min-height: calc(3.5rem + var(--safe-top));
+  padding: var(--safe-top) max(var(--space-4), var(--safe-right)) 0
+    max(var(--space-4), var(--safe-left));
   background-color: var(--color-material-glass);
   backdrop-filter: blur(20px) saturate(180%);
   border-bottom: 1px solid var(--color-separator);
@@ -1327,6 +1432,9 @@ onUnmounted(() => {
 .rp-toolbar__left {
   min-width: 0;
   flex: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 .rp-toolbar__title {
@@ -1375,7 +1483,7 @@ onUnmounted(() => {
 
 .rp-toolbar__icon-btn--active {
   background-color: var(--color-accent-tint);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .rp-toolbar__icon-btn:focus-visible {
@@ -1395,8 +1503,9 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  min-height: 3.25rem;
-  padding: 0 var(--space-4);
+  min-height: calc(3.25rem + var(--safe-top));
+  padding: var(--safe-top) max(var(--space-4), var(--safe-right)) 0
+    max(var(--space-4), var(--safe-left));
   background-color: transparent;
   border-bottom: 1px solid transparent;
   transition: background-color var(--dur-normal) var(--ease-sheet),
@@ -1415,6 +1524,9 @@ onUnmounted(() => {
   color: var(--color-label-primary);
   opacity: 0;
   transform: translateY(var(--space-1));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   transition: opacity var(--dur-fast) var(--ease-press),
     transform var(--dur-fast) var(--ease-press);
 }
@@ -1443,16 +1555,36 @@ onUnmounted(() => {
   flex: 1;
   min-width: 0;
   overflow-y: auto;
-  padding: var(--space-6) var(--space-8);
+  padding: var(--space-4) var(--space-6);
 }
 
-.rp-shell--mobile .rp-main {
-  padding: var(--space-2) var(--space-4) var(--space-6);
+.rp-shell--phone .rp-main {
+  padding: var(--space-2) max(var(--space-3), var(--safe-right)) var(--space-4)
+    max(var(--space-3), var(--safe-left));
 }
 
 .rp-container {
   max-width: 58rem;
   margin: 0 auto;
+}
+
+.rp-container--workspace {
+  max-width: none;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.rp-insp-file-hero {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-insp-file-icon {
+  color: var(--color-accent-text);
 }
 
 .rp-insp-grid {
@@ -1510,7 +1642,7 @@ onUnmounted(() => {
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-xs);
   background-color: var(--color-red-tint);
-  color: var(--color-red);
+  color: var(--color-red-text);
   font-size: var(--text-footnote);
   word-break: break-word;
 }
@@ -1531,11 +1663,6 @@ onUnmounted(() => {
 .rp-insp-del-btn {
   width: 100%;
   justify-content: center;
-}
-
-.rp-btn--danger-solid {
-  background-color: var(--color-red);
-  color: var(--color-accent-contrast);
 }
 
 /* 迷你网速悬浮窗 */
@@ -1581,7 +1708,7 @@ onUnmounted(() => {
   padding: 0 var(--space-2);
   border-radius: var(--radius-pill);
   background-color: var(--color-accent-tint);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-size: var(--text-caption);
   font-weight: 600;
 }
@@ -1681,7 +1808,7 @@ onUnmounted(() => {
   justify-content: center;
   border-radius: var(--radius-pill);
   background-color: var(--color-accent-tint);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .rp-lock-card__title {
@@ -1710,7 +1837,7 @@ onUnmounted(() => {
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-sm);
   background-color: var(--color-red-tint);
-  color: var(--color-red);
+  color: var(--color-red-text);
   font-size: var(--text-footnote);
   font-weight: 500;
 }
@@ -1745,7 +1872,7 @@ onUnmounted(() => {
 }
 
 .rp-probe-alert__icon {
-  color: var(--color-orange);
+  color: var(--color-orange-text);
   flex-shrink: 0;
 }
 

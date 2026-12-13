@@ -1,3 +1,34 @@
+@font-face {
+  font-family: "RockPan Inter";
+  src: url("/fonts/inter-subset.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "RockPan Noto Sans SC";
+  src: url("/fonts/noto-sans-sc-regular.woff2") format("woff2");
+  font-weight: 400 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "RockPan Noto Sans SC";
+  src: url("/fonts/noto-sans-sc-semibold.woff2") format("woff2");
+  font-weight: 600 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+}
+
 *,
 *::before,
 *::after {
@@ -37,6 +68,45 @@ textarea {
   outline-offset: 2px;
 }
 
+.rp-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 767px) {
+  :root {
+    --text-body: var(--text-body-mobile);
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --color-separator: var(--color-separator-high);
+    --color-label-secondary: var(--color-label-secondary-high);
+    --color-label-group: var(--color-label-group-high);
+    --color-accent: var(--color-accent-high);
+    --color-accent-text: var(--color-accent-high);
+    --color-focus: var(--color-focus-high);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --color-material-glass: var(--color-material-solid);
+  }
+  .rp-sidebar,
+  .rp-toolbar,
+  .rp-mobile-nav,
+  .rp-sheet,
+  .rp-ctx-menu,
+  .rp-preview,
+  .rp-tabbar,
+  .rp-insp {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background-color: var(--color-material-solid) !important;
+  }
+}
+
 .rp-btn {
   display: inline-flex;
   align-items: center;
@@ -70,7 +140,7 @@ textarea {
 
 .rp-btn--secondary {
   background-color: var(--color-accent-tint);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .rp-btn--ghost {
@@ -81,7 +151,12 @@ textarea {
 
 .rp-btn--danger-text {
   background-color: transparent;
-  color: var(--color-red);
+  color: var(--color-red-text);
+}
+
+.rp-btn--danger-solid {
+  background-color: var(--color-red);
+  color: var(--color-accent-contrast);
 }
 
 .rp-input,
@@ -121,20 +196,20 @@ textarea {
 
 .rp-badge--ok {
   background-color: var(--color-green-tint);
-  color: var(--color-green);
+  color: var(--color-green-text);
 }
 
 .rp-badge--warn {
   background-color: var(--color-orange-tint);
-  color: var(--color-orange);
+  color: var(--color-orange-text);
 }
 
 .rp-badge--err {
   background-color: var(--color-red-tint);
-  color: var(--color-red);
+  color: var(--color-red-text);
 }
 
 .rp-badge--neutral {
   background-color: var(--color-accent-tint);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }

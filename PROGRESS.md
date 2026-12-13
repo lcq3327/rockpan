@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：切片 1～5 已收官，切片 6（V2.0 消费级重塑）推进中（`S6-01`、`S6-02`、`S6-03` 已完成）
-- 已完成卡片：41（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～03）
-- 待开发卡片：2（S6-04, S6-05）
+- 阶段：切片 1～5 已收官，切片 6（V2.0 消费级重塑）推进中（`S6-01`～`S6-04` 已完成）
+- 已完成卡片：42（M0-01～03, S1-00～14, S2-01～06, S3-01～04, S4-00～05, S5-00～03, S6-00～04）
+- 待开发卡片：1（S6-05）
 - 进行中：无
 - 阻塞：无
 
@@ -147,3 +147,8 @@
 - 已完成：零新依赖、零 schema 变更落地 `cmd/rockpan/webview2_capture_{windows,other}.go` 与 `login_helper_windows.go`（纯 cgo 静态 Win32/COM 虚表调用 `ICoreWebView2_2` + `ICoreWebView2CookieManager::GetCookies` + `WebResourceResponseReceived`/`GetContent` 捕获含 `HttpOnly` 的多域会话）；新建 `core/api/drive_connect_handlers.go` 并联动 `qr_sessions.go`/`server.go` 交付 `/api/drives/connect/{catalog,start,status,verify,validate-dir}` 与 `/api/settings/developer-mode`；扩展 `ui/src/api/client.ts` 并新建严格遵循 Tokens 与零术语约束的 `ui/src/components/AddDriveSheet.vue`
 - 未完成：三端 HIG 主文件工作区、虚拟滚动、`Space` 快览与 `on_conflict` 弹窗集成 `AddDriveSheet.vue` 待 `S6-04` 推进
 - 坑：① Go cgo 头部注释块 `/* ... */` 内严禁再嵌入 `/* ... */` 注释，否则会提前闭合 cgo 块引发 Go 语法报错；② `webview_go` 在初始化期间仅阻塞运行消息循环，`hwnd` 必须在 `GetMessageW` 前通过 `goWV2OnReady` 回调写入 `atomic.Uintptr`，否则 IPC 完成后异步关窗取不到句柄；③ 离线单测中验证扫码 IPC 密封必须显式设 `auto_mount: false` 并以 `CaptureOrigins`/`HttpOnly` 载荷与 `fakedriver` 分离校验，避免 `ActivateMount` 触发真实上游网盘 `Init` 网络请求
+
+## S6-04 三端 HIG（桌面/平板/4-Tab 手机）主文件工作区 + 虚拟滚动 + 快览 + 冲突弹窗与单盘设置 ✅ 2026-12-13
+- 已完成：升级 `ui/design/tokens.json`、`tokens.css` 与 `base.css`（Fill 与 Accessible Text 对比度分离、`--color-label-group`、移动端 `17sp`、`prefers-contrast`/`prefers-reduced-transparency`、`tabular-nums` 及四向 `safe-area-inset-*`），新增 `ui/scripts/subset-fonts.py` 生成 2.20 MiB Inter + Noto Sans SC `woff2` 子集；扩展 `ui/src/api/client.ts`（`/api/drives*` 与 `on_conflict`）并重构 `RpSidebar.vue`、`RpTabBar.vue`（4-Tab）与 `App.vue` 解除 `isAndroidHost` 锁定实现三端分流；新建 `RpVirtualFileList.vue`、`RpContextMenu.vue`、`FilePreviewModal.vue`、`DriveSettingsSheet.vue` 与 `DriveWorkspaceView.vue`（0 网盘欢迎页、虚拟滚动、长文件名中间省略、`Space` 鉴权预览、`on_conflict` 弹窗、局部私密保险箱与按需挂载引导）
+- 未完成：废弃旧视图文件清理及最终集成回归由收官卡 `S6-05` 承接
+- 坑：① `/api/drives/{id}/preview` 强制校验 `X-RockPan-Client: webview` 请求头，浏览器原生 `<img src="/api/drives/...">` 不携带该自定义头会直接返回 `401`，必须改由 `fetchDrivePreview()` 附带鉴权头拉取 `Blob` 并通过 `URL.createObjectURL` 渲染后及时 `revokeObjectURL`；② `fontTools.varLib.instancer` 若先于 `subset.Subsetter` 裁剪 `Inter[opsz,wght].ttf` 会在 `space.tf` 触发 `gvar` 变体表 `KeyError`，必须先执行子集裁剪再固化变体轴才能稳定产出 <3MB 的 WOFF2 字体包；③ 工作区主列表与全局 `RpDropZone` 同时监听 `drop` 会拦截本地拖放直传，须在激活主文件工作区时条件卸载 `RpDropZone` 并在工作区内递归处理 `webkitGetAsEntry()` 文件/目录树与 `409` 同名冲突弹窗

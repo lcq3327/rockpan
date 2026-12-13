@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "gen:tokens": "node ./scripts/gen-tokens.mjs",
+    "subset:fonts": "python scripts/subset-fonts.py",
     "dev": "node ./scripts/gen-tokens.mjs && vite",
     "build": "node ./scripts/gen-tokens.mjs && vue-tsc --noEmit && vite build"
   },
