@@ -444,9 +444,9 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   max-width: 20rem;
   padding: var(--space-1);
   border-radius: var(--radius-md);
-  background-color: var(--color-material-solid);
+  background-color: var(--color-bg-elevated);
   border: 1px solid var(--color-separator);
-  box-shadow: var(--shadow-sheet);
+  box-shadow: var(--shadow-elevated);
   display: flex;
   flex-direction: column;
   gap: 0.125rem;
@@ -493,7 +493,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 
 .rp-ctx-menu__item--focused,
 .rp-ctx-menu__item:hover:not(:disabled) {
-  background-color: var(--color-accent-tint);
+  background-color: var(--color-bg-active);
   color: var(--color-accent-text);
 }
 

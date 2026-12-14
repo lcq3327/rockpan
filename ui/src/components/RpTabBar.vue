@@ -106,6 +106,7 @@ function handleTap(key: NavKey) {
 
 .rp-tabbar__item--active {
   color: var(--color-accent-text);
+  background-color: var(--color-bg-active);
   font-weight: 600;
 }
 

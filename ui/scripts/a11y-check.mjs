@@ -94,6 +94,7 @@ function buildApiMockPayload(pathname) {
     {
       id: 'acc-baidu-1',
       name: '工作文档',
+      volume_name: '百度网盘 - WORK',
       driver: 'BaiduNetdisk',
       driver_title: '百度网盘',
       status: 'ok',
@@ -109,6 +110,16 @@ function buildApiMockPayload(pathname) {
       proxy: '',
       quota: { total: 2199023255552, used: 429496729600 },
       crypt: { enabled: false, encrypt_names: true, scope_prefix: '/私密保险箱', has_passphrase: false },
+      permissions: {
+        can_mkdir: true,
+        can_create_file: true,
+        can_rename: true,
+        can_move: true,
+        can_copy: true,
+        can_delete: false,
+        can_upload: true,
+        delete_gate_enabled: false
+      },
       updated_at: nowSec
     },
     {
@@ -129,6 +140,16 @@ function buildApiMockPayload(pathname) {
       proxy: '',
       quota: { total: 1099511627776, used: 107374182400 },
       crypt: { enabled: true, encrypt_names: true, scope_prefix: '/私密保险箱', has_passphrase: true },
+      permissions: {
+        can_mkdir: true,
+        can_create_file: true,
+        can_rename: true,
+        can_move: true,
+        can_copy: true,
+        can_delete: false,
+        can_upload: true,
+        delete_gate_enabled: false
+      },
       updated_at: nowSec
     },
     {
@@ -149,6 +170,17 @@ function buildApiMockPayload(pathname) {
       proxy: '',
       quota: { total: 0, used: 0 },
       crypt: { enabled: false, encrypt_names: false, scope_prefix: '', has_passphrase: false },
+      permissions: {
+        can_mkdir: false,
+        can_create_file: false,
+        can_rename: false,
+        can_move: false,
+        can_copy: true,
+        can_delete: false,
+        can_upload: false,
+        delete_gate_enabled: false,
+        read_only_reason: '临时分享挂载仅支持只读浏览'
+      },
       updated_at: nowSec
     }
   ]
@@ -355,11 +387,31 @@ async function main() {
       }, theme)
       await page.waitForTimeout(180)
 
-      // 1. 我的网盘主文件工作区
+      // 0. 虚拟统一根目录「全部网盘」聚合根视图
+      await page.locator('aside .rp-sidebar__root-btn').first().click()
+      await page.waitForTimeout(150)
+      const expandBtn = page.locator('aside button[aria-label="展开 工作文档 子目录"]')
+      if ((await expandBtn.count()) > 0) {
+        await expandBtn.first().click()
+        await page.waitForTimeout(150)
+      }
+      const rRoot = await runAxeAudit(page, axeContent, `${theme} / unified-root`)
+      if (rRoot.blocking.length > 0) failures.push(rRoot)
+
+      // 1. 单盘文件工作区（常态）
       await page.locator('aside .rp-sidebar__drive-btn', { hasText: '工作文档' }).first().click()
       await page.waitForTimeout(150)
       const rDrives = await runAxeAudit(page, axeContent, `${theme} / drives`)
       if (rDrives.blocking.length > 0) failures.push(rDrives)
+
+      // 1b. 单盘文件工作区（勾选态批量操作栏）
+      const firstRow = page.locator('.rp-vfl__row').first()
+      if ((await firstRow.count()) > 0) {
+        await firstRow.click()
+        await page.waitForTimeout(120)
+        const rDrivesSel = await runAxeAudit(page, axeContent, `${theme} / drives-selection`)
+        if (rDrivesSel.blocking.length > 0) failures.push(rDrivesSel)
+      }
 
       // 2. 传输与备份
       await page.locator('aside .rp-sidebar__item[title="传输与备份"]').first().click()
@@ -400,7 +452,7 @@ async function main() {
       process.exitCode = 1
       return
     }
-    console.log('\n[a11y] Light/Dark 全视图与 6 大设置分组校验通过，0 serious/critical 违例')
+    console.log('\n[a11y] Light/Dark 全部网盘根视图、单盘工作区、传输、分享与 6 大设置分组校验通过，0 serious/critical 违例')
   } finally {
     if (browser) await browser.close().catch(() => {})
     await new Promise((r) => server.close(r))

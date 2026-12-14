@@ -72,6 +72,7 @@ const emit = defineEmits<{
   background-color: var(--color-bg-tertiary);
   border-left: 1px solid var(--color-separator);
   min-height: 0;
+  box-shadow: var(--shadow-xs);
 }
 
 .rp-inspector__header {
@@ -146,7 +147,7 @@ const emit = defineEmits<{
 }
 
 .rp-inspector__close:hover {
-  background-color: var(--color-bg-secondary);
+  background-color: var(--color-bg-hover);
   color: var(--color-label-primary);
 }
 

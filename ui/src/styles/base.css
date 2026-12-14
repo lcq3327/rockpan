@@ -68,6 +68,24 @@ textarea {
   outline-offset: 2px;
 }
 
+::-webkit-scrollbar {
+  width: 0.4375rem;
+  height: 0.4375rem;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: var(--color-separator-strong);
+  border-radius: var(--radius-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--color-gray);
+}
+
 .rp-tabular {
   font-variant-numeric: tabular-nums;
 }
@@ -112,20 +130,30 @@ textarea {
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  min-height: 2.75rem;
-  padding: 0 var(--space-4);
+  min-height: 2.5rem;
+  padding: 0 var(--space-3);
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
-  font-size: var(--text-headline);
+  font-size: var(--text-subheadline);
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
   transition: transform var(--dur-fast) var(--ease-press),
     opacity var(--dur-fast) var(--ease-press),
-    background-color var(--dur-fast) var(--ease-press);
+    border-color var(--dur-fast) var(--ease-press),
+    background-color var(--dur-fast) var(--ease-press),
+    box-shadow var(--dur-fast) var(--ease-press);
+}
+
+.rp-btn--sm {
+  min-height: 2rem;
+  padding: 0 var(--space-2);
+  font-size: var(--text-footnote);
+  gap: 0.375rem;
 }
 
 .rp-btn:active:not(:disabled) {
-  transform: scale(0.96);
+  transform: scale(0.97);
 }
 
 .rp-btn:disabled {
@@ -136,11 +164,31 @@ textarea {
 .rp-btn--primary {
   background-color: var(--color-accent);
   color: var(--color-accent-contrast);
+  box-shadow: var(--shadow-xs);
+}
+
+.rp-btn--primary:hover:not(:disabled) {
+  background-color: var(--color-accent-hover);
 }
 
 .rp-btn--secondary {
   background-color: var(--color-accent-tint);
   color: var(--color-accent-text);
+}
+
+.rp-btn--secondary:hover:not(:disabled) {
+  background-color: var(--color-bg-active);
+}
+
+.rp-btn--subtle {
+  background-color: var(--color-bg-subtle);
+  border-color: var(--color-separator);
+  color: var(--color-label-primary);
+}
+
+.rp-btn--subtle:hover:not(:disabled) {
+  background-color: var(--color-bg-hover);
+  border-color: var(--color-separator-strong);
 }
 
 .rp-btn--ghost {
@@ -149,9 +197,18 @@ textarea {
   color: var(--color-label-primary);
 }
 
+.rp-btn--ghost:hover:not(:disabled) {
+  background-color: var(--color-bg-hover);
+  border-color: var(--color-separator-strong);
+}
+
 .rp-btn--danger-text {
   background-color: transparent;
   color: var(--color-red-text);
+}
+
+.rp-btn--danger-text:hover:not(:disabled) {
+  background-color: var(--color-red-tint);
 }
 
 .rp-btn--danger-solid {
@@ -162,13 +219,22 @@ textarea {
 .rp-input,
 .rp-select {
   width: 100%;
-  min-height: 2.75rem;
+  min-height: 2.5rem;
   padding: 0 var(--space-3);
   border-radius: var(--radius-sm);
   border: 1px solid var(--color-separator);
   background-color: var(--color-bg-tertiary);
   color: var(--color-label-primary);
   font-size: var(--text-body);
+  transition: border-color var(--dur-fast) var(--ease-press),
+    box-shadow var(--dur-fast) var(--ease-press);
+}
+
+.rp-input:focus,
+.rp-select:focus {
+  border-color: var(--color-accent);
+  outline: none;
+  box-shadow: 0 0 0 2px var(--color-accent-tint);
 }
 
 .rp-label {

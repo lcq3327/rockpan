@@ -162,8 +162,8 @@ const allSelected = computed(
 )
 const someSelected = computed(() => props.entries.some((e) => selectedSet.value.has(e.path)))
 
-const listRowHeight = computed(() => (props.isCoarsePointer ? 56 : 48))
-const gridRowHeight = 148
+const listRowHeight = computed(() => (props.isCoarsePointer ? 52 : 44))
+const gridRowHeight = 144
 const gridMinColWidth = 148
 const overscanRows = 4
 const bottomBlankHeight = 72
@@ -697,7 +697,13 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="rp-vfl">
+  <div
+    class="rp-vfl"
+    :class="{
+      'rp-vfl--has-selection': selectedPaths.length > 0,
+      'rp-vfl--touch': isCoarsePointer
+    }"
+  >
     <div v-if="errorMessage && entries.length === 0" class="rp-vfl__state">
       <p class="rp-vfl__state-title">读取目录失败</p>
       <p class="rp-vfl__state-desc">{{ errorMessage }}</p>
@@ -1057,20 +1063,20 @@ onUnmounted(() => {
   border: 1px solid var(--color-separator);
   border-radius: var(--radius-md);
   overflow: hidden;
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--shadow-xs);
 }
 
 .rp-vfl__header {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  min-height: 2.375rem;
+  min-height: 2.25rem;
   padding: 0 var(--space-4);
   border-bottom: 1px solid var(--color-separator);
   background-color: var(--color-bg-secondary);
   color: var(--color-label-secondary);
-  font-size: var(--text-footnote);
-  font-weight: 600;
+  font-size: var(--text-caption);
+  font-weight: 700;
   flex-shrink: 0;
   user-select: none;
 }
@@ -1090,7 +1096,7 @@ onUnmounted(() => {
 
 .rp-vfl__header-col {
   color: var(--color-label-secondary);
-  font-size: var(--text-footnote);
+  font-size: var(--text-caption);
 }
 
 .rp-vfl__header-action-spacer {
@@ -1108,9 +1114,33 @@ onUnmounted(() => {
   cursor: pointer;
 }
 
+.rp-vfl__check-cell--header {
+  opacity: 0.78;
+  transition: opacity var(--dur-fast) var(--ease-press);
+}
+
+.rp-vfl__check-cell--header:hover,
+.rp-vfl__check-cell--header:focus-within,
+.rp-vfl--has-selection .rp-vfl__check-cell--header {
+  opacity: 1;
+}
+
+.rp-vfl__row .rp-vfl__check-cell {
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-press);
+}
+
+.rp-vfl--touch .rp-vfl__row .rp-vfl__check-cell,
+.rp-vfl--has-selection .rp-vfl__row .rp-vfl__check-cell,
+.rp-vfl__row:hover .rp-vfl__check-cell,
+.rp-vfl__row:focus-within .rp-vfl__check-cell,
+.rp-vfl__row--selected .rp-vfl__check-cell {
+  opacity: 1;
+}
+
 .rp-vfl__checkbox {
-  width: 1.0625rem;
-  height: 1.0625rem;
+  width: 1rem;
+  height: 1rem;
   margin: 0;
   accent-color: var(--color-accent);
   cursor: pointer;
@@ -1169,15 +1199,15 @@ onUnmounted(() => {
 }
 
 .rp-vfl__row:hover {
-  background-color: var(--color-bg-secondary);
+  background-color: var(--color-bg-hover);
 }
 
 .rp-vfl__row--selected {
-  background-color: var(--color-accent-tint);
+  background-color: var(--color-bg-active);
 }
 
 .rp-vfl__row--selected:hover {
-  background-color: var(--color-accent-tint);
+  background-color: var(--color-bg-active);
 }
 
 .rp-vfl__row--cut {
@@ -1288,7 +1318,7 @@ onUnmounted(() => {
 }
 
 .rp-vfl__more-btn:hover {
-  background-color: var(--color-bg-secondary);
+  background-color: var(--color-bg-hover);
   color: var(--color-label-primary);
 }
 
@@ -1307,21 +1337,23 @@ onUnmounted(() => {
   gap: var(--space-2);
   padding: var(--space-3) var(--space-2);
   border-radius: var(--radius-sm);
-  border: 1px solid transparent;
+  border: 1px solid var(--color-separator);
   background-color: var(--color-bg-secondary);
   cursor: pointer;
   user-select: none;
   min-width: 0;
   transition: background-color var(--dur-fast) var(--ease-press),
-    border-color var(--dur-fast) var(--ease-press);
+    border-color var(--dur-fast) var(--ease-press),
+    box-shadow var(--dur-fast) var(--ease-press);
 }
 
 .rp-vfl__card:hover {
-  border-color: var(--color-separator);
+  border-color: var(--color-separator-strong);
+  background-color: var(--color-bg-hover);
 }
 
 .rp-vfl__card--selected {
-  background-color: var(--color-accent-tint);
+  background-color: var(--color-bg-active);
   border-color: var(--color-accent);
 }
 
@@ -1349,13 +1381,21 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 2rem;
-  min-height: 2rem;
+  min-width: 1.875rem;
+  min-height: 1.875rem;
   border: none;
   border-radius: var(--radius-xs);
   background: transparent;
   color: var(--color-label-secondary);
   cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-press);
+}
+
+.rp-vfl--touch .rp-vfl__card-more,
+.rp-vfl__card:hover .rp-vfl__card-more,
+.rp-vfl__card:focus-within .rp-vfl__card-more {
+  opacity: 1;
 }
 
 .rp-vfl__card-check {
@@ -1365,14 +1405,16 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 2rem;
-  min-height: 2rem;
+  min-width: 1.875rem;
+  min-height: 1.875rem;
   border-radius: var(--radius-xs);
-  opacity: 0.72;
+  opacity: 0;
   cursor: pointer;
   transition: opacity var(--dur-fast) var(--ease-press);
 }
 
+.rp-vfl--touch .rp-vfl__card-check,
+.rp-vfl--has-selection .rp-vfl__card-check,
 .rp-vfl__card:hover .rp-vfl__card-check,
 .rp-vfl__card:focus-within .rp-vfl__card-check,
 .rp-vfl__card-check--checked {

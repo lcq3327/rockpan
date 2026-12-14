@@ -45,7 +45,7 @@ const inputEl = ref<HTMLInputElement | null>(null)
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
 let activeSeq = 0
 
-const isRemoteScope = computed(() => scope.value === 'drive' || scope.value === 'all')
+const isRemoteScope = computed(() => !props.activeDriveId || scope.value === 'drive' || scope.value === 'all')
 
 const showPrivacyBanner = computed(() => {
   if (props.inCryptScope || props.cryptEnabled) return true
@@ -53,10 +53,19 @@ const showPrivacyBanner = computed(() => {
 })
 
 const placeholderText = computed(() => {
-  if (scope.value === 'all') return '搜索全部已添加网盘 (Ctrl+F)'
+  if (!props.activeDriveId || scope.value === 'all') return '搜索全部已添加网盘 (Ctrl+F)'
   if (scope.value === 'drive') return `搜索「${props.activeDriveName || '当前网盘'}」(Ctrl+F)`
   return '筛选当前目录 (Ctrl+F)'
 })
+
+watch(
+  () => props.activeDriveId,
+  (id) => {
+    if (!id && scope.value !== 'all') {
+      scope.value = 'all'
+    }
+  }
+)
 
 watch(
   () => props.filterQuery,
@@ -271,8 +280,8 @@ onUnmounted(() => {
     <div class="rp-gsb__bar">
       <select v-model="scope" class="rp-select rp-gsb__scope" aria-label="搜索范围">
         <option value="all">全部网盘</option>
-        <option value="drive">当前网盘</option>
-        <option value="dir">当前目录</option>
+        <option v-if="activeDriveId" value="drive">当前网盘</option>
+        <option v-if="activeDriveId" value="dir">当前目录</option>
       </select>
 
       <div class="rp-gsb__input-wrap">
@@ -404,7 +413,7 @@ onUnmounted(() => {
 
 .rp-gsb__scope {
   width: auto;
-  min-height: 2.25rem;
+  min-height: 2.125rem;
   max-width: 6.75rem;
   font-size: var(--text-footnote);
 }
@@ -426,13 +435,14 @@ onUnmounted(() => {
 
 .rp-gsb__input {
   width: 100%;
-  min-height: 2.25rem;
+  min-height: 2.125rem;
   padding: var(--space-1) 2rem var(--space-1) 1.85rem;
   border-radius: var(--radius-sm);
   border: 1px solid var(--color-separator);
   background-color: var(--color-bg-tertiary);
   color: var(--color-label-primary);
   font-size: var(--text-footnote);
+  box-shadow: var(--shadow-xs);
 }
 
 @media (max-width: 767px) {
@@ -472,8 +482,8 @@ onUnmounted(() => {
   padding: var(--space-3);
   border-radius: var(--radius-lg);
   border: 1px solid var(--color-separator);
-  background-color: var(--color-material-solid);
-  box-shadow: var(--shadow-sheet);
+  background-color: var(--color-bg-elevated);
+  box-shadow: var(--shadow-elevated);
   overflow: hidden;
 }
 
@@ -586,7 +596,7 @@ onUnmounted(() => {
 .rp-gsb__hit:hover,
 .rp-gsb__hit:focus-visible {
   border-color: var(--color-accent);
-  background-color: var(--color-accent-tint);
+  background-color: var(--color-bg-active);
 }
 
 .rp-gsb__hit-icon {

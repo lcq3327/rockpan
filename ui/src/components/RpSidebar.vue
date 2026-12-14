@@ -2,30 +2,37 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
   ArrowUpDown,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   HardDrive,
+  Layers,
   Lock,
   Minimize2,
   PanelLeftClose,
   PanelLeftOpen,
   Pin,
   Plus,
+  RefreshCw,
   Settings,
   Share2,
   X
 } from 'lucide-vue-next'
 import type { DriveEntityDTO, XferEngineSummary } from '../api/client'
+import { driveNodeKey, type DriveTreeController } from '../composables/useDriveTree'
+import { ROCKPAN_DRAG_MIME } from '../composables/useFileOperations'
+import { normalizeRelPath, type WorkspaceLocation } from '../composables/useWorkspaceNavigation'
+import DriveTreeNode, { type TreeDropTargetPayload } from './DriveTreeNode.vue'
 import type { InternalDragPayload } from './RpVirtualFileList.vue'
 
 export type NavKey = 'drives' | 'transfers' | 'share' | 'settings'
-
-const ROCKPAN_DRAG_MIME = 'application/x-rockpan-entries'
 
 const props = withDefaults(
   defineProps<{
     active: NavKey
     drives: DriveEntityDTO[]
-    selectedDriveId: string
+    location: WorkspaceLocation
+    tree: DriveTreeController
     activeTransfersCount?: number
     xferSummary?: XferEngineSummary | null
     collapsed?: boolean
@@ -55,22 +62,16 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   select: [key: NavKey]
+  selectRoot: []
   selectDrive: [driveId: string]
+  selectFolder: [payload: { driveId: string; path: string }]
   addDrive: []
-  openDriveSettings: [driveId: string]
   toggleCollapse: []
   closeDrawer: []
   lockVault: []
   toggleMinimizeToTray: []
   enterMiniMode: []
-  dropOnDrive: [
-    payload: {
-      targetDrive: DriveEntityDTO
-      sourceDriveId: string
-      paths: string[]
-      copy: boolean
-    }
-  ]
+  dropOnTreeTarget: [payload: TreeDropTargetPayload]
   dropForbidden: [reason: string]
 }>()
 
@@ -79,6 +80,27 @@ const dropDriveForbidden = ref(false)
 
 const regularDrives = computed(() => props.drives.filter((d) => !d.is_temp_share))
 const tempShareDrives = computed(() => props.drives.filter((d) => d.is_temp_share))
+
+const isRootActive = computed(
+  () => props.active === 'drives' && props.location.kind === 'root'
+)
+
+function isDriveRootActive(d: DriveEntityDTO): boolean {
+  return (
+    props.active === 'drives' &&
+    props.location.kind === 'drive' &&
+    props.location.driveId === d.id &&
+    normalizeRelPath(props.location.path) === '/'
+  )
+}
+
+function isDriveSelectedAnyDepth(d: DriveEntityDTO): boolean {
+  return (
+    props.active === 'drives' &&
+    props.location.kind === 'drive' &&
+    props.location.driveId === d.id
+  )
+}
 
 function isDriveUnavailable(d: DriveEntityDTO): boolean {
   const st = (d.status || '').toLowerCase()
@@ -115,8 +137,22 @@ function formatCompactRate(bps?: number): string {
   return `${val.toFixed(idx <= 1 ? 0 : 1)} ${units[idx]}`
 }
 
+function handleRootClick() {
+  emit('selectRoot')
+  if (props.drawerMode) {
+    emit('closeDrawer')
+  }
+}
+
 function handleDriveClick(driveId: string) {
   emit('selectDrive', driveId)
+  if (props.drawerMode) {
+    emit('closeDrawer')
+  }
+}
+
+function handleFolderClick(payload: { driveId: string; path: string }) {
+  emit('selectFolder', payload)
   if (props.drawerMode) {
     emit('closeDrawer')
   }
@@ -161,14 +197,11 @@ function checkDriveDropValidity(drv: DriveEntityDTO): { allowed: boolean; reason
   if (drv.is_temp_share) {
     return { allowed: false, reason: '临时分享挂载仅支持只读浏览，禁止拖入文件或文件夹' }
   }
-  if (drv.read_only) {
+  if (drv.read_only || drv.permissions?.read_only_reason) {
     return {
       allowed: false,
       reason: drv.permissions?.read_only_reason || '目标网盘为只读模式，禁止拖入文件'
     }
-  }
-  if (drv.permissions?.read_only_reason) {
-    return { allowed: false, reason: drv.permissions.read_only_reason }
   }
   if (drv.permissions && !drv.permissions.can_upload && !drv.permissions.can_mkdir) {
     return { allowed: false, reason: '目标网盘不支持写入，无法接受拖入文件' }
@@ -217,8 +250,9 @@ function handleDriveDrop(drv: DriveEntityDTO, ev: DragEvent) {
   }
   const payload = parseDragPayload(ev.dataTransfer)
   if (!payload || payload.paths.length === 0) return
-  emit('dropOnDrive', {
+  emit('dropOnTreeTarget', {
     targetDrive: drv,
+    targetRelDir: '/',
     sourceDriveId: payload.driveId || '',
     paths: payload.paths,
     copy: Boolean(ev.ctrlKey || (payload.driveId && payload.driveId !== drv.id))
@@ -253,7 +287,9 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
         class="rp-sidebar__brand-main"
         :title="appCommit ? `RockPan ${appVersion} (${appCommit})` : `RockPan ${appVersion}`"
       >
-        <Cloud :size="20" :stroke-width="1.8" class="rp-sidebar__brand-icon" />
+        <span class="rp-sidebar__brand-badge">
+          <Cloud :size="16" :stroke-width="1.9" />
+        </span>
         <span v-if="drawerMode || !collapsed" class="rp-sidebar__title">RockPan</span>
         <span
           v-if="drawerMode || !collapsed"
@@ -270,7 +306,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
         aria-label="关闭侧栏"
         @click="emit('closeDrawer')"
       >
-        <X :size="18" :stroke-width="1.6" />
+        <X :size="17" :stroke-width="1.6" />
       </button>
       <button
         v-else
@@ -280,8 +316,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
         :title="collapsed ? '展开侧边栏' : '收起侧边栏'"
         @click="emit('toggleCollapse')"
       >
-        <PanelLeftOpen v-if="collapsed" :size="17" :stroke-width="1.6" />
-        <PanelLeftClose v-else :size="17" :stroke-width="1.6" />
+        <PanelLeftOpen v-if="collapsed" :size="16" :stroke-width="1.6" />
+        <PanelLeftClose v-else :size="16" :stroke-width="1.6" />
       </button>
     </div>
 
@@ -295,90 +331,287 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
     </div>
 
     <div class="rp-sidebar__scroll">
-      <div v-if="drawerMode || !collapsed" class="rp-sidebar__section-label">我的网盘</div>
-
-      <nav class="rp-sidebar__nav" aria-label="网盘列表">
+      <nav class="rp-sidebar__nav" aria-label="网盘目录树">
+        <!-- 虚拟统一目录树根节点：全部网盘 -->
         <div
-          v-for="drv in regularDrives"
-          :key="drv.id"
-          class="rp-sidebar__drive-row"
-          :class="{
-            'rp-sidebar__drive-row--active': active === 'drives' && selectedDriveId === drv.id,
-            'rp-sidebar__drive-row--unavailable': isDriveUnavailable(drv),
-            'rp-sidebar__drive-row--drop-target': dropDriveId === drv.id && !dropDriveForbidden,
-            'rp-sidebar__drive-row--drop-forbidden': dropDriveId === drv.id && dropDriveForbidden
-          }"
-          @dragover="handleDriveDragOver(drv, $event)"
-          @dragleave="handleDriveDragLeave(drv, $event)"
-          @drop="handleDriveDrop(drv, $event)"
+          class="rp-sidebar__root-row"
+          :class="{ 'rp-sidebar__root-row--active': isRootActive }"
         >
           <button
+            v-if="drawerMode || !collapsed"
             type="button"
-            class="rp-sidebar__drive-btn"
-            :title="driveTooltip(drv)"
-            @click="handleDriveClick(drv.id)"
+            class="rp-sidebar__chevron"
+            :aria-expanded="tree.rootExpanded.value"
+            :aria-label="tree.rootExpanded.value ? '收起全部网盘列表' : '展开全部网盘列表'"
+            @click.stop="tree.toggleRoot()"
           >
-            <template v-if="drawerMode || !collapsed">
-              <span class="rp-sidebar__drive-name">{{ drv.name || drv.driver_title }}</span>
-              <span
-                v-if="drv.letter && drv.mounted"
-                class="rp-sidebar__letter rp-tabular"
-              >
-                {{ drv.letter }}
-              </span>
-            </template>
-            <HardDrive v-else :size="16" :stroke-width="1.6" />
+            <ChevronDown v-if="tree.rootExpanded.value" :size="14" :stroke-width="1.8" />
+            <ChevronRight v-else :size="14" :stroke-width="1.8" />
+          </button>
+          <button
+            type="button"
+            class="rp-sidebar__root-btn"
+            title="全部网盘总览"
+            @click="handleRootClick"
+          >
+            <Layers :size="16" :stroke-width="1.7" class="rp-sidebar__root-icon" />
+            <span v-if="drawerMode || !collapsed" class="rp-sidebar__root-text">全部网盘</span>
+            <span
+              v-if="(drawerMode || !collapsed) && drives.length > 0"
+              class="rp-sidebar__root-count rp-tabular"
+            >
+              {{ drives.length }}
+            </span>
           </button>
         </div>
 
-        <template v-if="tempShareDrives.length > 0">
-          <div v-if="drawerMode || !collapsed" class="rp-sidebar__sub-label">临时分享挂载</div>
-          <div
-            v-for="ts in tempShareDrives"
-            :key="ts.id"
-            class="rp-sidebar__drive-row"
-            :class="{
-              'rp-sidebar__drive-row--active': active === 'drives' && selectedDriveId === ts.id,
-              'rp-sidebar__drive-row--unavailable': isDriveUnavailable(ts),
-              'rp-sidebar__drive-row--drop-target': dropDriveId === ts.id && !dropDriveForbidden,
-              'rp-sidebar__drive-row--drop-forbidden': dropDriveId === ts.id && dropDriveForbidden
-            }"
-            @dragover="handleDriveDragOver(ts, $event)"
-            @dragleave="handleDriveDragLeave(ts, $event)"
-            @drop="handleDriveDrop(ts, $event)"
-          >
-            <button
-              type="button"
-              class="rp-sidebar__drive-btn"
-              :title="driveTooltip(ts)"
-              @click="handleDriveClick(ts.id)"
+        <!-- 已展开的网盘与子目录列表 -->
+        <ul
+          v-if="collapsed && !drawerMode ? true : tree.rootExpanded.value"
+          class="rp-sidebar__tree-list"
+        >
+          <li v-for="drv in regularDrives" :key="drv.id" class="rp-sidebar__tree-item">
+            <div
+              class="rp-sidebar__drive-row"
+              :class="{
+                'rp-sidebar__drive-row--active': isDriveRootActive(drv),
+                'rp-sidebar__drive-row--branch': isDriveSelectedAnyDepth(drv) && !isDriveRootActive(drv),
+                'rp-sidebar__drive-row--unavailable': isDriveUnavailable(drv),
+                'rp-sidebar__drive-row--drop-target': dropDriveId === drv.id && !dropDriveForbidden,
+                'rp-sidebar__drive-row--drop-forbidden': dropDriveId === drv.id && dropDriveForbidden
+              }"
+              @dragover="handleDriveDragOver(drv, $event)"
+              @dragleave="handleDriveDragLeave(drv, $event)"
+              @drop="handleDriveDrop(drv, $event)"
             >
-              <template v-if="drawerMode || !collapsed">
-                <span class="rp-sidebar__drive-name">{{ ts.name }}</span>
+              <button
+                v-if="drawerMode || !collapsed"
+                type="button"
+                class="rp-sidebar__chevron"
+                :aria-expanded="tree.isExpanded(driveNodeKey(drv.id))"
+                :aria-label="
+                  tree.isExpanded(driveNodeKey(drv.id))
+                    ? `收起 ${drv.name || drv.driver_title} 子目录`
+                    : `展开 ${drv.name || drv.driver_title} 子目录`
+                "
+                @click.stop="tree.toggleDriveNode(drv.id)"
+              >
+                <RefreshCw
+                  v-if="tree.isLoading(driveNodeKey(drv.id))"
+                  :size="12"
+                  :stroke-width="1.8"
+                  class="rp-sidebar__spin"
+                />
+                <ChevronDown
+                  v-else-if="tree.isExpanded(driveNodeKey(drv.id))"
+                  :size="13"
+                  :stroke-width="1.8"
+                />
+                <ChevronRight v-else :size="13" :stroke-width="1.8" />
+              </button>
+
+              <button
+                type="button"
+                class="rp-sidebar__drive-btn"
+                :title="driveTooltip(drv)"
+                @click="handleDriveClick(drv.id)"
+              >
                 <span
-                  v-if="ts.letter && ts.mounted"
-                  class="rp-sidebar__letter rp-tabular"
+                  v-if="drawerMode || !collapsed"
+                  class="rp-sidebar__dot"
+                  :class="isDriveUnavailable(drv) ? 'rp-sidebar__dot--err' : 'rp-sidebar__dot--ok'"
+                  aria-hidden="true"
+                />
+                <template v-if="drawerMode || !collapsed">
+                  <span class="rp-sidebar__drive-name">{{ drv.name || drv.driver_title }}</span>
+                  <span
+                    v-if="drv.letter && drv.mounted"
+                    class="rp-sidebar__letter rp-tabular"
+                  >
+                    {{ drv.letter }}
+                  </span>
+                </template>
+                <HardDrive v-else :size="16" :stroke-width="1.6" />
+              </button>
+            </div>
+
+            <ul
+              v-if="(drawerMode || !collapsed) && tree.isExpanded(driveNodeKey(drv.id))"
+              class="rp-sidebar__subtree"
+            >
+              <li
+                v-if="tree.isLoading(driveNodeKey(drv.id)) && !tree.hasLoaded(drv.id, '/')"
+                class="rp-sidebar__tree-status"
+              >
+                正在读取目录…
+              </li>
+              <li
+                v-else-if="tree.getError(drv.id, '/')"
+                class="rp-sidebar__tree-status rp-sidebar__tree-status--err"
+              >
+                <span>{{ tree.getError(drv.id, '/') }}</span>
+                <button
+                  type="button"
+                  class="rp-sidebar__tree-retry"
+                  @click.stop="tree.loadChildren(drv.id, '/', true)"
                 >
-                  {{ ts.letter }}
-                </span>
-              </template>
-              <HardDrive v-else :size="16" :stroke-width="1.6" />
-            </button>
-          </div>
-        </template>
+                  重试
+                </button>
+              </li>
+              <li
+                v-else-if="tree.hasLoaded(drv.id, '/') && tree.getFolders(drv.id, '/').length === 0"
+                class="rp-sidebar__tree-status"
+              >
+                暂无子文件夹
+              </li>
+              <DriveTreeNode
+                v-for="sub in tree.getFolders(drv.id, '/')"
+                :key="sub.path"
+                :drive="drv"
+                :folder="sub"
+                :depth="1"
+                :tree="tree"
+                :location="location"
+                :is-drives-nav="active === 'drives'"
+                :internal-drag="internalDrag ?? null"
+                @select-folder="handleFolderClick"
+                @drop-on-target="emit('dropOnTreeTarget', $event)"
+                @drop-forbidden="emit('dropForbidden', $event)"
+              />
+            </ul>
+          </li>
+
+          <template v-if="tempShareDrives.length > 0">
+            <li v-if="drawerMode || !collapsed" class="rp-sidebar__sub-label">临时分享</li>
+            <li v-for="ts in tempShareDrives" :key="ts.id" class="rp-sidebar__tree-item">
+              <div
+                class="rp-sidebar__drive-row"
+                :class="{
+                  'rp-sidebar__drive-row--active': isDriveRootActive(ts),
+                  'rp-sidebar__drive-row--branch': isDriveSelectedAnyDepth(ts) && !isDriveRootActive(ts),
+                  'rp-sidebar__drive-row--unavailable': isDriveUnavailable(ts),
+                  'rp-sidebar__drive-row--drop-target': dropDriveId === ts.id && !dropDriveForbidden,
+                  'rp-sidebar__drive-row--drop-forbidden': dropDriveId === ts.id && dropDriveForbidden
+                }"
+                @dragover="handleDriveDragOver(ts, $event)"
+                @dragleave="handleDriveDragLeave(ts, $event)"
+                @drop="handleDriveDrop(ts, $event)"
+              >
+                <button
+                  v-if="drawerMode || !collapsed"
+                  type="button"
+                  class="rp-sidebar__chevron"
+                  :aria-expanded="tree.isExpanded(driveNodeKey(ts.id))"
+                  :aria-label="
+                    tree.isExpanded(driveNodeKey(ts.id))
+                      ? `收起 ${ts.name} 子目录`
+                      : `展开 ${ts.name} 子目录`
+                  "
+                  @click.stop="tree.toggleDriveNode(ts.id)"
+                >
+                  <RefreshCw
+                    v-if="tree.isLoading(driveNodeKey(ts.id))"
+                    :size="12"
+                    :stroke-width="1.8"
+                    class="rp-sidebar__spin"
+                  />
+                  <ChevronDown
+                    v-else-if="tree.isExpanded(driveNodeKey(ts.id))"
+                    :size="13"
+                    :stroke-width="1.8"
+                  />
+                  <ChevronRight v-else :size="13" :stroke-width="1.8" />
+                </button>
+
+                <button
+                  type="button"
+                  class="rp-sidebar__drive-btn"
+                  :title="driveTooltip(ts)"
+                  @click="handleDriveClick(ts.id)"
+                >
+                  <span
+                    v-if="drawerMode || !collapsed"
+                    class="rp-sidebar__dot"
+                    :class="isDriveUnavailable(ts) ? 'rp-sidebar__dot--err' : 'rp-sidebar__dot--ok'"
+                    aria-hidden="true"
+                  />
+                  <template v-if="drawerMode || !collapsed">
+                    <span class="rp-sidebar__drive-name">{{ ts.name }}</span>
+                    <span
+                      v-if="ts.letter && ts.mounted"
+                      class="rp-sidebar__letter rp-tabular"
+                    >
+                      {{ ts.letter }}
+                    </span>
+                  </template>
+                  <HardDrive v-else :size="16" :stroke-width="1.6" />
+                </button>
+              </div>
+
+              <ul
+                v-if="(drawerMode || !collapsed) && tree.isExpanded(driveNodeKey(ts.id))"
+                class="rp-sidebar__subtree"
+              >
+                <li
+                  v-if="tree.isLoading(driveNodeKey(ts.id)) && !tree.hasLoaded(ts.id, '/')"
+                  class="rp-sidebar__tree-status"
+                >
+                  正在读取目录…
+                </li>
+                <li
+                  v-else-if="tree.getError(ts.id, '/')"
+                  class="rp-sidebar__tree-status rp-sidebar__tree-status--err"
+                >
+                  <span>{{ tree.getError(ts.id, '/') }}</span>
+                  <button
+                    type="button"
+                    class="rp-sidebar__tree-retry"
+                    @click.stop="tree.loadChildren(ts.id, '/', true)"
+                  >
+                    重试
+                  </button>
+                </li>
+                <li
+                  v-else-if="tree.hasLoaded(ts.id, '/') && tree.getFolders(ts.id, '/').length === 0"
+                  class="rp-sidebar__tree-status"
+                >
+                  暂无子文件夹
+                </li>
+                <DriveTreeNode
+                  v-for="sub in tree.getFolders(ts.id, '/')"
+                  :key="sub.path"
+                  :drive="ts"
+                  :folder="sub"
+                  :depth="1"
+                  :tree="tree"
+                  :location="location"
+                  :is-drives-nav="active === 'drives'"
+                  :internal-drag="internalDrag ?? null"
+                  @select-folder="handleFolderClick"
+                  @drop-on-target="emit('dropOnTreeTarget', $event)"
+                  @drop-forbidden="emit('dropForbidden', $event)"
+                />
+              </ul>
+            </li>
+          </template>
+        </ul>
 
         <button
           type="button"
           class="rp-sidebar__add-btn"
-          :title="'添加网盘'"
+          title="添加网盘"
+          aria-label="添加网盘"
           @click="emit('addDrive')"
         >
-          <Plus :size="17" :stroke-width="1.8" />
+          <Plus :size="15" :stroke-width="1.8" />
           <span v-if="drawerMode || !collapsed">添加网盘</span>
         </button>
       </nav>
 
-      <div v-if="drawerMode || !collapsed" class="rp-sidebar__section-label rp-sidebar__section-label--spaced">
+      <div
+        v-if="drawerMode || !collapsed"
+        class="rp-sidebar__section-label rp-sidebar__section-label--spaced"
+      >
         工具
       </div>
 
@@ -390,7 +623,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
           title="传输与备份"
           @click="handleNavClick('transfers')"
         >
-          <ArrowUpDown :size="18" :stroke-width="1.6" />
+          <ArrowUpDown :size="16" :stroke-width="1.6" />
           <span v-if="drawerMode || !collapsed" class="rp-sidebar__item-text">传输与备份</span>
           <span
             v-if="(drawerMode || !collapsed) && activeTransfersCount > 0"
@@ -407,7 +640,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
           title="分享解析"
           @click="handleNavClick('share')"
         >
-          <Share2 :size="18" :stroke-width="1.6" />
+          <Share2 :size="16" :stroke-width="1.6" />
           <span v-if="drawerMode || !collapsed" class="rp-sidebar__item-text">分享解析</span>
         </button>
       </nav>
@@ -418,6 +651,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
         type="button"
         class="rp-sidebar__speed-pill rp-tabular"
         title="点击查看实时传输详情"
+        :aria-label="!drawerMode && collapsed ? '查看实时传输详情' : undefined"
         @click="handleNavClick('transfers')"
       >
         <template v-if="drawerMode || !collapsed">
@@ -425,7 +659,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
           <span class="rp-sidebar__speed-sep">·</span>
           <span>↑ {{ formatCompactRate(xferSummary?.total_upload_bps) }}</span>
         </template>
-        <ArrowUpDown v-else :size="16" :stroke-width="1.6" />
+        <ArrowUpDown v-else :size="15" :stroke-width="1.6" />
       </button>
 
       <button
@@ -435,7 +669,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
         title="系统设置"
         @click="handleNavClick('settings')"
       >
-        <Settings :size="18" :stroke-width="1.6" />
+        <Settings :size="16" :stroke-width="1.6" />
         <span v-if="drawerMode || !collapsed" class="rp-sidebar__item-text">设置</span>
       </button>
 
@@ -486,21 +720,20 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 }
 
 .rp-sidebar {
-  width: 16rem;
+  width: 15.75rem;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  padding: calc(var(--space-3) + var(--safe-top)) var(--space-3)
-    calc(var(--space-3) + var(--safe-bottom)) calc(var(--space-3) + var(--safe-left));
-  background-color: var(--color-material-glass);
-  backdrop-filter: blur(20px) saturate(180%);
+  padding: calc(var(--space-3) + var(--safe-top)) var(--space-2)
+    calc(var(--space-3) + var(--safe-bottom)) calc(var(--space-2) + var(--safe-left));
+  background-color: var(--color-material-sidebar-solid);
   border-right: 1px solid var(--color-separator);
   min-height: 0;
   transition: width var(--dur-normal) var(--ease-sheet);
 }
 
 .rp-sidebar--collapsed {
-  width: 4.5rem;
+  width: 4.25rem;
   padding-left: var(--space-2);
   padding-right: var(--space-2);
 }
@@ -520,34 +753,41 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-2);
-  padding: var(--space-1) var(--space-1) var(--space-3);
+  gap: var(--space-1);
+  padding: 0 var(--space-1) var(--space-2);
 }
 
 .rp-sidebar__brand-main {
   display: flex;
   align-items: center;
-  gap: 0.375rem;
+  gap: 0.4375rem;
   min-width: 0;
   padding-left: var(--space-1);
 }
 
-.rp-sidebar__brand-icon {
-  color: var(--color-accent-text);
+.rp-sidebar__brand-badge {
+  width: 1.625rem;
+  height: 1.625rem;
+  border-radius: var(--radius-xs);
+  background-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
 }
 
 .rp-sidebar__title {
-  font-size: var(--text-title-2);
+  font-size: var(--text-title-3);
   font-weight: 700;
   color: var(--color-label-primary);
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
 }
 
 .rp-sidebar__version {
   display: inline-flex;
   align-items: center;
-  padding: 0.125rem var(--space-2);
+  padding: 0.0625rem var(--space-2);
   border-radius: var(--radius-pill);
   background-color: var(--color-accent);
   color: var(--color-accent-contrast);
@@ -560,7 +800,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 
 .rp-sidebar__collapsed-ver {
   align-self: center;
-  margin: calc(var(--space-1) * -1) 0 var(--space-2);
+  margin-bottom: var(--space-2);
   padding: 0.0625rem var(--space-1);
   border-radius: var(--radius-pill);
   background-color: var(--color-accent);
@@ -576,8 +816,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 2.75rem;
-  min-height: 2.75rem;
+  min-width: 2rem;
+  min-height: 2rem;
   border: none;
   border-radius: var(--radius-xs);
   background: transparent;
@@ -586,7 +826,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 }
 
 .rp-sidebar__icon-btn:hover {
-  background-color: var(--color-bg-secondary);
+  background-color: var(--color-bg-hover);
   color: var(--color-label-primary);
 }
 
@@ -596,21 +836,23 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   overflow-y: auto;
   display: flex;
   flex-direction: column;
+  padding-right: 0.125rem;
 }
 
 .rp-sidebar__section-label {
   padding: var(--space-2) var(--space-2) var(--space-1);
   font-size: var(--text-caption);
   font-weight: 700;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.04em;
   color: var(--color-label-group);
 }
 
 .rp-sidebar__section-label--spaced {
-  margin-top: var(--space-4);
+  margin-top: var(--space-3);
 }
 
 .rp-sidebar__sub-label {
+  list-style: none;
   padding: var(--space-2) var(--space-2) var(--space-1);
   font-size: var(--text-caption);
   font-weight: 600;
@@ -620,22 +862,128 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 .rp-sidebar__nav {
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
+  gap: 0.125rem;
+}
+
+.rp-sidebar__root-row {
+  display: flex;
+  align-items: center;
+  gap: 0.125rem;
+  border-radius: var(--radius-xs);
+  padding: 0 0.125rem;
+  transition: background-color var(--dur-fast) var(--ease-press);
+}
+
+.rp-sidebar__root-row:hover {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-sidebar__root-row--active {
+  background-color: var(--color-bg-active);
+}
+
+.rp-sidebar__root-btn {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.125rem;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-1);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-primary);
+  font-size: var(--text-subheadline);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-sidebar__root-row--active .rp-sidebar__root-btn {
+  color: var(--color-accent-text);
+}
+
+.rp-sidebar__root-icon {
+  color: var(--color-accent-text);
+  flex-shrink: 0;
+}
+
+.rp-sidebar__root-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-sidebar__root-count {
+  padding: 0 0.375rem;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-bg-subtle);
+  border: 1px solid var(--color-separator);
+  color: var(--color-label-secondary);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.rp-sidebar__tree-list {
+  list-style: none;
+  margin: 0.125rem 0 0;
+  padding: 0 0 0 var(--space-1);
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.rp-sidebar--collapsed .rp-sidebar__tree-list {
+  padding-left: 0;
+}
+
+.rp-sidebar__tree-item {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.rp-sidebar__chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.375rem;
+  height: 1.5rem;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.rp-sidebar__chevron:hover {
+  background-color: var(--color-bg-hover);
+  color: var(--color-label-primary);
 }
 
 .rp-sidebar__drive-row {
   display: flex;
   align-items: center;
-  border-radius: var(--radius-sm);
+  gap: 0.125rem;
+  padding: 0 0.125rem;
+  border-radius: var(--radius-xs);
   transition: background-color var(--dur-fast) var(--ease-press);
 }
 
 .rp-sidebar__drive-row:hover {
-  background-color: var(--color-bg-secondary);
+  background-color: var(--color-bg-hover);
 }
 
 .rp-sidebar__drive-row--active {
-  background-color: var(--color-accent-tint);
+  background-color: var(--color-bg-active);
+}
+
+.rp-sidebar__drive-row--branch {
+  background-color: var(--color-bg-subtle);
 }
 
 .rp-sidebar__drive-row--drop-target {
@@ -653,26 +1001,28 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 .rp-sidebar__drive-btn {
   flex: 1;
   min-width: 0;
-  min-height: 2.75rem;
+  min-height: 2.125rem;
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  padding: 0 var(--space-2);
+  gap: 0.4375rem;
+  padding: 0 var(--space-1);
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--color-label-primary);
-  font-size: var(--text-body);
+  font-size: var(--text-subheadline);
   font-weight: 500;
   text-align: left;
   cursor: pointer;
 }
 
+.rp-sidebar--collapsed .rp-sidebar__root-btn,
 .rp-sidebar--collapsed .rp-sidebar__drive-btn,
 .rp-sidebar--collapsed .rp-sidebar__add-btn,
 .rp-sidebar--collapsed .rp-sidebar__item {
   justify-content: center;
   padding: 0;
+  min-height: 2.375rem;
 }
 
 .rp-sidebar__drive-row--active .rp-sidebar__drive-btn {
@@ -706,53 +1056,50 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   white-space: nowrap;
 }
 
-.rp-sidebar__crypt-icon {
-  color: var(--color-accent-text);
-  flex-shrink: 0;
-}
-
-.rp-sidebar__temp-icon {
-  color: var(--color-orange-text);
-  flex-shrink: 0;
-}
-
 .rp-sidebar__letter {
-  padding: 0.0625rem var(--space-2);
+  padding: 0.0625rem 0.375rem;
   border-radius: var(--radius-xs);
   background-color: var(--color-bg-tertiary);
   border: 1px solid var(--color-separator);
   color: var(--color-label-secondary);
+  font-family: var(--font-mono);
   font-size: var(--text-caption);
   font-weight: 700;
   flex-shrink: 0;
 }
 
-.rp-sidebar__expiry {
-  padding: 0.0625rem var(--space-2);
-  border-radius: var(--radius-pill);
-  background-color: var(--color-orange-tint);
-  color: var(--color-orange-text);
+.rp-sidebar__subtree {
+  list-style: none;
+  margin: 0.125rem 0 0.25rem 0.6875rem;
+  padding: 0 0 0 0.25rem;
+  border-left: 1px solid var(--color-tree-guide);
+  display: flex;
+  flex-direction: column;
+  gap: 0.0625rem;
+}
+
+.rp-sidebar__tree-status {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0.1875rem var(--space-2);
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-sidebar__tree-status--err {
+  color: var(--color-red-text);
+}
+
+.rp-sidebar__tree-retry {
+  border: none;
+  background: transparent;
+  color: var(--color-accent-text);
   font-size: var(--text-caption);
   font-weight: 600;
-  flex-shrink: 0;
-}
-
-.rp-sidebar__gear-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 2.75rem;
-  min-height: 2.75rem;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-label-secondary);
   cursor: pointer;
-  flex-shrink: 0;
-}
-
-.rp-sidebar__gear-btn:hover {
-  color: var(--color-label-primary);
+  padding: 0;
 }
 
 .rp-sidebar__add-btn {
@@ -760,34 +1107,37 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   align-items: center;
   gap: var(--space-2);
   width: 100%;
-  min-height: 2.75rem;
+  min-height: 2.125rem;
   padding: 0 var(--space-2);
-  border: 1px dashed var(--color-separator);
-  border-radius: var(--radius-sm);
+  border: 1px dashed var(--color-separator-strong);
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--color-accent-text);
-  font-size: var(--text-subheadline);
+  font-size: var(--text-footnote);
   font-weight: 600;
   cursor: pointer;
-  margin-top: var(--space-1);
+  margin-top: var(--space-2);
+  transition: background-color var(--dur-fast) var(--ease-press),
+    border-color var(--dur-fast) var(--ease-press);
 }
 
 .rp-sidebar__add-btn:hover {
   background-color: var(--color-accent-tint);
+  border-color: var(--color-accent);
 }
 
 .rp-sidebar__item {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2);
   width: 100%;
-  min-height: 2.75rem;
-  padding: 0 var(--space-3);
+  min-height: 2.125rem;
+  padding: 0 var(--space-2);
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   background-color: transparent;
   color: var(--color-label-primary);
-  font-size: var(--text-body);
+  font-size: var(--text-subheadline);
   font-weight: 500;
   text-align: left;
   cursor: pointer;
@@ -796,11 +1146,11 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 }
 
 .rp-sidebar__item:hover {
-  background-color: var(--color-bg-secondary);
+  background-color: var(--color-bg-hover);
 }
 
 .rp-sidebar__item--active {
-  background-color: var(--color-accent-tint);
+  background-color: var(--color-bg-active);
   color: var(--color-accent-text);
   font-weight: 600;
 }
@@ -814,7 +1164,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 }
 
 .rp-sidebar__counter {
-  padding: 0.125rem var(--space-2);
+  padding: 0.0625rem var(--space-2);
   border-radius: var(--radius-pill);
   background-color: var(--color-accent);
   color: var(--color-accent-contrast);
@@ -823,8 +1173,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 }
 
 .rp-sidebar__dot {
-  width: 0.5rem;
-  height: 0.5rem;
+  width: 0.4375rem;
+  height: 0.4375rem;
   border-radius: var(--radius-pill);
   flex-shrink: 0;
 }
@@ -833,16 +1183,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   background-color: var(--color-green);
 }
 
-.rp-sidebar__dot--warn {
-  background-color: var(--color-orange);
-}
-
 .rp-sidebar__dot--err {
   background-color: var(--color-red);
-}
-
-.rp-sidebar__dot--idle {
-  background-color: var(--color-gray);
 }
 
 .rp-sidebar__footer {
@@ -851,7 +1193,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   border-top: 1px solid var(--color-separator);
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
+  gap: 0.25rem;
 }
 
 .rp-sidebar__speed-pill {
@@ -859,20 +1201,22 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  min-height: 2.25rem;
-  padding: var(--space-1) var(--space-2);
+  min-height: 2rem;
+  padding: 0 var(--space-2);
   border: 1px solid var(--color-separator);
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-xs);
   background-color: var(--color-bg-tertiary);
   color: var(--color-label-secondary);
+  font-family: var(--font-mono);
   font-size: var(--text-caption);
   font-weight: 600;
   cursor: pointer;
+  margin-bottom: 0.125rem;
 }
 
 .rp-sidebar__speed-pill:hover {
   color: var(--color-label-primary);
-  background-color: var(--color-bg-secondary);
+  border-color: var(--color-separator-strong);
 }
 
 .rp-sidebar__speed-sep {
@@ -884,7 +1228,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   align-items: center;
   justify-content: center;
   gap: var(--space-1);
-  padding-top: var(--space-1);
+  padding-top: 0.125rem;
 }
 
 .rp-sidebar--collapsed .rp-sidebar__util-row {
@@ -895,8 +1239,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 2.25rem;
-  min-height: 2.25rem;
+  min-width: 2rem;
+  min-height: 2rem;
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
   background: transparent;
@@ -907,17 +1251,25 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 }
 
 .rp-sidebar__util-btn:hover {
-  background-color: var(--color-bg-secondary);
+  background-color: var(--color-bg-hover);
   color: var(--color-label-primary);
 }
 
 .rp-sidebar__util-btn--active {
-  background-color: var(--color-accent-tint);
+  background-color: var(--color-bg-active);
   color: var(--color-accent-text);
 }
 
-.rp-sidebar__util-btn:focus-visible {
-  outline: 2px solid var(--color-focus);
-  outline-offset: 2px;
+.rp-sidebar__spin {
+  animation: rp-sidebar-rotate 0.9s linear infinite;
+}
+
+@keyframes rp-sidebar-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 </style>
