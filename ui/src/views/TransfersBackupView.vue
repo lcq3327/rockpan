@@ -18,7 +18,9 @@ import {
 import {
   api,
   type AccountItem,
+  type BackupFailureDTO,
   type BackupJobItem,
+  type BackupStateResponse,
   type CloudConflictPolicy,
   type DriveEntityDTO,
   type MountItem,
@@ -112,13 +114,47 @@ const taskLimitPresets = [
 const showBackupSheet = ref(false)
 const showTaskSheet = ref(false)
 const deleteConfirmTask = ref<XferTaskItem | null>(null)
+const backupInspectJob = ref<BackupJobItem | null>(null)
+const backupInspectLoading = ref(false)
+const backupInspectState = ref<BackupStateResponse | null>(null)
+const backupInspectFailures = ref<BackupFailureDTO[]>([])
+
+const backupSourceKindOptions: SegmentedOption[] = [
+  { value: 'local', label: '本地 → 网盘' },
+  { value: 'cloud', label: '网盘 → 网盘' }
+]
+
+const backupDeletePolicyOptions: SegmentedOption[] = [
+  { value: 'keep', label: '保留目标独有' },
+  { value: 'mirror', label: '镜像严格一致' }
+]
+
+const backupSchedulePresets = [
+  { value: '', label: '仅手动执行' },
+  { value: '0 * * * *', label: '每小时整点 (0 * * * *)' },
+  { value: '0 */6 * * *', label: '每 6 小时 (0 */6 * * *)' },
+  { value: '0 2 * * *', label: '每天凌晨 2 点 (0 2 * * *)' },
+  { value: 'custom', label: '自定义 Cron 表达式' }
+]
 
 const backupForm = reactive({
+  id: '',
+  sourceKind: 'local' as 'local' | 'cloud',
+  sourceAccountId: '',
+  sourceVFSDir: '',
   accountId: '',
   label: '',
   localDir: '',
   remoteVFSDir: '',
   extraSubdir: '',
+  schedulePreset: '',
+  scheduleCron: '',
+  deletePolicy: 'keep' as 'keep' | 'mirror',
+  confirmMirror: '',
+  ignoreRules: '',
+  verifyHash: true,
+  wifiOnly: false,
+  enabled: true,
   runNow: true
 })
 
@@ -135,6 +171,7 @@ const taskPickedDirMode = ref(false)
 
 type PickerTarget =
   | 'backup-local-dir'
+  | 'backup-source-cloud-dir'
   | 'backup-remote-dir'
   | 'task-dl-vfs-multi'
   | 'task-dl-local-dir'
@@ -486,13 +523,114 @@ async function handleSaveTaskLimit() {
 
 function openNewBackup() {
   const firstAcc = props.mounts[0]?.account_id || props.accounts[0]?.id || ''
-  backupForm.accountId = firstAcc
+  const secondAcc =
+    backupCloudOptions.value.find((o) => o.accountId !== firstAcc)?.accountId || firstAcc
+  backupForm.id = ''
+  backupForm.sourceKind = 'local'
+  backupForm.sourceAccountId = firstAcc
+  backupForm.sourceVFSDir = defaultMountPrefixForAccount(firstAcc)
+  backupForm.accountId = secondAcc
   backupForm.label = ''
   backupForm.localDir = ''
-  backupForm.remoteVFSDir = defaultMountPrefixForAccount(firstAcc)
+  backupForm.remoteVFSDir = defaultMountPrefixForAccount(secondAcc)
   backupForm.extraSubdir = 'Backup'
+  backupForm.schedulePreset = ''
+  backupForm.scheduleCron = ''
+  backupForm.deletePolicy = 'keep'
+  backupForm.confirmMirror = ''
+  backupForm.ignoreRules = ''
+  backupForm.verifyHash = true
+  backupForm.wifiOnly = false
+  backupForm.enabled = true
   backupForm.runNow = true
   showBackupSheet.value = true
+}
+
+function openEditBackup(job: BackupJobItem) {
+  const srcKind = job.source_kind === 'cloud' ? 'cloud' : 'local'
+  const knownPresets = ['', '0 * * * *', '0 */6 * * *', '0 2 * * *']
+  const cron = job.schedule_cron || ''
+  backupForm.id = job.id
+  backupForm.sourceKind = srcKind
+  backupForm.sourceAccountId =
+    job.source_account_id || props.mounts[0]?.account_id || props.accounts[0]?.id || ''
+  backupForm.sourceVFSDir =
+    job.source_vfs_dir || defaultMountPrefixForAccount(backupForm.sourceAccountId)
+  backupForm.accountId = job.account_id
+  backupForm.label = job.label
+  backupForm.localDir = job.local_dir
+  backupForm.remoteVFSDir = job.remote_vfs_dir
+  backupForm.extraSubdir = ''
+  backupForm.schedulePreset = knownPresets.includes(cron) ? cron : 'custom'
+  backupForm.scheduleCron = cron
+  backupForm.deletePolicy = job.delete_policy === 'mirror' ? 'mirror' : 'keep'
+  backupForm.confirmMirror = ''
+  backupForm.ignoreRules = job.ignore_rules || ''
+  backupForm.verifyHash = job.verify_hash !== false
+  backupForm.wifiOnly = Boolean(job.wifi_only)
+  backupForm.enabled = job.enabled !== false
+  backupForm.runNow = false
+  showBackupSheet.value = true
+}
+
+function handleBackupSourceKindChange(val: string) {
+  const next = val === 'cloud' ? 'cloud' : 'local'
+  backupForm.sourceKind = next
+  if (next === 'cloud') {
+    if (!backupForm.sourceAccountId) {
+      backupForm.sourceAccountId = props.mounts[0]?.account_id || props.accounts[0]?.id || ''
+    }
+    if (!backupForm.sourceVFSDir || backupForm.sourceVFSDir === '/') {
+      backupForm.sourceVFSDir = defaultMountPrefixForAccount(backupForm.sourceAccountId)
+    }
+    if (backupForm.accountId === backupForm.sourceAccountId) {
+      const alt = backupCloudOptions.value.find(
+        (o) => o.accountId !== backupForm.sourceAccountId
+      )?.accountId
+      if (alt) {
+        backupForm.accountId = alt
+        backupForm.remoteVFSDir = defaultMountPrefixForAccount(alt)
+      }
+    }
+  }
+}
+
+function handleBackupSchedulePresetChange() {
+  if (backupForm.schedulePreset !== 'custom') {
+    backupForm.scheduleCron = backupForm.schedulePreset
+  }
+}
+
+async function openBackupDetails(job: BackupJobItem) {
+  backupInspectJob.value = job
+  backupInspectLoading.value = true
+  backupInspectState.value = null
+  backupInspectFailures.value = []
+  try {
+    const [stRes, failRes] = await Promise.all([
+      api.getBackupState(job.id).catch(() => null),
+      api.listBackupFailures(job.id).catch(() => null)
+    ])
+    backupInspectState.value = stRes
+    backupInspectFailures.value = failRes?.failures ?? []
+  } finally {
+    backupInspectLoading.value = false
+  }
+}
+
+function backupJobSubtitle(job: BackupJobItem): string {
+  const isCloud = job.source_kind === 'cloud'
+  const srcPart = isCloud
+    ? `[云盘同步] ${formatCloudLocation(job.source_vfs_dir || '/', job.source_account_id)}`
+    : `[本地备份] ${job.local_dir || '--'}`
+  const dstPart = formatCloudLocation(job.remote_vfs_dir, job.account_id)
+  const tags: string[] = []
+  if (!job.enabled) tags.push('已停用')
+  if (job.schedule_cron) tags.push(`定时 ${job.schedule_cron}`)
+  if (job.delete_policy === 'mirror') tags.push('镜像一致')
+  if (job.wifi_only) tags.push('仅 Wi-Fi')
+  if (job.last_status) tags.push(job.last_status)
+  return `${srcPart}  →  ${dstPart}${tags.length > 0 ? ' · ' + tags.join(' · ') : ''}`
 }
 
 function openNewTask() {
@@ -535,6 +673,14 @@ function openPicker(target: PickerTarget) {
       pickerState.initialPath = backupForm.localDir.trim()
       pickerState.title = '选择本地待备份源文件夹'
       pickerState.confirmLabel = '使用此本地目录'
+      break
+    case 'backup-source-cloud-dir':
+      pickerState.source = 'vfs'
+      pickerState.mode = 'dir'
+      pickerState.initialPath =
+        backupForm.sourceVFSDir.trim() || mountRootForAccount(backupForm.sourceAccountId)
+      pickerState.title = '选择同步源网盘目录'
+      pickerState.confirmLabel = '以此目录为同步源'
       break
     case 'backup-remote-dir':
       pickerState.source = 'vfs'
@@ -583,6 +729,12 @@ function handlePickerConfirm(res: BrowserSelectedResult) {
   switch (pickerState.target) {
     case 'backup-local-dir':
       backupForm.localDir = res.currentPath
+      break
+    case 'backup-source-cloud-dir':
+      backupForm.sourceVFSDir = res.currentPath
+      if (res.accountId) {
+        backupForm.sourceAccountId = res.accountId
+      }
       break
     case 'backup-remote-dir':
       backupForm.remoteVFSDir = res.currentPath
@@ -633,29 +785,73 @@ async function handleSaveBackup() {
   const baseRemote = backupForm.remoteVFSDir.trim().replace(/\/+$/, '') || '/'
   const sub = backupForm.extraSubdir.trim().replace(/^[\\/]+|[\\/]+$/g, '')
   const targetRemoteDir = sub ? (baseRemote === '/' ? `/${sub}` : `${baseRemote}/${sub}`) : baseRemote
-  if (!backupForm.accountId || !backupForm.localDir.trim() || !targetRemoteDir) {
-    emit('notify', 'warn', '请选择网盘与本地待备份源目录')
+  if (!backupForm.accountId || !targetRemoteDir || targetRemoteDir === '/') {
+    emit('notify', 'warn', '请选择目标网盘与目标存储目录')
     return
   }
+  if (backupForm.sourceKind === 'cloud') {
+    const cleanSrc = backupForm.sourceVFSDir.trim().replace(/\/+$/, '') || '/'
+    if (cleanSrc === '/') {
+      emit('notify', 'warn', '请选择具体的源云端同步文件夹')
+      return
+    }
+    if (
+      targetRemoteDir === cleanSrc ||
+      targetRemoteDir.startsWith(`${cleanSrc}/`) ||
+      cleanSrc.startsWith(`${targetRemoteDir}/`)
+    ) {
+      emit('notify', 'warn', '源云端目录与目标云端目录不能相同或互为父子目录')
+      return
+    }
+  } else if (!backupForm.localDir.trim()) {
+    emit('notify', 'warn', '请选择待备份的本地源文件夹')
+    return
+  }
+  if (backupForm.deletePolicy === 'mirror') {
+    if (!backupForm.label.trim()) {
+      emit('notify', 'warn', '启用镜像删除模式必须先填写规则名称')
+      return
+    }
+    if (backupForm.confirmMirror.trim() !== backupForm.label.trim()) {
+      emit('notify', 'warn', '请准确输入上方规则名称以确认开启镜像删除模式')
+      return
+    }
+  }
+
   busy.value = true
   try {
+    const cronVal =
+      backupForm.schedulePreset === 'custom'
+        ? backupForm.scheduleCron.trim()
+        : backupForm.schedulePreset
     const res = await api.saveBackupJob({
+      id: backupForm.id || undefined,
+      source_kind: backupForm.sourceKind,
+      source_account_id: backupForm.sourceKind === 'cloud' ? backupForm.sourceAccountId : '',
+      source_vfs_dir: backupForm.sourceKind === 'cloud' ? backupForm.sourceVFSDir.trim() : '',
       account_id: backupForm.accountId,
       label: backupForm.label.trim(),
-      local_dir: backupForm.localDir.trim(),
+      local_dir: backupForm.sourceKind === 'local' ? backupForm.localDir.trim() : '',
       remote_vfs_dir: targetRemoteDir,
-      enabled: true,
+      schedule_cron: cronVal,
+      delete_policy: backupForm.deletePolicy,
+      confirm_mirror: backupForm.deletePolicy === 'mirror' ? backupForm.confirmMirror.trim() : '',
+      ignore_rules: backupForm.ignoreRules,
+      verify_hash: backupForm.verifyHash,
+      wifi_only: backupForm.wifiOnly,
+      enabled: backupForm.enabled,
       run_now: backupForm.runNow
     })
     showBackupSheet.value = false
+    const kindWord = backupForm.sourceKind === 'cloud' ? '跨盘同步规则' : '本地备份规则'
     emit(
       'notify',
       'success',
-      res.summary ? `单向备份已启动：${res.summary.message}` : '单向备份规则已保存'
+      res.summary ? `${kindWord}已启动：${res.summary.message}` : `${kindWord}已保存`
     )
     await loadData(true)
   } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '保存备份规则失败')
+    emit('notify', 'error', err instanceof Error ? err.message : '保存同步规则失败')
   } finally {
     busy.value = false
   }
@@ -973,9 +1169,9 @@ function taskSummaryLine(t: XferTaskItem): string {
   <div class="rp-view">
     <header class="rp-view__header">
       <div>
-        <h1 class="rp-view__title">断点续传与单向增量备份</h1>
+        <h1 class="rp-view__title">断点续传与跨盘自动同步</h1>
         <p class="rp-view__subtitle">
-          数据流采用 30s 空闲超时保护（不断大文件）· 下载保留 .part 断点 · 本地目录单向增量上传至网盘
+          &lt;50 MiB 跨盘内存流式直通 · ≥50 MiB .part 断点续传 · 支持本地/云端源盘自动增量同步与多盘冗余
         </p>
       </div>
       <div class="rp-view__actions">
@@ -985,7 +1181,7 @@ function taskSummaryLine(t: XferTaskItem): string {
         </button>
         <button type="button" class="rp-btn rp-btn--primary" @click="openNewBackup">
           <FolderSync :size="16" :stroke-width="1.5" />
-          <span>新建单向备份</span>
+          <span>新建同步 / 备份</span>
         </button>
       </div>
     </header>
@@ -1154,21 +1350,21 @@ function taskSummaryLine(t: XferTaskItem): string {
       </div>
     </section>
 
-    <!-- 本地 -> 网盘单向增量备份规则（D-003） -->
+    <!-- 本地 / 云盘 -> 目标云盘单向增量同步与多盘冗余规则 -->
     <RpInsetList
       v-if="activeSegment === 'backup'"
-      title="本地 → 网盘单向增量备份（D-003）"
+      title="自动增量同步与多盘冗余规则"
       :loading="loading && backupJobs.length === 0"
       :empty="backupJobs.length === 0"
-      empty-text="尚未配置备份规则 — 点击右上角「新建单向备份」可将本地文件夹增量备份到任意已挂载网盘"
-      footer="单向增量规则仅上传新增或修改过的文件，未变文件自动秒跳过，绝不覆盖本地或删除云端独有文件。"
+      empty-text="尚未配置同步规则 — 点击右上角「新建同步 / 备份」支持本地文件夹备份或网盘→网盘多盘冗余同步"
+      footer="支持零下载元数据/Hash 差异比对、Cron 定时触发、忽略规则过滤与单文件 3 次失败重试，默认仅增量追加不删除目标文件。"
     >
       <RpRow
         v-for="job in backupJobs"
         :key="job.id"
         :title="job.label"
-        :subtitle="`${job.local_dir}  →  ${formatCloudLocation(job.remote_vfs_dir, job.account_id)}${job.last_status ? ' · ' + job.last_status : ''}`"
-        status-dot="ok"
+        :subtitle="backupJobSubtitle(job)"
+        :status-dot="job.enabled ? 'ok' : undefined"
       >
         <template #trailing>
           <button
@@ -1178,7 +1374,23 @@ function taskSummaryLine(t: XferTaskItem): string {
             @click="handleTriggerBackup(job)"
           >
             <RefreshCw :size="15" :stroke-width="1.5" />
-            <span>立即增量备份</span>
+            <span>立即同步</span>
+          </button>
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="busy"
+            @click="openBackupDetails(job)"
+          >
+            <span>明细</span>
+          </button>
+          <button
+            type="button"
+            class="rp-btn rp-btn--ghost"
+            :disabled="busy"
+            @click="openEditBackup(job)"
+          >
+            <span>编辑</span>
           </button>
           <button
             type="button"
@@ -1278,37 +1490,66 @@ function taskSummaryLine(t: XferTaskItem): string {
       </div>
     </RpInsetList>
 
-    <!-- 新建单向备份规则 Sheet -->
+    <!-- 新建 / 编辑增量同步与多盘冗余备份规则 Sheet -->
     <RpSheet
       :open="showBackupSheet"
-      title="新建本地 → 网盘单向增量备份"
+      :title="backupForm.id ? '编辑自动增量同步规则' : '新建自动增量同步 / 冗余备份'"
       @close="showBackupSheet = false"
     >
       <div>
-        <label class="rp-label" for="bk-acc">备份到我的网盘</label>
-        <select
-          id="bk-acc"
-          v-model="backupForm.accountId"
-          class="rp-select"
-          @change="backupForm.remoteVFSDir = defaultMountPrefixForAccount(backupForm.accountId)"
-        >
-          <option v-for="opt in backupCloudOptions" :key="opt.accountId" :value="opt.accountId">
-            {{ opt.displayName }}
-          </option>
-        </select>
-      </div>
-
-      <div>
-        <label class="rp-label" for="bk-label">规则名称（可选）</label>
-        <input
-          id="bk-label"
-          v-model="backupForm.label"
-          class="rp-input"
-          placeholder="例如：工作文档每日备份"
+        <div class="rp-label">同步源类型</div>
+        <RpSegmented
+          :model-value="backupForm.sourceKind"
+          :options="backupSourceKindOptions"
+          aria-label="选择同步源类型"
+          @update:model-value="handleBackupSourceKindChange"
         />
       </div>
 
       <div>
+        <label class="rp-label" for="bk-label">规则名称{{ backupForm.deletePolicy === 'mirror' ? '（镜像模式必填）' : '（可选）' }}</label>
+        <input
+          id="bk-label"
+          v-model="backupForm.label"
+          class="rp-input"
+          :placeholder="backupForm.sourceKind === 'cloud' ? '例如：百度盘工作目录冗余同步至夸克盘' : '例如：工作文档每日备份'"
+        />
+      </div>
+
+      <template v-if="backupForm.sourceKind === 'cloud'">
+        <div>
+          <label class="rp-label" for="bk-src-acc">同步源网盘</label>
+          <select
+            id="bk-src-acc"
+            v-model="backupForm.sourceAccountId"
+            class="rp-select"
+            @change="backupForm.sourceVFSDir = defaultMountPrefixForAccount(backupForm.sourceAccountId)"
+          >
+            <option v-for="opt in backupCloudOptions" :key="opt.accountId" :value="opt.accountId">
+              {{ opt.displayName }}
+            </option>
+          </select>
+        </div>
+
+        <div>
+          <label class="rp-label" for="bk-src-vfs">源云端文件夹</label>
+          <div class="rp-picker-field">
+            <div id="bk-src-vfs" class="rp-location-pill" role="status">
+              {{ formatCloudLocation(backupForm.sourceVFSDir, backupForm.sourceAccountId) }}
+            </div>
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary rp-picker-field__btn"
+              @click="openPicker('backup-source-cloud-dir')"
+            >
+              <FolderOpen :size="15" :stroke-width="1.5" />
+              <span>浏览源目录…</span>
+            </button>
+          </div>
+        </div>
+      </template>
+
+      <div v-else>
         <label class="rp-label" for="bk-local">本地源文件夹路径</label>
         <div class="rp-picker-field">
           <input
@@ -1329,7 +1570,21 @@ function taskSummaryLine(t: XferTaskItem): string {
       </div>
 
       <div>
-        <label class="rp-label" for="bk-remote">云端目标文件夹（可视化点选，可选附加子目录）</label>
+        <label class="rp-label" for="bk-acc">目标冗余网盘</label>
+        <select
+          id="bk-acc"
+          v-model="backupForm.accountId"
+          class="rp-select"
+          @change="backupForm.remoteVFSDir = defaultMountPrefixForAccount(backupForm.accountId)"
+        >
+          <option v-for="opt in backupCloudOptions" :key="opt.accountId" :value="opt.accountId">
+            {{ opt.displayName }}
+          </option>
+        </select>
+      </div>
+
+      <div>
+        <label class="rp-label" for="bk-remote">目标云端文件夹（可选附加子目录）</label>
         <div class="rp-picker-field">
           <div id="bk-remote" class="rp-location-pill" role="status">
             {{ formatCloudLocation(backupForm.remoteVFSDir, backupForm.accountId) }}
@@ -1340,7 +1595,7 @@ function taskSummaryLine(t: XferTaskItem): string {
             @click="openPicker('backup-remote-dir')"
           >
             <FolderOpen :size="15" :stroke-width="1.5" />
-            <span>浏览云端…</span>
+            <span>浏览目标…</span>
           </button>
         </div>
         <div class="rp-subdir-row">
@@ -1354,12 +1609,103 @@ function taskSummaryLine(t: XferTaskItem): string {
         </div>
       </div>
 
+      <div>
+        <label class="rp-label" for="bk-cron-preset">自动定时调度（Cron）</label>
+        <select
+          id="bk-cron-preset"
+          v-model="backupForm.schedulePreset"
+          class="rp-select"
+          @change="handleBackupSchedulePresetChange"
+        >
+          <option v-for="p in backupSchedulePresets" :key="p.value" :value="p.value">
+            {{ p.label }}
+          </option>
+        </select>
+        <div v-if="backupForm.schedulePreset === 'custom'" class="rp-subdir-row">
+          <label class="rp-label" for="bk-cron-custom">自定义 Cron 表达式（5 段：分 时 日 月 周）</label>
+          <input
+            id="bk-cron-custom"
+            v-model="backupForm.scheduleCron"
+            class="rp-input rp-tabular"
+            placeholder="例如：*/30 * * * * 或 0 3 * * 1-5"
+          />
+        </div>
+      </div>
+
+      <div>
+        <div class="rp-label">源端已删除文件处理策略</div>
+        <RpSegmented
+          :model-value="backupForm.deletePolicy"
+          :options="backupDeletePolicyOptions"
+          aria-label="选择源端删除处理策略"
+          @update:model-value="(val) => (backupForm.deletePolicy = val as 'keep' | 'mirror')"
+        />
+        <div v-if="backupForm.deletePolicy === 'mirror'" class="rp-backup-warn-box">
+          <div class="rp-backup-warn-box__msg">
+            <ShieldAlert :size="15" :stroke-width="1.6" />
+            <span>
+              警告：镜像一致模式下，源端删除的文件也会在目标网盘删除！为防止误操作，请完整输入上方规则名称确认。
+            </span>
+          </div>
+          <label class="rp-label" for="bk-confirm-mirror">二次确认规则名称</label>
+          <input
+            id="bk-confirm-mirror"
+            v-model="backupForm.confirmMirror"
+            class="rp-input"
+            :placeholder="`请输入「${backupForm.label.trim() || '规则名称'}」`"
+          />
+        </div>
+      </div>
+
+      <div>
+        <label class="rp-label" for="bk-ignore">忽略规则（支持通配符与目录斜杠，一行一条）</label>
+        <textarea
+          id="bk-ignore"
+          v-model="backupForm.ignoreRules"
+          rows="3"
+          class="rp-input rp-textarea"
+          placeholder="例如：&#10;*.tmp&#10;node_modules/&#10;.git/"
+        />
+      </div>
+
       <div class="rp-inline-toggle">
         <div>
-          <div class="rp-label">保存后立即执行首次增量扫描</div>
-          <div class="rp-hint">自动对比大小与修改时间，仅将新文件与变更文件加入上传队列</div>
+          <div class="rp-label">
+            {{ backupForm.sourceKind === 'cloud' ? '零下载元数据与同算法 Hash 校验' : '启用 Hash 内容校验' }}
+          </div>
+          <div class="rp-hint">
+            {{
+              backupForm.sourceKind === 'cloud'
+                ? '仅对比大小/修改时间与两盘返回的同算法摘要，绝不耗费流量下载源文件算哈希'
+                : '当文件大小或时间戳变更时对比本地与云端哈希，避免内容相同重复上传'
+            }}
+          </div>
         </div>
-        <RpSwitch v-model="backupForm.runNow" label="保存后立即开始扫描备份" />
+        <RpSwitch v-model="backupForm.verifyHash" label="启用摘要比对" />
+      </div>
+
+      <div class="rp-inline-toggle">
+        <div>
+          <div class="rp-label">仅在非计费 Wi-Fi 下自动运行</div>
+          <div class="rp-hint">处于蜂窝网络或计费连接时自动跳过本次自动扫描与传输</div>
+        </div>
+        <RpSwitch v-model="backupForm.wifiOnly" label="仅 Wi-Fi 运行" />
+      </div>
+
+      <div class="rp-inline-toggle">
+        <div>
+          <div class="rp-label">启用规则</div>
+          <div class="rp-hint">关闭后将暂停该规则的 Cron 定时触发，仍可手动点立即同步</div>
+        </div>
+        <RpSwitch v-model="backupForm.enabled" label="启用同步规则" />
+      </div>
+
+      <div class="rp-inline-toggle">
+        <div>
+          <div class="rp-label">保存后立即执行一次增量扫描</div>
+          <div class="rp-hint">自动对比差异并把新增/变更文件推入后台异步迁移队列</div>
+        </div>
+        <RpSwitch v-model="backupForm.runNow" label="保存后立即扫描" />
       </div>
 
       <template #footer>
@@ -1372,7 +1718,47 @@ function taskSummaryLine(t: XferTaskItem): string {
           :disabled="busy"
           @click="handleSaveBackup"
         >
-          保存备份规则
+          {{ backupForm.id ? '保存修改' : '保存规则' }}
+        </button>
+      </template>
+    </RpSheet>
+
+    <!-- 同步状态与单文件 3 次重试失败明细 Sheet -->
+    <RpSheet
+      :open="Boolean(backupInspectJob)"
+      :title="backupInspectJob ? `同步明细 · ${backupInspectJob.label}` : '同步明细'"
+      @close="backupInspectJob = null"
+    >
+      <template v-if="backupInspectJob">
+        <div class="rp-backup-detail-meta">
+          <div>{{ backupJobSubtitle(backupInspectJob) }}</div>
+          <div v-if="backupInspectState" class="rp-backup-detail-stats rp-tabular">
+            已记录基线 {{ backupInspectState.total }} 项 · 成功 {{ backupInspectState.synced_count }} 项 ·
+            失败 {{ backupInspectState.failed_count }} 项
+          </div>
+        </div>
+
+        <div v-if="backupInspectLoading" class="rp-hint">正在读取同步状态与失败明细…</div>
+        <div v-else-if="backupInspectFailures.length === 0" class="rp-hint">
+          当前同步规则暂无单文件失败记录。
+        </div>
+        <div v-else class="rp-backup-fail-list">
+          <div
+            v-for="item in backupInspectFailures"
+            :key="item.rel_path"
+            class="rp-backup-fail-item"
+          >
+            <div class="rp-backup-fail-item__top">
+              <span class="rp-backup-fail-item__path">{{ item.rel_path }}</span>
+              <span class="rp-backup-fail-item__badge rp-tabular">失败 {{ item.fail_count }} 次</span>
+            </div>
+            <div class="rp-backup-fail-item__err">{{ item.last_err }}</div>
+          </div>
+        </div>
+      </template>
+      <template #footer>
+        <button type="button" class="rp-btn rp-btn--primary" @click="backupInspectJob = null">
+          关闭
         </button>
       </template>
     </RpSheet>
@@ -2187,5 +2573,96 @@ function taskSummaryLine(t: XferTaskItem): string {
   background-color: var(--color-accent-tint);
   color: var(--color-accent-text);
   font-weight: 600;
+}
+
+.rp-textarea {
+  min-height: 4.5rem;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  padding-top: var(--space-2);
+  padding-bottom: var(--space-2);
+}
+
+.rp-backup-warn-box {
+  margin-top: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rp-backup-warn-box__msg {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.rp-backup-detail-meta {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-separator);
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+}
+
+.rp-backup-detail-stats {
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-backup-fail-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 18rem;
+  overflow-y: auto;
+}
+
+.rp-backup-fail-item {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-red-tint);
+  border: 1px solid var(--color-separator);
+}
+
+.rp-backup-fail-item__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rp-backup-fail-item__path {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--color-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-backup-fail-item__badge {
+  flex-shrink: 0;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--color-red-text);
+}
+
+.rp-backup-fail-item__err {
+  margin-top: var(--space-1);
+  font-size: var(--text-caption);
+  color: var(--color-red-text);
 }
 </style>

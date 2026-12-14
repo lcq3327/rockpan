@@ -658,6 +658,11 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 		if _, err := s.cfg.Store.GetAccount(ctx, job.AccountID); err != nil {
 			continue
 		}
+		if strings.EqualFold(job.SourceKind, store.BackupSourceCloud) && strings.TrimSpace(job.SourceAccountID) != "" {
+			if _, err := s.cfg.Store.GetAccount(ctx, job.SourceAccountID); err != nil {
+				continue
+			}
+		}
 		_, jErr := s.cfg.Store.GetBackupJob(ctx, job.ID)
 		if jErr == nil && policy == migrationPolicySkip {
 			continue

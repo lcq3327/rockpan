@@ -54,13 +54,16 @@ func (e *Engine) ExecuteBackupSpec(ctx context.Context, job store.BackupJob) (Ba
 	return rep.BackupSummary, err
 }
 
-// ExecuteBackupSpecV2 执行备份 2.0 扫描：忽略过滤、backup_state 基线与流式 Hash 比对、仅 Wi-Fi 守卫、keep|mirror 删除策略及 3 次失败重试。
+// ExecuteBackupSpecV2 执行备份 2.0 扫描：支持 local → cloud 与 cloud → cloud（零下载元数据/摘要差异比对 + 异步 cloud_copy 入队）、忽略过滤、仅 Wi-Fi 守卫、keep|mirror 删除策略及 3 次失败重试。
 func (e *Engine) ExecuteBackupSpecV2(ctx context.Context, job store.BackupJob) (BackupRunReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if e == nil || e.vfs == nil {
 		return BackupRunReport{}, errs.WrapWithDetail(errs.ErrNotSupported, "xfer", "backup_scan", "nil_vfs", "虚拟文件系统未就绪", nil)
+	}
+	if strings.EqualFold(strings.TrimSpace(job.SourceKind), store.BackupSourceCloud) {
+		return e.executeCloudBackupSpecV2(ctx, job)
 	}
 
 	localRoot := filepath.Clean(strings.TrimSpace(job.LocalDir))

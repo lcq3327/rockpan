@@ -543,6 +543,20 @@ func (v *VFS) StagingDir() string {
 	return v.stagingDir
 }
 
+// InvalidatePath 失效指定虚拟路径及其子树目录缓存，确保增量同步获取远端最新元数据。
+func (v *VFS) InvalidatePath(vfsPath string) {
+	if v == nil || v.cache == nil {
+		return
+	}
+	cleanP := cleanVFSPath(vfsPath)
+	if cleanP == "/" {
+		return
+	}
+	if binding, cloudPath, err := v.Resolve(cleanP); err == nil {
+		v.cache.invalidateSubtree(binding.Mount.VFSPath, cloudPath)
+	}
+}
+
 // IsZeroBytePlaceholder 判断指定虚拟路径当前是否为受控的 0 字节本地占位文件。
 func (v *VFS) IsZeroBytePlaceholder(vfsPath string) (time.Time, bool) {
 	if v == nil {

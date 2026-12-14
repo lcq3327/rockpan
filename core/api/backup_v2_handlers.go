@@ -13,22 +13,25 @@ import (
 	"github.com/lcq3327/rockpan/core/xfer"
 )
 
-// BackupSaveV2Request 冻结备份引擎 2.0 规则保存参数（S7-02 激活 Cron/mirror 二次确认/忽略规则/Hash/仅 Wi-Fi）。
+// BackupSaveV2Request 冻结备份引擎 2.0/2.3 规则保存参数（支持 local→cloud 与 cloud→cloud 增量同步、Cron、mirror 二次确认、忽略规则、Hash、仅 Wi-Fi）。
 type BackupSaveV2Request struct {
-	ID            string `json:"id"`
-	AccountID     string `json:"account_id"`
-	Label         string `json:"label"`
-	LocalDir      string `json:"local_dir"`
-	RemoteVFSDir  string `json:"remote_vfs_dir"`
-	Enabled       bool   `json:"enabled"`
-	RunNow        bool   `json:"run_now"`
-	ScheduleCron  string `json:"schedule_cron"`
-	DeletePolicy  string `json:"delete_policy"` // keep | mirror
-	ConfirmMirror string `json:"confirm_mirror"`
-	ConfirmLabel  string `json:"confirm_label,omitempty"`
-	IgnoreRules   string `json:"ignore_rules"`
-	VerifyHash    *bool  `json:"verify_hash"`
-	WifiOnly      bool   `json:"wifi_only"`
+	ID              string `json:"id"`
+	AccountID       string `json:"account_id"`
+	Label           string `json:"label"`
+	LocalDir        string `json:"local_dir"`
+	RemoteVFSDir    string `json:"remote_vfs_dir"`
+	SourceKind      string `json:"source_kind"`       // local | cloud（空值默认 local）
+	SourceAccountID string `json:"source_account_id"` // cloud 模式源账号 ID（可选，自动从 VFS 解析）
+	SourceVFSDir    string `json:"source_vfs_dir"`    // cloud 模式源云端目录
+	Enabled         bool   `json:"enabled"`
+	RunNow          bool   `json:"run_now"`
+	ScheduleCron    string `json:"schedule_cron"`
+	DeletePolicy    string `json:"delete_policy"` // keep | mirror
+	ConfirmMirror   string `json:"confirm_mirror"`
+	ConfirmLabel    string `json:"confirm_label,omitempty"`
+	IgnoreRules     string `json:"ignore_rules"`
+	VerifyHash      *bool  `json:"verify_hash"`
+	WifiOnly        bool   `json:"wifi_only"`
 }
 
 // BackupFailureDTO 返回单次备份重试超限后的单文件失败明细条目。
@@ -70,9 +73,60 @@ func (s *Server) handleSaveBackupJob(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "参数格式非法")
 		return
 	}
-	if strings.TrimSpace(req.AccountID) == "" || strings.TrimSpace(req.LocalDir) == "" || strings.TrimSpace(req.RemoteVFSDir) == "" {
-		writeJSONError(w, http.StatusBadRequest, "请选择目标网盘账号，并填写本地源文件夹与网盘挂载目录")
+
+	srcKind := strings.ToLower(strings.TrimSpace(req.SourceKind))
+	if srcKind == "" {
+		srcKind = store.BackupSourceLocal
+	}
+	if srcKind != store.BackupSourceLocal && srcKind != store.BackupSourceCloud {
+		writeJSONError(w, http.StatusBadRequest, "不支持的同步源类型（仅支持 local 或 cloud）")
 		return
+	}
+	if strings.TrimSpace(req.AccountID) == "" || strings.TrimSpace(req.RemoteVFSDir) == "" {
+		writeJSONError(w, http.StatusBadRequest, "请选择目标网盘账号与目标网盘目录")
+		return
+	}
+	if hasDotDotSegment(req.RemoteVFSDir) {
+		writeJSONError(w, http.StatusBadRequest, "目标云端路径包含非法越界段 (..)")
+		return
+	}
+
+	localDir := strings.TrimSpace(req.LocalDir)
+	remoteDir := strings.TrimSpace(req.RemoteVFSDir)
+	srcAccID := strings.TrimSpace(req.SourceAccountID)
+	srcVFSDir := ""
+	if srcKind == store.BackupSourceLocal {
+		if localDir == "" {
+			writeJSONError(w, http.StatusBadRequest, "请选择目标网盘账号，并填写本地源文件夹与网盘挂载目录")
+			return
+		}
+	} else {
+		if strings.TrimSpace(req.SourceVFSDir) == "" {
+			writeJSONError(w, http.StatusBadRequest, "请选择源网盘同步目录与目标网盘目录")
+			return
+		}
+		if hasDotDotSegment(req.SourceVFSDir) {
+			writeJSONError(w, http.StatusBadRequest, "源云端路径包含非法越界段 (..)")
+			return
+		}
+		cleanSrc := normalizeBrowserVFSPath(req.SourceVFSDir)
+		cleanDst := normalizeBrowserVFSPath(req.RemoteVFSDir)
+		if cleanSrc == "/" || cleanDst == "/" {
+			writeJSONError(w, http.StatusBadRequest, "源云端目录和目标云端目录均不能为虚拟根目录")
+			return
+		}
+		if cleanDst == cleanSrc || strings.HasPrefix(cleanDst, cleanSrc+"/") || strings.HasPrefix(cleanSrc, cleanDst+"/") {
+			writeJSONError(w, http.StatusBadRequest, "源云端目录与目标云端目录不能相同或互为父子目录")
+			return
+		}
+		if srcAccID == "" && s.cfg.VFS != nil {
+			if b, _, resErr := s.cfg.VFS.Resolve(cleanSrc); resErr == nil {
+				srcAccID = b.Mount.AccountID
+			}
+		}
+		srcVFSDir = cleanSrc
+		remoteDir = cleanDst
+		localDir = ""
 	}
 
 	cronExpr := strings.TrimSpace(req.ScheduleCron)
@@ -115,7 +169,11 @@ func (s *Server) handleSaveBackupJob(w http.ResponseWriter, r *http.Request) {
 	}
 	lbl := rawLabel
 	if lbl == "" {
-		lbl = "本地单向备份-" + jobID[len(jobID)-4:]
+		if srcKind == store.BackupSourceCloud {
+			lbl = "云盘增量同步-" + jobID[len(jobID)-4:]
+		} else {
+			lbl = "本地单向备份-" + jobID[len(jobID)-4:]
+		}
 	}
 
 	verifyHash := true
@@ -123,17 +181,20 @@ func (s *Server) handleSaveBackupJob(w http.ResponseWriter, r *http.Request) {
 		verifyHash = *req.VerifyHash
 	}
 	job := store.BackupJob{
-		ID:           jobID,
-		AccountID:    strings.TrimSpace(req.AccountID),
-		Label:        lbl,
-		LocalDir:     strings.TrimSpace(req.LocalDir),
-		RemoteVFSDir: strings.TrimSpace(req.RemoteVFSDir),
-		Enabled:      req.Enabled,
-		ScheduleCron: cronExpr,
-		DeletePolicy: delPolicy,
-		IgnoreRules:  req.IgnoreRules,
-		VerifyHash:   verifyHash,
-		WifiOnly:     req.WifiOnly,
+		ID:              jobID,
+		AccountID:       strings.TrimSpace(req.AccountID),
+		Label:           lbl,
+		LocalDir:        localDir,
+		RemoteVFSDir:    remoteDir,
+		SourceKind:      srcKind,
+		SourceAccountID: srcAccID,
+		SourceVFSDir:    srcVFSDir,
+		Enabled:         req.Enabled,
+		ScheduleCron:    cronExpr,
+		DeletePolicy:    delPolicy,
+		IgnoreRules:     req.IgnoreRules,
+		VerifyHash:      verifyHash,
+		WifiOnly:        req.WifiOnly,
 	}
 	if err := s.cfg.Store.SaveBackupJob(ctx, job); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

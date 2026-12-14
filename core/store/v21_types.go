@@ -5,6 +5,9 @@ const (
 	BackupDeleteKeep   = "keep"
 	BackupDeleteMirror = "mirror"
 
+	BackupSourceLocal = "local"
+	BackupSourceCloud = "cloud"
+
 	OpLogStatusOK      = "ok"
 	OpLogStatusFailed  = "failed"
 	OpLogStatusSkipped = "skipped"

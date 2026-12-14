@@ -292,12 +292,19 @@ function buildApiMockPayload(pathname) {
   if (pathname === '/api/xfer/cloud-settings') {
     return { default_conflict_policy: 'rename', stage_threshold_bytes: 52428800 }
   }
-  if (pathname === '/api/backup/jobs') {
+  if (pathname === '/api/backups' || pathname === '/api/backup/jobs') {
     return {
       jobs: [
-        { id: 'bk-1', account_id: 'acc-baidu-1', label: '工作文档备份', local_dir: 'D:\\WorkDocs', remote_vfs_dir: '/baidu-1/Backup', enabled: true, last_run_at: nowSec - 1800, last_status: '已同步 12 个文件' }
+        { id: 'bk-cloud-1', source_kind: 'cloud', source_account_id: 'acc-baidu-1', source_vfs_dir: '/baidu-1/工作文档', account_id: 'acc-quark-1', label: '工作文档多盘冗余同步', local_dir: '', remote_vfs_dir: '/quark-1/冗余备份', enabled: true, schedule_cron: '0 */6 * * *', delete_policy: 'keep', verify_hash: true, wifi_only: false, last_run_at: nowSec - 900, last_status: '扫描 18 个文件：新增/更新入队 1 个，未变更跳过 17 个', created_at: nowSec - 86400 },
+        { id: 'bk-1', source_kind: 'local', account_id: 'acc-baidu-1', label: '工作文档本地备份', local_dir: 'D:\\WorkDocs', remote_vfs_dir: '/baidu-1/Backup', enabled: true, delete_policy: 'keep', verify_hash: true, wifi_only: false, last_run_at: nowSec - 1800, last_status: '已同步 12 个文件', created_at: nowSec - 172800 }
       ]
     }
+  }
+  if (pathname.startsWith('/api/backups/') && pathname.endsWith('/state')) {
+    return { job_id: 'bk-cloud-1', total: 18, synced_count: 18, failed_count: 0, states: [] }
+  }
+  if (pathname.startsWith('/api/backups/') && pathname.endsWith('/failures')) {
+    return { job_id: 'bk-cloud-1', count: 0, failures: [] }
   }
   if (pathname === '/api/gateway/lan') {
     return { enabled: false, active: false, bind_ip: '192.168.1.10', port: 8730, base_url: '', basic_user: 'rockpan', has_credential: true, candidate_ips: ['192.168.1.10'], source_code_path: '/SOURCE-CODE.txt', source_code_notice: '开启后将在根目录暴露只读 /SOURCE-CODE.txt。' }
@@ -417,11 +424,18 @@ async function main() {
         if (rDrivesSel.blocking.length > 0) failures.push(rDrivesSel)
       }
 
-      // 2. 传输与备份
+      // 2. 传输与备份（排队视图 + 自动增量同步与多盘冗余子页）
       await page.locator('aside .rp-sidebar__item[title="传输与备份"]').first().click()
       await page.waitForTimeout(150)
       const rTransfers = await runAxeAudit(page, axeContent, `${theme} / transfers`)
       if (rTransfers.blocking.length > 0) failures.push(rTransfers)
+      const backupTabBtn = page.locator('button', { hasText: '自动备份' }).first()
+      if ((await backupTabBtn.count()) > 0) {
+        await backupTabBtn.click()
+        await page.waitForTimeout(150)
+        const rTransfersBackup = await runAxeAudit(page, axeContent, `${theme} / transfers-backup`)
+        if (rTransfersBackup.blocking.length > 0) failures.push(rTransfersBackup)
+      }
 
       // 3. 分享解析
       await page.locator('aside .rp-sidebar__item[title="分享解析"]').first().click()

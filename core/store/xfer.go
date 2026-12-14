@@ -36,22 +36,25 @@ type XferChunk struct {
 	Done        bool   `json:"done"`
 }
 
-// BackupJob 表示本地目录 → 网盘挂载目录单向增量备份规则（D-003 / D-020）。
+// BackupJob 表示本地/云端 → 网盘挂载目录单向增量同步与备份规则（D-003 / D-020 / V2.3）。
 type BackupJob struct {
-	ID           string `json:"id"`
-	AccountID    string `json:"account_id"`
-	Label        string `json:"label"`
-	LocalDir     string `json:"local_dir"`
-	RemoteVFSDir string `json:"remote_vfs_dir"`
-	Enabled      bool   `json:"enabled"`
-	LastRunAt    int64  `json:"last_run_at"`
-	LastStatus   string `json:"last_status"`
-	CreatedAt    int64  `json:"created_at"`
-	ScheduleCron string `json:"schedule_cron"`
-	DeletePolicy string `json:"delete_policy"` // keep | mirror
-	IgnoreRules  string `json:"ignore_rules"`
-	VerifyHash   bool   `json:"verify_hash"`
-	WifiOnly     bool   `json:"wifi_only"`
+	ID              string `json:"id"`
+	AccountID       string `json:"account_id"`
+	Label           string `json:"label"`
+	LocalDir        string `json:"local_dir"`
+	RemoteVFSDir    string `json:"remote_vfs_dir"`
+	SourceKind      string `json:"source_kind"`                 // local | cloud
+	SourceAccountID string `json:"source_account_id,omitempty"` // cloud 同步源账号 ID
+	SourceVFSDir    string `json:"source_vfs_dir,omitempty"`    // cloud 同步源 VFS 目录
+	Enabled         bool   `json:"enabled"`
+	LastRunAt       int64  `json:"last_run_at"`
+	LastStatus      string `json:"last_status"`
+	CreatedAt       int64  `json:"created_at"`
+	ScheduleCron    string `json:"schedule_cron"`
+	DeletePolicy    string `json:"delete_policy"` // keep | mirror
+	IgnoreRules     string `json:"ignore_rules"`
+	VerifyHash      bool   `json:"verify_hash"`
+	WifiOnly        bool   `json:"wifi_only"`
 }
 
 // SaveXferTask 新增或更新传输任务。
@@ -241,7 +244,7 @@ func (s *Store) ListXferChunks(ctx context.Context, taskID string) ([]XferChunk,
 	return out, rows.Err()
 }
 
-// SaveBackupJob 新增或更新单向增量备份规则（含 V2.1 Cron/删除策略/忽略规则/Hash/仅 Wi-Fi 列）。
+// SaveBackupJob 新增或更新单向增量备份与云盘同步规则（含 V2.1/V2.3 源类型/Cron/删除策略/忽略规则/Hash/仅 Wi-Fi 列）。
 func (s *Store) SaveBackupJob(ctx context.Context, job BackupJob) error {
 	now := time.Now().Unix()
 	if job.CreatedAt == 0 {
@@ -250,32 +253,41 @@ func (s *Store) SaveBackupJob(ctx context.Context, job BackupJob) error {
 	if job.DeletePolicy == "" {
 		job.DeletePolicy = BackupDeleteKeep
 	}
+	if job.SourceKind == "" {
+		job.SourceKind = BackupSourceLocal
+	}
 	const q = `INSERT INTO backup_job (
 		id, account_id, label, local_dir, remote_vfs_dir, enabled, last_run_at, last_status, created_at,
-		schedule_cron, delete_policy, ignore_rules, verify_hash, wifi_only
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		schedule_cron, delete_policy, ignore_rules, verify_hash, wifi_only,
+		source_kind, source_account_id, source_vfs_dir
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
-		label          = excluded.label,
-		local_dir      = excluded.local_dir,
-		remote_vfs_dir = excluded.remote_vfs_dir,
-		enabled        = excluded.enabled,
-		schedule_cron  = excluded.schedule_cron,
-		delete_policy  = excluded.delete_policy,
-		ignore_rules   = excluded.ignore_rules,
-		verify_hash    = excluded.verify_hash,
-		wifi_only      = excluded.wifi_only;`
+		label             = excluded.label,
+		local_dir         = excluded.local_dir,
+		remote_vfs_dir    = excluded.remote_vfs_dir,
+		enabled           = excluded.enabled,
+		schedule_cron     = excluded.schedule_cron,
+		delete_policy     = excluded.delete_policy,
+		ignore_rules      = excluded.ignore_rules,
+		verify_hash       = excluded.verify_hash,
+		wifi_only         = excluded.wifi_only,
+		source_kind       = excluded.source_kind,
+		source_account_id = excluded.source_account_id,
+		source_vfs_dir    = excluded.source_vfs_dir;`
 	_, err := s.db.ExecContext(ctx, q,
 		job.ID, job.AccountID, job.Label, job.LocalDir, job.RemoteVFSDir,
 		boolToInt(job.Enabled), job.LastRunAt, job.LastStatus, job.CreatedAt,
 		job.ScheduleCron, job.DeletePolicy, job.IgnoreRules, boolToInt(job.VerifyHash), boolToInt(job.WifiOnly),
+		job.SourceKind, job.SourceAccountID, job.SourceVFSDir,
 	)
 	return err
 }
 
-// GetBackupJob 按 ID 查询单条备份规则。
+// GetBackupJob 按 ID 查询单条备份或云盘同步规则。
 func (s *Store) GetBackupJob(ctx context.Context, id string) (BackupJob, error) {
 	const q = `SELECT id, account_id, label, local_dir, remote_vfs_dir, enabled, last_run_at, last_status, created_at,
-		schedule_cron, delete_policy, ignore_rules, verify_hash, wifi_only
+		schedule_cron, delete_policy, ignore_rules, verify_hash, wifi_only,
+		source_kind, source_account_id, source_vfs_dir
 		FROM backup_job WHERE id = ?;`
 	var j BackupJob
 	var en, verifyInt, wifiInt int
@@ -283,6 +295,7 @@ func (s *Store) GetBackupJob(ctx context.Context, id string) (BackupJob, error) 
 		&j.ID, &j.AccountID, &j.Label, &j.LocalDir, &j.RemoteVFSDir,
 		&en, &j.LastRunAt, &j.LastStatus, &j.CreatedAt,
 		&j.ScheduleCron, &j.DeletePolicy, &j.IgnoreRules, &verifyInt, &wifiInt,
+		&j.SourceKind, &j.SourceAccountID, &j.SourceVFSDir,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return BackupJob{}, errs.Wrap(errs.ErrNotFound, "store", "get_backup_job", err)
@@ -290,13 +303,17 @@ func (s *Store) GetBackupJob(ctx context.Context, id string) (BackupJob, error) 
 	j.Enabled = en != 0
 	j.VerifyHash = verifyInt != 0
 	j.WifiOnly = wifiInt != 0
+	if j.SourceKind == "" {
+		j.SourceKind = BackupSourceLocal
+	}
 	return j, err
 }
 
-// ListBackupJobs 列出全部单向增量备份规则。
+// ListBackupJobs 列出全部单向增量备份与云盘同步规则。
 func (s *Store) ListBackupJobs(ctx context.Context) ([]BackupJob, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, account_id, label, local_dir, remote_vfs_dir, enabled, last_run_at, last_status, created_at,
-		schedule_cron, delete_policy, ignore_rules, verify_hash, wifi_only
+		schedule_cron, delete_policy, ignore_rules, verify_hash, wifi_only,
+		source_kind, source_account_id, source_vfs_dir
 		FROM backup_job ORDER BY created_at DESC;`)
 	if err != nil {
 		return nil, err
@@ -311,12 +328,16 @@ func (s *Store) ListBackupJobs(ctx context.Context) ([]BackupJob, error) {
 			&j.ID, &j.AccountID, &j.Label, &j.LocalDir, &j.RemoteVFSDir,
 			&en, &j.LastRunAt, &j.LastStatus, &j.CreatedAt,
 			&j.ScheduleCron, &j.DeletePolicy, &j.IgnoreRules, &verifyInt, &wifiInt,
+			&j.SourceKind, &j.SourceAccountID, &j.SourceVFSDir,
 		); err != nil {
 			return nil, err
 		}
 		j.Enabled = en != 0
 		j.VerifyHash = verifyInt != 0
 		j.WifiOnly = wifiInt != 0
+		if j.SourceKind == "" {
+			j.SourceKind = BackupSourceLocal
+		}
 		out = append(out, j)
 	}
 	return out, rows.Err()

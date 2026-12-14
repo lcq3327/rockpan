@@ -218,25 +218,8 @@ func (e *Engine) EnqueueCloudBatch(ctx context.Context, opts CloudBatchOptions) 
 		if len(res.Tasks) >= maxCloudBatchTasks {
 			return errs.WrapWithDetail(errs.ErrNotSupported, "xfer", "cloud_batch", "batch_limit_exceeded", fmt.Sprintf("单批次跨网盘迁移最多支持 %d 个文件", maxCloudBatchTasks), nil)
 		}
-		taskID := newXferID("xf")
-		localPath := ""
-		if size >= e.CloudStageThreshold() {
-			localPath = filepath.Join(e.cloudStagingDirPath(), taskID+".staged")
-		}
-		t := store.XferTask{
-			ID:             taskID,
-			AccountID:      dstBind.Mount.AccountID,
-			Direction:      direction,
-			LocalPath:      localPath,
-			VFSPath:        dstVFS,
-			SrcVFSPath:     srcVFS,
-			ConflictPolicy: policy,
-			BatchID:        batchID,
-			TotalBytes:     size,
-			DoneBytes:      0,
-			Status:         "queued",
-		}
-		if saveErr := e.st.SaveXferTask(ctx, t); saveErr != nil {
+		t, saveErr := e.enqueueCloudTask(ctx, direction, dstBind.Mount.AccountID, srcVFS, dstVFS, batchID, size, policy)
+		if saveErr != nil {
 			return saveErr
 		}
 		res.Tasks = append(res.Tasks, t)
@@ -385,6 +368,61 @@ func (e *Engine) EnqueueCloudBatch(ctx context.Context, opts CloudBatchOptions) 
 
 	e.notifyWake()
 	return res, nil
+}
+
+func (e *Engine) enqueueSingleCloudCopy(
+	ctx context.Context,
+	dstAccountID string,
+	srcVFSPath string,
+	dstVFSPath string,
+	batchID string,
+	size int64,
+	conflictPolicy string,
+) (store.XferTask, error) {
+	t, err := e.enqueueCloudTask(ctx, DirectionCloudCopy, dstAccountID, srcVFSPath, dstVFSPath, batchID, size, conflictPolicy)
+	if err != nil {
+		return store.XferTask{}, err
+	}
+	e.notifyWake()
+	return t, nil
+}
+
+func (e *Engine) enqueueCloudTask(
+	ctx context.Context,
+	direction string,
+	dstAccountID string,
+	srcVFSPath string,
+	dstVFSPath string,
+	batchID string,
+	size int64,
+	conflictPolicy string,
+) (store.XferTask, error) {
+	if e == nil || e.st == nil {
+		return store.XferTask{}, errs.WrapWithDetail(errs.ErrNotSupported, "xfer", "cloud_enqueue", "engine_unready", "传输引擎尚未就绪", nil)
+	}
+	normPol, _ := NormalizeCloudConflictPolicy(conflictPolicy)
+	taskID := newXferID("xf")
+	localPath := ""
+	if size >= e.CloudStageThreshold() {
+		localPath = filepath.Join(e.cloudStagingDirPath(), taskID+".staged")
+	}
+	t := store.XferTask{
+		ID:             taskID,
+		AccountID:      dstAccountID,
+		Direction:      direction,
+		LocalPath:      localPath,
+		VFSPath:        dstVFSPath,
+		SrcVFSPath:     srcVFSPath,
+		ConflictPolicy: normPol,
+		BatchID:        batchID,
+		TotalBytes:     size,
+		DoneBytes:      0,
+		Status:         "queued",
+	}
+	if err := e.st.SaveXferTask(ctx, t); err != nil {
+		return store.XferTask{}, err
+	}
+	return t, nil
 }
 
 func (e *Engine) executeCloudTransfer(ctx context.Context, task store.XferTask, entry *runningEntry) error {

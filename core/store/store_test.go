@@ -477,3 +477,114 @@ func TestMigrationV5CloudXferTask(t *testing.T) {
 		t.Fatalf("删除 xfer_task 后 xfer_chunk 应级联清除: chunks=%+v err=%v", chunks, err)
 	}
 }
+
+func TestMigrationV6CloudBackupJob(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v6.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 验证连续重复 Migrate 3 次完全幂等且 schema_version 包含版本 6
+	for i := 0; i < 3; i++ {
+		if mErr := st.Migrate(ctx); mErr != nil {
+			t.Fatalf("重复 Migrate #%d 失败: %v", i+1, mErr)
+		}
+	}
+	var verCount int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_version WHERE version = 6;`).Scan(&verCount); qErr != nil || verCount != 1 {
+		t.Fatalf("schema_version 缺少版本 6: count=%d err=%v", verCount, qErr)
+	}
+
+	srcAcc := Account{ID: "acc-v6-src", Driver: "BaiduNetdisk", Label: "源百度盘", PrimaryDriver: "BaiduNetdisk"}
+	dstAcc := Account{ID: "acc-v6-dst", Driver: "Quark", Label: "目标夸克盘", PrimaryDriver: "Quark"}
+	for _, a := range []Account{srcAcc, dstAcc} {
+		if sErr := st.SaveAccountWithCredential(ctx, a, Credential{
+			AccountID: a.ID,
+			Cipher:    []byte{1, 2, 3},
+			Nonce:     []byte("123456789012"),
+		}); sErr != nil {
+			t.Fatal(sErr)
+		}
+	}
+
+	// 2. 验证未指定 SourceKind 时默认为 local
+	localJob := BackupJob{
+		ID:           "bk-v6-local",
+		AccountID:    dstAcc.ID,
+		Label:        "本地备份",
+		LocalDir:     `D:\Work`,
+		RemoteVFSDir: "/quark/Work",
+		Enabled:      true,
+	}
+	if err := st.SaveBackupJob(ctx, localJob); err != nil {
+		t.Fatalf("SaveBackupJob local 失败: %v", err)
+	}
+	gotLocal, err := st.GetBackupJob(ctx, localJob.ID)
+	if err != nil {
+		t.Fatalf("GetBackupJob local 失败: %v", err)
+	}
+	if gotLocal.SourceKind != BackupSourceLocal || gotLocal.SourceAccountID != "" || gotLocal.SourceVFSDir != "" {
+		t.Fatalf("local BackupJob 默认 SourceKind 不符合预期: %+v", gotLocal)
+	}
+
+	// 3. 验证 cloud 类型跨盘同步规则完整存取与更新
+	cloudJob := BackupJob{
+		ID:              "bk-v6-cloud",
+		AccountID:       dstAcc.ID,
+		Label:           "多盘冗余同步",
+		RemoteVFSDir:    "/quark/Redundancy",
+		SourceKind:      BackupSourceCloud,
+		SourceAccountID: srcAcc.ID,
+		SourceVFSDir:    "/baidu/Work",
+		Enabled:         true,
+		ScheduleCron:    "0 */6 * * *",
+		DeletePolicy:    BackupDeleteMirror,
+		IgnoreRules:     "*.tmp\nnode_modules/\n",
+		VerifyHash:      true,
+		WifiOnly:        true,
+	}
+	if err := st.SaveBackupJob(ctx, cloudJob); err != nil {
+		t.Fatalf("SaveBackupJob cloud 失败: %v", err)
+	}
+	gotCloud, err := st.GetBackupJob(ctx, cloudJob.ID)
+	if err != nil {
+		t.Fatalf("GetBackupJob cloud 失败: %v", err)
+	}
+	if gotCloud.SourceKind != BackupSourceCloud ||
+		gotCloud.SourceAccountID != srcAcc.ID ||
+		gotCloud.SourceVFSDir != "/baidu/Work" ||
+		gotCloud.RemoteVFSDir != "/quark/Redundancy" ||
+		gotCloud.ScheduleCron != "0 */6 * * *" ||
+		gotCloud.DeletePolicy != BackupDeleteMirror ||
+		gotCloud.IgnoreRules != "*.tmp\nnode_modules/\n" ||
+		!gotCloud.VerifyHash ||
+		!gotCloud.WifiOnly {
+		t.Fatalf("cloud BackupJob 字段读回不一致: %+v", gotCloud)
+	}
+
+	// 更新源目录及目标目录并验证 ListBackupJobs 同步生效
+	cloudJob.SourceVFSDir = "/baidu/Work2"
+	cloudJob.DeletePolicy = BackupDeleteKeep
+	if err := st.SaveBackupJob(ctx, cloudJob); err != nil {
+		t.Fatalf("更新 SaveBackupJob cloud 失败: %v", err)
+	}
+	jobs, err := st.ListBackupJobs(ctx)
+	if err != nil || len(jobs) != 2 {
+		t.Fatalf("ListBackupJobs 数量异常: jobs=%+v err=%v", jobs, err)
+	}
+	var found bool
+	for _, j := range jobs {
+		if j.ID == cloudJob.ID {
+			found = true
+			if j.SourceVFSDir != "/baidu/Work2" || j.DeletePolicy != BackupDeleteKeep {
+				t.Fatalf("ListBackupJobs 更新后字段不一致: %+v", j)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("ListBackupJobs 未包含更新后的 cloud 规则")
+	}
+}

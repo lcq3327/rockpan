@@ -191,10 +191,50 @@ export interface BackupJobItem {
   label: string
   local_dir: string
   remote_vfs_dir: string
+  source_kind?: 'local' | 'cloud'
+  source_account_id?: string
+  source_vfs_dir?: string
   enabled: boolean
   last_run_at: number
   last_status: string
   created_at: number
+  schedule_cron?: string
+  delete_policy?: 'keep' | 'mirror'
+  ignore_rules?: string
+  verify_hash?: boolean
+  wifi_only?: boolean
+}
+
+export interface BackupFailureDTO {
+  rel_path: string
+  fail_count: number
+  last_err: string
+  synced_at: number
+}
+
+export interface BackupFailuresResponse {
+  job_id: string
+  count: number
+  failures: BackupFailureDTO[]
+}
+
+export interface BackupStateItemDTO {
+  job_id: string
+  rel_path: string
+  size: number
+  mtime: number
+  hash: string
+  synced_at: number
+  fail_count: number
+  last_err: string
+}
+
+export interface BackupStateResponse {
+  job_id: string
+  total: number
+  synced_count: number
+  failed_count: number
+  states: BackupStateItemDTO[]
 }
 
 export interface BackupSummary {
@@ -204,6 +244,11 @@ export interface BackupSummary {
   skipped_count: number
   created_dirs: number
   message: string
+  ignored_count?: number
+  hash_skipped_count?: number
+  deleted_count?: number
+  failed_count?: number
+  skipped_by_network?: boolean
 }
 
 export interface DetectedShare {
@@ -1046,10 +1091,19 @@ export const api = {
     id?: string
     account_id: string
     label: string
-    local_dir: string
+    local_dir?: string
     remote_vfs_dir: string
+    source_kind?: 'local' | 'cloud'
+    source_account_id?: string
+    source_vfs_dir?: string
     enabled: boolean
     run_now: boolean
+    schedule_cron?: string
+    delete_policy?: 'keep' | 'mirror'
+    confirm_mirror?: string
+    ignore_rules?: string
+    verify_hash?: boolean
+    wifi_only?: boolean
   }): Promise<{ id: string; summary?: BackupSummary }> {
     return requestJSON('/api/backups', {
       method: 'POST',
@@ -1060,6 +1114,12 @@ export const api = {
     return requestJSON(`/api/backups/${encodeURIComponent(id)}/run`, {
       method: 'POST'
     })
+  },
+  getBackupState(id: string): Promise<BackupStateResponse> {
+    return requestJSON(`/api/backups/${encodeURIComponent(id)}/state`)
+  },
+  listBackupFailures(id: string): Promise<BackupFailuresResponse> {
+    return requestJSON(`/api/backups/${encodeURIComponent(id)}/failures`)
   },
   deleteBackupJob(id: string): Promise<{ ok: boolean }> {
     return requestJSON(`/api/backups/${encodeURIComponent(id)}`, {
