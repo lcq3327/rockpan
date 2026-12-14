@@ -48,16 +48,25 @@ export function useFileOperations(options: {
   activeDrive: Ref<DriveEntityDTO | null>
   currentPath: Ref<string>
   allowDelete: Ref<boolean>
+  sharedClipboard?: Ref<CloudClipboardState | null>
+  sharedInternalDrag?: Ref<InternalDragPayload | null>
   onReload: () => void
   onRefreshDirectory: (path: string, pushHistory?: boolean) => Promise<void>
   onTreeMutated: (driveId: string, dirPath?: string) => void
+  onTransferCompleted?: (info: {
+    sourceDriveId: string
+    targetDriveId: string
+    targetRelDir: string
+    mode: 'move' | 'copy'
+    asyncCloud: boolean
+  }) => void
   onNotify: (tone: 'info' | 'success' | 'warn' | 'error', msg: string) => void
   onNavigateTransfers: () => void
   onCloudEnqueued?: () => void
   onInternalDragChange: (payload: InternalDragPayload | null) => void
 }) {
-  const clipboard = ref<CloudClipboardState | null>(null)
-  const internalDrag = ref<InternalDragPayload | null>(null)
+  const clipboard = options.sharedClipboard ?? ref<CloudClipboardState | null>(null)
+  const internalDrag = options.sharedInternalDrag ?? ref<InternalDragPayload | null>(null)
   const opBusy = ref(false)
   const mountBusyIds = ref<Set<string>>(new Set())
 
@@ -269,6 +278,13 @@ export function useFileOperations(options: {
           options.onTreeMutated(opts.targetDrive.id, opts.targetRelDir || '/')
         }
         options.onCloudEnqueued?.()
+        options.onTransferCompleted?.({
+          sourceDriveId: srcDrv.id,
+          targetDriveId: opts.targetDrive.id,
+          targetRelDir: opts.targetRelDir || '/',
+          mode: opts.mode,
+          asyncCloud: true
+        })
 
         const verb = opts.mode === 'move' ? '移动' : '复制'
         if (batchRes.enqueued_count > 0) {
@@ -409,6 +425,13 @@ export function useFileOperations(options: {
       if (opts.mode === 'move') {
         options.onTreeMutated(srcDrv.id)
       }
+      options.onTransferCompleted?.({
+        sourceDriveId: srcDrv.id,
+        targetDriveId: opts.targetDrive.id,
+        targetRelDir: opts.targetRelDir || '/',
+        mode: opts.mode,
+        asyncCloud: false
+      })
     }
 
     if (

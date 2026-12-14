@@ -17,10 +17,12 @@ const props = withDefaults(
     filterQuery: string
     cryptEnabled?: boolean
     inCryptScope?: boolean
+    compact?: boolean
   }>(),
   {
     cryptEnabled: false,
-    inCryptScope: false
+    inCryptScope: false,
+    compact: false
   }
 )
 
@@ -276,7 +278,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="rootEl" class="rp-gsb">
+  <div ref="rootEl" class="rp-gsb" :class="{ 'rp-gsb--compact': compact }">
     <div class="rp-gsb__bar">
       <select v-model="scope" class="rp-select rp-gsb__scope" aria-label="搜索范围">
         <option value="all">全部网盘</option>
@@ -443,6 +445,23 @@ onUnmounted(() => {
   color: var(--color-label-primary);
   font-size: var(--text-footnote);
   box-shadow: var(--shadow-xs);
+}
+
+.rp-gsb--compact {
+  flex: 1 1 100%;
+  order: 2;
+  width: 100%;
+}
+
+.rp-gsb--compact .rp-gsb__input-wrap {
+  width: auto;
+  min-width: 0;
+  flex: 1;
+}
+
+.rp-gsb--compact .rp-gsb__popover {
+  width: min(30rem, 100%);
+  right: 0;
 }
 
 @media (max-width: 767px) {

@@ -37,8 +37,10 @@ import {
   type XferTaskItem
 } from './api/client'
 import { useDriveTree } from './composables/useDriveTree'
+import type { CloudClipboardState } from './composables/useFileOperations'
 import { useInspector } from './composables/useInspector'
-import { normalizeRelPath, type WorkspaceLocation } from './composables/useWorkspaceNavigation'
+import { type WorkspaceLocation } from './composables/useWorkspaceNavigation'
+import { useWorkspaceTabs } from './composables/useWorkspaceTabs'
 import AddDriveSheet from './components/AddDriveSheet.vue'
 import DriveSettingsSheet from './components/DriveSettingsSheet.vue'
 import type { TreeDropTargetPayload } from './components/DriveTreeNode.vue'
@@ -67,8 +69,6 @@ const loading = ref(false)
 const theme = ref<ThemeMode>((localStorage.getItem('rockpan_theme') as ThemeMode) || 'system')
 
 const drives = ref<DriveEntityDTO[]>([])
-// 启动默认落在「全部网盘」聚合根视图
-const workspaceLocation = ref<WorkspaceLocation>({ kind: 'root' })
 const driveTree = useDriveTree()
 const mountIssueHint = ref<MountIssueHintDTO | null>(null)
 
@@ -203,6 +203,15 @@ const layoutMode = computed<'desktop' | 'tablet' | 'phone'>(() => {
   if (w < 960 || (w < 1180 && isCoarsePointer.value)) return 'tablet'
   return 'desktop'
 })
+
+// 多标签页与可切换左右双栏分屏控制器（启动默认落在「全部网盘」聚合根视图）
+const workspaceTabs = useWorkspaceTabs({
+  drives,
+  layoutMode,
+  onNotify: showBanner
+})
+const workspaceLocation = workspaceTabs.focusedLocation
+const workspaceClipboard = ref<CloudClipboardState | null>(null)
 
 const vaultProtected = computed(() => Boolean(vaultStatus.value?.has_master_password))
 const rawAppVersion = computed(
@@ -357,10 +366,7 @@ function selectNav(k: NavKey) {
 }
 
 function navigateWorkspace(nextLoc: WorkspaceLocation) {
-  workspaceLocation.value =
-    nextLoc.kind === 'root'
-      ? { kind: 'root' }
-      : { kind: 'drive', driveId: nextLoc.driveId, path: normalizeRelPath(nextLoc.path) }
+  workspaceTabs.navigateFocused(nextLoc)
   insp.closeInspector()
   activeNav.value = 'drives'
 }
@@ -637,7 +643,8 @@ function clearUnlockedState() {
   xferSummary.value = null
   activeTransfersCount.value = 0
   probeSummary.value = null
-  workspaceLocation.value = { kind: 'root' }
+  workspaceTabs.resetAll()
+  workspaceClipboard.value = null
   driveTree.clearAll()
   insp.closeInspector()
 }
@@ -702,10 +709,7 @@ async function loadAll() {
     if (pfRes) preflight.value = pfRes
     developerMode.value = Boolean(devRes.enabled)
 
-    const loc = workspaceLocation.value
-    if (loc.kind === 'drive' && !drives.value.some((d) => d.id === loc.driveId)) {
-      workspaceLocation.value = { kind: 'root' }
-    }
+    workspaceTabs.reconcileDrives(drives.value)
 
     void loadProbesSummary()
     if (drvRes.auto_mount_in_progress) {
@@ -1085,7 +1089,7 @@ onUnmounted(() => {
               v-if="activeNav === 'drives'"
               ref="driveWorkspaceRef"
               :drives="drives"
-              :location="workspaceLocation"
+              :tabs="workspaceTabs"
               :tree="driveTree"
               :mounts="mounts"
               :temp-mounts="tempMounts"
@@ -1094,13 +1098,15 @@ onUnmounted(() => {
               :layout-mode="layoutMode"
               :loading-drives="loading"
               :app-version="displayVersion"
-              @navigate="navigateWorkspace"
+              :clipboard="workspaceClipboard"
+              :internal-drag="internalDragState"
               @open-add-drive="openAddDrive"
               @open-drive-settings="openDriveSettings"
               @open-drawer="drawerOpen = true"
               @reload="loadAll"
               @select-file="insp.handleSelectFile"
               @open-properties="insp.handleOpenProperties"
+              @update:clipboard="(v) => (workspaceClipboard = v)"
               @internal-drag-change="(p) => (internalDragState = p)"
               @navigate-transfers="selectNav('transfers')"
               @cloud-enqueued="handleCloudXferEnqueued"
@@ -1619,7 +1625,7 @@ onUnmounted(() => {
 
     <!-- 仅在全部网盘根视图或非工作区页面挂载全局拖拽监听，避免拦截单盘内直接上传 -->
     <RpDropZone
-      v-if="activeNav !== 'drives' || drives.length === 0 || workspaceLocation.kind === 'root'"
+      v-if="activeNav !== 'drives' || drives.length === 0 || !workspaceTabs.hasVisibleDrivePane.value"
       :accounts="accounts"
       :mounts="mounts"
       @share-detected="triggerIncomingShare"

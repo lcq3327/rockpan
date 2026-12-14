@@ -27,10 +27,12 @@ const props = withDefaults(
     internalDrag?: InternalDragPayload | null
     isMountBusy: (driveId: string) => boolean
     loading?: boolean
+    paneLabel?: string
   }>(),
   {
     internalDrag: null,
-    loading: false
+    loading: false,
+    paneLabel: ''
   }
 )
 
@@ -185,6 +187,13 @@ function checkDropValidity(drv: DriveEntityDTO): { allowed: boolean; reason: str
   return { allowed: true, reason: '' }
 }
 
+function resolveCardCopyMode(drv: DriveEntityDTO, payload: InternalDragPayload | null, ev: DragEvent): boolean {
+  if (ev.ctrlKey) return true
+  if (ev.shiftKey) return false
+  const srcId = payload?.driveId || ''
+  return Boolean(srcId && srcId !== drv.id)
+}
+
 function handleCardDragOver(drv: DriveEntityDTO, ev: DragEvent) {
   if (!isInternalDrag(ev)) return
   ev.preventDefault()
@@ -196,9 +205,7 @@ function handleCardDragOver(drv: DriveEntityDTO, ev: DragEvent) {
     if (!validity.allowed) {
       ev.dataTransfer.dropEffect = 'none'
     } else {
-      const srcId = props.internalDrag?.driveId || ''
-      const willCopy = Boolean(ev.ctrlKey || (srcId && srcId !== drv.id))
-      ev.dataTransfer.dropEffect = willCopy ? 'copy' : 'move'
+      ev.dataTransfer.dropEffect = resolveCardCopyMode(drv, props.internalDrag, ev) ? 'copy' : 'move'
     }
   }
 }
@@ -231,7 +238,7 @@ function handleCardDrop(drv: DriveEntityDTO, ev: DragEvent) {
     targetRelDir: '/',
     sourceDriveId: payload.driveId || '',
     paths: payload.paths,
-    copy: Boolean(ev.ctrlKey || (payload.driveId && payload.driveId !== drv.id))
+    copy: resolveCardCopyMode(drv, payload, ev)
   })
 }
 
@@ -259,7 +266,10 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 <template>
   <div class="rp-root">
     <!-- 顶部精简全盘总览条 -->
-    <section class="rp-root__overview" aria-label="全部网盘总览">
+    <section
+      class="rp-root__overview"
+      :aria-label="paneLabel ? `${paneLabel}全部网盘总览` : '全部网盘总览'"
+    >
       <div class="rp-root__summary">
         <div class="rp-root__summary-metrics">
           <span class="rp-root__summary-title">全部网盘</span>

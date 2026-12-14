@@ -29,26 +29,32 @@ import {
 import { formatByteSize } from '../../api/client'
 import type { CloudClipboardState } from '../../composables/useFileOperations'
 
-defineProps<{
-  totalCount: number
-  selectedCount: number
-  selectedBytes: number
-  allSelected: boolean
-  clipboard: CloudClipboardState | null
-  sortBy: 'name' | 'size' | 'mtime'
-  sortOrder: 'asc' | 'desc'
-  viewMode: 'list' | 'grid'
-  canUpload: boolean
-  canMkdir: boolean
-  canCreateFile: boolean
-  canRename: boolean
-  canMove: boolean
-  canCopyHere: boolean
-  canDelete: boolean
-  disabledReasonFor: (
-    op: 'mkdir' | 'create_file' | 'upload' | 'rename' | 'move' | 'delete' | 'paste'
-  ) => string
-}>()
+withDefaults(
+  defineProps<{
+    totalCount: number
+    selectedCount: number
+    selectedBytes: number
+    allSelected: boolean
+    clipboard: CloudClipboardState | null
+    sortBy: 'name' | 'size' | 'mtime'
+    sortOrder: 'asc' | 'desc'
+    viewMode: 'list' | 'grid'
+    canUpload: boolean
+    canMkdir: boolean
+    canCreateFile: boolean
+    canRename: boolean
+    canMove: boolean
+    canCopyHere: boolean
+    canDelete: boolean
+    disabledReasonFor: (
+      op: 'mkdir' | 'create_file' | 'upload' | 'rename' | 'move' | 'delete' | 'paste'
+    ) => string
+    toolbarLabelPrefix?: string
+  }>(),
+  {
+    toolbarLabelPrefix: ''
+  }
+)
 
 const emit = defineEmits<{
   upload: []
@@ -111,7 +117,7 @@ onUnmounted(() => {
     v-if="selectedCount > 0"
     class="rp-bar rp-bar--selection"
     role="toolbar"
-    aria-label="已选文件批量操作栏"
+    :aria-label="`${toolbarLabelPrefix}已选文件批量操作栏`"
   >
     <div class="rp-bar__group">
       <span class="rp-bar__sel-pill rp-tabular">
@@ -240,7 +246,7 @@ onUnmounted(() => {
   </div>
 
   <!-- 二、常态：高信噪比极简工具栏 -->
-  <div v-else class="rp-bar" role="toolbar" aria-label="文件工作区工具栏">
+  <div v-else class="rp-bar" role="toolbar" :aria-label="`${toolbarLabelPrefix}文件工作区工具栏`">
     <div class="rp-bar__group">
       <button
         type="button"

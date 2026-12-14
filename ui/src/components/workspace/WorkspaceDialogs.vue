@@ -4,26 +4,32 @@ import { Copy, ShieldAlert } from 'lucide-vue-next'
 import type { ConflictPolicy, DriveFileEntryDTO, MountIssueHintDTO } from '../../api/client'
 import RpSheet from '../RpSheet.vue'
 
-const props = defineProps<{
-  showMkdirSheet: boolean
-  mkdirName: string
-  showNewFileSheet: boolean
-  newFileName: string
-  showRenameSheet: boolean
-  renameInput: string
-  deleteOpen: boolean
-  deleteEntries: DriveFileEntryDTO[]
-  deleteConfirmInput: string
-  allowDelete: boolean
-  enablingDelete: boolean
-  conflictOpen: boolean
-  conflictPath: string
-  conflictSuggestedName: string
-  conflictApplyAll: boolean
-  showMountHintSheet: boolean
-  mountHint: MountIssueHintDTO | null
-  opBusy: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    showMkdirSheet: boolean
+    mkdirName: string
+    showNewFileSheet: boolean
+    newFileName: string
+    showRenameSheet: boolean
+    renameInput: string
+    deleteOpen: boolean
+    deleteEntries: DriveFileEntryDTO[]
+    deleteConfirmInput: string
+    allowDelete: boolean
+    enablingDelete: boolean
+    conflictOpen: boolean
+    conflictPath: string
+    conflictSuggestedName: string
+    conflictApplyAll: boolean
+    showMountHintSheet: boolean
+    mountHint: MountIssueHintDTO | null
+    opBusy: boolean
+    idPrefix?: string
+  }>(),
+  {
+    idPrefix: 'ws'
+  }
+)
 
 const emit = defineEmits<{
   'update:showMkdirSheet': [v: boolean]
@@ -204,9 +210,9 @@ watch(
     @close="emit('update:showMkdirSheet', false)"
   >
     <div class="rp-wdlg__field">
-      <label class="rp-label" for="mkdir-name">文件夹名称</label>
+      <label class="rp-label" :for="`${idPrefix}-mkdir-name`">文件夹名称</label>
       <input
-        id="mkdir-name"
+        :id="`${idPrefix}-mkdir-name`"
         ref="mkdirInputEl"
         :value="mkdirName"
         class="rp-input"
@@ -242,9 +248,9 @@ watch(
     @close="emit('update:showNewFileSheet', false)"
   >
     <div class="rp-wdlg__field">
-      <label class="rp-label" for="new-file-name">文件名称（含扩展名）</label>
+      <label class="rp-label" :for="`${idPrefix}-new-file-name`">文件名称（含扩展名）</label>
       <input
-        id="new-file-name"
+        :id="`${idPrefix}-new-file-name`"
         ref="newFileInputEl"
         :value="newFileName"
         class="rp-input"
@@ -280,9 +286,9 @@ watch(
     @close="emit('update:showRenameSheet', false)"
   >
     <div class="rp-wdlg__field">
-      <label class="rp-label" for="rename-input">新名称</label>
+      <label class="rp-label" :for="`${idPrefix}-rename-input`">新名称</label>
       <input
-        id="rename-input"
+        :id="`${idPrefix}-rename-input`"
         ref="renameInputEl"
         :value="renameInput"
         class="rp-input"
@@ -352,9 +358,9 @@ watch(
         </ul>
       </template>
       <div class="rp-wdlg__field">
-        <label class="rp-label" for="del-confirm-name">输入确认口令以解锁删除</label>
+        <label class="rp-label" :for="`${idPrefix}-del-confirm-name`">输入确认口令以解锁删除</label>
         <input
-          id="del-confirm-name"
+          :id="`${idPrefix}-del-confirm-name`"
           :value="deleteConfirmInput"
           class="rp-input"
           type="text"

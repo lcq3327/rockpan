@@ -208,6 +208,27 @@ function buildApiMockPayload(pathname) {
     }
   }
   if (pathname.startsWith('/api/drives/') && pathname.endsWith('/files')) {
+    const segs = pathname.split('/').filter(Boolean)
+    const driveId = segs[2] || 'acc-baidu-1'
+    if (driveId === 'acc-quark-1') {
+      return {
+        drive_id: 'acc-quark-1',
+        path: '/',
+        parent_path: '/',
+        sort_by: 'name',
+        order: 'asc',
+        query: '',
+        read_only: false,
+        allow_delete: false,
+        crypt_enabled: false,
+        crypt_scope_prefix: '/私密保险箱',
+        breadcrumbs: [{ label: '根目录', path: '/' }],
+        entries: [
+          { name: '云端归档资料', path: '/云端归档资料', size: 0, mod_time: nowSec, is_dir: true, category: 'dir', in_crypt_scope: false },
+          { name: '备份说明.md', path: '/备份说明.md', size: 2048, mod_time: nowSec - 600, is_dir: false, category: 'doc', in_crypt_scope: false }
+        ]
+      }
+    }
     return {
       drive_id: 'acc-baidu-1',
       path: '/',
@@ -239,7 +260,8 @@ function buildApiMockPayload(pathname) {
   if (pathname === '/api/mounts') {
     return {
       mounts: [
-        { id: 'mnt-1', account_id: 'acc-baidu-1', account_label: '工作文档', driver: 'BaiduNetdisk', vfs_path: '/baidu-1', letter: 'R:', profile: 'stream', link_mode: 'auto', effective_link_mode: 'proxy', read_only: false, auto_mount: true, active: true }
+        { id: 'mnt-1', account_id: 'acc-baidu-1', account_label: '工作文档', driver: 'BaiduNetdisk', vfs_path: '/baidu-1', letter: 'R:', profile: 'stream', link_mode: 'auto', effective_link_mode: 'proxy', read_only: false, auto_mount: true, active: true },
+        { id: 'mnt-2', account_id: 'acc-quark-1', account_label: '个人资料', driver: 'Quark', vfs_path: '/quark-1', letter: '', profile: 'transfer', link_mode: 'auto', effective_link_mode: 'direct', read_only: false, auto_mount: false, active: false }
       ],
       free_letters: ['Y:', 'Z:'],
       profiles: []
@@ -291,6 +313,16 @@ function buildApiMockPayload(pathname) {
   }
   if (pathname === '/api/xfer/cloud-settings') {
     return { default_conflict_policy: 'rename', stage_threshold_bytes: 52428800 }
+  }
+  if (pathname === '/api/xfer/cloud-batch') {
+    return {
+      batch_id: 'cb-drag-1',
+      mode: 'copy',
+      enqueued_count: 1,
+      created_dirs: 0,
+      skipped_count: 0,
+      tasks: []
+    }
   }
   if (pathname === '/api/backups' || pathname === '/api/backup/jobs') {
     return {
@@ -353,6 +385,15 @@ async function runAxeAudit(page, axeContent, label) {
   const blocking = res.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical')
   const minor = res.violations.length - blocking.length
   console.log(`[a11y] ${label}: blocking=${blocking.length}, other=${minor}, passes=${res.passes.length}`)
+  if (blocking.length > 0) {
+    for (const v of blocking) {
+      console.error(`  [${v.impact}] ${v.id}: ${v.help} (${v.helpUrl})`)
+      for (const node of v.nodes) {
+        console.error(`    target: ${node.target.join(' ')}`)
+        console.error(`    summary: ${node.failureSummary}`)
+      }
+    }
+  }
   return { label, blocking }
 }
 
@@ -376,9 +417,13 @@ async function main() {
     const axeContent = fs.readFileSync(axeScriptPath, 'utf-8')
     const context = await browser.newContext({ viewport: { width: 1280, height: 840 } })
     const page = await context.newPage()
+    const cloudBatchCalls = []
 
     await page.route('**/api/**', async (route) => {
       const u = new URL(route.request().url())
+      if (u.pathname === '/api/xfer/cloud-batch' && route.request().method() === 'POST') {
+        cloudBatchCalls.push(route.request().postData() || '')
+      }
       const payload = buildApiMockPayload(u.pathname)
       await route.fulfill({
         status: 200,
@@ -422,6 +467,104 @@ async function main() {
         await page.waitForTimeout(120)
         const rDrivesSel = await runAxeAudit(page, axeContent, `${theme} / drives-selection`)
         if (rDrivesSel.blocking.length > 0) failures.push(rDrivesSel)
+      }
+
+      // 1c. 顶部多标签页工作区（新开第二个标签并切到不同网盘）
+      await page.locator('button[aria-label^="新建工作区标签页"]').click()
+      await page.waitForTimeout(120)
+      const tabCountAfterNew = await page.locator('.rp-tabs__item').count()
+      if (tabCountAfterNew !== 2) {
+        throw new Error(`[${theme}] 新建标签页后应为 2 个标签，实际为 ${tabCountAfterNew}`)
+      }
+      await page.locator('aside .rp-sidebar__drive-btn', { hasText: '个人资料' }).first().click()
+      await page.waitForTimeout(150)
+      const rMultiTab = await runAxeAudit(page, axeContent, `${theme} / drives-multitab`)
+      if (rMultiTab.blocking.length > 0) failures.push(rMultiTab)
+
+      // 1d. 左右双栏分屏工作区 + 聚焦切换 + 交换分栏 + 跨栏拖放异步入队验证
+      await page.locator('button[aria-label^="开启双栏分屏"]').click()
+      await page.waitForTimeout(200)
+      const splitPaneCount = await page.locator('.rp-pane').count()
+      if (splitPaneCount !== 2) {
+        throw new Error(`[${theme}] 开启双栏后应渲染 2 个分栏，实际为 ${splitPaneCount}`)
+      }
+      const splitOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth + 1
+      )
+      if (splitOverflow) {
+        throw new Error(`[${theme}] 双栏分屏存在横向溢出`)
+      }
+      const rSplit = await runAxeAudit(page, axeContent, `${theme} / drives-split`)
+      if (rSplit.blocking.length > 0) failures.push(rSplit)
+
+      // 测试左右聚焦切换与交换分栏
+      await page.locator('.rp-pane').nth(0).click({ position: { x: 12, y: 12 } })
+      await page.waitForTimeout(80)
+      if (!(await page.locator('.rp-pane').nth(0).evaluate((el) => el.classList.contains('rp-pane--focused')))) {
+        throw new Error(`[${theme}] 点击左栏后应获得焦点样式`)
+      }
+      await page.locator('.rp-pane').nth(1).click({ position: { x: 12, y: 12 } })
+      await page.waitForTimeout(80)
+      if (!(await page.locator('.rp-pane').nth(1).evaluate((el) => el.classList.contains('rp-pane--focused')))) {
+        throw new Error(`[${theme}] 点击右栏后应获得焦点样式`)
+      }
+      await page.locator('button[aria-label="交换左右分栏"]').click()
+      await page.waitForTimeout(150)
+
+      // 模拟从左栏向右栏空白视口拖放文件并验证提交至跨盘异步迁移队列
+      const prevBatchCount = cloudBatchCalls.length
+      const dragDiag = await page.evaluate(() => {
+        const panes = document.querySelectorAll('.rp-pane')
+        if (panes.length < 2) throw new Error('expected 2 panes for drag test')
+        const leftPane = panes[0]
+        const rightPane = panes[1]
+        const leftHasBaidu = (leftPane.textContent || '').includes('项目设计与规范文档.pdf')
+        const srcDriveId = leftHasBaidu ? 'acc-baidu-1' : 'acc-quark-1'
+        const srcPath = leftHasBaidu ? '/项目设计与规范文档.pdf' : '/备份说明.md'
+        const payload = {
+          driveId: srcDriveId,
+          paths: [srcPath],
+          names: [srcPath.slice(1)],
+          sourcePane: 'left',
+          sourceDir: '/'
+        }
+        const dt = new DataTransfer()
+        dt.setData('application/x-rockpan-entries', JSON.stringify(payload))
+        const targetEl = rightPane.querySelector('.rp-vfl__viewport') || rightPane
+        const overDispatched = targetEl.dispatchEvent(
+          new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt })
+        )
+        const dropDispatched = targetEl.dispatchEvent(
+          new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt })
+        )
+        return {
+          leftHasBaidu,
+          srcDriveId,
+          srcPath,
+          dtGet: dt.getData('application/x-rockpan-entries'),
+          dtTypes: Array.from(dt.types || []),
+          overDispatched,
+          dropDispatched
+        }
+      })
+      await page.waitForTimeout(200)
+      if (cloudBatchCalls.length !== prevBatchCount + 1) {
+        const toastText = await page.evaluate(() => document.body.innerText.slice(0, 600))
+        throw new Error(
+          `[${theme}] 跨栏拖放应触发 POST /api/xfer/cloud-batch，实际调用=${cloudBatchCalls.length - prevBatchCount}, diag=${JSON.stringify(dragDiag)}, page=${toastText}`
+        )
+      }
+
+      // 退出双栏并关闭多余标签恢复单标签洁净态
+      await page.locator('button[aria-label^="退出双栏分屏"]').click()
+      await page.waitForTimeout(120)
+      const afterExitCount = await page.locator('.rp-pane').count()
+      if (afterExitCount !== 1) {
+        throw new Error(`[${theme}] 退出双栏后应恢复 1 个分栏，实际为 ${afterExitCount}`)
+      }
+      while ((await page.locator('.rp-tabs__close').count()) > 0) {
+        await page.locator('.rp-tabs__close').first().click()
+        await page.waitForTimeout(100)
       }
 
       // 2. 传输与备份（排队视图 + 自动增量同步与多盘冗余子页）
@@ -470,7 +613,7 @@ async function main() {
       process.exitCode = 1
       return
     }
-    console.log('\n[a11y] Light/Dark 全部网盘根视图、单盘工作区、传输、分享与 6 大设置分组校验通过，0 serious/critical 违例')
+    console.log('\n[a11y] Light/Dark 全部网盘根视图、单盘工作区、多标签页、双栏分屏、传输与备份、分享与 6 大设置分组校验通过，0 serious/critical 违例')
   } finally {
     if (browser) await browser.close().catch(() => {})
     await new Promise((r) => server.close(r))

@@ -21,6 +21,8 @@ export interface InternalDragPayload {
   driveId: string
   paths: string[]
   names: string[]
+  sourcePane?: 'left' | 'right'
+  sourceDir?: string
 }
 
 const props = withDefaults(
@@ -38,6 +40,11 @@ const props = withDefaults(
     hasFilterQuery?: boolean
     isCoarsePointer?: boolean
     emptyHint?: string
+    externalDrag?: InternalDragPayload | null
+    paneId?: 'left' | 'right'
+    currentPath?: string
+    compact?: boolean
+    listAriaLabel?: string
   }>(),
   {
     driveId: '',
@@ -49,7 +56,12 @@ const props = withDefaults(
     errorMessage: '',
     hasFilterQuery: false,
     isCoarsePointer: false,
-    emptyHint: '此文件夹为空，可直接拖入本地文件或点击上方「上传」'
+    emptyHint: '此文件夹为空，可直接拖入本地文件或点击上方「上传」',
+    externalDrag: null,
+    paneId: undefined,
+    currentPath: '/',
+    compact: false,
+    listAriaLabel: '文件列表'
   }
 )
 
@@ -88,6 +100,7 @@ const focusedIndex = ref(0)
 
 // 应用内拖拽状态
 const activeDrag = ref<InternalDragPayload | null>(null)
+const effectiveDrag = computed(() => activeDrag.value ?? props.externalDrag ?? null)
 const hoverDropPath = ref('')
 const hoverDropForbidden = ref(false)
 
@@ -494,12 +507,12 @@ function parseInternalDragPayload(dt: DataTransfer | null): InternalDragPayload 
       }
     }
   }
-  return activeDrag.value
+  return effectiveDrag.value
 }
 
 function isInternalDragEvent(ev: DragEvent): boolean {
   const types = Array.from(ev.dataTransfer?.types || [])
-  return types.includes(ROCKPAN_DRAG_MIME) || activeDrag.value !== null
+  return types.includes(ROCKPAN_DRAG_MIME) || effectiveDrag.value !== null
 }
 
 function checkFolderDropValidity(
@@ -543,7 +556,9 @@ function handleEntryDragStart(entry: DriveFileEntryDTO, ev: DragEvent) {
   const payload: InternalDragPayload = {
     driveId: props.driveId,
     paths,
-    names
+    names,
+    sourcePane: props.paneId,
+    sourceDir: props.currentPath
   }
   activeDrag.value = payload
   if (ev.dataTransfer) {
@@ -561,15 +576,29 @@ function handleEntryDragEnd() {
   emit('dragEndEntries')
 }
 
+function resolveFolderDropCopyMode(
+  payload: InternalDragPayload | null,
+  ev: DragEvent
+): boolean {
+  if (ev.ctrlKey) return true
+  if (ev.shiftKey) return false
+  return Boolean(payload?.driveId && props.driveId && payload.driveId !== props.driveId)
+}
+
 function handleFolderDragOver(entry: DriveFileEntryDTO, ev: DragEvent) {
   if (!entry.is_dir || !isInternalDragEvent(ev)) return
   ev.preventDefault()
   ev.stopPropagation()
-  const validity = checkFolderDropValidity(entry, activeDrag.value)
+  const drag = effectiveDrag.value
+  const validity = checkFolderDropValidity(entry, drag)
   hoverDropPath.value = entry.path
   hoverDropForbidden.value = !validity.allowed
   if (ev.dataTransfer) {
-    ev.dataTransfer.dropEffect = !validity.allowed ? 'none' : ev.ctrlKey ? 'copy' : 'move'
+    ev.dataTransfer.dropEffect = !validity.allowed
+      ? 'none'
+      : resolveFolderDropCopyMode(drag, ev)
+        ? 'copy'
+        : 'move'
   }
 }
 
@@ -600,7 +629,7 @@ function handleFolderDrop(entry: DriveFileEntryDTO, ev: DragEvent) {
     targetFolder: entry,
     sourceDriveId: payload.driveId || props.driveId,
     paths: payload.paths,
-    copy: Boolean(ev.ctrlKey)
+    copy: resolveFolderDropCopyMode(payload, ev)
   })
 }
 
@@ -701,7 +730,8 @@ onUnmounted(() => {
     class="rp-vfl"
     :class="{
       'rp-vfl--has-selection': selectedPaths.length > 0,
-      'rp-vfl--touch': isCoarsePointer
+      'rp-vfl--touch': isCoarsePointer,
+      'rp-vfl--compact': compact
     }"
   >
     <div v-if="errorMessage && entries.length === 0" class="rp-vfl__state">
@@ -781,7 +811,7 @@ onUnmounted(() => {
         class="rp-vfl__viewport"
         tabindex="0"
         role="region"
-        aria-label="文件列表"
+        :aria-label="listAriaLabel"
         @scroll.passive="handleScroll"
         @keydown="handleKeydown"
         @mousedown="handleViewportMouseDown"
@@ -823,6 +853,7 @@ onUnmounted(() => {
                 }"
                 :style="{ height: `${listRowHeight}px` }"
                 :data-selected="selectedSet.has(row.items[0].path)"
+                :data-is-dir="row.items[0].is_dir ? 'true' : undefined"
                 :draggable="canDrag && !isCoarsePointer"
                 @click="handleItemClick(row.items[0], row.rowIndex, $event)"
                 @dblclick="handleItemDblClick(row.items[0])"
@@ -952,6 +983,7 @@ onUnmounted(() => {
                       item.is_dir && hoverDropPath === item.path && hoverDropForbidden
                   }"
                   :data-selected="selectedSet.has(item.path)"
+                  :data-is-dir="item.is_dir ? 'true' : undefined"
                   :draggable="canDrag && !isCoarsePointer"
                   @click="handleItemClick(item, row.rowIndex * gridCols + colIdx, $event)"
                   @dblclick="handleItemDblClick(item)"
@@ -1502,6 +1534,27 @@ onUnmounted(() => {
   50% {
     opacity: 0.9;
   }
+}
+
+.rp-vfl--compact {
+  min-height: 10rem;
+}
+
+.rp-vfl--compact .rp-vfl__header {
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+}
+
+.rp-vfl--compact .rp-vfl__row {
+  gap: var(--space-2);
+}
+
+.rp-vfl--compact .rp-vfl__mtime {
+  display: none;
+}
+
+.rp-vfl--compact .rp-vfl__size {
+  width: 4.5rem;
 }
 
 @media (max-width: 767px) {

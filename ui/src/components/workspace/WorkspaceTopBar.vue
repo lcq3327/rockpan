@@ -38,13 +38,19 @@ const props = withDefaults(
     canCopyHere?: boolean
     disabledPasteReason?: string
     internalDrag?: InternalDragPayload | null
+    compact?: boolean
+    paneTag?: string
+    paneFocused?: boolean
   }>(),
   {
     loading: false,
     isCurrentPathInCryptScope: false,
     canCopyHere: true,
     disabledPasteReason: '当前位置禁止写入',
-    internalDrag: null
+    internalDrag: null,
+    compact: false,
+    paneTag: '',
+    paneFocused: true
   }
 )
 
@@ -192,6 +198,16 @@ function checkCrumbDropValidity(
   return { allowed: true, reason: '' }
 }
 
+function resolveCrumbCopyMode(
+  crumb: UnifiedBreadcrumbItem,
+  payload: InternalDragPayload | null,
+  ev: DragEvent
+): boolean {
+  if (ev.ctrlKey) return true
+  if (ev.shiftKey) return false
+  return Boolean(payload?.driveId && payload.driveId !== crumb.driveId)
+}
+
 function handleCrumbDragOver(crumb: UnifiedBreadcrumbItem, ev: DragEvent) {
   if (!isInternalDragEvent(ev)) return
   ev.preventDefault()
@@ -200,7 +216,11 @@ function handleCrumbDragOver(crumb: UnifiedBreadcrumbItem, ev: DragEvent) {
   hoverCrumbKey.value = crumb.key
   hoverCrumbForbidden.value = !validity.allowed
   if (ev.dataTransfer) {
-    ev.dataTransfer.dropEffect = !validity.allowed ? 'none' : ev.ctrlKey ? 'copy' : 'move'
+    ev.dataTransfer.dropEffect = !validity.allowed
+      ? 'none'
+      : resolveCrumbCopyMode(crumb, props.internalDrag, ev)
+        ? 'copy'
+        : 'move'
   }
 }
 
@@ -231,7 +251,7 @@ function handleCrumbDrop(crumb: UnifiedBreadcrumbItem, ev: DragEvent) {
     crumb,
     sourceDriveId: payload.driveId || crumb.driveId,
     paths: payload.paths,
-    copy: Boolean(ev.ctrlKey || (payload.driveId && payload.driveId !== crumb.driveId))
+    copy: resolveCrumbCopyMode(crumb, payload, ev)
   })
 }
 
@@ -253,8 +273,15 @@ defineExpose({
 </script>
 
 <template>
-  <header class="rp-top">
+  <header class="rp-top" :class="{ 'rp-top--compact': compact }">
     <div class="rp-top__nav">
+      <span
+        v-if="paneTag"
+        class="rp-top__pane-tag"
+        :class="{ 'rp-top__pane-tag--focused': paneFocused }"
+      >
+        {{ paneTag }}
+      </span>
       <button
         v-if="layoutMode === 'tablet'"
         type="button"
@@ -325,7 +352,10 @@ defineExpose({
         @blur="cancelAddressEdit"
       />
       <template v-else>
-        <nav class="rp-top__breadcrumbs" aria-label="统一路径导航">
+        <nav
+          class="rp-top__breadcrumbs"
+          :aria-label="paneTag ? `${paneTag}统一路径导航` : '统一路径导航'"
+        >
           <template v-for="(crumb, idx) in displayBreadcrumbs" :key="crumb.key">
             <ChevronRight
               v-if="idx > 0"
@@ -378,6 +408,7 @@ defineExpose({
       :filter-query="filterQuery"
       :crypt-enabled="Boolean(activeDrive?.crypt?.enabled)"
       :in-crypt-scope="isCurrentPathInCryptScope"
+      :compact="compact"
       @update:filter-query="emit('update:filterQuery', $event)"
       @jump="emit('searchJump', $event)"
       @notify="(t, m) => emit('notify', t, m)"
@@ -552,6 +583,37 @@ defineExpose({
   to {
     transform: rotate(360deg);
   }
+}
+
+.rp-top__pane-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 var(--space-2);
+  height: 1.5rem;
+  margin-right: var(--space-1);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-separator-strong);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-primary);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rp-top__pane-tag--focused {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+}
+
+.rp-top--compact {
+  flex-wrap: wrap;
+}
+
+.rp-top--compact .rp-top__address {
+  min-width: 8rem;
 }
 
 @media (max-width: 767px) {
