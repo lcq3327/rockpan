@@ -207,8 +207,15 @@ func (s *Server) handleLocalFSList(w http.ResponseWriter, r *http.Request) {
 	incRaw := strings.TrimSpace(r.URL.Query().Get("include_files"))
 	includeFiles := incRaw == "1" || strings.EqualFold(incRaw, "true")
 
-	roots := discoverLocalRoots()
+	includeRoots := true
+	if incRootsRaw := strings.TrimSpace(r.URL.Query().Get("include_roots")); incRootsRaw != "" {
+		includeRoots = incRootsRaw == "1" || strings.EqualFold(incRootsRaw, "true")
+	}
+	refreshRaw := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	forceRefresh := refreshRaw == "1" || strings.EqualFold(refreshRaw, "true")
+
 	if rawPath == "" {
+		roots := s.discoverLocalRootsCached(forceRefresh)
 		entries := make([]LocalFSEntry, 0, len(roots))
 		for _, rt := range roots {
 			entries = append(entries, LocalFSEntry{
@@ -234,7 +241,9 @@ func (s *Server) handleLocalFSList(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, code, errMsg)
 		return
 	}
-	if isForbiddenRockPanLocalPath(cleanPath) {
+	customKey := cleanCustomVaultKeyPath()
+	protectedDirs := protectedRockPanDataDirs()
+	if isForbiddenRockPanLocalPathFast(cleanPath, customKey, protectedDirs) {
 		writeJSONError(w, http.StatusForbidden, "安全策略拒绝读取 RockPan 自身数据库或保险箱密钥路径")
 		return
 	}
@@ -267,54 +276,110 @@ func (s *Server) handleLocalFSList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	items := make([]LocalFSEntry, 0, len(dirEntries))
+	type indexedLocalEntry struct {
+		entry LocalFSEntry
+		lower string
+	}
+	wrapped := make([]indexedLocalEntry, 0, len(dirEntries))
 	for _, de := range dirEntries {
-		name := de.Name()
-		fullPath := filepath.Join(cleanPath, name)
-		if isSensitiveRockPanEntry(name, fullPath) {
+		typ := de.Type()
+		if !includeFiles && typ.IsRegular() {
+			// 选择文件夹模式下在系统调用前直接跳过普通文件，避免千级文件目录触发海量 Stat/Env 调用。
 			continue
 		}
 
-		isDir := de.IsDir()
+		name := de.Name()
+		if isSensitiveRockPanFileName(name) {
+			continue
+		}
+		fullPath := filepath.Join(cleanPath, name)
+		if isForbiddenRockPanLocalPathFast(fullPath, customKey, protectedDirs) {
+			continue
+		}
+
+		isSymlink := typ&os.ModeSymlink != 0
+		isDir := typ.IsDir()
 		var size int64
 		var modUnix int64
-		if de.Type()&os.ModeSymlink != 0 {
-			// 对符号链接做目标解析校验，防止通过软链绕过敏感数据文件黑名单。
-			resolved, lErr := filepath.EvalSymlinks(fullPath)
-			if lErr != nil || isForbiddenRockPanLocalPath(resolved) {
-				continue
+
+		if isSymlink {
+			if !includeFiles {
+				// 先用一次 Stat 过滤非目录与悬空链接，再做 EvalSymlinks 校验安全边界。
+				probeFI, pErr := os.Stat(fullPath)
+				if pErr != nil || !probeFI.IsDir() {
+					continue
+				}
+				resolved, lErr := filepath.EvalSymlinks(fullPath)
+				if lErr != nil || isForbiddenRockPanLocalPathFast(resolved, customKey, protectedDirs) {
+					continue
+				}
+				isDir = true
+				size = probeFI.Size()
+				modUnix = probeFI.ModTime().Unix()
+			} else {
+				resolved, lErr := filepath.EvalSymlinks(fullPath)
+				if lErr != nil || isForbiddenRockPanLocalPathFast(resolved, customKey, protectedDirs) {
+					continue
+				}
+				tfi, sErr := os.Stat(resolved)
+				if sErr != nil {
+					continue
+				}
+				isDir = tfi.IsDir()
+				size = tfi.Size()
+				modUnix = tfi.ModTime().Unix()
 			}
-			tfi, sErr := os.Stat(resolved)
+		} else if isDir || typ.IsRegular() {
+			if info, iErr := de.Info(); iErr == nil {
+				size = info.Size()
+				modUnix = info.ModTime().Unix()
+			}
+		} else {
+			// Windows junction / 重解析点等非常规类型回退 Stat 确认。
+			tfi, sErr := os.Stat(fullPath)
 			if sErr != nil {
 				continue
 			}
 			isDir = tfi.IsDir()
+			if !includeFiles && !isDir {
+				continue
+			}
 			size = tfi.Size()
 			modUnix = tfi.ModTime().Unix()
-		} else if info, iErr := de.Info(); iErr == nil {
-			size = info.Size()
-			modUnix = info.ModTime().Unix()
 		}
 
 		if !isDir && !includeFiles {
 			continue
 		}
-		items = append(items, LocalFSEntry{
-			Name:     name,
-			Path:     fullPath,
-			Size:     size,
-			ModTime:  modUnix,
-			IsDir:    isDir,
-			Category: inferMediaCategory(name, isDir),
+		wrapped = append(wrapped, indexedLocalEntry{
+			entry: LocalFSEntry{
+				Name:     name,
+				Path:     fullPath,
+				Size:     size,
+				ModTime:  modUnix,
+				IsDir:    isDir,
+				Category: inferMediaCategory(name, isDir),
+			},
+			lower: strings.ToLower(name),
 		})
 	}
 
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].IsDir != items[j].IsDir {
-			return items[i].IsDir
+	sort.Slice(wrapped, func(i, j int) bool {
+		if wrapped[i].entry.IsDir != wrapped[j].entry.IsDir {
+			return wrapped[i].entry.IsDir
 		}
-		return strings.ToLower(items[i].Name) < strings.ToLower(items[j].Name)
+		return wrapped[i].lower < wrapped[j].lower
 	})
+
+	items := make([]LocalFSEntry, len(wrapped))
+	for i := range wrapped {
+		items[i] = wrapped[i].entry
+	}
+
+	roots := []LocalFSRoot{}
+	if includeRoots {
+		roots = s.discoverLocalRootsCached(forceRefresh)
+	}
 
 	parentPath := ""
 	if dir := filepath.Dir(cleanPath); dir != cleanPath {
@@ -639,17 +704,26 @@ func validateAndCleanLocalPath(raw string) (cleanPath string, status int, errMsg
 	return filepath.Clean(trimmed), 0, ""
 }
 
+func cleanCustomVaultKeyPath() string {
+	if customKey := strings.TrimSpace(os.Getenv("ROCKPAN_VAULT_KEY_FILE")); customKey != "" {
+		return filepath.Clean(customKey)
+	}
+	return ""
+}
+
 func isForbiddenRockPanLocalPath(cleanPath string) bool {
+	return isForbiddenRockPanLocalPathFast(cleanPath, cleanCustomVaultKeyPath(), protectedRockPanDataDirs())
+}
+
+func isForbiddenRockPanLocalPathFast(cleanPath, customKey string, protectedDirs []string) bool {
 	base := filepath.Base(cleanPath)
 	if isSensitiveRockPanFileName(base) {
 		return true
 	}
-	if customKey := strings.TrimSpace(os.Getenv("ROCKPAN_VAULT_KEY_FILE")); customKey != "" {
-		if sameLocalPath(cleanPath, filepath.Clean(customKey)) {
-			return true
-		}
+	if customKey != "" && sameLocalPath(cleanPath, customKey) {
+		return true
 	}
-	for _, dir := range protectedRockPanDataDirs() {
+	for _, dir := range protectedDirs {
 		if isSameOrSubLocalPath(cleanPath, dir) {
 			return true
 		}
@@ -658,10 +732,14 @@ func isForbiddenRockPanLocalPath(cleanPath string) bool {
 }
 
 func isSensitiveRockPanEntry(name, fullPath string) bool {
+	return isSensitiveRockPanEntryFast(name, fullPath, cleanCustomVaultKeyPath(), protectedRockPanDataDirs())
+}
+
+func isSensitiveRockPanEntryFast(name, fullPath, customKey string, protectedDirs []string) bool {
 	if isSensitiveRockPanFileName(name) {
 		return true
 	}
-	return isForbiddenRockPanLocalPath(fullPath)
+	return isForbiddenRockPanLocalPathFast(fullPath, customKey, protectedDirs)
 }
 
 func isSensitiveRockPanFileName(name string) bool {
@@ -732,24 +810,122 @@ func sanitizeLocalLeafName(name string) string {
 	return clean
 }
 
+const localRootsCacheTTL = 15 * time.Second
+
+func extractDriveLetterByte(raw string) (byte, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && s[1] == ':' {
+		ch := s[0]
+		if ch >= 'a' && ch <= 'z' {
+			ch -= 'a' - 'A'
+		}
+		if ch >= 'A' && ch <= 'Z' {
+			return ch, true
+		}
+	}
+	return 0, false
+}
+
+func driveLettersFingerprint(letters map[byte]bool) string {
+	if len(letters) == 0 {
+		return ""
+	}
+	var buf [26]byte
+	n := 0
+	for ch := byte('A'); ch <= 'Z'; ch++ {
+		if letters[ch] {
+			buf[n] = ch
+			n++
+		}
+	}
+	return string(buf[:n])
+}
+
+func (s *Server) activeMountedDriveLetters() map[byte]bool {
+	letters := make(map[byte]bool)
+	if s == nil {
+		return letters
+	}
+	if s.cfg.Platform != nil {
+		for _, am := range s.cfg.Platform.ListActiveMounts() {
+			if ch, ok := extractDriveLetterByte(am.Letter); ok {
+				letters[ch] = true
+			}
+		}
+	}
+	if s.cfg.VFS != nil {
+		for _, b := range s.cfg.VFS.ListMounts() {
+			if ch, ok := extractDriveLetterByte(b.Mount.Letter); ok {
+				letters[ch] = true
+			}
+		}
+	}
+	return letters
+}
+
+func (s *Server) discoverLocalRootsCached(forceRefresh bool) []LocalFSRoot {
+	exclude := s.activeMountedDriveLetters()
+	if s == nil {
+		return discoverLocalRootsExcluding(exclude)
+	}
+	key := driveLettersFingerprint(exclude)
+
+	s.localRootsMu.Lock()
+	if !forceRefresh && len(s.localRootsCached) > 0 && s.localRootsKey == key && time.Since(s.localRootsAt) < localRootsCacheTTL {
+		out := make([]LocalFSRoot, len(s.localRootsCached))
+		copy(out, s.localRootsCached)
+		s.localRootsMu.Unlock()
+		return out
+	}
+	s.localRootsMu.Unlock()
+
+	fresh := discoverLocalRootsExcluding(exclude)
+
+	s.localRootsMu.Lock()
+	s.localRootsCached = fresh
+	s.localRootsKey = key
+	s.localRootsAt = time.Now()
+	out := make([]LocalFSRoot, len(fresh))
+	copy(out, fresh)
+	s.localRootsMu.Unlock()
+	return out
+}
+
 func discoverLocalRoots() []LocalFSRoot {
+	return discoverLocalRootsExcluding(nil)
+}
+
+func discoverLocalRootsExcluding(excludeLetters map[byte]bool) []LocalFSRoot {
+	customKey := cleanCustomVaultKeyPath()
+	protectedDirs := protectedRockPanDataDirs()
+
 	var roots []LocalFSRoot
 	seen := make(map[string]bool)
-	addRoot := func(label, p, category string) {
-		if strings.TrimSpace(p) == "" {
-			return
-		}
-		clean := filepath.Clean(p)
+	pushUnique := func(rt LocalFSRoot) {
+		clean := filepath.Clean(rt.Path)
 		key := clean
 		if runtime.GOOS == "windows" {
 			key = strings.ToLower(clean)
 		}
-		if seen[key] || isForbiddenRockPanLocalPath(clean) {
+		if seen[key] || isForbiddenRockPanLocalPathFast(clean, customKey, protectedDirs) {
+			return
+		}
+		seen[key] = true
+		rt.Path = clean
+		roots = append(roots, rt)
+	}
+
+	addShortcut := func(label, p, category string) {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" || strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, "//") {
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		if isForbiddenRockPanLocalPathFast(clean, customKey, protectedDirs) {
 			return
 		}
 		if fi, err := os.Stat(clean); err == nil && fi.IsDir() {
-			seen[key] = true
-			roots = append(roots, LocalFSRoot{
+			pushUnique(LocalFSRoot{
 				Label:    label,
 				Path:     clean,
 				Category: category,
@@ -758,24 +934,14 @@ func discoverLocalRoots() []LocalFSRoot {
 	}
 
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		addRoot("用户主目录", home, "home")
-		addRoot("下载 (Downloads)", filepath.Join(home, "Downloads"), "downloads")
-		addRoot("文档 (Documents)", filepath.Join(home, "Documents"), "docs")
-		addRoot("桌面 (Desktop)", filepath.Join(home, "Desktop"), "folder")
+		addShortcut("用户主目录", home, "home")
+		addShortcut("下载 (Downloads)", filepath.Join(home, "Downloads"), "downloads")
+		addShortcut("文档 (Documents)", filepath.Join(home, "Documents"), "docs")
+		addShortcut("桌面 (Desktop)", filepath.Join(home, "Desktop"), "folder")
 	}
 
-	if runtime.GOOS == "windows" {
-		for ch := 'C'; ch <= 'Z'; ch++ {
-			drive := string(ch) + `:\`
-			addRoot("本地磁盘 ("+string(ch)+":)", drive, "drive")
-		}
-		for ch := 'A'; ch <= 'B'; ch++ {
-			drive := string(ch) + `:\`
-			addRoot("磁盘 ("+string(ch)+":)", drive, "drive")
-		}
-	} else {
-		addRoot("系统根目录 (/)", "/", "drive")
-		addRoot("共享存储 (/storage/emulated/0)", "/storage/emulated/0", "drive")
+	for _, drvRoot := range discoverLocalDrives(excludeLetters) {
+		pushUnique(drvRoot)
 	}
 	return roots
 }

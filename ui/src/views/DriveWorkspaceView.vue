@@ -1647,20 +1647,10 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
     return
   }
 
-  let vfsPath = ''
-  let rootVFS = ''
-  try {
-    rootVFS = await resolveDriveVFSRoot(drv)
-    vfsPath = joinDriveVFSPath(rootVFS, primary.path)
-  } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '无法解析云端路径')
-    return
-  }
-
   if (action === 'download') {
     pickerState.purpose = 'download'
     pickerState.source = 'local'
-    pickerState.initialPath = ''
+    pickerState.initialPath = localStorage.getItem('rockpan_last_dl_dir') || ''
     pickerState.title =
       batchTargets.length > 1
         ? `选择「${batchTargets.length} 个选中项」保存位置`
@@ -1674,7 +1664,7 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
   if (action === 'stream_play') {
     pickerState.purpose = 'stream_play'
     pickerState.source = 'local'
-    pickerState.initialPath = ''
+    pickerState.initialPath = localStorage.getItem('rockpan_last_dl_dir') || ''
     pickerState.title = `选择「${primary.name}」边下边播缓存目录`
     pickerState.confirmLabel = '启动边下边播'
     pickerState.targetEntry = primary
@@ -1682,6 +1672,17 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
     pickerState.open = true
     return
   }
+
+  let vfsPath = ''
+  let rootVFS = ''
+  try {
+    rootVFS = await resolveDriveVFSRoot(drv)
+    vfsPath = joinDriveVFSPath(rootVFS, primary.path)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '无法解析云端路径')
+    return
+  }
+
   if (action === 'external_player') {
     try {
       const res = await api.openExternalPlayer({ vfs_path: vfsPath })
@@ -1773,6 +1774,7 @@ async function handlePickerConfirm(res: BrowserSelectedResult) {
   if (pickerState.purpose === 'download') {
     const dir = res.currentPath || res.paths[0]
     if (!dir) return
+    localStorage.setItem('rockpan_last_dl_dir', dir)
     try {
       const vfsPaths = targets.map((t) => joinDriveVFSPath(rootVFS, t.path))
       const batch = await api.createXferBatch({
@@ -1793,6 +1795,7 @@ async function handlePickerConfirm(res: BrowserSelectedResult) {
     const vfsPath = joinDriveVFSPath(rootVFS, entry.path)
     const dir = res.currentPath || res.paths[0]
     if (!dir) return
+    localStorage.setItem('rockpan_last_dl_dir', dir)
     const sep = dir.includes('\\') ? '\\' : '/'
     const localFile = dir.endsWith(sep) ? `${dir}${entry.name}` : `${dir}${sep}${entry.name}`
     try {

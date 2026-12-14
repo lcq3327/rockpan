@@ -856,9 +856,9 @@ export const api = {
       body: JSON.stringify(body)
     })
   },
-  listVFSDir(path = '/'): Promise<VFSDirListResponse> {
+  listVFSDir(path = '/', signal?: AbortSignal): Promise<VFSDirListResponse> {
     const q = new URLSearchParams({ path })
-    return requestJSON(`/api/vfs/ls?${q.toString()}`)
+    return requestJSON(`/api/vfs/ls?${q.toString()}`, signal ? { signal } : undefined)
   },
   getVFSSettings(): Promise<{ allow_delete: boolean }> {
     return requestJSON('/api/vfs/settings')
@@ -934,11 +934,20 @@ export const api = {
       body: JSON.stringify({ path, confirm_name: confirmName })
     })
   },
-  listLocalFS(params?: { path?: string; include_files?: boolean }): Promise<LocalFSListResponse> {
+  listLocalFS(
+    params?: { path?: string; include_files?: boolean; include_roots?: boolean; refresh?: boolean },
+    signal?: AbortSignal
+  ): Promise<LocalFSListResponse> {
     const q = new URLSearchParams()
     if (params?.path) q.set('path', params.path)
     q.set('include_files', params?.include_files ? '1' : '0')
-    return requestJSON(`/api/fs/local-list?${q.toString()}`)
+    if (params?.include_roots === false) {
+      q.set('include_roots', '0')
+    }
+    if (params?.refresh) {
+      q.set('refresh', '1')
+    }
+    return requestJSON(`/api/fs/local-list?${q.toString()}`, signal ? { signal } : undefined)
   },
   createXferBatch(body: {
     account_id?: string

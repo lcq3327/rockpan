@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   Archive,
   ArrowUp,
@@ -48,6 +48,8 @@ interface UnifiedBrowserRow {
   category: BrowserMediaCategory
   accountId?: string
   mountLabel?: string
+  searchText: string
+  metaText: string
 }
 
 const props = withDefaults(
@@ -77,9 +79,10 @@ const isRootList = ref(false)
 const resolvedAccountId = ref('')
 const breadcrumbs = ref<BrowserBreadcrumbItem[]>([])
 const localRoots = ref<LocalFSRootItem[]>([])
-const rows = ref<UnifiedBrowserRow[]>([])
+const rows = shallowRef<UnifiedBrowserRow[]>([])
 
 const loading = ref(false)
+const showSkeleton = ref(false)
 const errorMsg = ref('')
 const keyword = ref('')
 const selectedSet = ref<Set<string>>(new Set())
@@ -88,6 +91,12 @@ const bridgeBusy = ref(false)
 const bridgeBanner = ref<{ tone: 'info' | 'success' | 'error'; text: string } | null>(null)
 const allowVFSDelete = ref(false)
 const vfsMountRoots = ref<Array<{ label: string; path: string }>>([])
+
+const listEl = ref<HTMLElement | null>(null)
+const scrollTop = ref(0)
+const containerHeight = ref(384)
+const rowHeightPx = ref(56)
+const VIRTUAL_OVERSCAN = 6
 
 type MaintMode = 'mkdir' | 'rename' | 'move' | 'copy' | 'delete'
 const maintOp = ref<{
@@ -100,6 +109,10 @@ const maintOp = ref<{
 const maintBusy = ref(false)
 
 let fetchSeq = 0
+let activeAbort: AbortController | null = null
+let skeletonTimer: number | null = null
+let scrollRafId: number | null = null
+let listResizeObs: ResizeObserver | null = null
 
 const computedTitle = computed(() => {
   if (props.title) return props.title
@@ -112,12 +125,25 @@ const computedTitle = computed(() => {
 const filteredRows = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
   if (!kw) return rows.value
-  return rows.value.filter(
-    (item) =>
-      item.name.toLowerCase().includes(kw) ||
-      (item.mountLabel && item.mountLabel.toLowerCase().includes(kw))
-  )
+  return rows.value.filter((item) => item.searchText.includes(kw))
 })
+
+const totalVirtualHeight = computed(() => filteredRows.value.length * rowHeightPx.value)
+
+const visibleStart = computed(() => {
+  const rh = rowHeightPx.value || 56
+  return Math.max(0, Math.floor(scrollTop.value / rh) - VIRTUAL_OVERSCAN)
+})
+
+const visibleEnd = computed(() => {
+  const rh = rowHeightPx.value || 56
+  const viewCount = Math.max(1, Math.ceil((containerHeight.value || 384) / rh))
+  return Math.min(filteredRows.value.length, visibleStart.value + viewCount + VIRTUAL_OVERSCAN * 2)
+})
+
+const visibleRows = computed(() => filteredRows.value.slice(visibleStart.value, visibleEnd.value))
+
+const virtualOffsetY = computed(() => visibleStart.value * (rowHeightPx.value || 56))
 
 const canGoUp = computed(() => {
   if (props.source === 'vfs') {
@@ -177,16 +203,90 @@ const allInViewSelected = computed(() => {
   return selectableRowsInView.value.every((r) => selectedSet.value.has(r.path))
 })
 
-async function fetchDirectory(targetPath: string) {
+function clearSkeletonTimer() {
+  if (skeletonTimer !== null) {
+    window.clearTimeout(skeletonTimer)
+    skeletonTimer = null
+  }
+}
+
+function abortInFlight() {
+  if (activeAbort) {
+    activeAbort.abort()
+    activeAbort = null
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError'
+}
+
+function measureListMetrics() {
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const rootFS = parseFloat(window.getComputedStyle(document.documentElement).fontSize || '16')
+    if (Number.isFinite(rootFS) && rootFS > 0) {
+      rowHeightPx.value = Math.max(44, Math.round(rootFS * 3.5))
+    }
+  }
+  if (listEl.value && listEl.value.clientHeight > 0) {
+    containerHeight.value = listEl.value.clientHeight
+  }
+}
+
+function resetListScroll() {
+  scrollTop.value = 0
+  if (listEl.value) {
+    listEl.value.scrollTop = 0
+  }
+}
+
+function handleListScroll() {
+  if (scrollRafId !== null) return
+  scrollRafId = window.requestAnimationFrame(() => {
+    scrollRafId = null
+    if (listEl.value) {
+      scrollTop.value = listEl.value.scrollTop
+    }
+  })
+}
+
+function buildRowMetaText(
+  isDir: boolean,
+  size: number,
+  modTime: number,
+  path: string,
+  mountLabel?: string
+): string {
+  if (mountLabel) return path
+  const modStr = formatModTime(modTime)
+  if (isDir) {
+    return modStr ? `文件夹 · ${modStr}` : '文件夹'
+  }
+  return modStr ? `${formatBytes(size)} · ${modStr}` : formatBytes(size)
+}
+
+async function fetchDirectory(targetPath: string, opts?: { forceRefreshRoots?: boolean }) {
   const seq = ++fetchSeq
+  abortInFlight()
+  clearSkeletonTimer()
+
+  const controller = new AbortController()
+  activeAbort = controller
+
   loading.value = true
   errorMsg.value = ''
   keyword.value = ''
 
+  skeletonTimer = window.setTimeout(() => {
+    if (seq === fetchSeq && loading.value) {
+      showSkeleton.value = true
+    }
+  }, 120)
+
   try {
     if (props.source === 'vfs') {
       const norm = targetPath.trim() || '/'
-      const res = await api.listVFSDir(norm)
+      const res = await api.listVFSDir(norm, controller.signal)
       if (seq !== fetchSeq) return
       currentPath.value = res.path
       parentPath.value = res.parent_path
@@ -210,40 +310,61 @@ async function fetchDirectory(targetPath: string) {
           })
           .catch(() => {})
       }
-      rows.value = res.entries.map((e) => ({
-        name: e.name,
-        path: e.vfs_path,
-        size: e.size,
-        modTime: e.mod_time,
-        isDir: e.is_dir,
-        category: e.category,
-        accountId: e.account_id,
-        mountLabel: e.mount_label
-      }))
-    } else {
-      const res = await api.listLocalFS({
-        path: targetPath.trim(),
-        include_files: props.mode === 'multi'
+      rows.value = res.entries.map((e) => {
+        const searchText = (e.mount_label ? `${e.name} ${e.mount_label}` : e.name).toLowerCase()
+        return {
+          name: e.name,
+          path: e.vfs_path,
+          size: e.size,
+          modTime: e.mod_time,
+          isDir: e.is_dir,
+          category: e.category,
+          accountId: e.account_id,
+          mountLabel: e.mount_label,
+          searchText,
+          metaText: buildRowMetaText(e.is_dir, e.size, e.mod_time, e.vfs_path, e.mount_label)
+        }
       })
+      resetListScroll()
+      void nextTick(measureListMetrics)
+    } else {
+      const trimmedTarget = targetPath.trim()
+      const needRoots =
+        Boolean(opts?.forceRefreshRoots) || trimmedTarget === '' || localRoots.value.length === 0
+      const res = await api.listLocalFS(
+        {
+          path: trimmedTarget,
+          include_files: props.mode === 'multi',
+          include_roots: needRoots,
+          refresh: Boolean(opts?.forceRefreshRoots)
+        },
+        controller.signal
+      )
       if (seq !== fetchSeq) return
       currentPath.value = res.path
       parentPath.value = res.parent_path
       isRootList.value = res.is_root_list
       resolvedAccountId.value = ''
       breadcrumbs.value = res.breadcrumbs
-      localRoots.value = res.roots
+      if (trimmedTarget === '' || (Array.isArray(res.roots) && res.roots.length > 0)) {
+        localRoots.value = res.roots
+      }
       rows.value = res.entries.map((e) => ({
         name: e.name,
         path: e.path,
         size: e.size,
         modTime: e.mod_time,
         isDir: e.is_dir,
-        category: e.category
+        category: e.category,
+        searchText: e.name.toLowerCase(),
+        metaText: buildRowMetaText(e.is_dir, e.size, e.mod_time, e.path)
       }))
+      resetListScroll()
+      void nextTick(measureListMetrics)
     }
   } catch (err) {
-    if (seq !== fetchSeq) return
-    // 若传入的预设初始路径尚未创建（如默认 /z-xxxx/Backup），自动退回上级或根目录便于用户点选。
+    if (isAbortError(err) || seq !== fetchSeq) return
+    // 若传入的预设初始路径尚未创建（如默认 /z-xxxx/Backup 或已删除的记忆下载目录），自动退回根目录便于点选。
     if (targetPath && targetPath !== '/' && rows.value.length === 0 && currentPath.value === '') {
       const fallback = props.source === 'vfs' ? fallbackVFSParent(targetPath) : ''
       if (fallback !== targetPath) {
@@ -254,7 +375,12 @@ async function fetchDirectory(targetPath: string) {
     errorMsg.value = err instanceof Error ? err.message : '读取目录列表失败'
   } finally {
     if (seq === fetchSeq) {
+      clearSkeletonTimer()
+      showSkeleton.value = false
       loading.value = false
+      if (activeAbort === controller) {
+        activeAbort = null
+      }
     }
   }
 }
@@ -583,6 +709,21 @@ function onKeydownCapture(e: KeyboardEvent) {
   }
 }
 
+watch(keyword, () => {
+  resetListScroll()
+})
+
+watch(listEl, (el) => {
+  listResizeObs?.disconnect()
+  listResizeObs = null
+  if (!el) return
+  measureListMetrics()
+  if (typeof ResizeObserver !== 'undefined') {
+    listResizeObs = new ResizeObserver(() => measureListMetrics())
+    listResizeObs.observe(el)
+  }
+})
+
 watch(
   () => props.open,
   (isOpen) => {
@@ -594,15 +735,32 @@ watch(
       selectedAccountMap.value = {}
       bridgeBanner.value = null
       maintOp.value = null
+      showSkeleton.value = false
+      resetListScroll()
       const startPath = props.source === 'vfs' ? props.initialPath || '/' : props.initialPath || ''
-      fetchDirectory(startPath)
+      void fetchDirectory(startPath)
+    } else {
+      abortInFlight()
+      clearSkeletonTimer()
+      showSkeleton.value = false
+      loading.value = false
     }
   },
   { immediate: true }
 )
 
 onMounted(() => window.addEventListener('keydown', onKeydownCapture, true))
-onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydownCapture, true)
+  abortInFlight()
+  clearSkeletonTimer()
+  listResizeObs?.disconnect()
+  listResizeObs = null
+  if (scrollRafId !== null) {
+    window.cancelAnimationFrame(scrollRafId)
+    scrollRafId = null
+  }
+})
 </script>
 
 <template>
@@ -662,7 +820,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
           class="rp-fb-icon-btn"
           :disabled="loading"
           aria-label="刷新当前目录"
-          @click="fetchDirectory(currentPath)"
+          @click="fetchDirectory(currentPath, { forceRefreshRoots: source === 'local' })"
         >
           <RefreshCw :size="15" :stroke-width="1.5" />
         </button>
@@ -854,9 +1012,15 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
         </button>
       </div>
 
-      <div class="rp-fb-list" role="listbox" :aria-multiselectable="mode === 'multi'">
-        <!-- 1. Skeleton 加载态 -->
-        <div v-if="loading" class="rp-fb-skeleton" aria-busy="true" aria-label="正在加载目录">
+      <div
+        ref="listEl"
+        class="rp-fb-list"
+        role="listbox"
+        :aria-multiselectable="mode === 'multi'"
+        @scroll.passive="handleListScroll"
+      >
+        <!-- 1. 延迟 Skeleton 加载态（>120ms 才展示，避免快切换闪烁） -->
+        <div v-if="showSkeleton" class="rp-fb-skeleton" aria-busy="true" aria-label="正在加载目录">
           <div v-for="n in 5" :key="n" class="rp-fb-skeleton__row">
             <div class="rp-fb-skeleton__icon" />
             <div class="rp-fb-skeleton__lines">
@@ -889,7 +1053,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
         </div>
 
         <!-- 3. 空态 -->
-        <div v-else-if="filteredRows.length === 0" class="rp-fb-state">
+        <div v-else-if="!loading && filteredRows.length === 0" class="rp-fb-state">
           <p class="rp-fb-state__text">
             {{
               keyword.trim()
@@ -903,137 +1067,142 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
           </p>
         </div>
 
-        <!-- 4. 正常条目列表（每行触控热区 >= 44px） -->
-        <template v-else>
+        <!-- 4. 固定行高虚拟滚动条目列表（O(1) DOM 节点，触控热区 >= 44px） -->
+        <div
+          v-else-if="filteredRows.length > 0"
+          class="rp-fb-virtual-spacer"
+          role="presentation"
+          :style="{ height: `${totalVirtualHeight}px` }"
+        >
           <div
-            v-for="row in filteredRows"
-            :key="row.path"
-            class="rp-fb-row"
-            :class="{ 'rp-fb-row--selected': selectedSet.has(row.path) }"
-            role="option"
-            :aria-selected="selectedSet.has(row.path)"
+            class="rp-fb-virtual-window"
+            role="presentation"
+            :style="{ transform: `translate3d(0, ${virtualOffsetY}px, 0)` }"
           >
-            <!-- 多选勾选热区（>= 44x44px），支持勾选文件与单层文件夹 -->
-            <button
-              v-if="isRowSelectableInMulti(row)"
-              type="button"
-              class="rp-fb-check"
-              :class="{ 'rp-fb-check--on': selectedSet.has(row.path) }"
-              :aria-label="`${selectedSet.has(row.path) ? '取消勾选' : '勾选'} ${row.name}`"
-              @click.stop="toggleSelectRow(row)"
+            <div
+              v-for="row in visibleRows"
+              :key="row.path"
+              class="rp-fb-row"
+              :class="{ 'rp-fb-row--selected': selectedSet.has(row.path) }"
+              role="option"
+              :aria-selected="selectedSet.has(row.path)"
             >
-              <Check v-if="selectedSet.has(row.path)" :size="14" :stroke-width="2" />
-            </button>
+              <!-- 多选勾选热区（>= 44x44px），支持勾选文件与单层文件夹 -->
+              <button
+                v-if="isRowSelectableInMulti(row)"
+                type="button"
+                class="rp-fb-check"
+                :class="{ 'rp-fb-check--on': selectedSet.has(row.path) }"
+                :aria-label="`${selectedSet.has(row.path) ? '取消勾选' : '勾选'} ${row.name}`"
+                @click.stop="toggleSelectRow(row)"
+              >
+                <Check v-if="selectedSet.has(row.path)" :size="14" :stroke-width="2" />
+              </button>
 
-            <!-- 主行点击热区：文件夹点击进入下钻，文件点击切换勾选 -->
-            <button
-              type="button"
-              class="rp-fb-row__main"
-              :disabled="mode === 'dir' && !row.isDir"
-              @click="handleRowActivate(row)"
-            >
-              <span class="rp-fb-row__icon" :class="{ 'rp-fb-row__icon--dir': row.isDir }">
-                <HardDrive v-if="row.category === 'drive'" :size="18" :stroke-width="1.5" />
-                <Home v-else-if="row.category === 'home'" :size="18" :stroke-width="1.5" />
-                <Folder v-else-if="row.isDir" :size="18" :stroke-width="1.5" />
-                <FileVideo v-else-if="row.category === 'video'" :size="18" :stroke-width="1.5" />
-                <FileAudio v-else-if="row.category === 'audio'" :size="18" :stroke-width="1.5" />
-                <FileImage v-else-if="row.category === 'image'" :size="18" :stroke-width="1.5" />
-                <FileText v-else-if="row.category === 'doc'" :size="18" :stroke-width="1.5" />
-                <Archive v-else-if="row.category === 'archive'" :size="18" :stroke-width="1.5" />
-                <File v-else :size="18" :stroke-width="1.5" />
-              </span>
-
-              <span class="rp-fb-row__text">
-                <span class="rp-fb-row__name">
-                  {{ row.mountLabel || row.name }}
+              <!-- 主行点击热区：文件夹点击进入下钻，文件点击切换勾选 -->
+              <button
+                type="button"
+                class="rp-fb-row__main"
+                :disabled="mode === 'dir' && !row.isDir"
+                @click="handleRowActivate(row)"
+              >
+                <span class="rp-fb-row__icon" :class="{ 'rp-fb-row__icon--dir': row.isDir }">
+                  <HardDrive v-if="row.category === 'drive'" :size="18" :stroke-width="1.5" />
+                  <Home v-else-if="row.category === 'home'" :size="18" :stroke-width="1.5" />
+                  <Folder v-else-if="row.isDir" :size="18" :stroke-width="1.5" />
+                  <FileVideo v-else-if="row.category === 'video'" :size="18" :stroke-width="1.5" />
+                  <FileAudio v-else-if="row.category === 'audio'" :size="18" :stroke-width="1.5" />
+                  <FileImage v-else-if="row.category === 'image'" :size="18" :stroke-width="1.5" />
+                  <FileText v-else-if="row.category === 'doc'" :size="18" :stroke-width="1.5" />
+                  <Archive v-else-if="row.category === 'archive'" :size="18" :stroke-width="1.5" />
+                  <File v-else :size="18" :stroke-width="1.5" />
                 </span>
-                <span class="rp-fb-row__meta">
-                  <template v-if="row.mountLabel">{{ row.path }}</template>
-                  <template v-else-if="row.isDir">
-                    文件夹{{ row.modTime ? ' · ' + formatModTime(row.modTime) : '' }}
-                  </template>
-                  <template v-else>
-                    {{ formatBytes(row.size) }}{{ row.modTime ? ' · ' + formatModTime(row.modTime) : '' }}
-                  </template>
+
+                <span class="rp-fb-row__text">
+                  <span class="rp-fb-row__name">
+                    {{ row.mountLabel || row.name }}
+                  </span>
+                  <span class="rp-fb-row__meta">
+                    {{ row.metaText }}
+                  </span>
                 </span>
-              </span>
 
-              <ChevronRight
-                v-if="row.isDir"
-                :size="16"
-                :stroke-width="1.5"
-                class="rp-fb-row__chevron"
-              />
-            </button>
+                <ChevronRight
+                  v-if="row.isDir"
+                  :size="16"
+                  :stroke-width="1.5"
+                  class="rp-fb-row__chevron"
+                />
+              </button>
 
-            <div v-if="showVFSExternalActions" class="rp-fb-row__actions">
-              <button
-                v-if="!row.isDir"
-                type="button"
-                class="rp-fb-icon-btn"
-                :disabled="bridgeBusy || maintBusy"
-                :aria-label="`用外部播放器播放 ${row.name}`"
-                title="外部播放器播放 (HMAC 流)"
-                @click.stop="handleOpenRowInPlayer(row)"
-              >
-                <Play :size="15" :stroke-width="1.5" />
-              </button>
-              <button
-                v-if="!row.isDir"
-                type="button"
-                class="rp-fb-icon-btn"
-                :disabled="bridgeBusy || maintBusy"
-                :aria-label="`推送 ${row.name} 至 Aria2 / Motrix`"
-                title="推送至 Aria2 / Motrix"
-                @click.stop="handlePushRowToRPC(row)"
-              >
-                <Send :size="15" :stroke-width="1.5" />
-              </button>
-              <button
-                type="button"
-                class="rp-fb-icon-btn"
-                :disabled="bridgeBusy || maintBusy"
-                :aria-label="`重命名 ${row.name}`"
-                title="重命名"
-                @click.stop="openMaintRowAction('rename', row)"
-              >
-                <Pencil :size="15" :stroke-width="1.5" />
-              </button>
-              <button
-                type="button"
-                class="rp-fb-icon-btn"
-                :disabled="bridgeBusy || maintBusy"
-                :aria-label="`移动 ${row.name}`"
-                title="移动到（同盘）"
-                @click.stop="openMaintRowAction('move', row)"
-              >
-                <FolderInput :size="15" :stroke-width="1.5" />
-              </button>
-              <button
-                v-if="!row.isDir"
-                type="button"
-                class="rp-fb-icon-btn"
-                :disabled="bridgeBusy || maintBusy"
-                :aria-label="`流式复制 ${row.name}`"
-                title="复制到（支持跨网盘）"
-                @click.stop="openMaintRowAction('copy', row)"
-              >
-                <Copy :size="15" :stroke-width="1.5" />
-              </button>
-              <button
-                type="button"
-                class="rp-fb-icon-btn rp-fb-icon-btn--danger"
-                :disabled="bridgeBusy || maintBusy"
-                :aria-label="`删除 ${row.name}`"
-                :title="allowVFSDelete ? '删除（需输入名称确认）' : '云端删除默认关闭（请在设置页开启）'"
-                @click.stop="openMaintRowAction('delete', row)"
-              >
-                <Trash2 :size="15" :stroke-width="1.5" />
-              </button>
+              <div v-if="showVFSExternalActions" class="rp-fb-row__actions">
+                <button
+                  v-if="!row.isDir"
+                  type="button"
+                  class="rp-fb-icon-btn"
+                  :disabled="bridgeBusy || maintBusy"
+                  :aria-label="`用外部播放器播放 ${row.name}`"
+                  title="外部播放器播放 (HMAC 流)"
+                  @click.stop="handleOpenRowInPlayer(row)"
+                >
+                  <Play :size="15" :stroke-width="1.5" />
+                </button>
+                <button
+                  v-if="!row.isDir"
+                  type="button"
+                  class="rp-fb-icon-btn"
+                  :disabled="bridgeBusy || maintBusy"
+                  :aria-label="`推送 ${row.name} 至 Aria2 / Motrix`"
+                  title="推送至 Aria2 / Motrix"
+                  @click.stop="handlePushRowToRPC(row)"
+                >
+                  <Send :size="15" :stroke-width="1.5" />
+                </button>
+                <button
+                  type="button"
+                  class="rp-fb-icon-btn"
+                  :disabled="bridgeBusy || maintBusy"
+                  :aria-label="`重命名 ${row.name}`"
+                  title="重命名"
+                  @click.stop="openMaintRowAction('rename', row)"
+                >
+                  <Pencil :size="15" :stroke-width="1.5" />
+                </button>
+                <button
+                  type="button"
+                  class="rp-fb-icon-btn"
+                  :disabled="bridgeBusy || maintBusy"
+                  :aria-label="`移动 ${row.name}`"
+                  title="移动到（同盘）"
+                  @click.stop="openMaintRowAction('move', row)"
+                >
+                  <FolderInput :size="15" :stroke-width="1.5" />
+                </button>
+                <button
+                  v-if="!row.isDir"
+                  type="button"
+                  class="rp-fb-icon-btn"
+                  :disabled="bridgeBusy || maintBusy"
+                  :aria-label="`流式复制 ${row.name}`"
+                  title="复制到（支持跨网盘）"
+                  @click.stop="openMaintRowAction('copy', row)"
+                >
+                  <Copy :size="15" :stroke-width="1.5" />
+                </button>
+                <button
+                  type="button"
+                  class="rp-fb-icon-btn rp-fb-icon-btn--danger"
+                  :disabled="bridgeBusy || maintBusy"
+                  :aria-label="`删除 ${row.name}`"
+                  :title="allowVFSDelete ? '删除（需输入名称确认）' : '云端删除默认关闭（请在设置页开启）'"
+                  @click.stop="openMaintRowAction('delete', row)"
+                >
+                  <Trash2 :size="15" :stroke-width="1.5" />
+                </button>
+              </div>
             </div>
           </div>
-        </template>
+        </div>
       </div>
 
       <!-- 底部状态提示与确认栏 -->
@@ -1093,8 +1262,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-lg);
-  background-color: var(--color-material-glass);
-  backdrop-filter: blur(20px) saturate(180%);
+  background-color: var(--color-material-solid);
   box-shadow: var(--shadow-sheet);
   border: 1px solid var(--color-separator);
   overflow: hidden;
@@ -1303,12 +1471,28 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
   min-height: 15rem;
   max-height: 24rem;
   overflow-y: auto;
+  contain: content;
   background-color: var(--color-bg-tertiary);
+}
+
+.rp-fb-virtual-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.rp-fb-virtual-window {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  will-change: transform;
 }
 
 .rp-fb-row {
   display: flex;
   align-items: center;
+  height: 3.5rem;
+  box-sizing: border-box;
   border-bottom: 1px solid var(--color-separator);
   transition: background-color var(--dur-fast) var(--ease-press);
 }
@@ -1326,7 +1510,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
   align-items: center;
   justify-content: center;
   min-width: 2.75rem;
-  min-height: 2.75rem;
+  height: 2.75rem;
   margin-left: var(--space-2);
   border: none;
   background: transparent;
@@ -1362,11 +1546,12 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydownCapture, true))
 .rp-fb-row__main {
   flex: 1;
   min-width: 0;
-  min-height: 2.875rem;
+  height: 100%;
+  min-height: 2.75rem;
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  padding: var(--space-2) var(--space-4);
+  padding: var(--space-1) var(--space-4);
   border: none;
   background: transparent;
   text-align: left;

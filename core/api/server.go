@@ -97,6 +97,10 @@ type Server struct {
 	driveUploadGates    sync.Map
 	connectRootDirs     sync.Map
 	autoMountInProgress atomic.Bool
+	localRootsMu        sync.Mutex
+	localRootsCached    []LocalFSRoot
+	localRootsKey       string
+	localRootsAt        time.Time
 	httpSrv             *http.Server
 	ln                  net.Listener
 }
