@@ -1510,6 +1510,38 @@ export const api = {
       body: JSON.stringify(body ?? {})
     })
   },
+  getQuickAccess(): Promise<QuickAccessResponse> {
+    return requestJSON('/api/quick-access')
+  },
+  addFavorite(body: QuickAccessUpsertRequest): Promise<QuickAccessResponse & { ok: boolean }> {
+    return requestJSON('/api/quick-access/favorites', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  removeFavorite(driveId: string, path: string): Promise<QuickAccessResponse & { ok: boolean }> {
+    const q = new URLSearchParams({ drive_id: driveId, path })
+    return requestJSON(`/api/quick-access/favorites?${q.toString()}`, {
+      method: 'DELETE'
+    })
+  },
+  recordRecent(body: QuickAccessUpsertRequest): Promise<QuickAccessResponse & { ok: boolean }> {
+    return requestJSON('/api/quick-access/recents', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  removeRecent(driveId?: string, path?: string): Promise<QuickAccessResponse & { ok: boolean }> {
+    if (driveId) {
+      const q = new URLSearchParams({ drive_id: driveId, path: path || '/' })
+      return requestJSON(`/api/quick-access/recents?${q.toString()}`, {
+        method: 'DELETE'
+      })
+    }
+    return requestJSON('/api/quick-access/recents', {
+      method: 'DELETE'
+    })
+  },
   listOpLogs(params?: {
     batch_id?: string
     status?: string
@@ -1922,6 +1954,30 @@ export interface SearchReindexResponse {
   indexed_count: number
   skipped_vaults: number
   purged_rows: number
+}
+
+export interface QuickAccessUpsertRequest {
+  drive_id: string
+  path: string
+  name: string
+  is_dir: boolean
+  category?: BrowserMediaCategory | string
+  size?: number
+  in_crypt_scope?: boolean
+}
+
+export interface QuickAccessItemDTO extends QuickAccessUpsertRequest {
+  timestamp: number
+  drive_name: string
+  drive_title: string
+  drive_letter?: string
+  mounted: boolean
+  is_temp_share?: boolean
+}
+
+export interface QuickAccessResponse {
+  favorites: QuickAccessItemDTO[]
+  recents: QuickAccessItemDTO[]
 }
 
 export interface OpLogItem {

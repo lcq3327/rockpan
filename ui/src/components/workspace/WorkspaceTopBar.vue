@@ -8,7 +8,8 @@ import {
   Edit3,
   Layers,
   Menu,
-  RefreshCw
+  RefreshCw,
+  Star
 } from 'lucide-vue-next'
 import type { DriveEntityDTO, SearchHitDTO } from '../../api/client'
 import { ROCKPAN_DRAG_MIME } from '../../composables/useFileOperations'
@@ -41,6 +42,7 @@ const props = withDefaults(
     compact?: boolean
     paneTag?: string
     paneFocused?: boolean
+    isCurrentFavorited?: boolean
   }>(),
   {
     loading: false,
@@ -50,7 +52,8 @@ const props = withDefaults(
     internalDrag: null,
     compact: false,
     paneTag: '',
-    paneFocused: true
+    paneFocused: true,
+    isCurrentFavorited: false
   }
 )
 
@@ -61,6 +64,7 @@ const emit = defineEmits<{
   goUp: []
   refresh: []
   navigate: [loc: WorkspaceLocation]
+  toggleFavoriteCurrent: []
   dropOnBreadcrumb: [
     payload: {
       crumb: UnifiedBreadcrumbItem
@@ -389,6 +393,18 @@ defineExpose({
           </template>
         </nav>
         <button
+          v-if="location.kind === 'drive' && activeDrive"
+          type="button"
+          class="rp-top__star-btn"
+          :class="{ 'rp-top__star-btn--active': isCurrentFavorited }"
+          :aria-pressed="isCurrentFavorited"
+          :aria-label="isCurrentFavorited ? '取消收藏当前目录' : '收藏当前目录'"
+          :title="isCurrentFavorited ? '已收藏当前目录（点击取消）' : '收藏当前目录到快捷访问'"
+          @click.stop="emit('toggleFavoriteCurrent')"
+        >
+          <Star :size="14" :stroke-width="1.7" :fill="isCurrentFavorited ? 'currentColor' : 'none'" />
+        </button>
+        <button
           type="button"
           class="rp-top__edit-btn"
           aria-label="编辑路径 (Ctrl+L)"
@@ -553,6 +569,7 @@ defineExpose({
   flex-shrink: 0;
 }
 
+.rp-top__star-btn,
 .rp-top__edit-btn {
   display: inline-flex;
   align-items: center;
@@ -567,9 +584,20 @@ defineExpose({
   flex-shrink: 0;
 }
 
+.rp-top__star-btn:hover,
 .rp-top__edit-btn:hover {
   background-color: var(--color-bg-hover);
   color: var(--color-label-primary);
+}
+
+.rp-top__star-btn--active {
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
+}
+
+.rp-top__star-btn--active:hover {
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
 }
 
 .rp-top__spin {

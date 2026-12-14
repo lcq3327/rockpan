@@ -5,6 +5,8 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
+  File as FileIcon,
+  Folder,
   HardDrive,
   Layers,
   Lock,
@@ -14,9 +16,10 @@ import {
   RefreshCw,
   Settings,
   Share2,
+  Star,
   X
 } from 'lucide-vue-next'
-import type { DriveEntityDTO, XferEngineSummary } from '../api/client'
+import type { DriveEntityDTO, QuickAccessItemDTO, XferEngineSummary } from '../api/client'
 import { driveNodeKey, type DriveTreeController } from '../composables/useDriveTree'
 import { ROCKPAN_DRAG_MIME } from '../composables/useFileOperations'
 import { normalizeRelPath, type WorkspaceLocation } from '../composables/useWorkspaceNavigation'
@@ -37,6 +40,7 @@ const props = withDefaults(
     drawerMode?: boolean
     drawerOpen?: boolean
     internalDrag?: InternalDragPayload | null
+    favorites?: QuickAccessItemDTO[]
     vaultProtected?: boolean
     appVersion?: string
     appCommit?: string
@@ -48,6 +52,7 @@ const props = withDefaults(
     drawerMode: false,
     drawerOpen: false,
     internalDrag: null,
+    favorites: () => [],
     vaultProtected: false,
     appVersion: 'v2.2.3',
     appCommit: ''
@@ -59,6 +64,8 @@ const emit = defineEmits<{
   selectRoot: []
   selectDrive: [driveId: string]
   selectFolder: [payload: { driveId: string; path: string }]
+  selectQuickAccess: [item: QuickAccessItemDTO]
+  removeFavorite: [item: QuickAccessItemDTO]
   addDrive: []
   toggleCollapse: []
   closeDrawer: []
@@ -69,6 +76,9 @@ const emit = defineEmits<{
 
 const dropDriveId = ref('')
 const dropDriveForbidden = ref(false)
+const dropFavKey = ref('')
+const dropFavForbidden = ref(false)
+const favExpanded = ref(localStorage.getItem('rockpan_fav_expanded') !== '0')
 
 const regularDrives = computed(() => props.drives.filter((d) => !d.is_temp_share))
 const tempShareDrives = computed(() => props.drives.filter((d) => d.is_temp_share))
@@ -155,6 +165,110 @@ function handleNavClick(key: NavKey) {
   if (props.drawerMode) {
     emit('closeDrawer')
   }
+}
+
+function toggleFavSection() {
+  favExpanded.value = !favExpanded.value
+  localStorage.setItem('rockpan_fav_expanded', favExpanded.value ? '1' : '0')
+}
+
+function favItemKey(item: QuickAccessItemDTO): string {
+  return `${item.drive_id}::${normalizeRelPath(item.path)}`
+}
+
+function isFavActive(item: QuickAccessItemDTO): boolean {
+  return (
+    props.active === 'drives' &&
+    props.location.kind === 'drive' &&
+    props.location.driveId === item.drive_id &&
+    normalizeRelPath(props.location.path) === normalizeRelPath(item.path)
+  )
+}
+
+function handleFavoriteClick(item: QuickAccessItemDTO) {
+  emit('selectQuickAccess', item)
+  if (props.drawerMode) {
+    emit('closeDrawer')
+  }
+}
+
+function checkFavDropValidity(
+  item: QuickAccessItemDTO,
+  payload: InternalDragPayload | null
+): { allowed: boolean; reason: string; targetDrive: DriveEntityDTO | null } {
+  if (!item.is_dir) {
+    return { allowed: false, reason: '仅支持将条目拖放到已收藏的文件夹中', targetDrive: null }
+  }
+  const drv = props.drives.find((d) => d.id === item.drive_id) ?? null
+  if (!drv) {
+    return { allowed: false, reason: '未能定位该收藏对应的网盘', targetDrive: null }
+  }
+  const base = checkDriveDropValidity(drv)
+  if (!base.allowed) {
+    return { ...base, targetDrive: drv }
+  }
+  const targetRel = normalizeRelPath(item.path)
+  if (payload && (!payload.driveId || payload.driveId === drv.id)) {
+    for (const rawSrc of payload.paths) {
+      const src = normalizeRelPath(rawSrc)
+      if (targetRel === src || targetRel.startsWith(`${src === '/' ? '' : src}/`)) {
+        return { allowed: false, reason: '不能将文件夹移动或复制到其自身或子目录中', targetDrive: drv }
+      }
+    }
+  }
+  return { allowed: true, reason: '', targetDrive: drv }
+}
+
+function handleFavDragOver(item: QuickAccessItemDTO, ev: DragEvent) {
+  if (!item.is_dir || !isInternalDrag(ev)) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  const key = favItemKey(item)
+  const check = checkFavDropValidity(item, props.internalDrag)
+  dropFavKey.value = key
+  dropFavForbidden.value = !check.allowed
+  if (ev.dataTransfer) {
+    if (!check.allowed) {
+      ev.dataTransfer.dropEffect = 'none'
+    } else {
+      const srcDriveId = props.internalDrag?.driveId || ''
+      const willCopy = Boolean(ev.ctrlKey || (srcDriveId && srcDriveId !== item.drive_id))
+      ev.dataTransfer.dropEffect = willCopy ? 'copy' : 'move'
+    }
+  }
+}
+
+function handleFavDragLeave(item: QuickAccessItemDTO, ev: DragEvent) {
+  const key = favItemKey(item)
+  if (dropFavKey.value !== key) return
+  const rel = ev.relatedTarget as Node | null
+  const cur = ev.currentTarget as HTMLElement | null
+  if (cur && rel && cur.contains(rel)) return
+  dropFavKey.value = ''
+  dropFavForbidden.value = false
+}
+
+function handleFavDrop(item: QuickAccessItemDTO, ev: DragEvent) {
+  if (!item.is_dir || !isInternalDrag(ev)) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  dropFavKey.value = ''
+  dropFavForbidden.value = false
+
+  const payload = parseDragPayload(ev.dataTransfer)
+  const check = checkFavDropValidity(item, payload)
+  if (!check.allowed || !check.targetDrive) {
+    emit('dropForbidden', check.reason)
+    return
+  }
+  if (!payload || payload.paths.length === 0) return
+  emit('dropOnTreeTarget', {
+    targetDrive: check.targetDrive,
+    targetRelDir: normalizeRelPath(item.path),
+    sourceDriveId: payload.driveId || '',
+    paths: payload.paths,
+    copy: Boolean(ev.ctrlKey || (payload.driveId && payload.driveId !== check.targetDrive.id))
+  })
 }
 
 function handleWindowKeydown(ev: KeyboardEvent) {
@@ -323,6 +437,62 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
     </div>
 
     <div class="rp-sidebar__scroll">
+      <section
+        v-if="(drawerMode || !collapsed) && favorites.length > 0"
+        class="rp-sidebar__favs"
+        aria-label="快捷收藏"
+      >
+        <button
+          type="button"
+          class="rp-sidebar__fav-header"
+          :aria-expanded="favExpanded"
+          @click="toggleFavSection"
+        >
+          <ChevronDown v-if="favExpanded" :size="13" :stroke-width="1.8" />
+          <ChevronRight v-else :size="13" :stroke-width="1.8" />
+          <Star :size="13" :stroke-width="1.8" class="rp-sidebar__fav-star" />
+          <span class="rp-sidebar__fav-title">快捷收藏</span>
+          <span class="rp-sidebar__fav-count rp-tabular">{{ favorites.length }}</span>
+        </button>
+
+        <ul v-if="favExpanded" class="rp-sidebar__fav-list">
+          <li v-for="fav in favorites" :key="favItemKey(fav)" class="rp-sidebar__fav-item">
+            <div
+              class="rp-sidebar__fav-row"
+              :class="{
+                'rp-sidebar__fav-row--active': isFavActive(fav),
+                'rp-sidebar__fav-row--drop-target': dropFavKey === favItemKey(fav) && !dropFavForbidden,
+                'rp-sidebar__fav-row--drop-forbidden': dropFavKey === favItemKey(fav) && dropFavForbidden
+              }"
+              @dragover="handleFavDragOver(fav, $event)"
+              @dragleave="handleFavDragLeave(fav, $event)"
+              @drop="handleFavDrop(fav, $event)"
+            >
+              <button
+                type="button"
+                class="rp-sidebar__fav-btn"
+                :title="`${fav.name}（${fav.drive_name || fav.drive_title} · ${fav.path}）`"
+                @click="handleFavoriteClick(fav)"
+              >
+                <Folder v-if="fav.is_dir" :size="14" :stroke-width="1.7" class="rp-sidebar__fav-icon" />
+                <FileIcon v-else :size="14" :stroke-width="1.7" class="rp-sidebar__fav-icon" />
+                <span class="rp-sidebar__fav-name">{{ fav.name }}</span>
+                <span class="rp-sidebar__fav-drive">{{ fav.drive_name || fav.drive_title }}</span>
+              </button>
+              <button
+                type="button"
+                class="rp-sidebar__fav-unpin"
+                :aria-label="`取消收藏 ${fav.name}`"
+                title="取消收藏"
+                @click.stop="emit('removeFavorite', fav)"
+              >
+                <X :size="12" :stroke-width="1.8" />
+              </button>
+            </div>
+          </li>
+        </ul>
+      </section>
+
       <nav class="rp-sidebar__nav" aria-label="网盘目录树">
         <!-- 虚拟统一目录树根节点：全部网盘 -->
         <div
@@ -806,6 +976,165 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   display: flex;
   flex-direction: column;
   padding-right: 0.125rem;
+}
+
+.rp-sidebar__favs {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  margin-bottom: var(--space-2);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--color-separator);
+}
+
+.rp-sidebar__fav-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  width: 100%;
+  min-height: 1.75rem;
+  padding: 0 var(--space-1);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-group);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-sidebar__fav-header:hover {
+  background-color: var(--color-bg-hover);
+  color: var(--color-label-primary);
+}
+
+.rp-sidebar__fav-star {
+  color: var(--color-orange-text);
+  flex-shrink: 0;
+}
+
+.rp-sidebar__fav-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.rp-sidebar__fav-count {
+  padding: 0 0.375rem;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-bg-subtle);
+  border: 1px solid var(--color-separator);
+  color: var(--color-label-secondary);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.rp-sidebar__fav-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.rp-sidebar__fav-item {
+  list-style: none;
+}
+
+.rp-sidebar__fav-row {
+  display: flex;
+  align-items: center;
+  gap: 0.125rem;
+  border-radius: var(--radius-xs);
+  padding: 0 0.125rem;
+  transition: background-color var(--dur-fast) var(--ease-press);
+}
+
+.rp-sidebar__fav-row:hover {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-sidebar__fav-row--active {
+  background-color: var(--color-bg-active);
+}
+
+.rp-sidebar__fav-row--drop-target {
+  background-color: var(--color-accent-tint);
+  outline: 2px dashed var(--color-accent);
+  outline-offset: -2px;
+}
+
+.rp-sidebar__fav-row--drop-forbidden {
+  background-color: var(--color-red-tint);
+  outline: 2px dashed var(--color-red);
+  outline-offset: -2px;
+}
+
+.rp-sidebar__fav-btn {
+  flex: 1;
+  min-width: 0;
+  min-height: 1.875rem;
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0 var(--space-1);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-primary);
+  font-size: var(--text-footnote);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-sidebar__fav-row--active .rp-sidebar__fav-btn {
+  color: var(--color-accent-text);
+  font-weight: 600;
+}
+
+.rp-sidebar__fav-icon {
+  color: var(--color-accent-text);
+  flex-shrink: 0;
+}
+
+.rp-sidebar__fav-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-sidebar__fav-drive {
+  max-width: 4.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+  flex-shrink: 0;
+}
+
+.rp-sidebar__fav-unpin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.rp-sidebar__fav-unpin:hover {
+  background-color: var(--color-bg-subtle);
+  color: var(--color-red-text);
 }
 
 .rp-sidebar__section-label {

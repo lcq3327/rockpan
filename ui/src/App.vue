@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   Copy,
   File as FileIcon,
@@ -31,6 +31,7 @@ import {
   type ProbeAccountSnapshot,
   type ProbesSummaryResponse,
   type ProfileSpecItem,
+  type QuickAccessItemDTO,
   type TempShareMountItem,
   type VaultStatusResponse,
   type XferEngineSummary,
@@ -39,6 +40,7 @@ import {
 import { useDriveTree } from './composables/useDriveTree'
 import type { CloudClipboardState } from './composables/useFileOperations'
 import { useInspector } from './composables/useInspector'
+import { useQuickAccess } from './composables/useQuickAccess'
 import { type WorkspaceLocation } from './composables/useWorkspaceNavigation'
 import { useWorkspaceTabs } from './composables/useWorkspaceTabs'
 import AddDriveSheet from './components/AddDriveSheet.vue'
@@ -212,6 +214,7 @@ const workspaceTabs = useWorkspaceTabs({
 })
 const workspaceLocation = workspaceTabs.focusedLocation
 const workspaceClipboard = ref<CloudClipboardState | null>(null)
+const quickAccess = useQuickAccess({ onNotify: showBanner })
 
 const vaultProtected = computed(() => Boolean(vaultStatus.value?.has_master_password))
 const rawAppVersion = computed(
@@ -381,6 +384,16 @@ function handleSelectDrive(driveId: string) {
 
 function handleSelectFolder(payload: { driveId: string; path: string }) {
   navigateWorkspace({ kind: 'drive', driveId: payload.driveId, path: payload.path })
+}
+
+async function handleSelectQuickAccess(item: QuickAccessItemDTO) {
+  const wasDrives = activeNav.value === 'drives'
+  insp.closeInspector()
+  activeNav.value = 'drives'
+  if (!wasDrives) {
+    await nextTick()
+  }
+  await driveWorkspaceRef.value?.jumpToQuickAccess(item)
 }
 
 function openAddDrive(driver = '') {
@@ -646,6 +659,7 @@ function clearUnlockedState() {
   workspaceTabs.resetAll()
   workspaceClipboard.value = null
   driveTree.clearAll()
+  quickAccess.clearLocal()
   insp.closeInspector()
 }
 
@@ -711,6 +725,7 @@ async function loadAll() {
 
     workspaceTabs.reconcileDrives(drives.value)
 
+    void quickAccess.refresh()
     void loadProbesSummary()
     if (drvRes.auto_mount_in_progress) {
       scheduleAutoMountPoll()
@@ -928,6 +943,7 @@ onUnmounted(() => {
       :drawer-mode="layoutMode === 'tablet'"
       :drawer-open="drawerOpen"
       :internal-drag="internalDragState"
+      :favorites="quickAccess.favorites.value"
       :vault-protected="vaultProtected"
       :app-version="displayVersion"
       :app-commit="displayCommit"
@@ -935,6 +951,8 @@ onUnmounted(() => {
       @select-root="handleSelectRoot"
       @select-drive="handleSelectDrive"
       @select-folder="handleSelectFolder"
+      @select-quick-access="handleSelectQuickAccess"
+      @remove-favorite="(it) => quickAccess.removeFavorite(it.drive_id, it.path)"
       @add-drive="openAddDrive()"
       @toggle-collapse="sidebarCollapsed = !sidebarCollapsed"
       @close-drawer="drawerOpen = false"
@@ -1091,6 +1109,7 @@ onUnmounted(() => {
               :drives="drives"
               :tabs="workspaceTabs"
               :tree="driveTree"
+              :quick-access="quickAccess"
               :mounts="mounts"
               :temp-mounts="tempMounts"
               :mount-issue-hint="mountIssueHint"

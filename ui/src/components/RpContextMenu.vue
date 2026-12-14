@@ -19,6 +19,7 @@ import {
   Scissors,
   Send,
   Square,
+  Star,
   Trash2,
   Upload
 } from 'lucide-vue-next'
@@ -46,6 +47,7 @@ export type ContextMenuAction =
   | 'delete'
   | 'select_all'
   | 'clear_selection'
+  | 'toggle_favorite'
   | 'properties'
 
 interface MenuItemSpec {
@@ -72,6 +74,7 @@ const props = withDefaults(
     hasClipboard?: boolean
     clipboardMode?: 'copy' | 'cut' | null
     clipboardCount?: number
+    isFavorited?: boolean
   }>(),
   {
     mode: 'entry',
@@ -81,7 +84,8 @@ const props = withDefaults(
     permissions: null,
     hasClipboard: false,
     clipboardMode: null,
-    clipboardCount: 0
+    clipboardCount: 0,
+    isFavorited: false
   }
 )
 
@@ -176,6 +180,10 @@ const menuItems = computed<MenuItemSpec[]>(() => {
       items.push({ action: 'clear_selection', label: '取消全选', shortcut: 'Esc' })
     }
     items.push({ divider: true })
+    items.push({
+      action: 'toggle_favorite',
+      label: props.isFavorited ? '取消收藏当前目录' : '收藏当前目录'
+    })
     items.push({ action: 'properties', label: '当前目录属性', shortcut: 'Alt+Enter' })
     return items
   }
@@ -208,6 +216,10 @@ const menuItems = computed<MenuItemSpec[]>(() => {
       danger: true,
       disabled: deletePerm.disabled,
       disabledReason: deletePerm.reason
+    })
+    items.push({
+      action: 'toggle_favorite',
+      label: props.isFavorited ? '取消快捷收藏' : '添加到快捷收藏'
     })
     items.push({ action: 'properties', label: '属性详情', shortcut: 'Alt+Enter' })
     return items
@@ -261,6 +273,10 @@ const menuItems = computed<MenuItemSpec[]>(() => {
       disabled: deletePerm.disabled,
       disabledReason: deletePerm.reason
     })
+    items.push({
+      action: 'toggle_favorite',
+      label: props.isFavorited ? '取消快捷收藏' : '添加到快捷收藏'
+    })
     items.push({ action: 'properties', label: '属性详情', shortcut: 'Alt+Enter' })
     return items
   }
@@ -306,6 +322,10 @@ const menuItems = computed<MenuItemSpec[]>(() => {
     danger: true,
     disabled: deletePerm.disabled,
     disabledReason: deletePerm.reason
+  })
+  items.push({
+    action: 'toggle_favorite',
+    label: props.isFavorited ? '取消快捷收藏' : '添加到快捷收藏'
   })
   items.push({ action: 'properties', label: '属性详情', shortcut: 'Alt+Enter' })
   return items
@@ -420,6 +440,12 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
             <FolderInput v-else-if="item.action === 'move'" :size="15" :stroke-width="1.6" />
             <CheckCheck v-else-if="item.action === 'select_all'" :size="15" :stroke-width="1.6" />
             <Square v-else-if="item.action === 'clear_selection'" :size="15" :stroke-width="1.6" />
+            <Star
+              v-else-if="item.action === 'toggle_favorite'"
+              :size="15"
+              :stroke-width="1.6"
+              :fill="isFavorited ? 'currentColor' : 'none'"
+            />
             <Info v-else-if="item.action === 'properties'" :size="15" :stroke-width="1.6" />
             <Trash2 v-else :size="15" :stroke-width="1.6" />
             <span class="rp-ctx-menu__label">{{ item.label }}</span>

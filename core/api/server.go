@@ -97,6 +97,7 @@ type Server struct {
 	driveUploadGates    sync.Map
 	connectRootDirs     sync.Map
 	autoMountInProgress atomic.Bool
+	quickAccessMu       sync.Mutex
 	localRootsMu        sync.Mutex
 	localRootsCached    []LocalFSRoot
 	localRootsKey       string
@@ -497,6 +498,16 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleCrossDriveSearch(w, r)
 	case path == "/api/search/reindex" && r.Method == http.MethodPost:
 		s.handleSearchReindex(w, r)
+	case path == "/api/quick-access" && r.Method == http.MethodGet:
+		s.handleGetQuickAccess(w, r)
+	case path == "/api/quick-access/favorites" && r.Method == http.MethodPost:
+		s.handleAddQuickAccessFavorite(w, r)
+	case path == "/api/quick-access/favorites" && r.Method == http.MethodDelete:
+		s.handleDeleteQuickAccessFavorite(w, r)
+	case path == "/api/quick-access/recents" && r.Method == http.MethodPost:
+		s.handleRecordQuickAccessRecent(w, r)
+	case path == "/api/quick-access/recents" && r.Method == http.MethodDelete:
+		s.handleDeleteQuickAccessRecent(w, r)
 	case path == "/api/op-logs" && r.Method == http.MethodGet:
 		s.handleListOpLogs(w, r)
 	case strings.HasPrefix(path, "/api/op-logs/") && strings.HasSuffix(path, "/retry") && r.Method == http.MethodPost:

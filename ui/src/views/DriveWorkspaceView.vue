@@ -15,10 +15,12 @@ import {
   type DriveFileEntryDTO,
   type MountIssueHintDTO,
   type MountItem,
+  type QuickAccessItemDTO,
   type TempShareMountItem
 } from '../api/client'
 import type { DriveTreeController } from '../composables/useDriveTree'
 import type { CloudClipboardState } from '../composables/useFileOperations'
+import type { QuickAccessController } from '../composables/useQuickAccess'
 import type {
   PaneSide,
   WorkspaceTab,
@@ -56,6 +58,7 @@ const props = withDefaults(
     drives: DriveEntityDTO[]
     tabs: WorkspaceTabsController
     tree: DriveTreeController
+    quickAccess: QuickAccessController
     mounts: MountItem[]
     tempMounts: TempShareMountItem[]
     mountIssueHint?: MountIssueHintDTO | null
@@ -220,6 +223,19 @@ async function handleExternalDropToDrive(payload: {
   }
 }
 
+async function jumpToQuickAccess(item: QuickAccessItemDTO) {
+  const pane = focusedPaneRef()
+  if (pane) {
+    await pane.jumpToQuickAccess(item)
+    return
+  }
+  props.tabs.navigateFocused({
+    kind: 'drive',
+    driveId: item.drive_id,
+    path: item.path || '/'
+  })
+}
+
 async function handleTabDrop(payload: {
   tab: WorkspaceTab
   sourceDriveId: string
@@ -296,7 +312,7 @@ function handleWorkspaceKeydown(ev: KeyboardEvent) {
   }
 }
 
-defineExpose({ handleExternalDropToDrive })
+defineExpose({ handleExternalDropToDrive, jumpToQuickAccess })
 
 onMounted(() => window.addEventListener('keydown', handleWorkspaceKeydown))
 onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
@@ -486,6 +502,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         :is-focused="effectiveFocusedPane === 'left'"
         :drives="drives"
         :tree="tree"
+        :quick-access="quickAccess"
         :mounts="mounts"
         :temp-mounts="tempMounts"
         :mount-issue-hint="mountIssueHint"
@@ -530,6 +547,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         :is-focused="effectiveFocusedPane === 'right'"
         :drives="drives"
         :tree="tree"
+        :quick-access="quickAccess"
         :mounts="mounts"
         :temp-mounts="tempMounts"
         :mount-issue-hint="mountIssueHint"

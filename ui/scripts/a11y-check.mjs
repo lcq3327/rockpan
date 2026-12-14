@@ -418,10 +418,128 @@ async function main() {
     const context = await browser.newContext({ viewport: { width: 1280, height: 840 } })
     const page = await context.newPage()
     const cloudBatchCalls = []
+    const quickNow = Math.floor(Date.now() / 1000)
+    const quickDriveMeta = {
+      'acc-baidu-1': { drive_name: '工作文档', drive_title: '百度网盘', drive_letter: 'R:', mounted: true },
+      'acc-quark-1': { drive_name: '个人资料', drive_title: '夸克网盘', drive_letter: '', mounted: false },
+      'shmnt-demo1': { drive_name: '公开技术合集', drive_title: '夸克网盘', drive_letter: '', mounted: true, is_temp_share: true }
+    }
+    const normQuickPath = (p) => {
+      const s = String(p || '/').trim().replaceAll('\\', '/')
+      if (!s || s === '/') return '/'
+      const trimmed = s.replace(/^\/+|\/+$/g, '')
+      return trimmed ? `/${trimmed}` : '/'
+    }
+    let quickFavorites = [
+      {
+        drive_id: 'acc-baidu-1',
+        path: '/私密保险箱',
+        name: '私密保险箱',
+        is_dir: true,
+        category: '',
+        size: 0,
+        in_crypt_scope: true,
+        timestamp: quickNow - 120,
+        drive_name: '工作文档',
+        drive_title: '百度网盘',
+        drive_letter: 'R:',
+        mounted: true
+      }
+    ]
+    let quickRecents = [
+      {
+        drive_id: 'acc-baidu-1',
+        path: '/项目设计与规范文档.pdf',
+        name: '项目设计与规范文档.pdf',
+        is_dir: false,
+        category: 'doc',
+        size: 2457600,
+        in_crypt_scope: false,
+        timestamp: quickNow - 45,
+        drive_name: '工作文档',
+        drive_title: '百度网盘',
+        drive_letter: 'R:',
+        mounted: true
+      }
+    ]
 
     await page.route('**/api/**', async (route) => {
       const u = new URL(route.request().url())
-      if (u.pathname === '/api/xfer/cloud-batch' && route.request().method() === 'POST') {
+      const method = route.request().method()
+      if (
+        u.pathname === '/api/quick-access' ||
+        u.pathname === '/api/quick-access/favorites' ||
+        u.pathname === '/api/quick-access/recents'
+      ) {
+        const parseBody = () => {
+          try {
+            return JSON.parse(route.request().postData() || '{}')
+          } catch {
+            return {}
+          }
+        }
+        if (u.pathname === '/api/quick-access/favorites' && method === 'POST') {
+          const body = parseBody()
+          const p = normQuickPath(body.path)
+          const dm = quickDriveMeta[body.drive_id] || quickDriveMeta['acc-baidu-1']
+          const entry = {
+            drive_id: body.drive_id,
+            path: p,
+            name: body.name || dm.drive_name,
+            is_dir: Boolean(body.is_dir),
+            category: body.category || '',
+            size: Number(body.size || 0),
+            in_crypt_scope: Boolean(body.in_crypt_scope),
+            timestamp: Math.floor(Date.now() / 1000),
+            ...dm
+          }
+          quickFavorites = [
+            entry,
+            ...quickFavorites.filter((it) => !(it.drive_id === entry.drive_id && normQuickPath(it.path) === p))
+          ]
+        } else if (u.pathname === '/api/quick-access/favorites' && method === 'DELETE') {
+          const body = parseBody()
+          const did = u.searchParams.get('drive_id') || body.drive_id || ''
+          const p = normQuickPath(u.searchParams.get('path') || body.path || '/')
+          quickFavorites = quickFavorites.filter((it) => !(it.drive_id === did && normQuickPath(it.path) === p))
+        } else if (u.pathname === '/api/quick-access/recents' && method === 'POST') {
+          const body = parseBody()
+          const p = normQuickPath(body.path)
+          const dm = quickDriveMeta[body.drive_id] || quickDriveMeta['acc-baidu-1']
+          const entry = {
+            drive_id: body.drive_id,
+            path: p,
+            name: body.name || dm.drive_name,
+            is_dir: Boolean(body.is_dir),
+            category: body.category || '',
+            size: Number(body.size || 0),
+            in_crypt_scope: Boolean(body.in_crypt_scope),
+            timestamp: Math.floor(Date.now() / 1000),
+            ...dm
+          }
+          quickRecents = [
+            entry,
+            ...quickRecents.filter((it) => !(it.drive_id === entry.drive_id && normQuickPath(it.path) === p))
+          ].slice(0, 20)
+        } else if (u.pathname === '/api/quick-access/recents' && method === 'DELETE') {
+          const clearAll = u.searchParams.get('clear') === '1'
+          const body = parseBody()
+          const did = u.searchParams.get('drive_id') || body.drive_id || ''
+          if (clearAll || !did) {
+            quickRecents = []
+          } else {
+            const p = normQuickPath(u.searchParams.get('path') || body.path || '/')
+            quickRecents = quickRecents.filter((it) => !(it.drive_id === did && normQuickPath(it.path) === p))
+          }
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify({ ok: true, favorites: quickFavorites, recents: quickRecents })
+        })
+        return
+      }
+      if (u.pathname === '/api/xfer/cloud-batch' && method === 'POST') {
         cloudBatchCalls.push(route.request().postData() || '')
       }
       const payload = buildApiMockPayload(u.pathname)
@@ -443,7 +561,7 @@ async function main() {
       }, theme)
       await page.waitForTimeout(180)
 
-      // 0. 虚拟统一根目录「全部网盘」聚合根视图
+      // 0. 虚拟统一根目录「全部网盘」聚合根视图（含跨盘快捷收藏与最近访问）
       await page.locator('aside .rp-sidebar__root-btn').first().click()
       await page.waitForTimeout(150)
       const expandBtn = page.locator('aside button[aria-label="展开 工作文档 子目录"]')
@@ -451,14 +569,46 @@ async function main() {
         await expandBtn.first().click()
         await page.waitForTimeout(150)
       }
+      if (!(await page.locator('aside .rp-sidebar__favs').first().isVisible())) {
+        throw new Error(`[${theme}] 侧栏快捷收藏区未展示`)
+      }
+      if (!(await page.locator('.rp-root__quick').first().isVisible())) {
+        throw new Error(`[${theme}] 聚合首页快速访问面板未展示`)
+      }
       const rRoot = await runAxeAudit(page, axeContent, `${theme} / unified-root`)
       if (rRoot.blocking.length > 0) failures.push(rRoot)
 
-      // 1. 单盘文件工作区（常态）
+      await page.locator('.rp-root__quick-tabs button', { hasText: '最近访问' }).first().click()
+      await page.waitForTimeout(120)
+      const quickSectionText = await page.locator('.rp-root__quick').first().innerText()
+      if (!quickSectionText.includes('项目设计与规范文档.pdf')) {
+        throw new Error(`[${theme}] 最近访问标签未渲染预期文件: ${quickSectionText}`)
+      }
+      const rRootRecents = await runAxeAudit(page, axeContent, `${theme} / unified-root-recents`)
+      if (rRootRecents.blocking.length > 0) failures.push(rRootRecents)
+      await page.locator('.rp-root__quick-tabs button', { hasText: '快捷收藏' }).first().click()
+      await page.waitForTimeout(80)
+
+      // 1. 单盘文件工作区（常态）+ 地址栏收藏切换验证
       await page.locator('aside .rp-sidebar__drive-btn', { hasText: '工作文档' }).first().click()
       await page.waitForTimeout(150)
       const rDrives = await runAxeAudit(page, axeContent, `${theme} / drives`)
       if (rDrives.blocking.length > 0) failures.push(rDrives)
+      const favAddBtn = page.locator('button[aria-label="收藏当前目录"]').first()
+      await favAddBtn.waitFor({ state: 'visible', timeout: 5000 })
+      await favAddBtn.click()
+      const favRemoveBtn = page.locator('button[aria-label="取消收藏当前目录"]').first()
+      await favRemoveBtn.waitFor({ state: 'visible', timeout: 5000 })
+      const pressedOn = await favRemoveBtn.getAttribute('aria-pressed')
+      if (pressedOn !== 'true') {
+        throw new Error(`[${theme}] 地址栏收藏按钮状态未变为 aria-pressed="true": ${pressedOn}`)
+      }
+      await favRemoveBtn.click()
+      await favAddBtn.waitFor({ state: 'visible', timeout: 5000 })
+      const pressedOff = await favAddBtn.getAttribute('aria-pressed')
+      if (pressedOff !== 'false') {
+        throw new Error(`[${theme}] 地址栏取消收藏按钮状态未恢复 aria-pressed="false": ${pressedOff}`)
+      }
 
       // 1b. 单盘文件工作区（勾选态批量操作栏）
       const firstRow = page.locator('.rp-vfl__row').first()

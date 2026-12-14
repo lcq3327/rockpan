@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
+  Clock,
   Cloud,
   ExternalLink,
+  File as FileIcon,
+  Folder,
   FolderOpen,
   HardDrive,
   LayoutGrid,
@@ -12,9 +15,12 @@ import {
   RefreshCw,
   Settings,
   Share2,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Star,
+  Trash2,
+  X
 } from 'lucide-vue-next'
-import { formatByteSize, type DriveEntityDTO } from '../../api/client'
+import { formatByteSize, type DriveEntityDTO, type QuickAccessItemDTO } from '../../api/client'
 import { ROCKPAN_DRAG_MIME } from '../../composables/useFileOperations'
 import type { InternalDragPayload } from '../RpVirtualFileList.vue'
 
@@ -28,11 +34,15 @@ const props = withDefaults(
     isMountBusy: (driveId: string) => boolean
     loading?: boolean
     paneLabel?: string
+    favorites?: QuickAccessItemDTO[]
+    recents?: QuickAccessItemDTO[]
   }>(),
   {
     internalDrag: null,
     loading: false,
-    paneLabel: ''
+    paneLabel: '',
+    favorites: () => [],
+    recents: () => []
   }
 )
 
@@ -40,6 +50,10 @@ const emit = defineEmits<{
   openDrive: [driveId: string]
   openAddDrive: []
   openDriveSettings: [driveId: string]
+  openQuickAccess: [item: QuickAccessItemDTO]
+  removeFavorite: [item: QuickAccessItemDTO]
+  removeRecent: [item: QuickAccessItemDTO]
+  clearRecents: []
   toggleMount: [drive: DriveEntityDTO]
   revealMount: [drive: DriveEntityDTO]
   reload: []
@@ -61,6 +75,27 @@ const viewMode = ref<'grid' | 'list'>(
 )
 const dropDriveId = ref('')
 const dropForbidden = ref(false)
+const quickTab = ref<'favorites' | 'recents'>('favorites')
+const quickExpanded = ref(false)
+
+watch(
+  [() => props.favorites.length, () => props.recents.length],
+  ([favLen, recLen]) => {
+    if (quickTab.value === 'favorites' && favLen === 0 && recLen > 0) {
+      quickTab.value = 'recents'
+    } else if (quickTab.value === 'recents' && recLen === 0 && favLen > 0) {
+      quickTab.value = 'favorites'
+    }
+  },
+  { immediate: true }
+)
+
+const activeQuickItems = computed(() =>
+  quickTab.value === 'favorites' ? props.favorites : props.recents
+)
+const visibleQuickItems = computed(() =>
+  quickExpanded.value ? activeQuickItems.value : activeQuickItems.value.slice(0, 8)
+)
 
 const cardMenu = reactive<{
   open: boolean
@@ -363,6 +398,111 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
           >
             <Plus :size="14" :stroke-width="1.9" />
             <span>添加网盘</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 跨盘快捷访问（快捷收藏 + 最近访问） -->
+    <section
+      v-if="favorites.length > 0 || recents.length > 0"
+      class="rp-root__quick"
+      :aria-label="paneLabel ? `${paneLabel}快捷访问` : '快捷访问'"
+    >
+      <div class="rp-root__quick-head">
+        <div class="rp-root__quick-tabs" role="group" aria-label="切换快捷访问分类">
+          <button
+            type="button"
+            class="rp-root__quick-tab"
+            :class="{ 'rp-root__quick-tab--active': quickTab === 'favorites' }"
+            :aria-pressed="quickTab === 'favorites'"
+            @click="quickTab = 'favorites'"
+          >
+            <Star :size="13" :stroke-width="1.7" />
+            <span>快捷收藏 ({{ favorites.length }})</span>
+          </button>
+          <button
+            type="button"
+            class="rp-root__quick-tab"
+            :class="{ 'rp-root__quick-tab--active': quickTab === 'recents' }"
+            :aria-pressed="quickTab === 'recents'"
+            @click="quickTab = 'recents'"
+          >
+            <Clock :size="13" :stroke-width="1.7" />
+            <span>最近访问 ({{ recents.length }})</span>
+          </button>
+        </div>
+
+        <div class="rp-root__quick-actions">
+          <button
+            v-if="activeQuickItems.length > 8"
+            type="button"
+            class="rp-root__quick-link"
+            @click="quickExpanded = !quickExpanded"
+          >
+            {{ quickExpanded ? '收起' : `展开全部 (${activeQuickItems.length})` }}
+          </button>
+          <button
+            v-if="quickTab === 'recents' && recents.length > 0"
+            type="button"
+            class="rp-root__quick-link rp-root__quick-link--danger"
+            @click="emit('clearRecents')"
+          >
+            <Trash2 :size="12" :stroke-width="1.7" />
+            <span>清空记录</span>
+          </button>
+        </div>
+      </div>
+
+      <div v-if="visibleQuickItems.length === 0" class="rp-root__quick-empty">
+        {{
+          quickTab === 'favorites'
+            ? '暂无收藏条目，可在任意网盘目录点击地址栏星标或右键添加收藏'
+            : '暂无最近访问记录，打开任意子目录或文件后将自动出现在这里'
+        }}
+      </div>
+
+      <div v-else class="rp-root__quick-grid">
+        <div
+          v-for="item in visibleQuickItems"
+          :key="`${item.drive_id}::${item.path}`"
+          class="rp-root__quick-card"
+        >
+          <button
+            type="button"
+            class="rp-root__quick-main"
+            :title="`${item.drive_name || item.drive_title} · ${item.path}`"
+            @click="emit('openQuickAccess', item)"
+          >
+            <span class="rp-root__quick-icon" aria-hidden="true">
+              <Folder v-if="item.is_dir" :size="15" :stroke-width="1.7" />
+              <FileIcon v-else :size="15" :stroke-width="1.7" />
+            </span>
+            <span class="rp-root__quick-body">
+              <span class="rp-root__quick-name">
+                <span class="rp-root__quick-name-text">{{ item.name }}</span>
+                <Lock
+                  v-if="item.in_crypt_scope"
+                  :size="11"
+                  :stroke-width="1.8"
+                  class="rp-root__quick-lock"
+                  aria-label="加密区条目"
+                />
+              </span>
+              <span class="rp-root__quick-meta">
+                {{ item.drive_name || item.drive_title }} · {{ item.path }}
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            class="rp-root__quick-remove"
+            :aria-label="quickTab === 'favorites' ? `取消收藏 ${item.name}` : `移除最近访问 ${item.name}`"
+            :title="quickTab === 'favorites' ? '取消收藏' : '从最近访问移除'"
+            @click.stop="quickTab === 'favorites' ? emit('removeFavorite', item) : emit('removeRecent', item)"
+          >
+            <X :size="13" :stroke-width="1.8" />
           </button>
         </div>
       </div>
@@ -691,6 +831,204 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   background-color: var(--color-bg-tertiary);
   box-shadow: var(--shadow-xs);
   flex-shrink: 0;
+}
+
+.rp-root__quick {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  box-shadow: var(--shadow-xs);
+  flex-shrink: 0;
+}
+
+.rp-root__quick-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rp-root__quick-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.125rem;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-segment-bg);
+}
+
+.rp-root__quick-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3125rem;
+  min-height: 1.75rem;
+  padding: 0 var(--space-2);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-secondary);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-press),
+    color var(--dur-fast) var(--ease-press);
+}
+
+.rp-root__quick-tab:hover {
+  color: var(--color-label-primary);
+}
+
+.rp-root__quick-tab--active {
+  background-color: var(--color-segment-active);
+  color: var(--color-label-primary);
+  box-shadow: var(--shadow-xs);
+}
+
+.rp-root__quick-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-root__quick-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-height: 1.625rem;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-separator);
+  border-radius: var(--radius-xs);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-secondary);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rp-root__quick-link:hover {
+  background-color: var(--color-bg-hover);
+  color: var(--color-label-primary);
+}
+
+.rp-root__quick-link--danger:hover {
+  color: var(--color-red-text);
+  border-color: var(--color-red);
+}
+
+.rp-root__quick-empty {
+  padding: var(--space-2) 0;
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+}
+
+.rp-root__quick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(14.5rem, 1fr));
+  gap: var(--space-2);
+}
+
+.rp-root__quick-card {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.25rem 0.25rem 0.25rem 0.375rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+  transition: border-color var(--dur-fast) var(--ease-press),
+    background-color var(--dur-fast) var(--ease-press);
+}
+
+.rp-root__quick-card:hover {
+  border-color: var(--color-separator-strong);
+  background-color: var(--color-bg-hover);
+}
+
+.rp-root__quick-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0.25rem;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-root__quick-icon {
+  width: 1.875rem;
+  height: 1.875rem;
+  border-radius: var(--radius-xs);
+  background-color: var(--color-bg-tertiary);
+  border: 1px solid var(--color-separator);
+  color: var(--color-accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.rp-root__quick-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.0625rem;
+}
+
+.rp-root__quick-name {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-root__quick-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-root__quick-lock {
+  color: var(--color-green-text);
+  flex-shrink: 0;
+}
+
+.rp-root__quick-meta {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-root__quick-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.625rem;
+  height: 1.625rem;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.rp-root__quick-remove:hover {
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-red-text);
 }
 
 .rp-root__summary {

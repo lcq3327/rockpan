@@ -20,10 +20,12 @@ import {
   type DrivePermissionsDTO,
   type MountIssueHintDTO,
   type MountItem,
+  type QuickAccessItemDTO,
   type SearchHitDTO,
   type TempShareMountItem
 } from '../../api/client'
 import type { DriveTreeController } from '../../composables/useDriveTree'
+import type { QuickAccessController } from '../../composables/useQuickAccess'
 import {
   joinDriveVFSPath,
   useFileOperations,
@@ -59,6 +61,7 @@ const props = withDefaults(
     isFocused: boolean
     drives: DriveEntityDTO[]
     tree: DriveTreeController
+    quickAccess: QuickAccessController
     mounts: MountItem[]
     tempMounts: TempShareMountItem[]
     mountIssueHint?: MountIssueHintDTO | null
@@ -117,6 +120,7 @@ const allowDelete = ref(false)
 const filesMountMeta = ref<{ driveId: string; mounted: boolean; letter: string } | null>(null)
 let dirFetchSeq = 0
 let lastLoadedTabDriveKey = ''
+let lastRecordedDirKey = ''
 
 const pendingSearchJump = ref<{ driveId: string; dir: string; selectPath: string } | null>(null)
 
@@ -362,6 +366,40 @@ const isCurrentPathInCryptScope = computed(() => {
   return currentPath.value === sp || currentPath.value.startsWith(`${sp}/`)
 })
 
+const isCurrentDirFavorited = computed(() =>
+  Boolean(activeDrive.value && props.quickAccess.isFavorited(activeDrive.value.id, currentPath.value))
+)
+
+const ctxMenuIsFavorited = computed(() => {
+  const drv = activeDrive.value
+  if (!drv) return false
+  if (ctxMenu.value.mode === 'blank') {
+    return isCurrentDirFavorited.value
+  }
+  if (ctxMenu.value.entry) {
+    return props.quickAccess.isFavorited(drv.id, ctxMenu.value.entry.path)
+  }
+  return false
+})
+
+function toggleFavoriteCurrentDir() {
+  const drv = activeDrive.value
+  if (!drv) return
+  const rel = currentPath.value || '/'
+  const leaf =
+    rel === '/'
+      ? drv.name || drv.driver_title || drv.driver
+      : rel.split('/').filter(Boolean).pop() || rel
+  void props.quickAccess.toggleFavorite({
+    drive_id: drv.id,
+    path: rel,
+    name: leaf,
+    is_dir: true,
+    category: 'folder',
+    in_crypt_scope: isCurrentPathInCryptScope.value
+  })
+}
+
 const effectiveMountHint = computed(() => {
   return (
     ops.mountHintDetail.value ||
@@ -412,6 +450,23 @@ async function fetchDirectory(targetPath: string) {
     breadcrumbs.value = res.breadcrumbs ?? [{ label: activeMountRoot.value.label, path: '/' }]
     rawEntries.value = res.entries ?? []
     allowDelete.value = Boolean(res.allow_delete)
+
+    const normDir = normalizeRelPath(targetPath)
+    if (normDir !== '/') {
+      const recKey = `${drv.id}::${normDir}`
+      if (recKey !== lastRecordedDirKey) {
+        lastRecordedDirKey = recKey
+        const leaf = normDir.split('/').filter(Boolean).pop() || normDir
+        void props.quickAccess.recordVisit({
+          drive_id: drv.id,
+          path: normDir,
+          name: leaf,
+          is_dir: true,
+          category: 'folder',
+          in_crypt_scope: isCurrentPathInCryptScope.value
+        })
+      }
+    }
 
     const pending = pendingSearchJump.value
     if (
@@ -503,13 +558,23 @@ function handleEntryOpen(entry: DriveFileEntryDTO) {
       path: normalizeRelPath(entry.path)
     })
   } else {
-    previewEntry.value = entry
-    previewOpen.value = true
+    openPreviewForEntry(entry)
   }
 }
 
 function openPreviewForEntry(entry: DriveFileEntryDTO) {
   if (entry.is_dir) return
+  if (activeDrive.value) {
+    void props.quickAccess.recordVisit({
+      drive_id: activeDrive.value.id,
+      path: normalizeRelPath(entry.path),
+      name: entry.name,
+      is_dir: false,
+      category: entry.category,
+      size: entry.size,
+      in_crypt_scope: entry.in_crypt_scope
+    })
+  }
   previewEntry.value = entry
   previewOpen.value = true
 }
@@ -893,6 +958,22 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
   if (action === 'paste_into_folder' && entry?.is_dir) return void pasteClipboardToDir(entry.path)
   if (action === 'select_all') return sel.handleSelectAll()
   if (action === 'clear_selection') return sel.handleClearSelection()
+  if (action === 'toggle_favorite') {
+    if (ctxMenu.value.mode === 'blank' || !entry) {
+      toggleFavoriteCurrentDir()
+      return
+    }
+    void props.quickAccess.toggleFavorite({
+      drive_id: drv.id,
+      path: normalizeRelPath(entry.path),
+      name: entry.name,
+      is_dir: entry.is_dir,
+      category: entry.category,
+      size: entry.size,
+      in_crypt_scope: entry.in_crypt_scope
+    })
+    return
+  }
   if (action === 'properties') return openPropertiesForEntry(entry)
   if (action === 'copy_clipboard') {
     if (sel.selectedEntries.value.length === 0 && entry) {
@@ -1127,6 +1208,46 @@ async function handleSearchJump(hit: SearchHitDTO) {
   emit('navigate', { kind: 'drive', driveId: hit.drive_id, path: normalizeRelPath(targetDir) })
 }
 
+async function jumpToQuickAccess(item: QuickAccessItemDTO) {
+  const normPath = normalizeRelPath(item.path)
+  if (item.is_dir) {
+    if (
+      props.tab.location.kind === 'drive' &&
+      activeDrive.value?.id === item.drive_id &&
+      currentPath.value === normPath
+    ) {
+      filterQuery.value = ''
+      await fetchDirectory(normPath)
+      return
+    }
+    emit('navigate', { kind: 'drive', driveId: item.drive_id, path: normPath })
+    return
+  }
+
+  const targetDir = parentRelPath(normPath)
+  if (
+    props.tab.location.kind === 'drive' &&
+    activeDrive.value?.id === item.drive_id &&
+    currentPath.value === targetDir
+  ) {
+    filterQuery.value = ''
+    await fetchDirectory(targetDir)
+    sel.selectedPaths.value = [normPath]
+    const matched = rawEntries.value.find((e) => e.path === normPath)
+    if (matched && activeDrive.value) {
+      emit('selectFile', { drive: activeDrive.value, entry: matched })
+    }
+    return
+  }
+
+  pendingSearchJump.value = {
+    driveId: item.drive_id,
+    dir: targetDir,
+    selectPath: normPath
+  }
+  emit('navigate', { kind: 'drive', driveId: item.drive_id, path: targetDir })
+}
+
 function isEditableInputEl(target: EventTarget | null): boolean {
   const active = (target instanceof HTMLElement ? target : document.activeElement) as HTMLElement | null
   if (!active) return false
@@ -1311,7 +1432,8 @@ function handlePaneKeydown(ev: KeyboardEvent) {
 defineExpose({
   handleExternalDropToDrive,
   refreshIfShowingDrives,
-  hasBlockingModalOpen
+  hasBlockingModalOpen,
+  jumpToQuickAccess
 })
 
 onMounted(() => window.addEventListener('keydown', handlePaneKeydown))
@@ -1353,12 +1475,14 @@ onUnmounted(() => window.removeEventListener('keydown', handlePaneKeydown))
       :compact="isSplit"
       :pane-tag="paneTag"
       :pane-focused="isFocused"
+      :is-current-favorited="isCurrentDirFavorited"
       @open-drawer="emit('openDrawer')"
       @go-back="emit('goBack')"
       @go-forward="emit('goForward')"
       @go-up="emit('goUp')"
       @refresh="handleRefresh"
       @navigate="emit('navigate', $event)"
+      @toggle-favorite-current="toggleFavoriteCurrentDir"
       @drop-on-breadcrumb="handleBreadcrumbDrop"
       @update:filter-query="filterQuery = $event"
       @search-jump="handleSearchJump"
@@ -1373,9 +1497,15 @@ onUnmounted(() => window.removeEventListener('keydown', handlePaneKeydown))
       :is-mount-busy="ops.isMountBusy"
       :loading="loadingDrives"
       :pane-label="paneLabelPrefix"
+      :favorites="quickAccess.favorites.value"
+      :recents="quickAccess.recents.value"
       @open-drive="(id) => emit('navigate', { kind: 'drive', driveId: id, path: '/' })"
       @open-add-drive="emit('openAddDrive')"
       @open-drive-settings="(id) => emit('openDriveSettings', id)"
+      @open-quick-access="jumpToQuickAccess"
+      @remove-favorite="(it) => quickAccess.removeFavorite(it.drive_id, it.path)"
+      @remove-recent="(it) => quickAccess.removeRecent(it.drive_id, it.path)"
+      @clear-recents="quickAccess.clearRecents()"
       @toggle-mount="ops.toggleMount"
       @reveal-mount="ops.revealMount"
       @reload="emit('reload')"
@@ -1633,6 +1763,7 @@ onUnmounted(() => window.removeEventListener('keydown', handlePaneKeydown))
         :has-clipboard="Boolean(ops.clipboard.value && ops.clipboard.value.paths.length > 0)"
         :clipboard-mode="ops.clipboard.value?.mode ?? null"
         :clipboard-count="ops.clipboard.value?.paths.length ?? 0"
+        :is-favorited="ctxMenuIsFavorited"
         @close="ctxMenu.open = false"
         @action="handleMenuAction"
       />
