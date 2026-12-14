@@ -100,6 +100,7 @@ const emit = defineEmits<{
   openProperties: [payload: { drive: DriveEntityDTO; entry: DriveFileEntryDTO }]
   internalDragChange: [payload: InternalDragPayload | null]
   navigateTransfers: []
+  cloudEnqueued: []
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
 }>()
 
@@ -217,6 +218,7 @@ const ops = useFileOperations({
   },
   onNotify: (t, m) => emit('notify', t, m),
   onNavigateTransfers: () => emit('navigateTransfers'),
+  onCloudEnqueued: () => emit('cloudEnqueued'),
   onInternalDragChange: (p) => emit('internalDragChange', p)
 })
 

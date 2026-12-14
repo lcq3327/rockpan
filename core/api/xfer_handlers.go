@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -16,18 +17,19 @@ import (
 // XferTaskDTO 聚合持久化任务状态与内存实时遥测（零数据库 schema 变更）。
 type XferTaskDTO struct {
 	store.XferTask
-	SpeedBPS       int64 `json:"speed_bps"`
-	ETASec         int64 `json:"eta_sec"`
-	Reconnects     int   `json:"reconnects"`
-	SequentialPlay bool  `json:"sequential_play"`
-	Playable       bool  `json:"playable"`
-	PlayableBytes  int64 `json:"playable_bytes"`
-	TailPrefetched bool  `json:"tail_prefetched"`
-	ActiveChunks    int   `json:"active_chunks"`
-	DoneChunks      int   `json:"done_chunks"`
-	TotalChunks     int   `json:"total_chunks"`
-	LimitBPS        int64 `json:"limit_bps,omitempty"`
-	PausedByNetwork bool  `json:"paused_by_network,omitempty"`
+	SpeedBPS        int64  `json:"speed_bps"`
+	ETASec          int64  `json:"eta_sec"`
+	Reconnects      int    `json:"reconnects"`
+	SequentialPlay  bool   `json:"sequential_play"`
+	Playable        bool   `json:"playable"`
+	PlayableBytes   int64  `json:"playable_bytes"`
+	TailPrefetched  bool   `json:"tail_prefetched"`
+	ActiveChunks    int    `json:"active_chunks"`
+	DoneChunks      int    `json:"done_chunks"`
+	TotalChunks     int    `json:"total_chunks"`
+	LimitBPS        int64  `json:"limit_bps,omitempty"`
+	PausedByNetwork bool   `json:"paused_by_network,omitempty"`
+	Stage           string `json:"stage,omitempty"`
 }
 
 func (s *Server) handleListXferTasks(w http.ResponseWriter, r *http.Request) {
@@ -74,6 +76,7 @@ func (s *Server) handleListXferTasks(w http.ResponseWriter, r *http.Request) {
 			TotalChunks:     totC,
 			LimitBPS:        limitBPS,
 			PausedByNetwork: pausedByNet,
+			Stage:           tel.Stage,
 		}
 	}
 	speedTier := xfer.SpeedTierNormal
@@ -137,6 +140,7 @@ func (s *Server) handleCreateXferTask(w http.ResponseWriter, r *http.Request) {
 		Playable:       tel.Playable,
 		PlayableBytes:  tel.PlayableBytes,
 		TailPrefetched: tel.TailPrefetched,
+		Stage:          tel.Stage,
 	})
 }
 
@@ -276,5 +280,146 @@ func (s *Server) handleSetXferSpeedTier(w http.ResponseWriter, r *http.Request) 
 		"multiplier":           xfer.SpeedTierMultiplier(norm),
 		"active_chunk_workers": activeWorkers,
 		"options":              xfer.AllSpeedTierOptions(),
+	})
+}
+
+func (s *Server) handleCreateCloudXferBatch(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Xfer == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "传输引擎未启用")
+		return
+	}
+	if s.cfg.VFS == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统尚未初始化")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), vfsBrowserListTimeout)
+	defer cancel()
+
+	var req struct {
+		SrcPaths   []string `json:"src_paths"`
+		DstDir     string   `json:"dst_dir"`
+		Mode       string   `json:"mode"`
+		OnConflict string   `json:"on_conflict"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "跨盘迁移请求参数格式非法")
+		return
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode != "copy" && mode != "move" {
+		writeJSONError(w, http.StatusBadRequest, "跨盘迁移模式必须为 copy 或 move")
+		return
+	}
+	if len(req.SrcPaths) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "请至少选择一个源云端文件或文件夹")
+		return
+	}
+	if hasDotDotSegment(req.DstDir) {
+		writeJSONError(w, http.StatusBadRequest, "目标云端路径包含非法越界段 (..)")
+		return
+	}
+	cleanDst := normalizeBrowserVFSPath(req.DstDir)
+	if cleanDst == "/" {
+		writeJSONError(w, http.StatusBadRequest, "不能直接写入虚拟根目录，请选择具体目标网盘")
+		return
+	}
+	for _, src := range req.SrcPaths {
+		if hasDotDotSegment(src) {
+			writeJSONError(w, http.StatusBadRequest, "源云端路径包含非法越界段 (..)")
+			return
+		}
+	}
+
+	allowDelete := s.isVFSDeleteAllowed(ctx)
+	if mode == "move" && !allowDelete {
+		writeJSONErrorWithCode(w, http.StatusForbidden, "delete_gate_disabled", "跨盘移动需要删除源文件，请先开启「云端删除保护开关」")
+		return
+	}
+
+	res, err := s.cfg.Xfer.EnqueueCloudBatch(ctx, xfer.CloudBatchOptions{
+		SrcPaths:       req.SrcPaths,
+		DstDir:         cleanDst,
+		Move:           mode == "move",
+		ConflictPolicy: strings.TrimSpace(req.OnConflict),
+		AllowDelete:    allowDelete,
+	})
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+
+	s.RecordAuditEvent("", "xfer", "cloud_batch_"+mode, cleanDst, 0, nil, fmt.Sprintf("batch=%s count=%d", res.BatchID, res.EnqueuedCount))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"batch_id":        res.BatchID,
+		"mode":            res.Mode,
+		"conflict_policy": res.ConflictPolicy,
+		"enqueued_count":  res.EnqueuedCount,
+		"created_dirs":    res.CreatedDirs,
+		"skipped_count":   res.SkippedCount,
+		"tasks":           res.Tasks,
+	})
+}
+
+func (s *Server) handleGetCloudXferSettings(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	policy := "rename"
+	threshold := xfer.DefaultCloudStageThreshold
+	if s.cfg.Xfer != nil {
+		policy = s.cfg.Xfer.GetCloudConflictPolicy(ctx)
+		threshold = s.cfg.Xfer.CloudStageThreshold()
+	} else if s.cfg.Store != nil {
+		if saved, err := s.cfg.Store.GetPref(ctx, xfer.PrefXferCloudConflictPolicy); err == nil {
+			if norm, ok := xfer.NormalizeCloudConflictPolicy(saved); ok {
+				policy = norm
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"default_conflict_policy": policy,
+		"stage_threshold_bytes":   threshold,
+	})
+}
+
+func (s *Server) handleSetCloudXferSettings(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	var req struct {
+		DefaultConflictPolicy string `json:"default_conflict_policy"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "跨盘设置参数格式非法")
+		return
+	}
+	rawPolicy := strings.TrimSpace(req.DefaultConflictPolicy)
+	norm, ok := xfer.NormalizeCloudConflictPolicy(rawPolicy)
+	if rawPolicy == "" || !ok {
+		writeJSONError(w, http.StatusBadRequest, "不支持的冲突策略（仅允许 rename / skip / overwrite）")
+		return
+	}
+
+	threshold := xfer.DefaultCloudStageThreshold
+	if s.cfg.Xfer != nil {
+		var err error
+		norm, err = s.cfg.Xfer.SetCloudConflictPolicy(ctx, norm)
+		if err != nil {
+			writeJSONError(w, errs.HTTPStatus(err), err.Error())
+			return
+		}
+		threshold = s.cfg.Xfer.CloudStageThreshold()
+	} else if s.cfg.Store != nil {
+		if err := s.cfg.Store.SetPref(ctx, xfer.PrefXferCloudConflictPolicy, norm); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	s.RecordAuditEvent("", "xfer", "set_cloud_conflict_policy", "/", 0, nil, "policy="+norm)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"default_conflict_policy": norm,
+		"stage_threshold_bytes":   threshold,
 	})
 }

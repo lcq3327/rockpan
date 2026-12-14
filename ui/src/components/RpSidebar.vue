@@ -8,10 +8,8 @@ import {
   HardDrive,
   Layers,
   Lock,
-  Minimize2,
   PanelLeftClose,
   PanelLeftOpen,
-  Pin,
   Plus,
   RefreshCw,
   Settings,
@@ -40,8 +38,6 @@ const props = withDefaults(
     drawerOpen?: boolean
     internalDrag?: InternalDragPayload | null
     vaultProtected?: boolean
-    desktopBridgeReady?: boolean
-    minimizeToTray?: boolean
     appVersion?: string
     appCommit?: string
   }>(),
@@ -53,8 +49,6 @@ const props = withDefaults(
     drawerOpen: false,
     internalDrag: null,
     vaultProtected: false,
-    desktopBridgeReady: false,
-    minimizeToTray: false,
     appVersion: 'v2.2.3',
     appCommit: ''
   }
@@ -69,8 +63,6 @@ const emit = defineEmits<{
   toggleCollapse: []
   closeDrawer: []
   lockVault: []
-  toggleMinimizeToTray: []
-  enterMiniMode: []
   dropOnTreeTarget: [payload: TreeDropTargetPayload]
   dropForbidden: [reason: string]
 }>()
@@ -649,6 +641,29 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
     <footer class="rp-sidebar__footer">
       <button
         type="button"
+        class="rp-sidebar__item"
+        :class="{ 'rp-sidebar__item--active': active === 'settings' }"
+        title="系统设置"
+        @click="handleNavClick('settings')"
+      >
+        <Settings :size="16" :stroke-width="1.6" />
+        <span v-if="drawerMode || !collapsed" class="rp-sidebar__item-text">设置</span>
+      </button>
+
+      <div v-if="vaultProtected" class="rp-sidebar__util-row">
+        <button
+          type="button"
+          class="rp-sidebar__util-btn"
+          aria-label="立即锁定保险箱"
+          title="锁定保险箱（清零内存密钥并卸载盘符）"
+          @click="emit('lockVault')"
+        >
+          <Lock :size="15" :stroke-width="1.6" />
+        </button>
+      </div>
+
+      <button
+        type="button"
         class="rp-sidebar__speed-pill rp-tabular"
         title="点击查看实时传输详情"
         :aria-label="!drawerMode && collapsed ? '查看实时传输详情' : undefined"
@@ -661,52 +676,6 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
         </template>
         <ArrowUpDown v-else :size="15" :stroke-width="1.6" />
       </button>
-
-      <button
-        type="button"
-        class="rp-sidebar__item"
-        :class="{ 'rp-sidebar__item--active': active === 'settings' }"
-        title="系统设置"
-        @click="handleNavClick('settings')"
-      >
-        <Settings :size="16" :stroke-width="1.6" />
-        <span v-if="drawerMode || !collapsed" class="rp-sidebar__item-text">设置</span>
-      </button>
-
-      <div v-if="vaultProtected || desktopBridgeReady" class="rp-sidebar__util-row">
-        <button
-          v-if="vaultProtected"
-          type="button"
-          class="rp-sidebar__util-btn"
-          aria-label="立即锁定保险箱"
-          title="锁定保险箱（清零内存密钥并卸载盘符）"
-          @click="emit('lockVault')"
-        >
-          <Lock :size="15" :stroke-width="1.6" />
-        </button>
-        <template v-if="desktopBridgeReady">
-          <button
-            type="button"
-            class="rp-sidebar__util-btn"
-            :class="{ 'rp-sidebar__util-btn--active': minimizeToTray }"
-            :aria-pressed="minimizeToTray"
-            aria-label="关闭按钮最小化到系统托盘"
-            :title="minimizeToTray ? '关闭时最小化到托盘（已开启）' : '关闭时直接退出（点击改为最小化到托盘）'"
-            @click="emit('toggleMinimizeToTray')"
-          >
-            <Pin :size="15" :stroke-width="1.6" />
-          </button>
-          <button
-            type="button"
-            class="rp-sidebar__util-btn"
-            aria-label="切换为迷你网速悬浮窗"
-            title="切换迷你网速窗"
-            @click="emit('enterMiniMode')"
-          >
-            <Minimize2 :size="15" :stroke-width="1.6" />
-          </button>
-        </template>
-      </div>
     </footer>
   </aside>
 </template>
@@ -1211,7 +1180,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   font-size: var(--text-caption);
   font-weight: 600;
   cursor: pointer;
-  margin-bottom: 0.125rem;
+  margin-top: 0.125rem;
 }
 
 .rp-sidebar__speed-pill:hover {

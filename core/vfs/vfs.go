@@ -535,6 +535,104 @@ func (v *VFS) MoveOrRename(ctx context.Context, oldVFSPath, newVFSPath string) e
 	return nil
 }
 
+// StagingDir 返回 VFS 本地临时暂存根目录。
+func (v *VFS) StagingDir() string {
+	if v == nil {
+		return ""
+	}
+	return v.stagingDir
+}
+
+// IsZeroBytePlaceholder 判断指定虚拟路径当前是否为受控的 0 字节本地占位文件。
+func (v *VFS) IsZeroBytePlaceholder(vfsPath string) (time.Time, bool) {
+	if v == nil {
+		return time.Time{}, false
+	}
+	cleanP := cleanVFSPath(vfsPath)
+	if cleanP == "/" {
+		return time.Time{}, false
+	}
+	binding, cloudPath, err := v.Resolve(cleanP)
+	if err != nil {
+		return time.Time{}, false
+	}
+	ph, ok := v.getPlaceholder(binding.Mount.VFSPath, cloudPath)
+	if !ok {
+		return time.Time{}, false
+	}
+	return ph.modTime, true
+}
+
+// PutStream 将读取流直接写入目标虚拟路径（不强制落本地 .part 临时文件），统一处理只读拦截、覆盖预删、0B 占位回退及父目录缓存失效。
+func (v *VFS) PutStream(
+	ctx context.Context,
+	vfsPath string,
+	r io.Reader,
+	size int64,
+	modTime time.Time,
+	preDeleteOnOverwrite bool,
+) error {
+	if v == nil {
+		return errs.Wrap(errs.ErrNotSupported, "vfs", "put_stream", nil)
+	}
+	cleanP := cleanVFSPath(vfsPath)
+	if cleanP == "/" {
+		return errs.Wrap(errs.ErrPermission, "vfs", "put_stream", nil)
+	}
+	binding, cloudPath, err := v.Resolve(cleanP)
+	if err != nil {
+		return err
+	}
+	mp := binding.Mount.VFSPath
+	if cleanP == mp {
+		return errs.Wrap(errs.ErrIsDir, "vfs", "put_stream", nil)
+	}
+	if binding.Mount.ReadOnly {
+		return errs.WrapWithDetail(errs.ErrPermission, binding.Driver.DriverName(), "put_stream", "read_only_mount", "目标网盘挂载点为只读模式，禁止写入", nil)
+	}
+
+	existedRemote := false
+	if preDeleteOnOverwrite {
+		if existEnt, stErr := v.Stat(ctx, cleanP); stErr == nil {
+			if existEnt.IsDir {
+				return errs.WrapWithDetail(errs.ErrIsDir, "vfs", "put_stream", "target_is_dir", "目标位置已是文件夹，无法覆盖为文件", nil)
+			}
+			_, wasPH := v.getPlaceholder(mp, cloudPath)
+			existedRemote = !wasPH
+			if RequiresPreDeleteOnOverwrite(binding.Driver) {
+				if rmErr := v.Remove(ctx, cleanP); rmErr != nil {
+					return rmErr
+				}
+				existedRemote = false
+			}
+		} else if !errors.Is(stErr, errs.ErrNotFound) {
+			return stErr
+		}
+	}
+
+	if modTime.IsZero() {
+		modTime = v.nowFn()
+	}
+	parentCloud := stdpath.Dir(cloudPath)
+	cloudName := stdpath.Base(cloudPath)
+
+	putErr := binding.Driver.Put(ctx, parentCloud, cloudName, r, size, modTime)
+	if putErr == nil {
+		v.deletePlaceholder(mp, cloudPath)
+		v.cache.invalidateSubtree(mp, parentCloud)
+		return nil
+	}
+	if size == 0 && errors.Is(putErr, errs.ErrNotSupported) {
+		if existedRemote {
+			_ = v.Remove(ctx, cleanP)
+		}
+		v.setPlaceholder(mp, cloudPath, modTime)
+		v.cache.invalidateSubtree(mp, parentCloud)
+		return nil
+	}
+	return putErr
+}
+
 func (v *VFS) setPlaceholder(mp, cloudPath string, modTime time.Time) {
 	now := v.nowFn()
 	if modTime.IsZero() {

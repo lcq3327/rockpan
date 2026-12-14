@@ -63,6 +63,8 @@ type Config struct {
 	DiskSpaceReserve    int64
 	TailPrefetchBytes   int64
 	FreeSpaceFn         func(dir string) (uint64, error)
+	CloudStageThreshold int64
+	CloudStagingDir     string
 }
 
 // EnqueueOptions 定义单文件传输任务入队参数。
@@ -96,6 +98,8 @@ type Engine struct {
 	diskReserve         int64
 	tailPrefetch        int64
 	freeSpaceFn         func(dir string) (uint64, error)
+	cloudStageThreshold int64
+	cloudStagingDir     string
 
 	wakeCh chan struct{}
 	stopCh chan struct{}
@@ -172,6 +176,18 @@ func NewEngine(cfg Config) *Engine {
 	if !ok {
 		initTier = SpeedTierNormal
 	}
+	stageThresh := cfg.CloudStageThreshold
+	if stageThresh <= 0 {
+		stageThresh = DefaultCloudStageThreshold
+	}
+	cloudStageDir := strings.TrimSpace(cfg.CloudStagingDir)
+	if cloudStageDir == "" {
+		if cfg.VFS != nil && strings.TrimSpace(cfg.VFS.StagingDir()) != "" {
+			cloudStageDir = filepath.Join(cfg.VFS.StagingDir(), "cloud-xfer")
+		} else {
+			cloudStageDir = filepath.Join(os.TempDir(), "rockpan-cloud-xfer")
+		}
+	}
 
 	eng := &Engine{
 		st:                  cfg.Store,
@@ -186,6 +202,8 @@ func NewEngine(cfg Config) *Engine {
 		diskReserve:         reserve,
 		tailPrefetch:        tailBytes,
 		freeSpaceFn:         freeFn,
+		cloudStageThreshold: stageThresh,
+		cloudStagingDir:     cloudStageDir,
 		wakeCh:              make(chan struct{}, 1),
 		stopCh:              make(chan struct{}),
 		running:             make(map[string]*runningEntry),
@@ -477,8 +495,11 @@ func (e *Engine) DeleteTask(ctx context.Context, taskID string, deleteTemp bool)
 		}
 	}
 
-	if deleteTemp && t.Direction == "download" && t.LocalPath != "" && t.Status != "done" {
+	if deleteTemp && t.LocalPath != "" && t.Status != "done" {
 		_ = os.Remove(t.LocalPath + ".part")
+		if t.Direction == DirectionCloudCopy || t.Direction == DirectionCloudMove {
+			_ = os.Remove(t.LocalPath)
+		}
 	}
 	e.deleteRuntime(taskID)
 	e.deleteChunkStats(taskID)
@@ -743,12 +764,24 @@ func (e *Engine) pickAndExecuteOne() bool {
 	}
 	var runErr error
 	for attempt := 1; attempt <= pickedMaxRetries; attempt++ {
-		if picked.Direction == "download" {
+		switch picked.Direction {
+		case "download":
 			runErr = e.executeDownload(taskCtx, *picked, entry)
-		} else {
+		case DirectionCloudCopy, DirectionCloudMove:
+			runErr = e.executeCloudTransfer(taskCtx, *picked, entry)
+		default:
 			runErr = e.executeUpload(taskCtx, *picked, entry)
 		}
-		if runErr == nil || errors.Is(runErr, errTaskPaused) || errors.Is(runErr, errs.ErrQuotaExceeded) || taskCtx.Err() != nil {
+		if runErr == nil ||
+			errors.Is(runErr, errTaskPaused) ||
+			errors.Is(runErr, errs.ErrQuotaExceeded) ||
+			errors.Is(runErr, errs.ErrPermission) ||
+			errors.Is(runErr, errs.ErrConflict) ||
+			errors.Is(runErr, errs.ErrNotFound) ||
+			errors.Is(runErr, errs.ErrIsDir) ||
+			errors.Is(runErr, errs.ErrNotDir) ||
+			errors.Is(runErr, errs.ErrNotSupported) ||
+			taskCtx.Err() != nil {
 			break
 		}
 		if attempt < pickedMaxRetries {
@@ -800,13 +833,30 @@ func (e *Engine) pickAndExecuteOne() bool {
 }
 
 func (e *Engine) executeDownload(ctx context.Context, task store.XferTask, entry *runningEntry) error {
+	rt := e.markTaskActive(task.ID, "download")
+	defer e.markTaskInactive(task.ID)
+	return e.downloadToLocalFile(ctx, task, entry, rt, nil)
+}
+
+func (e *Engine) downloadToLocalFile(
+	ctx context.Context,
+	task store.XferTask,
+	entry *runningEntry,
+	rt *taskRuntime,
+	onProgress func(done, total int64),
+) error {
 	if err := os.MkdirAll(filepath.Dir(task.LocalPath), 0o700); err != nil {
 		return err
 	}
 	partPath := task.LocalPath + ".part"
 
-	rt := e.markTaskActive(task.ID, "download")
-	defer e.markTaskInactive(task.ID)
+	reportProgress := func(d, tot int64) {
+		if onProgress != nil {
+			onProgress(d, tot)
+		} else {
+			e.persistProgress(task.ID, d, tot)
+		}
+	}
 
 	rt.mu.RLock()
 	seqPlay := rt.sequentialPlay
@@ -837,7 +887,7 @@ func (e *Engine) executeDownload(ctx context.Context, task store.XferTask, entry
 	}
 
 	if !seqPlay && total >= e.multiChunkThreshold && lk.OpenRange != nil && e.st != nil {
-		if usedMulti, mErr := e.tryMultiChunkDownload(ctx, task, entry, rt, lk, total, partPath); usedMulti {
+		if usedMulti, mErr := e.tryMultiChunkDownload(ctx, task, entry, rt, lk, total, partPath, onProgress); usedMulti {
 			return mErr
 		}
 	}
@@ -885,7 +935,7 @@ func (e *Engine) executeDownload(ctx context.Context, task store.XferTask, entry
 				rt.playableBytes = total
 				rt.mu.Unlock()
 			}
-			e.persistProgress(task.ID, total, total)
+			reportProgress(total, total)
 			return nil
 		}
 	}
@@ -936,7 +986,7 @@ func (e *Engine) executeDownload(ctx context.Context, task store.XferTask, entry
 				rt.tailLen = tLen
 				rt.mu.Unlock()
 				e.recordBytes(task.ID, tLen)
-				e.persistProgress(task.ID, writeOff+tLen, total)
+				reportProgress(writeOff+tLen, total)
 			} else if int64(len(tailBuf)) > tLen {
 				// 服务端忽略 Range 回退 200 全量流时，安全降级为从偏移 0 开始的纯顺序流。
 				rangeSupported = false
@@ -956,7 +1006,7 @@ func (e *Engine) executeDownload(ctx context.Context, task store.XferTask, entry
 	if tailPrefetched {
 		initialDone += tailLen
 	}
-	e.persistProgress(task.ID, initialDone, total)
+	reportProgress(initialDone, total)
 
 	buf := make([]byte, 128*1024)
 	lastFlush := time.Now()
@@ -1040,7 +1090,7 @@ func (e *Engine) executeDownload(ctx context.Context, task store.XferTask, entry
 					doneBytes += tailLen
 				}
 				if time.Since(lastFlush) >= 300*time.Millisecond {
-					e.persistProgress(task.ID, doneBytes, total)
+					reportProgress(doneBytes, total)
 					lastFlush = time.Now()
 				}
 			}
@@ -1092,7 +1142,7 @@ func (e *Engine) executeDownload(ctx context.Context, task store.XferTask, entry
 		rt.playableBytes = writeOff
 		rt.mu.Unlock()
 	}
-	e.persistProgress(task.ID, finalDone, total)
+	reportProgress(finalDone, total)
 	return nil
 }
 

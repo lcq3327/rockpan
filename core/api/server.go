@@ -455,6 +455,12 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleCreateXferTask(w, r)
 	case path == "/api/xfer/batch" && r.Method == http.MethodPost:
 		s.handleCreateXferBatch(w, r)
+	case path == "/api/xfer/cloud-batch" && r.Method == http.MethodPost:
+		s.handleCreateCloudXferBatch(w, r)
+	case path == "/api/xfer/cloud-settings" && r.Method == http.MethodGet:
+		s.handleGetCloudXferSettings(w, r)
+	case path == "/api/xfer/cloud-settings" && r.Method == http.MethodPost:
+		s.handleSetCloudXferSettings(w, r)
 	case strings.HasPrefix(path, "/api/xfer/tasks/") && strings.HasSuffix(path, "/pause") && r.Method == http.MethodPost:
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/xfer/tasks/"), "/pause")
 		s.handlePauseXferTask(w, r, id)

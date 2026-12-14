@@ -53,6 +53,7 @@ export function useFileOperations(options: {
   onTreeMutated: (driveId: string, dirPath?: string) => void
   onNotify: (tone: 'info' | 'success' | 'warn' | 'error', msg: string) => void
   onNavigateTransfers: () => void
+  onCloudEnqueued?: () => void
   onInternalDragChange: (payload: InternalDragPayload | null) => void
 }) {
   const clipboard = ref<CloudClipboardState | null>(null)
@@ -233,6 +234,73 @@ export function useFileOperations(options: {
       }
     } catch (err) {
       options.onNotify('error', err instanceof Error ? err.message : '解析云端路径失败')
+      return
+    }
+
+    // 跨网盘复制/移动统一切入后台异步迁移队列，避免大文件或海量目录操作阻塞界面。
+    if (srcDrv.id !== opts.targetDrive.id) {
+      const srcVFSPaths: string[] = []
+      for (const relPath of opts.paths) {
+        const normSrcRel = relPath.startsWith('/') ? relPath : `/${relPath}`
+        const srcVFS = joinDriveVFSPath(srcRootVFS, normSrcRel)
+        if (dstDirVFS === srcVFS || dstDirVFS.startsWith(`${srcVFS}/`)) {
+          options.onNotify(
+            'error',
+            `不能将「${leafNameOf(normSrcRel)}」移动或复制到其自身或子目录中`
+          )
+          return
+        }
+        srcVFSPaths.push(srcVFS)
+      }
+
+      try {
+        const batchRes = await api.createCloudXferBatch({
+          src_paths: srcVFSPaths,
+          dst_dir: dstDirVFS,
+          mode: opts.mode
+        })
+        if (opts.fromClipboardCut) {
+          clipboard.value = null
+        }
+        internalDrag.value = null
+        options.onInternalDragChange(null)
+
+        if (batchRes.created_dirs > 0) {
+          options.onTreeMutated(opts.targetDrive.id, opts.targetRelDir || '/')
+        }
+        options.onCloudEnqueued?.()
+
+        const verb = opts.mode === 'move' ? '移动' : '复制'
+        if (batchRes.enqueued_count > 0) {
+          options.onNotify(
+            'success',
+            `已将 ${batchRes.enqueued_count} 个文件加入后台跨盘${verb}队列，可在「传输与备份」查看进度`
+          )
+        } else if (batchRes.created_dirs > 0) {
+          options.onNotify('success', `已完成 ${batchRes.created_dirs} 个跨盘文件夹${verb}`)
+        } else if (batchRes.skipped_count > 0) {
+          options.onNotify('info', `已跳过 ${batchRes.skipped_count} 项同名条目`)
+        } else {
+          options.onNotify('info', `跨盘${verb}请求已提交`)
+        }
+
+        if (
+          batchRes.created_dirs > 0 &&
+          (options.activeDrive.value?.id === srcDrv.id ||
+            options.activeDrive.value?.id === opts.targetDrive.id)
+        ) {
+          await options.onRefreshDirectory(options.currentPath.value, false)
+        }
+      } catch (err) {
+        if (err instanceof APIError && err.code === 'delete_gate_disabled') {
+          options.onNotify(
+            'warn',
+            err.message || '跨盘移动需要删除源文件，请先到设置或删除确认框开启「云端删除保护开关」'
+          )
+          return
+        }
+        options.onNotify('error', err instanceof Error ? err.message : '提交跨盘迁移任务失败')
+      }
       return
     }
 

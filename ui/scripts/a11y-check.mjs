@@ -281,12 +281,16 @@ function buildApiMockPayload(pathname) {
     return {
       tasks: [
         { id: 'xf-1', account_id: 'acc-baidu-1', direction: 'download', local_path: 'D:\\Downloads\\示例视频.mp4', vfs_path: '/baidu-1/示例宣传短片.mp4', total_bytes: 536870912, done_bytes: 268435456, status: 'running', err_msg: '', speed_bps: 10485760, eta_sec: 25, reconnects: 0, playable: true, sequential_play: true, active_chunks: 4, updated_at: nowSec },
+        { id: 'xf-3', account_id: 'acc-quark-1', direction: 'cloud_copy', local_path: '', src_vfs_path: '/baidu-1/设计方案.zip', vfs_path: '/quark-1/设计方案.zip', conflict_policy: 'rename', batch_id: 'cb-demo1', stage: 'streaming', total_bytes: 20971520, done_bytes: 10485760, status: 'running', err_msg: '', speed_bps: 5242880, eta_sec: 2, updated_at: nowSec },
         { id: 'xf-2', account_id: 'acc-quark-1', direction: 'upload', local_path: 'D:\\Docs\\设计规范.pdf', vfs_path: '/quark-1/设计规范.pdf', total_bytes: 4280320, done_bytes: 4280320, status: 'done', err_msg: '', updated_at: nowSec - 600 }
       ],
-      summary: { total_download_bps: 10485760, total_upload_bps: 0, active_count: 1 },
+      summary: { total_download_bps: 15728640, total_upload_bps: 5242880, active_downloads: 2, active_uploads: 1 },
       speed_tier: 'normal',
       active_chunk_workers: 4
     }
+  }
+  if (pathname === '/api/xfer/cloud-settings') {
+    return { default_conflict_policy: 'rename', stage_threshold_bytes: 52428800 }
   }
   if (pathname === '/api/backup/jobs') {
     return {

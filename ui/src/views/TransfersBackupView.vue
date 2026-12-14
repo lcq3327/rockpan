@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
+  ArrowLeftRight,
   ArrowUpFromLine,
   FolderOpen,
   FolderSync,
@@ -18,6 +19,7 @@ import {
   api,
   type AccountItem,
   type BackupJobItem,
+  type CloudConflictPolicy,
   type DriveEntityDTO,
   type MountItem,
   type NetworkPolicyDTO,
@@ -72,9 +74,17 @@ const networkPolicy = ref<NetworkPolicyDTO>({
   blocked: false
 })
 const networkPolicyBusy = ref(false)
+const cloudConflictPolicy = ref<CloudConflictPolicy>('rename')
+const cloudConflictBusy = ref(false)
 const limitTargetTask = ref<XferTaskItem | null>(null)
 const taskLimitKBs = ref(0)
 const taskLimitBusy = ref(false)
+
+const cloudConflictOptions: SegmentedOption[] = [
+  { value: 'rename', label: '自动重命名' },
+  { value: 'skip', label: '跳过同名' },
+  { value: 'overwrite', label: '覆盖目标' }
+]
 
 const speedTierOptions: SegmentedOption[] = [
   { value: 'eco', label: '省流 ×0.5' },
@@ -269,11 +279,12 @@ function formatNetworkStatusLabel(pol: NetworkPolicyDTO): string {
 async function loadData(silent = false) {
   if (!silent) loading.value = true
   try {
-    const [tRes, bRes, limRes, polRes] = await Promise.all([
+    const [tRes, bRes, limRes, polRes, cloudRes] = await Promise.all([
       api.listXferTasks(),
       api.listBackupJobs(),
       api.getXferLimits().catch(() => null),
-      api.getNetworkPolicy().catch(() => null)
+      api.getNetworkPolicy().catch(() => null),
+      api.getCloudXferSettings().catch(() => null)
     ])
     const taskList = Array.isArray(tRes?.tasks) ? tRes.tasks : []
     const jobList = Array.isArray(bRes?.jobs) ? bRes.jobs : []
@@ -297,6 +308,9 @@ async function loadData(silent = false) {
         paused_by_network: Boolean(polRes.paused_by_network),
         blocked: Boolean(polRes.blocked ?? polRes.paused_by_network)
       }
+    }
+    if (cloudRes?.default_conflict_policy) {
+      cloudConflictPolicy.value = cloudRes.default_conflict_policy
     }
     emit('activeCount', runningOrQueuedCount.value)
     emit('telemetry', {
@@ -419,6 +433,26 @@ async function handleToggleWifiOnly(enabled: boolean) {
     emit('notify', 'error', err instanceof Error ? err.message : '切换仅 Wi-Fi 守卫失败')
   } finally {
     networkPolicyBusy.value = false
+  }
+}
+
+async function handleChangeCloudConflictPolicy(val: string) {
+  const next = val as CloudConflictPolicy
+  if (cloudConflictBusy.value || next === cloudConflictPolicy.value) return
+  cloudConflictBusy.value = true
+  try {
+    const res = await api.setCloudXferSettings(next)
+    cloudConflictPolicy.value = res.default_conflict_policy
+    const labelMap: Record<CloudConflictPolicy, string> = {
+      rename: '自动重命名（保留双方文件）',
+      skip: '自动跳过同名文件',
+      overwrite: '覆盖已有目标文件'
+    }
+    emit('notify', 'success', `跨盘迁移默认冲突策略已设为：${labelMap[res.default_conflict_policy]}`)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '更新跨盘冲突策略失败')
+  } finally {
+    cloudConflictBusy.value = false
   }
 }
 
@@ -778,7 +812,11 @@ async function executeDeleteTask(t: XferTaskItem, deleteTemp: boolean) {
     emit(
       'notify',
       'info',
-      deleteTemp ? '已删除任务并清理本地 .part 临时文件' : '已移除任务记录（保留本地 .part 断点）'
+      !t.local_path && isCloudTransferTask(t)
+        ? '已取消并移除跨盘传输任务'
+        : deleteTemp
+          ? '已删除任务并清理本地 .part 临时文件'
+          : '已移除任务记录（保留本地 .part 断点）'
     )
     await loadData(true)
   } catch (err) {
@@ -839,6 +877,38 @@ function progressPercent(t: XferTaskItem): number {
   return Math.min(100, Math.round((t.done_bytes / t.total_bytes) * 100))
 }
 
+function isCloudTransferTask(t: XferTaskItem): boolean {
+  return t.direction === 'cloud_copy' || t.direction === 'cloud_move'
+}
+
+function directionLabel(dir: XferTaskItem['direction']): string {
+  switch (dir) {
+    case 'upload':
+      return '上传'
+    case 'download':
+      return '下载'
+    case 'cloud_copy':
+      return '跨盘复制'
+    case 'cloud_move':
+      return '跨盘移动'
+  }
+}
+
+function cloudStageLabel(stage?: string): string {
+  switch (stage) {
+    case 'streaming':
+      return '流式直通'
+    case 'staging_download':
+      return '暂存下载'
+    case 'uploading':
+      return '上传目标盘'
+    case 'deleting_source':
+      return '清理源文件'
+    default:
+      return '迁移中'
+  }
+}
+
 function taskTitle(t: XferTaskItem): string {
   const raw = t.direction === 'upload' ? t.local_path : t.vfs_path
   return shortLeafName(raw) || raw || t.id
@@ -846,8 +916,35 @@ function taskTitle(t: XferTaskItem): string {
 
 function taskSummaryLine(t: XferTaskItem): string {
   const pct = `${progressPercent(t)}%`
-  const driveName = readableDriveName(t.account_id, t.vfs_path)
+  const dstDrive = readableDriveName(t.account_id, t.vfs_path)
   const limitLabel = (t.limit_bps ?? 0) > 0 ? `限速 ${formatSpeed(t.limit_bps)}` : ''
+
+  if (isCloudTransferTask(t)) {
+    const srcDrive = t.src_vfs_path ? readableDriveName(undefined, t.src_vfs_path) : '源网盘'
+    const route = `${directionLabel(t.direction)} · ${srcDrive} → ${dstDrive}`
+    if (t.status === 'running') {
+      const spd = formatSpeed(t.speed_bps)
+      const eta = formatETA(t.eta_sec)
+      const parts = [route, cloudStageLabel(t.stage), spd || `${pct}`]
+      if (eta) parts.push(eta)
+      if (limitLabel) parts.push(limitLabel)
+      if ((t.active_chunks ?? 0) > 1) parts.push(`${t.active_chunks} 路分片`)
+      return parts.join(' · ')
+    }
+    if (t.status === 'queued') {
+      return limitLabel ? `${route} · ${pct} · 排队中 · ${limitLabel}` : `${route} · ${pct} · 排队中`
+    }
+    if (t.status === 'paused') {
+      const base = t.paused_by_network
+        ? `${route} · ${pct} · 仅 Wi-Fi 自动挂起`
+        : `${route} · ${pct} · 已暂停`
+      return limitLabel ? `${base} · ${limitLabel}` : base
+    }
+    if (t.status === 'done') return `${route} · ${formatBytes(t.total_bytes)} · 已完成`
+    return `${route} · ${pct} · 失败（点此查看详情）`
+  }
+
+  const driveName = dstDrive
   if (t.status === 'running') {
     const spd = formatSpeed(t.speed_bps)
     const eta = formatETA(t.eta_sec)
@@ -1036,6 +1133,25 @@ function taskSummaryLine(t: XferTaskItem): string {
           </button>
         </div>
       </div>
+
+      <div class="rp-throttle-card__cloud">
+        <div class="rp-throttle-card__wifi">
+          <div class="rp-throttle-card__title">
+            <ArrowLeftRight :size="16" :stroke-width="1.6" class="rp-speed-tier-card__icon" />
+            <span>跨盘迁移默认冲突策略</span>
+          </div>
+          <p class="rp-speed-tier-card__desc">
+            &lt;50 MiB 文件内存流式直通零落盘，≥50 MiB 自动分片暂存支持断点续传；后台遇到同名目标默认按此处策略处理。
+          </p>
+        </div>
+        <RpSegmented
+          :model-value="cloudConflictPolicy"
+          :options="cloudConflictOptions"
+          :disabled="cloudConflictBusy"
+          aria-label="选择跨盘迁移默认同名冲突策略"
+          @update:model-value="handleChangeCloudConflictPolicy"
+        />
+      </div>
     </section>
 
     <!-- 本地 -> 网盘单向增量备份规则（D-003） -->
@@ -1100,8 +1216,14 @@ function taskSummaryLine(t: XferTaskItem): string {
           @click="emit('selectTask', t)"
         >
           <div class="rp-task-item__lead" aria-hidden="true">
+            <ArrowLeftRight
+              v-if="isCloudTransferTask(t)"
+              :size="18"
+              :stroke-width="1.6"
+              class="rp-task-item__icon"
+            />
             <ArrowUpFromLine
-              v-if="t.direction === 'upload'"
+              v-else-if="t.direction === 'upload'"
               :size="18"
               :stroke-width="1.6"
               class="rp-task-item__icon"
@@ -1469,12 +1591,16 @@ function taskSummaryLine(t: XferTaskItem): string {
       @close="deleteConfirmTask = null"
     >
       <template v-if="deleteConfirmTask">
-        <p class="rp-del-sheet__desc">
+        <p v-if="isCloudTransferTask(deleteConfirmTask) && !deleteConfirmTask.local_path" class="rp-del-sheet__desc">
+          跨盘迁移任务「{{ taskTitle(deleteConfirmTask) }}」尚未完成。确认取消并移除该任务记录吗？源网盘文件不会被删除。
+        </p>
+        <p v-else class="rp-del-sheet__desc">
           任务「{{ taskTitle(deleteConfirmTask) }}」尚未完成。您可以仅移除队列记录并保留本地
           <code>.part</code> 断点文件以备后续续传，或彻底清理本地临时文件释放磁盘空间。
         </p>
         <div class="rp-del-sheet__choices">
           <button
+            v-if="!(isCloudTransferTask(deleteConfirmTask) && !deleteConfirmTask.local_path)"
             type="button"
             class="rp-btn rp-btn--ghost rp-del-sheet__btn"
             :disabled="busy"
@@ -1482,14 +1608,21 @@ function taskSummaryLine(t: XferTaskItem): string {
           >
             仅移除记录（保留 .part）
           </button>
-          <div class="rp-del-sheet__divider" />
+          <div
+            v-if="!(isCloudTransferTask(deleteConfirmTask) && !deleteConfirmTask.local_path)"
+            class="rp-del-sheet__divider"
+          />
           <button
             type="button"
             class="rp-btn rp-btn--danger-solid rp-del-sheet__btn"
             :disabled="busy"
             @click="executeDeleteTask(deleteConfirmTask, true)"
           >
-            彻底删除任务及本地 .part 临时文件
+            {{
+              isCloudTransferTask(deleteConfirmTask) && !deleteConfirmTask.local_path
+                ? '确认取消并移除任务'
+                : '彻底删除任务及本地 .part 临时文件'
+            }}
           </button>
         </div>
       </template>
@@ -1509,7 +1642,7 @@ function taskSummaryLine(t: XferTaskItem): string {
       <template v-if="limitTargetTask">
         <p class="rp-del-sheet__desc">
           为「{{ taskTitle(limitTargetTask) }}」（{{
-            limitTargetTask.direction === 'upload' ? '上传' : '下载'
+            directionLabel(limitTargetTask.direction)
           }}）设定独立速率上限。设为 0 时跟随全局限速，实际速率取单任务与全局中的较小值。
         </p>
 
@@ -1997,6 +2130,16 @@ function taskSummaryLine(t: XferTaskItem): string {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-separator);
+}
+
+.rp-throttle-card__cloud {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
   padding-top: var(--space-2);
   border-top: 1px solid var(--color-separator);
 }

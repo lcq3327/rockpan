@@ -275,7 +275,15 @@ func (e *Engine) tryMultiChunkDownload(
 	lk *driver.ResolvedLink,
 	total int64,
 	partPath string,
+	onProgress func(done, total int64),
 ) (bool, error) {
+	reportTaskProgress := func(d, tot int64) {
+		if onProgress != nil {
+			onProgress(d, tot)
+		} else {
+			e.persistTaskOnlyProgress(task.ID, d, tot)
+		}
+	}
 	isPausedFn := func() bool {
 		return e.checkTaskPaused(task.ID, entry)
 	}
@@ -349,7 +357,7 @@ func (e *Engine) tryMultiChunkDownload(
 				return true, err
 			}
 			e.setChunkStats(task.ID, len(chunks), len(chunks), 0)
-			e.persistTaskOnlyProgress(task.ID, total, total)
+			reportTaskProgress(total, total)
 			return true, nil
 		}
 		// 文件大小不符时安全回退为重下全部分片。
@@ -395,7 +403,7 @@ func (e *Engine) tryMultiChunkDownload(
 	}
 
 	e.setChunkStats(task.ID, len(chunks), doneChunkCount, workers)
-	e.persistTaskOnlyProgress(task.ID, doneFromChunks, total)
+	reportTaskProgress(doneFromChunks, total)
 
 	chunkCtx, chunkCancel := context.WithCancel(ctx)
 	defer chunkCancel()
@@ -468,7 +476,7 @@ func (e *Engine) tryMultiChunkDownload(
 		if liveDone > total {
 			liveDone = total
 		}
-		e.persistTaskOnlyProgress(task.ID, liveDone, total)
+		reportTaskProgress(liveDone, total)
 	}
 
 	jobsCh := make(chan store.XferChunk, len(pending))
@@ -529,7 +537,7 @@ func (e *Engine) tryMultiChunkDownload(
 				newComp := completedBytes.Add(chunk.LengthBytes)
 				dc := int(doneCount.Add(1))
 				e.setChunkStats(task.ID, len(chunks), dc, int(activeWorkers.Load()))
-				e.persistTaskOnlyProgress(task.ID, newComp, total)
+				reportTaskProgress(newComp, total)
 			}
 		}()
 	}
@@ -542,7 +550,7 @@ func (e *Engine) tryMultiChunkDownload(
 	}
 	if firstErr != nil {
 		_ = outFile.Close()
-		e.persistTaskOnlyProgress(task.ID, completedBytes.Load(), total)
+		reportTaskProgress(completedBytes.Load(), total)
 		return true, firstErr
 	}
 
@@ -570,7 +578,7 @@ func (e *Engine) tryMultiChunkDownload(
 		return true, err
 	}
 	e.setChunkStats(task.ID, len(chunks), len(chunks), 0)
-	e.persistTaskOnlyProgress(task.ID, total, total)
+	reportTaskProgress(total, total)
 	return true, nil
 }
 

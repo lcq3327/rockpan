@@ -108,12 +108,24 @@ export interface OAuthLinkSession {
   mounted_letter?: string
 }
 
+export type CloudConflictPolicy = 'rename' | 'skip' | 'overwrite'
+
+export type XferTaskStage =
+  | 'streaming'
+  | 'staging_download'
+  | 'uploading'
+  | 'deleting_source'
+  | ''
+
 export interface XferTaskItem {
   id: string
   account_id: string
-  direction: 'upload' | 'download'
+  direction: 'upload' | 'download' | 'cloud_copy' | 'cloud_move'
   local_path: string
   vfs_path: string
+  src_vfs_path?: string
+  conflict_policy?: CloudConflictPolicy
+  batch_id?: string
   total_bytes: number
   done_bytes: number
   status: 'queued' | 'running' | 'paused' | 'done' | 'failed'
@@ -132,6 +144,7 @@ export interface XferTaskItem {
   total_chunks?: number
   limit_bps?: number
   paused_by_network?: boolean
+  stage?: XferTaskStage
 }
 
 export type XferSpeedTier = 'eco' | 'normal' | 'turbo'
@@ -371,6 +384,22 @@ export interface XferBatchResponse {
   tasks: XferTaskItem[]
   enqueued_count: number
   skipped_dirs: number
+}
+
+export interface CloudXferBatchResponse {
+  ok: boolean
+  batch_id: string
+  mode: 'copy' | 'move'
+  conflict_policy: CloudConflictPolicy
+  enqueued_count: number
+  created_dirs: number
+  skipped_count: number
+  tasks: XferTaskItem[]
+}
+
+export interface CloudXferSettingsDTO {
+  default_conflict_policy: CloudConflictPolicy
+  stage_threshold_bytes: number
 }
 
 export interface DetectedPlayerItem {
@@ -961,6 +990,28 @@ export const api = {
     return requestJSON('/api/xfer/batch', {
       method: 'POST',
       body: JSON.stringify(body)
+    })
+  },
+  createCloudXferBatch(body: {
+    src_paths: string[]
+    dst_dir: string
+    mode: 'copy' | 'move'
+    on_conflict?: CloudConflictPolicy
+  }): Promise<CloudXferBatchResponse> {
+    return requestJSON('/api/xfer/cloud-batch', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  getCloudXferSettings(): Promise<CloudXferSettingsDTO> {
+    return requestJSON('/api/xfer/cloud-settings')
+  },
+  setCloudXferSettings(
+    defaultConflictPolicy: CloudConflictPolicy
+  ): Promise<CloudXferSettingsDTO> {
+    return requestJSON('/api/xfer/cloud-settings', {
+      method: 'POST',
+      body: JSON.stringify({ default_conflict_policy: defaultConflictPolicy })
     })
   },
   pauseXferTask(id: string): Promise<{ ok: boolean }> {

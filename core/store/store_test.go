@@ -370,3 +370,110 @@ func TestMigrationV4MountVolumeName(t *testing.T) {
 		t.Fatalf("ListMounts 更新后 volume_name 不一致: all=%+v err=%v", all, lErr)
 	}
 }
+
+func TestMigrationV5CloudXferTask(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v5.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 验证幂等迁移及 schema_version 包含版本 5
+	for i := 0; i < 3; i++ {
+		if mErr := st.Migrate(ctx); mErr != nil {
+			t.Fatalf("重复 Migrate #%d 失败: %v", i+1, mErr)
+		}
+	}
+	var verCount int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_version WHERE version = 5;`).Scan(&verCount); qErr != nil || verCount != 1 {
+		t.Fatalf("schema_version 缺少版本 5: count=%d err=%v", verCount, qErr)
+	}
+
+	// 2. 插入账号与遗留下载任务 + 分片，验证外键与更新能力
+	acc := Account{ID: "acc-v5-1", Driver: "BaiduNetdisk", Label: "百度盘", PrimaryDriver: "BaiduNetdisk"}
+	if sErr := st.SaveAccountWithCredential(ctx, acc, Credential{
+		AccountID: acc.ID,
+		Cipher:    []byte{1, 2, 3},
+		Nonce:     []byte("123456789012"),
+	}); sErr != nil {
+		t.Fatal(sErr)
+	}
+
+	dlTask := XferTask{
+		ID:         "xf-dl-v5",
+		AccountID:  acc.ID,
+		Direction:  "download",
+		LocalPath:  `D:\Downloads\sample.bin`,
+		VFSPath:    "/baidu/sample.bin",
+		TotalBytes: 2048,
+		Status:     "queued",
+	}
+	if err := st.SaveXferTask(ctx, dlTask); err != nil {
+		t.Fatalf("SaveXferTask download 失败: %v", err)
+	}
+	if err := st.SaveXferChunks(ctx, []XferChunk{
+		{TaskID: dlTask.ID, ChunkIdx: 0, OffsetBytes: 0, LengthBytes: 1024, Done: true},
+		{TaskID: dlTask.ID, ChunkIdx: 1, OffsetBytes: 1024, LengthBytes: 1024},
+	}); err != nil {
+		t.Fatalf("SaveXferChunks 失败: %v", err)
+	}
+
+	// 3. 保存 cloud_copy 与 cloud_move 任务
+	ccTask := XferTask{
+		ID:             "xf-cc-1",
+		AccountID:      acc.ID,
+		Direction:      "cloud_copy",
+		LocalPath:      "",
+		SrcVFSPath:     "/baidu/report.pdf",
+		VFSPath:        "/quark/report.pdf",
+		ConflictPolicy: "rename",
+		BatchID:        "cb-001",
+		TotalBytes:     4096,
+		Status:         "queued",
+	}
+	if err := st.SaveXferTask(ctx, ccTask); err != nil {
+		t.Fatalf("SaveXferTask cloud_copy 失败: %v", err)
+	}
+	cmTask := XferTask{
+		ID:             "xf-cm-1",
+		AccountID:      acc.ID,
+		Direction:      "cloud_move",
+		LocalPath:      `D:\Temp\xf-cm-1.staged`,
+		SrcVFSPath:     "/baidu/video.mp4",
+		VFSPath:        "/quark/video.mp4",
+		ConflictPolicy: "overwrite",
+		BatchID:        "cb-001",
+		TotalBytes:     100 * 1024 * 1024,
+		Status:         "queued",
+	}
+	if err := st.SaveXferTask(ctx, cmTask); err != nil {
+		t.Fatalf("SaveXferTask cloud_move 失败: %v", err)
+	}
+
+	if err := st.UpdateXferDestination(ctx, ccTask.ID, "/quark/report (1).pdf"); err != nil {
+		t.Fatalf("UpdateXferDestination 失败: %v", err)
+	}
+	gotCC, err := st.GetXferTask(ctx, ccTask.ID)
+	if err != nil {
+		t.Fatalf("GetXferTask cloud_copy 失败: %v", err)
+	}
+	if gotCC.SrcVFSPath != "/baidu/report.pdf" || gotCC.VFSPath != "/quark/report (1).pdf" || gotCC.ConflictPolicy != "rename" || gotCC.BatchID != "cb-001" {
+		t.Fatalf("cloud_copy 读回不一致: %+v", gotCC)
+	}
+
+	list, err := st.ListXferTasks(ctx, 10)
+	if err != nil || len(list) != 3 {
+		t.Fatalf("ListXferTasks 数量异常: len=%d err=%v", len(list), err)
+	}
+
+	// 4. 验证删除任务仍级联清除 xfer_chunk
+	if err := st.DeleteXferTask(ctx, dlTask.ID); err != nil {
+		t.Fatalf("DeleteXferTask 失败: %v", err)
+	}
+	chunks, err := st.ListXferChunks(ctx, dlTask.ID)
+	if err != nil || len(chunks) != 0 {
+		t.Fatalf("删除 xfer_task 后 xfer_chunk 应级联清除: chunks=%+v err=%v", chunks, err)
+	}
+}

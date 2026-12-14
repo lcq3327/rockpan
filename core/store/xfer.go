@@ -9,19 +9,22 @@ import (
 	"github.com/lcq3327/rockpan/core/errs"
 )
 
-// XferTask 表示单条上传或下载传输任务持久化模型。
+// XferTask 表示单条传输任务持久化模型（含本地上传/断点下载及跨网盘异步复制/移动）。
 type XferTask struct {
-	ID         string `json:"id"`
-	AccountID  string `json:"account_id"`
-	Direction  string `json:"direction"` // upload | download
-	LocalPath  string `json:"local_path"`
-	VFSPath    string `json:"vfs_path"`
-	TotalBytes int64  `json:"total_bytes"`
-	DoneBytes  int64  `json:"done_bytes"`
-	Status     string `json:"status"` // queued | running | paused | done | failed
-	ErrMsg     string `json:"err_msg"`
-	CreatedAt  int64  `json:"created_at"`
-	UpdatedAt  int64  `json:"updated_at"`
+	ID             string `json:"id"`
+	AccountID      string `json:"account_id"`
+	Direction      string `json:"direction"` // upload | download | cloud_copy | cloud_move
+	LocalPath      string `json:"local_path"`
+	VFSPath        string `json:"vfs_path"`
+	SrcVFSPath     string `json:"src_vfs_path,omitempty"`
+	ConflictPolicy string `json:"conflict_policy,omitempty"`
+	BatchID        string `json:"batch_id,omitempty"`
+	TotalBytes     int64  `json:"total_bytes"`
+	DoneBytes      int64  `json:"done_bytes"`
+	Status         string `json:"status"` // queued | running | paused | done | failed
+	ErrMsg         string `json:"err_msg"`
+	CreatedAt      int64  `json:"created_at"`
+	UpdatedAt      int64  `json:"updated_at"`
 }
 
 // XferChunk 表示大文件分片断点状态记录。
@@ -61,19 +64,28 @@ func (s *Store) SaveXferTask(ctx context.Context, t XferTask) error {
 	if t.Status == "" {
 		t.Status = "queued"
 	}
+	if t.ConflictPolicy == "" {
+		t.ConflictPolicy = "rename"
+	}
 
 	const q = `INSERT INTO xfer_task (
-		id, account_id, direction, local_path, vfs_path, total_bytes, done_bytes, status, err_msg, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		id, account_id, direction, local_path, vfs_path, src_vfs_path, conflict_policy, batch_id, total_bytes, done_bytes, status, err_msg, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
-		total_bytes = excluded.total_bytes,
-		done_bytes  = excluded.done_bytes,
-		status      = excluded.status,
-		err_msg     = excluded.err_msg,
-		updated_at  = excluded.updated_at;`
+		local_path      = excluded.local_path,
+		vfs_path        = excluded.vfs_path,
+		src_vfs_path    = excluded.src_vfs_path,
+		conflict_policy = excluded.conflict_policy,
+		batch_id        = excluded.batch_id,
+		total_bytes     = excluded.total_bytes,
+		done_bytes      = excluded.done_bytes,
+		status          = excluded.status,
+		err_msg         = excluded.err_msg,
+		updated_at      = excluded.updated_at;`
 
 	_, err := s.db.ExecContext(ctx, q,
 		t.ID, t.AccountID, t.Direction, t.LocalPath, t.VFSPath,
+		t.SrcVFSPath, t.ConflictPolicy, t.BatchID,
 		t.TotalBytes, t.DoneBytes, t.Status, t.ErrMsg, t.CreatedAt, t.UpdatedAt,
 	)
 	return err
@@ -81,11 +93,12 @@ func (s *Store) SaveXferTask(ctx context.Context, t XferTask) error {
 
 // GetXferTask 按 ID 查询单条传输任务。
 func (s *Store) GetXferTask(ctx context.Context, id string) (XferTask, error) {
-	const q = `SELECT id, account_id, direction, local_path, vfs_path, total_bytes, done_bytes, status, err_msg, created_at, updated_at
+	const q = `SELECT id, account_id, direction, local_path, vfs_path, src_vfs_path, conflict_policy, batch_id, total_bytes, done_bytes, status, err_msg, created_at, updated_at
 		FROM xfer_task WHERE id = ?;`
 	var t XferTask
 	err := s.db.QueryRowContext(ctx, q, id).Scan(
 		&t.ID, &t.AccountID, &t.Direction, &t.LocalPath, &t.VFSPath,
+		&t.SrcVFSPath, &t.ConflictPolicy, &t.BatchID,
 		&t.TotalBytes, &t.DoneBytes, &t.Status, &t.ErrMsg, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -94,12 +107,12 @@ func (s *Store) GetXferTask(ctx context.Context, id string) (XferTask, error) {
 	return t, err
 }
 
-// ListXferTasks 按最近更新时间逆序列出传输任务。
+// ListXferTasks 按最近创建时间逆序列出传输任务。
 func (s *Store) ListXferTasks(ctx context.Context, limit int) ([]XferTask, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	const q = `SELECT id, account_id, direction, local_path, vfs_path, total_bytes, done_bytes, status, err_msg, created_at, updated_at
+	const q = `SELECT id, account_id, direction, local_path, vfs_path, src_vfs_path, conflict_policy, batch_id, total_bytes, done_bytes, status, err_msg, created_at, updated_at
 		FROM xfer_task ORDER BY created_at DESC, id DESC LIMIT ?;`
 	rows, err := s.db.QueryContext(ctx, q, limit)
 	if err != nil {
@@ -112,6 +125,7 @@ func (s *Store) ListXferTasks(ctx context.Context, limit int) ([]XferTask, error
 		var t XferTask
 		if err := rows.Scan(
 			&t.ID, &t.AccountID, &t.Direction, &t.LocalPath, &t.VFSPath,
+			&t.SrcVFSPath, &t.ConflictPolicy, &t.BatchID,
 			&t.TotalBytes, &t.DoneBytes, &t.Status, &t.ErrMsg, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -125,6 +139,20 @@ func (s *Store) ListXferTasks(ctx context.Context, limit int) ([]XferTask, error
 func (s *Store) UpdateXferProgress(ctx context.Context, id string, doneBytes, totalBytes int64) error {
 	const q = `UPDATE xfer_task SET done_bytes = ?, total_bytes = CASE WHEN ? > 0 THEN ? ELSE total_bytes END, updated_at = ? WHERE id = ?;`
 	_, err := s.db.ExecContext(ctx, q, doneBytes, totalBytes, totalBytes, time.Now().Unix(), id)
+	return err
+}
+
+// UpdateXferDestination 更新任务最终目标网盘路径（例如自动重命名冲突解决后更新最终路径）。
+func (s *Store) UpdateXferDestination(ctx context.Context, id, vfsPath string) error {
+	const q = `UPDATE xfer_task SET vfs_path = ?, updated_at = ? WHERE id = ?;`
+	_, err := s.db.ExecContext(ctx, q, vfsPath, time.Now().Unix(), id)
+	return err
+}
+
+// UpdateXferLocalPath 更新任务本地暂存路径。
+func (s *Store) UpdateXferLocalPath(ctx context.Context, id, localPath string) error {
+	const q = `UPDATE xfer_task SET local_path = ?, updated_at = ? WHERE id = ?;`
+	_, err := s.db.ExecContext(ctx, q, localPath, time.Now().Unix(), id)
 	return err
 }
 

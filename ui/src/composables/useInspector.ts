@@ -117,7 +117,16 @@ export function useInspector(options: {
 
   const inspectorSubtitle = computed(() => {
     if (inspectedTask.value) {
-      return inspectedTask.value.direction === 'upload' ? '分片上传任务详情' : '断点下载任务详情'
+      switch (inspectedTask.value.direction) {
+        case 'upload':
+          return '分片上传任务详情'
+        case 'cloud_copy':
+          return '跨盘复制任务详情'
+        case 'cloud_move':
+          return '跨盘移动任务详情'
+        default:
+          return '断点下载任务详情'
+      }
     }
     if (inspectedFile.value) {
       const vol = inspectedFileDrive.value?.volume_name || inspectedFileDrive.value?.name || ''

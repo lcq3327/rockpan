@@ -293,11 +293,37 @@ function taskStatusLabel(status: XferTaskItem['status']): string {
     case 'queued':
       return '排队中'
     case 'paused':
-      return '已暂停（保留 .part）'
+      return '已暂停（保留断点）'
     case 'done':
       return '已完成'
     case 'failed':
       return '失败'
+  }
+}
+
+function taskStageLabel(stage?: string): string {
+  switch (stage) {
+    case 'streaming':
+      return '内存流式直通（零落盘）'
+    case 'staging_download':
+      return '大文件分片暂存下载中'
+    case 'uploading':
+      return '上传写入目标网盘中'
+    case 'deleting_source':
+      return '校验通过，安全清理源文件中'
+    default:
+      return '--'
+  }
+}
+
+function cloudConflictLabel(policy?: string): string {
+  switch (policy) {
+    case 'skip':
+      return '跳过同名'
+    case 'overwrite':
+      return '覆盖目标'
+    default:
+      return '自动重命名'
   }
 }
 
@@ -387,6 +413,11 @@ async function handleOpenTempDrive(tempDriveId: string) {
 
 function handleSidebarDropOnTreeTarget(payload: TreeDropTargetPayload) {
   void driveWorkspaceRef.value?.handleExternalDropToDrive(payload)
+}
+
+function handleCloudXferEnqueued() {
+  xferRefreshTick.value += 1
+  void refreshTelemetry(true)
 }
 
 function handleTelemetryUpdate(payload: {
@@ -894,8 +925,6 @@ onUnmounted(() => {
       :drawer-open="drawerOpen"
       :internal-drag="internalDragState"
       :vault-protected="vaultProtected"
-      :desktop-bridge-ready="desktopBridgeReady"
-      :minimize-to-tray="minimizeToTray"
       :app-version="displayVersion"
       :app-commit="displayCommit"
       @select="selectNav"
@@ -906,8 +935,6 @@ onUnmounted(() => {
       @toggle-collapse="sidebarCollapsed = !sidebarCollapsed"
       @close-drawer="drawerOpen = false"
       @lock-vault="handleLockVault"
-      @toggle-minimize-to-tray="toggleMinimizeToTray"
-      @enter-mini-mode="toggleMiniMode(true)"
       @drop-on-tree-target="handleSidebarDropOnTreeTarget"
       @drop-forbidden="(msg) => showBanner('warn', msg)"
     />
@@ -1076,6 +1103,7 @@ onUnmounted(() => {
               @open-properties="insp.handleOpenProperties"
               @internal-drag-change="(p) => (internalDragState = p)"
               @navigate-transfers="selectNav('transfers')"
+              @cloud-enqueued="handleCloudXferEnqueued"
               @notify="showBanner"
             />
             <TransfersBackupView
@@ -1139,13 +1167,47 @@ onUnmounted(() => {
         >
           <template v-if="insp.inspectedTask.value">
             <div class="rp-insp-grid">
-              <div class="rp-insp-kv">
+              <div
+                v-if="
+                  insp.inspectedTask.value.direction === 'cloud_copy' ||
+                  insp.inspectedTask.value.direction === 'cloud_move'
+                "
+                class="rp-insp-kv"
+              >
+                <span class="rp-insp-kv__k">迁移类型</span>
+                <span class="rp-insp-kv__v">
+                  {{ insp.inspectedTask.value.direction === 'cloud_move' ? '跨盘移动' : '跨盘复制' }}
+                </span>
+              </div>
+              <div v-else class="rp-insp-kv">
                 <span class="rp-insp-kv__k">所属网盘</span>
                 <span class="rp-insp-kv__v">{{ insp.inspectedTaskDriveName.value }}</span>
               </div>
               <div class="rp-insp-kv">
                 <span class="rp-insp-kv__k">当前状态</span>
                 <span class="rp-insp-kv__v">{{ taskStatusLabel(insp.inspectedTask.value.status) }}</span>
+              </div>
+              <div
+                v-if="
+                  insp.inspectedTask.value.direction === 'cloud_copy' ||
+                  insp.inspectedTask.value.direction === 'cloud_move'
+                "
+                class="rp-insp-kv"
+              >
+                <span class="rp-insp-kv__k">执行阶段</span>
+                <span class="rp-insp-kv__v">{{ taskStageLabel(insp.inspectedTask.value.stage) }}</span>
+              </div>
+              <div
+                v-if="
+                  insp.inspectedTask.value.direction === 'cloud_copy' ||
+                  insp.inspectedTask.value.direction === 'cloud_move'
+                "
+                class="rp-insp-kv"
+              >
+                <span class="rp-insp-kv__k">冲突策略</span>
+                <span class="rp-insp-kv__v">
+                  {{ cloudConflictLabel(insp.inspectedTask.value.conflict_policy) }}
+                </span>
               </div>
               <div class="rp-insp-kv">
                 <span class="rp-insp-kv__k">传输进度</span>
@@ -1188,14 +1250,42 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div class="rp-insp-path">
-              <div class="rp-insp-path__label">云端文件名</div>
+            <div
+              v-if="insp.inspectedTask.value.src_vfs_path"
+              class="rp-insp-path"
+            >
+              <div class="rp-insp-path__label">源云盘路径</div>
               <div class="rp-insp-path__val">
-                {{ insp.shortLeafName(insp.inspectedTask.value.vfs_path) }}
+                {{ insp.inspectedTask.value.src_vfs_path }}
               </div>
             </div>
             <div class="rp-insp-path">
-              <div class="rp-insp-path__label">本地文件位置</div>
+              <div class="rp-insp-path__label">
+                {{
+                  insp.inspectedTask.value.direction === 'cloud_copy' ||
+                  insp.inspectedTask.value.direction === 'cloud_move'
+                    ? '目标云盘路径'
+                    : '云端文件名'
+                }}
+              </div>
+              <div class="rp-insp-path__val">
+                {{
+                  insp.inspectedTask.value.direction === 'cloud_copy' ||
+                  insp.inspectedTask.value.direction === 'cloud_move'
+                    ? insp.inspectedTask.value.vfs_path
+                    : insp.shortLeafName(insp.inspectedTask.value.vfs_path)
+                }}
+              </div>
+            </div>
+            <div v-if="insp.inspectedTask.value.local_path" class="rp-insp-path">
+              <div class="rp-insp-path__label">
+                {{
+                  insp.inspectedTask.value.direction === 'cloud_copy' ||
+                  insp.inspectedTask.value.direction === 'cloud_move'
+                    ? '本地暂存路径'
+                    : '本地文件位置'
+                }}
+              </div>
               <div class="rp-insp-path__val">{{ insp.inspectedTask.value.local_path }}</div>
             </div>
             <div v-if="insp.inspectedTask.value.err_msg" class="rp-insp-err">

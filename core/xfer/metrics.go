@@ -15,13 +15,14 @@ const (
 
 // TaskTelemetry 描述单条传输任务驻留内存的实时运行态遥测信息（不落库，零 schema 变更）。
 type TaskTelemetry struct {
-	SpeedBPS       int64 `json:"speed_bps"`
-	ETASec         int64 `json:"eta_sec"`
-	Reconnects     int   `json:"reconnects"`
-	SequentialPlay bool  `json:"sequential_play"`
-	Playable       bool  `json:"playable"`
-	PlayableBytes  int64 `json:"playable_bytes"`
-	TailPrefetched bool  `json:"tail_prefetched"`
+	SpeedBPS       int64  `json:"speed_bps"`
+	ETASec         int64  `json:"eta_sec"`
+	Reconnects     int    `json:"reconnects"`
+	SequentialPlay bool   `json:"sequential_play"`
+	Playable       bool   `json:"playable"`
+	PlayableBytes  int64  `json:"playable_bytes"`
+	TailPrefetched bool   `json:"tail_prefetched"`
+	Stage          string `json:"stage,omitempty"`
 }
 
 // EngineSummary 汇总当前引擎级实时上下行吞吐与活跃任务计数。
@@ -107,6 +108,7 @@ func (w *speedWindow) speedBPS(now time.Time) int64 {
 type taskRuntime struct {
 	mu             sync.RWMutex
 	direction      string
+	stage          string
 	active         bool
 	sequentialPlay bool
 	tailPrefetched bool
@@ -175,8 +177,19 @@ func (e *Engine) markTaskInactive(taskID string) {
 	now := time.Now()
 	rt.mu.Lock()
 	rt.active = false
+	rt.stage = ""
 	rt.mu.Unlock()
 	rt.win.reset(now)
+}
+
+func (e *Engine) setTaskStage(taskID, stage string) {
+	rt := e.getRuntime(taskID)
+	if rt == nil {
+		return
+	}
+	rt.mu.Lock()
+	rt.stage = stage
+	rt.mu.Unlock()
 }
 
 func (e *Engine) recordBytes(taskID string, n int64) {
@@ -205,6 +218,7 @@ func (e *Engine) TaskTelemetry(taskID string, doneBytes, totalBytes int64) TaskT
 		Playable:       rt.playable,
 		PlayableBytes:  rt.playableBytes,
 		TailPrefetched: rt.tailPrefetched,
+		Stage:          rt.stage,
 	}
 	rt.mu.RUnlock()
 
@@ -213,6 +227,33 @@ func (e *Engine) TaskTelemetry(taskID string, doneBytes, totalBytes int64) TaskT
 		out.ETASec = computeETA(doneBytes, totalBytes, out.SpeedBPS)
 	}
 	return out
+}
+
+func accumulateSummary(sum *EngineSummary, dir, stage string, spd int64) {
+	switch dir {
+	case DirectionUpload:
+		sum.ActiveUploads++
+		sum.TotalUploadBPS += spd
+	case DirectionCloudCopy, DirectionCloudMove:
+		switch stage {
+		case StageUploading:
+			sum.ActiveUploads++
+			sum.TotalUploadBPS += spd
+		case StageStreaming:
+			sum.ActiveDownloads++
+			sum.ActiveUploads++
+			sum.TotalDownloadBPS += spd
+			sum.TotalUploadBPS += spd
+		case StageDeletingSource:
+			// 删除源阶段不再产生网络数据传输
+		default:
+			sum.ActiveDownloads++
+			sum.TotalDownloadBPS += spd
+		}
+	default:
+		sum.ActiveDownloads++
+		sum.TotalDownloadBPS += spd
+	}
 }
 
 // Summary 汇总所有活跃任务的引擎级下行与上行总吞吐速率。
@@ -230,18 +271,12 @@ func (e *Engine) Summary() EngineSummary {
 		rt.mu.RLock()
 		active := rt.active
 		dir := rt.direction
+		stage := rt.stage
 		rt.mu.RUnlock()
 		if !active {
 			continue
 		}
-		spd := rt.win.speedBPS(now)
-		if dir == "upload" {
-			sum.ActiveUploads++
-			sum.TotalUploadBPS += spd
-		} else {
-			sum.ActiveDownloads++
-			sum.TotalDownloadBPS += spd
-		}
+		accumulateSummary(&sum, dir, stage, rt.win.speedBPS(now))
 	}
 	return sum
 }
@@ -265,18 +300,12 @@ func (e *Engine) SnapshotTelemetry(tasks []store.XferTask) (map[string]TaskTelem
 		rt.mu.RLock()
 		active := rt.active
 		dir := rt.direction
+		stage := rt.stage
 		rt.mu.RUnlock()
 		if !active {
 			continue
 		}
-		spd := rt.win.speedBPS(now)
-		if dir == "upload" {
-			sum.ActiveUploads++
-			sum.TotalUploadBPS += spd
-		} else {
-			sum.ActiveDownloads++
-			sum.TotalDownloadBPS += spd
-		}
+		accumulateSummary(&sum, dir, stage, rt.win.speedBPS(now))
 	}
 
 	for _, t := range tasks {
@@ -292,6 +321,7 @@ func (e *Engine) SnapshotTelemetry(tasks []store.XferTask) (map[string]TaskTelem
 			Playable:       rt.playable,
 			PlayableBytes:  rt.playableBytes,
 			TailPrefetched: rt.tailPrefetched,
+			Stage:          rt.stage,
 		}
 		rt.mu.RUnlock()
 		if active {
