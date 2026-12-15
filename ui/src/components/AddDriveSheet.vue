@@ -1,0 +1,1761 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import {
+  ArrowLeft,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Cloud,
+  Copy,
+  ExternalLink,
+  FolderCheck,
+  HardDrive,
+  KeyRound,
+  Loader2,
+  QrCode,
+  RefreshCw,
+  Trash2
+} from 'lucide-vue-next'
+import {
+  api,
+  APIError,
+  type DriveConnectCatalogResponse,
+  type DriveConnectMethodKey,
+  type DriveConnectProviderDTO,
+  type DriveConnectSessionDTO,
+  type ProxyDetectResponse
+} from '../api/client'
+import { deleteOAuthApp, listOAuthApps, saveOAuthApp, type OAuthAppStatusDTO } from '../api/oauthApps'
+import RpSheet from './RpSheet.vue'
+import RpSwitch from './RpSwitch.vue'
+
+const OAUTH_APP_DRIVERS = new Set(['BaiduNetdisk', 'AliyundriveOpen', 'GoogleDrive'])
+
+const props = withDefaults(
+  defineProps<{
+    open: boolean
+    initialDriver?: string
+    developerMode?: boolean
+  }>(),
+  {
+    initialDriver: '',
+    developerMode: false
+  }
+)
+
+const emit = defineEmits<{
+  close: []
+  connected: [
+    payload: {
+      accountId: string
+      driver: string
+      mountedLetter?: string
+    }
+  ]
+  notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
+}>()
+
+const catalog = ref<DriveConnectCatalogResponse | null>(null)
+const oauthApps = ref<OAuthAppStatusDTO[]>([])
+const loadingCatalog = ref(false)
+const showExtended = ref(false)
+const showOptionalConfig = ref(false)
+const showOAuthAppConfig = ref(false)
+const showOAuthFallbackBox = ref(false)
+
+const selectedProvider = ref<DriveConnectProviderDTO | null>(null)
+const activeMethod = ref<DriveConnectMethodKey>('native_qr')
+const session = ref<DriveConnectSessionDTO | null>(null)
+const busy = ref(false)
+const openingBrowser = ref(false)
+const oauthSaving = ref(false)
+const statusError = ref('')
+const copiedAuthLink = ref(false)
+
+const proxyDetecting = ref(false)
+const proxyInfo = ref<ProxyDetectResponse | null>(null)
+const dirCheckHint = ref('')
+const dirCheckValid = ref<boolean | null>(null)
+
+const form = reactive({
+  label: '',
+  rootDir: '/',
+  proxy: '',
+  useProxy: false,
+  enableBackup: true,
+  phoneOrUser: '',
+  password: '',
+  smsCode: '',
+  pastedCallback: '',
+  rawDevPayload: ''
+})
+
+const oauthForm = reactive({
+  clientId: '',
+  clientSecret: ''
+})
+
+let pollTimer: number | null = null
+let copyResetTimer: number | null = null
+
+const isDevMode = computed(
+  () => Boolean(props.developerMode || catalog.value?.developer_mode)
+)
+const isAndroidHost = computed(
+  () => typeof window !== 'undefined' && Boolean(window.RockPanAndroid)
+)
+const isGoogleProvider = computed(() => selectedProvider.value?.driver === 'GoogleDrive')
+
+const isOAuthCapable = computed(() =>
+  Boolean(selectedProvider.value && OAUTH_APP_DRIVERS.has(selectedProvider.value.driver))
+)
+
+const currentOAuthApp = computed<OAuthAppStatusDTO | null>(() => {
+  const drv = selectedProvider.value?.driver
+  if (!drv) return null
+  return oauthApps.value.find((item) => item.driver === drv) ?? null
+})
+
+const hasAnyOAuthReady = computed(() =>
+  Boolean(currentOAuthApp.value?.configured || currentOAuthApp.value?.built_in)
+)
+
+const needsOAuthBeforeConnect = computed(() => {
+  if (!isOAuthCapable.value || hasAnyOAuthReady.value) return false
+  if (selectedProvider.value?.driver === 'BaiduNetdisk' && activeMethod.value === 'native_qr') {
+    return false
+  }
+  return (
+    activeMethod.value === 'native_qr' ||
+    activeMethod.value === 'webview_scan' ||
+    activeMethod.value === 'oauth_browser'
+  )
+})
+
+const isInAppQRMethod = computed(
+  () => activeMethod.value === 'native_qr' || activeMethod.value === 'webview_scan'
+)
+
+const visibleFallbackMethods = computed(() => {
+  const prov = selectedProvider.value
+  if (!prov) return []
+  return (prov.fallback_methods ?? []).filter(
+    (opt) => opt.method !== activeMethod.value && (isDevMode.value || opt.method !== 'manual_token')
+  )
+})
+
+const sheetTitle = computed(() => {
+  if (!selectedProvider.value) {
+    return '添加云端网盘'
+  }
+  return `连接 ${selectedProvider.value.name}`
+})
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+function clearCopyTimer() {
+  if (copyResetTimer !== null) {
+    window.clearTimeout(copyResetTimer)
+    copyResetTimer = null
+  }
+}
+
+function resetProviderState() {
+  stopPolling()
+  clearCopyTimer()
+  session.value = null
+  busy.value = false
+  openingBrowser.value = false
+  oauthSaving.value = false
+  statusError.value = ''
+  copiedAuthLink.value = false
+  showOptionalConfig.value = false
+  showOAuthAppConfig.value = false
+  showOAuthFallbackBox.value = false
+  dirCheckHint.value = ''
+  dirCheckValid.value = null
+  form.label = ''
+  form.rootDir = '/'
+  form.proxy = ''
+  form.useProxy = false
+  form.phoneOrUser = ''
+  form.password = ''
+  form.smsCode = ''
+  form.pastedCallback = ''
+  form.rawDevPayload = ''
+  oauthForm.clientId = ''
+  oauthForm.clientSecret = ''
+}
+
+function resetAll() {
+  resetProviderState()
+  selectedProvider.value = null
+  showExtended.value = false
+  proxyInfo.value = null
+}
+
+function upsertOAuthAppItem(next: OAuthAppStatusDTO) {
+  const idx = oauthApps.value.findIndex((item) => item.driver === next.driver)
+  if (idx >= 0) {
+    const copy = [...oauthApps.value]
+    copy[idx] = next
+    oauthApps.value = copy
+  } else {
+    oauthApps.value = [...oauthApps.value, next]
+  }
+}
+
+async function loadCatalogAndMaybeSelect() {
+  loadingCatalog.value = true
+  statusError.value = ''
+  try {
+    const [res, appsRes] = await Promise.all([
+      api.getDriveConnectCatalog(),
+      listOAuthApps().catch(() => ({ apps: [] as OAuthAppStatusDTO[] }))
+    ])
+    catalog.value = res
+    oauthApps.value = Array.isArray(appsRes?.apps) ? appsRes.apps : []
+    if (props.initialDriver) {
+      const target =
+        res.primary?.find((p) => p.driver === props.initialDriver) ||
+        res.extended?.find((p) => p.driver === props.initialDriver) ||
+        null
+      if (target) {
+        if (target.tier === 'extended') {
+          showExtended.value = true
+        }
+        await selectProvider(target)
+      }
+    }
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : '加载网盘清单失败'
+  } finally {
+    loadingCatalog.value = false
+  }
+}
+
+async function detectProxyForProvider(prov: DriveConnectProviderDTO) {
+  if (!prov.needs_proxy) return
+  proxyDetecting.value = true
+  try {
+    const det = await api.detectLocalProxies()
+    proxyInfo.value = det
+    if (det.found && det.recommended && !form.proxy.trim()) {
+      form.proxy = det.recommended
+    }
+  } catch {
+    // 探测失败允许用户手动补充代理地址
+  } finally {
+    proxyDetecting.value = false
+  }
+}
+
+async function selectProvider(prov: DriveConnectProviderDTO) {
+  resetProviderState()
+  selectedProvider.value = prov
+  activeMethod.value = prov.primary_method
+
+  if (needsOAuthBeforeConnect.value) {
+    showOAuthAppConfig.value = true
+    return
+  }
+
+  if (
+    prov.primary_method === 'native_qr' ||
+    prov.primary_method === 'webview_scan' ||
+    prov.primary_method === 'oauth_browser'
+  ) {
+    await startPrimaryFlow()
+  }
+}
+
+function backToPicker() {
+  resetProviderState()
+  selectedProvider.value = null
+}
+
+async function switchMethod(method: DriveConnectMethodKey) {
+  stopPolling()
+  session.value = null
+  statusError.value = ''
+  copiedAuthLink.value = false
+  activeMethod.value = method
+  form.smsCode = ''
+  form.pastedCallback = ''
+  if (needsOAuthBeforeConnect.value) {
+    showOAuthAppConfig.value = true
+    return
+  }
+  if (method === 'native_qr' || method === 'webview_scan' || method === 'oauth_browser') {
+    await startPrimaryFlow()
+  }
+}
+
+async function validatePresetDirectory() {
+  const dir = form.rootDir.trim()
+  if (!dir || dir === '/') {
+    dirCheckHint.value = '将挂载整个网盘根目录'
+    dirCheckValid.value = true
+    return
+  }
+  try {
+    const res = await api.validatePresetDir({
+      driver: selectedProvider.value?.driver,
+      root_dir: dir
+    })
+    form.rootDir = res.normalized_path
+    dirCheckValid.value = res.valid
+    dirCheckHint.value = res.message
+  } catch (err) {
+    dirCheckValid.value = false
+    dirCheckHint.value = err instanceof Error ? err.message : '目录格式校验失败'
+  }
+}
+
+function handleConfirmedSession(res: DriveConnectSessionDTO) {
+  stopPolling()
+  session.value = res
+  const drvName = res.driver || selectedProvider.value?.driver || ''
+  const msg = res.mounted_letter
+    ? `${selectedProvider.value?.name || '网盘'}已连接并自动挂载至 ${res.mounted_letter}`
+    : `${selectedProvider.value?.name || '网盘'}已安全连接`
+  emit('notify', 'success', msg)
+  emit('connected', {
+    accountId: res.account_id || '',
+    driver: drvName,
+    mountedLetter: res.mounted_letter
+  })
+  emit('close')
+}
+
+function startPolling(connectId: string) {
+  stopPolling()
+  pollTimer = window.setInterval(async () => {
+    try {
+      const next = await api.pollDriveConnect(connectId)
+      session.value = next
+      if (next.state === 'confirmed') {
+        handleConfirmedSession(next)
+      } else if (next.state === 'expired' || next.state === 'error') {
+        stopPolling()
+      }
+    } catch {
+      // 单次网络抖动保持轮询直到会话超时
+    }
+  }, 1200)
+}
+
+async function startPrimaryFlow() {
+  const prov = selectedProvider.value
+  if (!prov || busy.value) return
+  if (needsOAuthBeforeConnect.value) {
+    showOAuthAppConfig.value = true
+    statusError.value = '请先在下方填写并保存自建 OAuth 应用 Client ID 与 Client Secret'
+    return
+  }
+
+  busy.value = true
+  statusError.value = ''
+  copiedAuthLink.value = false
+  try {
+    const effectiveProxy = prov.needs_proxy
+      ? (form.useProxy ? form.proxy.trim() || undefined : undefined)
+      : (form.proxy.trim() || undefined)
+
+    const res = await api.startDriveConnect({
+      driver: prov.driver,
+      method: activeMethod.value,
+      label: form.label.trim() || undefined,
+      root_dir: form.rootDir.trim() || '/',
+      proxy: effectiveProxy,
+      use_proxy: prov.needs_proxy ? form.useProxy : undefined,
+      use_online_api: false,
+      use_web_fallback: false,
+      headless_qr: activeMethod.value === 'webview_scan' ? true : undefined,
+      enable_backup: prov.supports_backup_driver ? form.enableBackup : undefined,
+      auto_mount: true,
+      profile: 'stream',
+      open_browser: false
+    })
+    session.value = res
+    if (prov.needs_proxy && form.useProxy && res.proxy_url && !form.proxy.trim()) {
+      form.proxy = res.proxy_url
+    }
+    if (res.state === 'confirmed') {
+      handleConfirmedSession(res)
+      return
+    }
+    if (res.connect_id && (res.state === 'waiting' || res.state === 'scanned')) {
+      startPolling(res.connect_id)
+    }
+  } catch (err) {
+    statusError.value = err instanceof APIError ? err.message : '发起连接失败，请重试'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function saveOAuthConfig() {
+  const prov = selectedProvider.value
+  if (!prov || oauthSaving.value) return
+  const cid = oauthForm.clientId.trim()
+  const csec = oauthForm.clientSecret.trim()
+  if (!cid || !csec) {
+    statusError.value = '请完整填写开放平台应用的 Client ID 与 Client Secret'
+    return
+  }
+
+  oauthSaving.value = true
+  statusError.value = ''
+  try {
+    const res = await saveOAuthApp({
+      driver: prov.driver,
+      client_id: cid,
+      client_secret: csec
+    })
+    upsertOAuthAppItem(res.app)
+    oauthForm.clientId = ''
+    oauthForm.clientSecret = ''
+    showOAuthAppConfig.value = false
+    emit('notify', 'success', `${prov.name} OAuth 凭据已加密保存`)
+    if (
+      activeMethod.value === 'native_qr' ||
+      activeMethod.value === 'webview_scan' ||
+      activeMethod.value === 'oauth_browser'
+    ) {
+      await startPrimaryFlow()
+    }
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : '保存 OAuth 应用凭据失败'
+  } finally {
+    oauthSaving.value = false
+  }
+}
+
+async function removeOAuthConfig() {
+  const prov = selectedProvider.value
+  if (!prov || oauthSaving.value) return
+  oauthSaving.value = true
+  statusError.value = ''
+  try {
+    const res = await deleteOAuthApp(prov.driver)
+    upsertOAuthAppItem(res.app)
+    emit('notify', 'info', `已移除 ${prov.name} 自定义 OAuth 凭据`)
+    if (!res.app.built_in) {
+      stopPolling()
+      session.value = null
+      showOAuthAppConfig.value = true
+    } else if (
+      activeMethod.value === 'native_qr' ||
+      activeMethod.value === 'webview_scan' ||
+      activeMethod.value === 'oauth_browser'
+    ) {
+      await startPrimaryFlow()
+    }
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : '移除 OAuth 应用凭据失败'
+  } finally {
+    oauthSaving.value = false
+  }
+}
+
+async function copyAuthURL() {
+  const url = session.value?.auth_url?.trim()
+  if (!url) return
+  try {
+    await navigator.clipboard.writeText(url)
+    copiedAuthLink.value = true
+    clearCopyTimer()
+    copyResetTimer = window.setTimeout(() => {
+      copiedAuthLink.value = false
+    }, 2400)
+    emit('notify', 'success', '已复制官方授权链接')
+  } catch {
+    showOAuthFallbackBox.value = true
+    emit('notify', 'info', '请长按或手动选中下方授权链接复制')
+  }
+}
+
+async function openExternalAuthURL(rawURL: string, successToast: string) {
+  const clean = rawURL.trim()
+  if (!clean.startsWith('https://')) {
+    statusError.value = '仅支持跳转合法的 https:// 官方授权页面'
+    return
+  }
+  openingBrowser.value = true
+  statusError.value = ''
+  try {
+    const androidBridge = typeof window !== 'undefined' ? window.RockPanAndroid : undefined
+    if (typeof androidBridge?.openExternalUrl === 'function') {
+      if (androidBridge.openExternalUrl(clean)) {
+        emit('notify', 'info', successToast)
+        return
+      }
+    }
+    await api.openExternalURL(clean)
+    emit('notify', 'info', successToast)
+  } catch (err) {
+    statusError.value =
+      err instanceof Error ? err.message : '拉起系统浏览器失败，请点击下方「复制授权链接」手动在浏览器打开'
+  } finally {
+    openingBrowser.value = false
+  }
+}
+
+async function openAuthInBrowser() {
+  if (
+    !session.value?.auth_url ||
+    session.value.state === 'error' ||
+    session.value.state === 'expired'
+  ) {
+    await startPrimaryFlow()
+  }
+  const authUrl = session.value?.auth_url?.trim() || ''
+  if (!authUrl) return
+  const toastMsg = isAndroidHost.value
+    ? '已在系统浏览器打开授权页面（可复用已登录 Google 账号），完成后自动返回'
+    : '已在系统浏览器打开官方授权页，完成后将自动回环挂盘'
+  await openExternalAuthURL(authUrl, toastMsg)
+}
+
+async function pollNowIfWaiting() {
+  if (!props.open || activeMethod.value !== 'oauth_browser') return
+  const cid = session.value?.connect_id
+  const st = session.value?.state
+  if (!cid || (st !== 'waiting' && st !== 'scanned')) return
+  try {
+    const next = await api.pollDriveConnect(cid)
+    session.value = next
+    if (next.state === 'confirmed') {
+      handleConfirmedSession(next)
+    } else if (next.state === 'expired' || next.state === 'error') {
+      stopPolling()
+    }
+  } catch {
+    // 返回前台首拍网络抖动时保留定时器继续兜底
+  }
+}
+
+async function submitSmsStart() {
+  const prov = selectedProvider.value
+  if (!prov || busy.value) return
+  if (!form.phoneOrUser.trim() || !form.password.trim()) {
+    statusError.value = '请输入绑定的手机号与密码以获取短信验证码'
+    return
+  }
+  busy.value = true
+  statusError.value = ''
+  try {
+    const res = await api.startDriveConnect({
+      driver: prov.driver,
+      method: 'sms',
+      phone: form.phoneOrUser.trim(),
+      password: form.password,
+      label: form.label.trim() || undefined,
+      root_dir: form.rootDir.trim() || '/',
+      proxy: form.proxy.trim() || undefined,
+      enable_backup: prov.supports_backup_driver ? form.enableBackup : undefined,
+      auto_mount: true,
+      profile: 'stream'
+    })
+    session.value = res
+    if (res.state === 'confirmed') {
+      handleConfirmedSession(res)
+    }
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : '发送短信验证码失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function submitSmsVerify() {
+  if (!session.value?.connect_id || busy.value) return
+  if (!form.smsCode.trim()) {
+    statusError.value = '请输入收到的短信验证码'
+    return
+  }
+  busy.value = true
+  statusError.value = ''
+  try {
+    const res = await api.verifyDriveConnect(session.value.connect_id, {
+      sms_code: form.smsCode.trim()
+    })
+    if (res.state === 'confirmed') {
+      handleConfirmedSession(res)
+    } else {
+      session.value = res
+    }
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : '验证码校验失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function submitPasswordLogin() {
+  const prov = selectedProvider.value
+  if (!prov || busy.value) return
+  if (!form.phoneOrUser.trim() || !form.password.trim()) {
+    statusError.value = '请输入账号与密码'
+    return
+  }
+  busy.value = true
+  statusError.value = ''
+  try {
+    const res = await api.startDriveConnect({
+      driver: prov.driver,
+      method: 'password',
+      username: form.phoneOrUser.trim(),
+      password: form.password,
+      label: form.label.trim() || undefined,
+      root_dir: form.rootDir.trim() || '/',
+      proxy: form.proxy.trim() || undefined,
+      enable_backup: prov.supports_backup_driver ? form.enableBackup : undefined,
+      auto_mount: true,
+      profile: 'stream'
+    })
+    if (res.state === 'confirmed') {
+      handleConfirmedSession(res)
+    }
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : '账号密码登录失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function submitOAuthPasted() {
+  if (!session.value?.connect_id || busy.value) return
+  if (!form.pastedCallback.trim()) {
+    statusError.value = '请先粘贴授权跳转后的完整回调地址'
+    return
+  }
+  busy.value = true
+  statusError.value = ''
+  try {
+    const res = await api.verifyDriveConnect(session.value.connect_id, {
+      pasted_input: form.pastedCallback.trim()
+    })
+    if (res.state === 'confirmed') {
+      handleConfirmedSession(res)
+    }
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : '授权回调验证失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function submitDeveloperImport() {
+  const prov = selectedProvider.value
+  if (!prov || busy.value || !isDevMode.value) return
+  const raw = form.rawDevPayload.trim()
+  if (!raw) {
+    statusError.value = '请输入有效的结构化连接参数'
+    return
+  }
+  let parsed: Record<string, unknown>
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    statusError.value = '格式无法解析，请确认花括号与字段引号完整'
+    return
+  }
+  busy.value = true
+  statusError.value = ''
+  try {
+    const res = await api.startDriveConnect({
+      driver: prov.driver,
+      method: 'manual_token',
+      label: form.label.trim() || undefined,
+      root_dir: form.rootDir.trim() || '/',
+      proxy: form.proxy.trim() || undefined,
+      use_online_api: Boolean(parsed.use_online_api),
+      auto_mount: true,
+      profile: 'stream',
+      addition: parsed
+    })
+    if (res.state === 'confirmed') {
+      handleConfirmedSession(res)
+    }
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : '导入连接失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+watch(
+  () => form.useProxy,
+  async (enabled) => {
+    const prov = selectedProvider.value
+    if (!prov || !prov.needs_proxy || activeMethod.value !== 'oauth_browser') return
+    if (enabled) {
+      await detectProxyForProvider(prov)
+    }
+    if (hasAnyOAuthReady.value && !busy.value) {
+      await startPrimaryFlow()
+    }
+  }
+)
+
+watch(
+  () => props.open,
+  (val) => {
+    if (val) {
+      resetAll()
+      void loadCatalogAndMaybeSelect()
+    } else {
+      resetAll()
+    }
+  },
+  { immediate: true }
+)
+
+function handleWindowOAuthReturn() {
+  void pollNowIfWaiting()
+}
+
+function handleVisibilityReturn() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    void pollNowIfWaiting()
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('rockpan:oauth-return', handleWindowOAuthReturn)
+  document.addEventListener('visibilitychange', handleVisibilityReturn)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('rockpan:oauth-return', handleWindowOAuthReturn)
+  document.removeEventListener('visibilitychange', handleVisibilityReturn)
+  stopPolling()
+  clearCopyTimer()
+})
+</script>
+
+<template>
+  <RpSheet :open="open" :title="sheetTitle" @close="emit('close')">
+    <div v-if="loadingCatalog" class="add-drive__loading">
+      <Loader2 :size="20" :stroke-width="1.5" class="add-drive__spin" />
+      <span>正在读取网盘支持列表…</span>
+    </div>
+
+    <!-- 视图一：首屏五大主力网盘 + 折叠更多网盘 -->
+    <div v-else-if="!selectedProvider && catalog" class="add-drive__picker">
+      <p class="add-drive__intro">
+        选择要连接的网盘，全部扫码与授权均在应用内直接完成并自动加密挂载。
+      </p>
+
+      <div class="add-drive__section-label">主力网盘</div>
+      <div class="add-drive__grid">
+        <button
+          v-for="item in catalog.primary"
+          :key="item.driver"
+          type="button"
+          class="add-drive__card"
+          @click="selectProvider(item)"
+        >
+          <div class="add-drive__card-icon">
+            <Cloud :size="20" :stroke-width="1.5" />
+          </div>
+          <div class="add-drive__card-main">
+            <div class="add-drive__card-title-row">
+              <span class="add-drive__card-title">{{ item.name }}</span>
+              <span class="add-drive__card-chip">{{ item.primary_label }}</span>
+            </div>
+            <div class="add-drive__card-desc">{{ item.tagline }}</div>
+          </div>
+          <ChevronRight :size="18" :stroke-width="1.5" class="add-drive__chevron" />
+        </button>
+      </div>
+
+      <button
+        type="button"
+        class="add-drive__expand-btn"
+        :aria-expanded="showExtended"
+        @click="showExtended = !showExtended"
+      >
+        <span>更多网盘（夸克 · UC · 阿里云盘 · 迅雷）</span>
+        <ChevronUp v-if="showExtended" :size="16" :stroke-width="1.5" />
+        <ChevronDown v-else :size="16" :stroke-width="1.5" />
+      </button>
+
+      <div v-if="showExtended" class="add-drive__grid add-drive__grid--extended">
+        <button
+          v-for="item in catalog.extended"
+          :key="item.driver"
+          type="button"
+          class="add-drive__card"
+          @click="selectProvider(item)"
+        >
+          <div class="add-drive__card-icon add-drive__card-icon--muted">
+            <HardDrive :size="20" :stroke-width="1.5" />
+          </div>
+          <div class="add-drive__card-main">
+            <div class="add-drive__card-title-row">
+              <span class="add-drive__card-title">{{ item.name }}</span>
+              <span v-if="item.experimental" class="rp-badge rp-badge--warn">实验性</span>
+              <span v-else class="add-drive__card-chip">{{ item.primary_label }}</span>
+            </div>
+            <div class="add-drive__card-desc">{{ item.tagline }}</div>
+          </div>
+          <ChevronRight :size="18" :stroke-width="1.5" class="add-drive__chevron" />
+        </button>
+      </div>
+    </div>
+
+    <!-- 视图二：应用内闭环登录面板 -->
+    <div v-else-if="selectedProvider" class="add-drive__flow">
+      <div class="add-drive__flow-top">
+        <button
+          type="button"
+          class="add-drive__back-btn"
+          @click="backToPicker"
+        >
+          <ArrowLeft :size="16" :stroke-width="1.5" />
+          <span>全部网盘</span>
+        </button>
+        <div class="add-drive__flow-badges">
+          <span v-if="selectedProvider.experimental" class="rp-badge rp-badge--warn">实验性</span>
+          <span v-if="currentOAuthApp?.configured" class="rp-badge rp-badge--ok">
+            自建应用 {{ currentOAuthApp.client_id_mask }}
+          </span>
+          <span v-else-if="currentOAuthApp?.built_in || session?.used_private_oauth" class="rp-badge rp-badge--ok">
+            内置通道就绪
+          </span>
+        </div>
+      </div>
+
+      <div v-if="statusError" class="add-drive__alert add-drive__alert--err" role="alert">
+        {{ statusError }}
+      </div>
+
+      <!-- 主方式 A：应用内闭环扫码面板（含纯 Go 原生二维码与 HeadlessQR 后台官方页提取） -->
+      <div v-if="isInAppQRMethod" class="add-drive__panel">
+        <div class="add-drive__qr-box">
+          <img
+            v-if="session?.qr_data_url"
+            :src="session.qr_data_url"
+            :alt="`${selectedProvider.name} 登录二维码`"
+            class="add-drive__qr-img"
+          />
+          <div v-else class="add-drive__qr-placeholder">
+            <KeyRound v-if="needsOAuthBeforeConnect" :size="28" :stroke-width="1.5" />
+            <Loader2
+              v-else-if="busy || session?.state === 'waiting'"
+              :size="28"
+              :stroke-width="1.5"
+              class="add-drive__spin"
+            />
+            <QrCode v-else :size="28" :stroke-width="1.5" />
+          </div>
+        </div>
+
+        <span v-if="session?.state === 'scanned'" class="rp-badge rp-badge--ok">
+          已扫码，请在手机确认登录
+        </span>
+
+        <p class="add-drive__status-text">
+          <template v-if="needsOAuthBeforeConnect">
+            请先在下方填写并保存 {{ selectedProvider.name }} 自建应用凭据后自动生成二维码
+          </template>
+          <template v-else>
+            {{ session?.message || selectedProvider.primary_hint }}
+          </template>
+        </p>
+
+        <div v-if="!needsOAuthBeforeConnect" class="add-drive__actions-center">
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="busy"
+            @click="startPrimaryFlow"
+          >
+            <RefreshCw :size="16" :stroke-width="1.5" />
+            <span>刷新二维码</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 主方式 B：应用内直连官方授权二维码与链接（Google 可选代理独立开关） -->
+      <div v-else-if="activeMethod === 'oauth_browser'" class="add-drive__panel">
+        <div class="add-drive__qr-box">
+          <img
+            v-if="session?.qr_data_url"
+            :src="session.qr_data_url"
+            :alt="`${selectedProvider.name} 官方授权二维码`"
+            class="add-drive__qr-img"
+          />
+          <div v-else class="add-drive__qr-placeholder">
+            <KeyRound v-if="needsOAuthBeforeConnect" :size="28" :stroke-width="1.5" />
+            <Loader2 v-else-if="busy" :size="28" :stroke-width="1.5" class="add-drive__spin" />
+            <QrCode v-else :size="28" :stroke-width="1.5" />
+          </div>
+        </div>
+
+        <p class="add-drive__status-text">
+          <template v-if="needsOAuthBeforeConnect">
+            <template v-if="isGoogleProvider">
+              首次连接需配置一次 Google Cloud 桌面应用凭据（非手动填 Token），保存后即可直接跳转浏览器完成 Google 登录
+            </template>
+            <template v-else>
+              请先在下方填写并保存 {{ selectedProvider.name }} 自建 OAuth 应用凭据后生成官方授权码
+            </template>
+          </template>
+          <template v-else>
+            {{ session?.message || selectedProvider.primary_hint }}
+          </template>
+        </p>
+
+        <!-- 需求 4：Google 登录代理独立可选开关（默认直连，不强制代理） -->
+        <div v-if="selectedProvider.needs_proxy" class="add-drive__proxy-card">
+          <div class="add-drive__optin-row add-drive__optin-row--compact">
+            <div class="add-drive__optin-text">
+              <div class="add-drive__optin-title">使用代理登录 Google 网盘</div>
+              <div class="rp-hint">
+                {{ form.useProxy ? '已开启代理通道，将通过指定代理完成授权与读写' : '默认直连模式；仅当前网络无法直连 Google 时开启' }}
+              </div>
+            </div>
+            <RpSwitch v-model="form.useProxy" label="使用代理登录 Google 网盘" />
+          </div>
+
+          <div v-if="form.useProxy" class="add-drive__proxy-inputs">
+            <div class="add-drive__proxy-header">
+              <span class="rp-label">代理地址</span>
+              <span v-if="proxyDetecting" class="rp-badge rp-badge--neutral">正在探测本机代理…</span>
+              <span v-else-if="proxyInfo?.found" class="rp-badge rp-badge--ok">
+                已探测 ({{ proxyInfo.latency_ms }}ms)
+              </span>
+              <span v-else class="rp-badge rp-badge--neutral">可手动填写代理地址</span>
+            </div>
+            <div class="add-drive__inline-form">
+              <input
+                v-model="form.proxy"
+                type="text"
+                class="rp-input"
+                placeholder="例如 http://127.0.0.1:7897 或 socks5://127.0.0.1:10808"
+                aria-label="Google 代理地址"
+              />
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary"
+                :disabled="busy || needsOAuthBeforeConnect"
+                @click="startPrimaryFlow"
+              >
+                <span>应用</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="!needsOAuthBeforeConnect" class="add-drive__actions-col">
+          <button
+            type="button"
+            class="rp-btn rp-btn--primary add-drive__primary-browser-btn"
+            :disabled="busy || openingBrowser"
+            @click="openAuthInBrowser"
+          >
+            <Loader2 v-if="openingBrowser" :size="16" :stroke-width="1.5" class="add-drive__spin" />
+            <ExternalLink v-else :size="16" :stroke-width="1.5" />
+            <span>在浏览器中打开 {{ selectedProvider.name }} 授权</span>
+          </button>
+          <div class="add-drive__actions-row">
+            <button
+              v-if="session?.auth_url"
+              type="button"
+              class="rp-btn rp-btn--secondary"
+              @click="copyAuthURL"
+            >
+              <Check v-if="copiedAuthLink" :size="16" :stroke-width="1.5" />
+              <Copy v-else :size="16" :stroke-width="1.5" />
+              <span>{{ copiedAuthLink ? '已复制链接' : '复制授权链接' }}</span>
+            </button>
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary"
+              :disabled="busy"
+              @click="startPrimaryFlow"
+            >
+              <RefreshCw :size="16" :stroke-width="1.5" />
+              <span>{{ session?.auth_url ? '刷新授权码' : '生成授权二维码' }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="session?.auth_url" class="add-drive__oauth-fallback">
+          <input
+            :value="session.auth_url"
+            type="text"
+            readonly
+            class="rp-input add-drive__mono-input"
+            aria-label="官方授权链接"
+            @focus="($event.target as HTMLInputElement)?.select()"
+          />
+          <button
+            type="button"
+            class="add-drive__text-link"
+            @click="showOAuthFallbackBox = !showOAuthFallbackBox"
+          >
+            {{ showOAuthFallbackBox ? '收起回调粘贴框' : '授权后未能自动完成？手动粘贴跳转回调地址' }}
+          </button>
+          <div v-if="showOAuthFallbackBox" class="add-drive__inline-form">
+            <input
+              v-model="form.pastedCallback"
+              type="text"
+              class="rp-input"
+              placeholder="粘贴跳转后的完整 http://127.0.0.1:... 地址"
+              aria-label="授权回调地址"
+            />
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary"
+              :disabled="busy"
+              @click="submitOAuthPasted"
+            >
+              完成验证
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 备选方式 C：手机号 + 短信验证码 -->
+      <div v-else-if="activeMethod === 'sms'" class="add-drive__panel add-drive__panel--left">
+        <div class="add-drive__field">
+          <label class="rp-label" for="add-sms-phone">手机号</label>
+          <input
+            id="add-sms-phone"
+            v-model="form.phoneOrUser"
+            type="tel"
+            class="rp-input"
+            placeholder="请输入绑定网盘的手机号"
+          />
+        </div>
+        <div class="add-drive__field">
+          <label class="rp-label" for="add-sms-pwd">账号密码</label>
+          <input
+            id="add-sms-pwd"
+            v-model="form.password"
+            type="password"
+            class="rp-input"
+            placeholder="请输入网盘或邮箱密码"
+          />
+        </div>
+        <div v-if="session?.state === 'need_sms'" class="add-drive__field">
+          <label class="rp-label" for="add-sms-code">短信验证码</label>
+          <div class="add-drive__inline-form">
+            <input
+              id="add-sms-code"
+              v-model="form.smsCode"
+              type="text"
+              class="rp-input"
+              placeholder="输入收到的短信验证码"
+            />
+            <button
+              type="button"
+              class="rp-btn rp-btn--primary"
+              :disabled="busy"
+              @click="submitSmsVerify"
+            >
+              完成登录
+            </button>
+          </div>
+        </div>
+        <button
+          v-else
+          type="button"
+          class="rp-btn rp-btn--primary add-drive__primary-cta"
+          :disabled="busy"
+          @click="submitSmsStart"
+        >
+          发送短信验证码
+        </button>
+      </div>
+
+      <!-- 备选方式 D：账号密码直登 -->
+      <div v-else-if="activeMethod === 'password'" class="add-drive__panel add-drive__panel--left">
+        <div class="add-drive__field">
+          <label class="rp-label" for="add-pwd-user">账号 / 手机号</label>
+          <input
+            id="add-pwd-user"
+            v-model="form.phoneOrUser"
+            type="text"
+            class="rp-input"
+            placeholder="请输入登录账号或手机号"
+          />
+        </div>
+        <div class="add-drive__field">
+          <label class="rp-label" for="add-pwd-pass">密码</label>
+          <input
+            id="add-pwd-pass"
+            v-model="form.password"
+            type="password"
+            class="rp-input"
+            placeholder="请输入登录密码"
+          />
+        </div>
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary add-drive__primary-cta"
+          :disabled="busy"
+          @click="submitPasswordLogin"
+        >
+          立即登录并挂载
+        </button>
+      </div>
+
+      <!-- 开发者模式专属方式 E：仅当 设置 -> 开发者模式 启用时才渲染 -->
+      <div v-else-if="activeMethod === 'manual_token' && isDevMode" class="add-drive__panel add-drive__panel--left">
+        <p class="rp-hint">仅开发者模式可用：导入结构化网盘凭据对象并立即加密落盘。</p>
+        <textarea
+          v-model="form.rawDevPayload"
+          rows="4"
+          class="rp-input add-drive__textarea"
+          placeholder='{"refresh_token": "..."}'
+          aria-label="开发者凭据参数"
+        />
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary add-drive__primary-cta"
+          :disabled="busy"
+          @click="submitDeveloperImport"
+        >
+          验证并加密保存
+        </button>
+      </div>
+
+      <!-- 应用内自建 OAuth 应用凭据配置面板（Vault 加密一次保存，支持百度/阿里/Google） -->
+      <div v-if="isOAuthCapable" class="add-drive__optional">
+        <button
+          type="button"
+          class="add-drive__optional-toggle"
+          :aria-expanded="showOAuthAppConfig"
+          @click="showOAuthAppConfig = !showOAuthAppConfig"
+        >
+          <span>
+            自建 OAuth 应用凭据（{{
+              currentOAuthApp?.configured
+                ? '已加密保存'
+                : currentOAuthApp?.built_in
+                  ? '已内置默认'
+                  : '待配置'
+            }}）
+          </span>
+          <ChevronUp v-if="showOAuthAppConfig" :size="16" :stroke-width="1.5" />
+          <ChevronDown v-else :size="16" :stroke-width="1.5" />
+        </button>
+
+        <div v-if="showOAuthAppConfig" class="add-drive__optional-body">
+          <div class="rp-hint">
+            <template v-if="currentOAuthApp?.configured">
+              已保存自建应用（{{ currentOAuthApp.client_id_mask }}），秘钥已由本地保险箱 AES-GCM 加密保管。
+            </template>
+            <template v-else-if="currentOAuthApp?.built_in">
+              当前已内置默认凭据（{{ currentOAuthApp.client_id_mask }}）；如需更换个人开放平台应用可在下方覆盖保存。
+            </template>
+            <template v-else>
+              一次录入自建开放平台应用的 Client ID 与 Client Secret 后将加密存入本地保险箱，后续添加同盘无需重复填写。
+            </template>
+          </div>
+          <div v-if="isGoogleProvider" class="add-drive__oauth-guide">
+            <div class="add-drive__oauth-guide-title">
+              {{ isAndroidHost ? '安卓/桌面通用 Google Cloud 配置（仅需 1 次）' : 'Google Cloud 配置指南（仅需 1 次）' }}
+            </div>
+            <ol class="add-drive__oauth-guide-list">
+              <li>启用 <strong>Google Drive API</strong>，并将 OAuth 同意屏幕设为 <strong>Production</strong>（避免 7 天过期）。</li>
+              <li>创建 <strong>Desktop app（桌面应用）</strong> 类型的 OAuth 2.0 客户端，天然放行本机回环回调。</li>
+              <li>将生成的 Client ID 与 Client Secret 填入下方，之后直接点击「在浏览器中打开」选号登录即可。</li>
+            </ol>
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary"
+              :disabled="openingBrowser"
+              @click="openExternalAuthURL('https://console.cloud.google.com/apis/credentials', '已在浏览器打开 Google Cloud 凭据控制台')"
+            >
+              <ExternalLink :size="15" :stroke-width="1.5" />
+              <span>前往 Google Cloud 凭据控制台</span>
+            </button>
+          </div>
+          <div class="add-drive__field">
+            <label class="rp-label" for="add-oauth-client-id">Client ID</label>
+            <input
+              id="add-oauth-client-id"
+              v-model="oauthForm.clientId"
+              type="text"
+              class="rp-input"
+              placeholder="输入开放平台应用 Client ID"
+              autocomplete="off"
+            />
+          </div>
+          <div class="add-drive__field">
+            <label class="rp-label" for="add-oauth-client-secret">Client Secret</label>
+            <input
+              id="add-oauth-client-secret"
+              v-model="oauthForm.clientSecret"
+              type="password"
+              class="rp-input"
+              placeholder="输入开放平台应用 Client Secret（加密保存）"
+              autocomplete="off"
+            />
+          </div>
+          <div class="add-drive__actions-row">
+            <button
+              type="button"
+              class="rp-btn rp-btn--primary"
+              :disabled="oauthSaving"
+              @click="saveOAuthConfig"
+            >
+              <Loader2 v-if="oauthSaving" :size="16" :stroke-width="1.5" class="add-drive__spin" />
+              <KeyRound v-else :size="16" :stroke-width="1.5" />
+              <span>加密保存并开始登录</span>
+            </button>
+            <button
+              v-if="currentOAuthApp?.configured"
+              type="button"
+              class="rp-btn rp-btn--ghost"
+              :disabled="oauthSaving"
+              @click="removeOAuthConfig"
+            >
+              <Trash2 :size="16" :stroke-width="1.5" />
+              <span>移除自建凭据</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 折叠的附加设置：自定义网盘名称与预设目录（默认收起） -->
+      <div class="add-drive__optional">
+        <button
+          type="button"
+          class="add-drive__optional-toggle"
+          :aria-expanded="showOptionalConfig"
+          @click="showOptionalConfig = !showOptionalConfig"
+        >
+          <span>可选：自定义网盘名称与挂载起始目录</span>
+          <ChevronUp v-if="showOptionalConfig" :size="16" :stroke-width="1.5" />
+          <ChevronDown v-else :size="16" :stroke-width="1.5" />
+        </button>
+
+        <div v-if="showOptionalConfig" class="add-drive__optional-body">
+          <div class="add-drive__field">
+            <label class="rp-label" for="add-opt-label">显示名称</label>
+            <input
+              id="add-opt-label"
+              v-model="form.label"
+              type="text"
+              class="rp-input"
+              :placeholder="`默认：${selectedProvider.name}`"
+            />
+          </div>
+          <div v-if="selectedProvider.supports_root_dir" class="add-drive__field">
+            <label class="rp-label" for="add-opt-dir">网盘起始目录</label>
+            <div class="add-drive__inline-form">
+              <input
+                id="add-opt-dir"
+                v-model="form.rootDir"
+                type="text"
+                class="rp-input"
+                placeholder="默认 / （整盘根目录）"
+              />
+              <button
+                type="button"
+                class="rp-btn rp-btn--ghost"
+                @click="validatePresetDirectory"
+              >
+                <FolderCheck :size="16" :stroke-width="1.5" />
+                <span>校验</span>
+              </button>
+            </div>
+            <div v-if="dirCheckHint" class="rp-hint" :class="{ 'add-drive__hint--ok': dirCheckValid === true, 'add-drive__hint--err': dirCheckValid === false }">
+              <CheckCircle2 v-if="dirCheckValid === true" :size="13" :stroke-width="1.5" />
+              <span>{{ dirCheckHint }}</span>
+            </div>
+          </div>
+          <div v-if="selectedProvider.supports_backup_driver" class="add-drive__optin-row">
+            <div class="add-drive__optin-text">
+              <div class="add-drive__optin-title">开启高可用备用线路</div>
+              <div class="rp-hint">主线路异常时自动降级保护读写连续性</div>
+            </div>
+            <RpSwitch v-model="form.enableBackup" label="开启高可用备用线路" />
+          </div>
+        </div>
+      </div>
+
+      <!-- 底部单行小字：备选登录通道切换 -->
+      <div
+        v-if="visibleFallbackMethods.length > 0 || activeMethod !== selectedProvider.primary_method"
+        class="add-drive__switcher"
+      >
+        <span class="add-drive__switcher-label">切换其他方式：</span>
+        <button
+          v-if="activeMethod !== selectedProvider.primary_method"
+          type="button"
+          class="add-drive__text-link"
+          @click="switchMethod(selectedProvider.primary_method)"
+        >
+          {{ selectedProvider.primary_label }}
+        </button>
+        <button
+          v-for="opt in visibleFallbackMethods"
+          :key="opt.method"
+          type="button"
+          class="add-drive__text-link"
+          :title="opt.hint"
+          @click="switchMethod(opt.method)"
+        >
+          {{ opt.label }}
+        </button>
+      </div>
+    </div>
+  </RpSheet>
+</template>
+
+<style scoped>
+.add-drive__loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-8) var(--space-4);
+  color: var(--color-label-secondary);
+}
+
+.add-drive__intro {
+  margin: 0;
+  color: var(--color-label-secondary);
+  font-size: var(--text-subheadline);
+}
+
+.add-drive__section-label {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--color-label-group);
+}
+
+.add-drive__picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.add-drive__grid {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.add-drive__card {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 3.75rem;
+  padding: var(--space-3);
+  border: 1px solid var(--color-separator);
+  border-radius: var(--radius-md);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-label-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-press),
+    border-color var(--dur-fast) var(--ease-press),
+    transform var(--dur-fast) var(--ease-press);
+}
+
+.add-drive__card:hover {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent-tint);
+}
+
+.add-drive__card:active {
+  transform: scale(0.99);
+}
+
+.add-drive__card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+  flex-shrink: 0;
+}
+
+.add-drive__card-icon--muted {
+  background-color: var(--color-segment-bg);
+  color: var(--color-label-secondary);
+}
+
+.add-drive__card-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.add-drive__card-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.add-drive__card-title {
+  font-size: var(--text-headline);
+  font-weight: 600;
+}
+
+.add-drive__card-chip {
+  font-size: var(--text-caption);
+  color: var(--color-accent-text);
+  background-color: var(--color-accent-tint);
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  font-weight: 600;
+}
+
+.add-drive__card-desc {
+  margin-top: 0.125rem;
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.add-drive__chevron {
+  color: var(--color-label-secondary);
+  flex-shrink: 0;
+}
+
+.add-drive__expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 2.75rem;
+  padding: var(--space-2) var(--space-3);
+  border: 1px dashed var(--color-separator);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-label-secondary);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.add-drive__flow {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.add-drive__flow-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.add-drive__back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 2.75rem;
+  padding: 0 var(--space-2);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-accent-text);
+  font-size: var(--text-subheadline);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.add-drive__flow-badges {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.add-drive__alert--err {
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
+  font-size: var(--text-subheadline);
+}
+
+.add-drive__panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-separator);
+}
+
+.add-drive__panel--left {
+  align-items: stretch;
+}
+
+.add-drive__qr-box {
+  width: 11.5rem;
+  height: 11.5rem;
+  padding: var(--space-2);
+  border-radius: var(--radius-md);
+  background-color: var(--color-switch-knob);
+  border: 1px solid var(--color-separator);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.add-drive__qr-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.add-drive__qr-placeholder {
+  color: var(--color-gray);
+}
+
+.add-drive__status-text {
+  margin: 0;
+  text-align: center;
+  font-size: var(--text-subheadline);
+  color: var(--color-label-primary);
+}
+
+.add-drive__actions-center {
+  display: flex;
+  justify-content: center;
+}
+
+.add-drive__actions-row {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+}
+
+.add-drive__actions-col {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+}
+
+.add-drive__primary-browser-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.add-drive__oauth-guide {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+}
+
+.add-drive__oauth-guide-title {
+  font-size: var(--text-footnote);
+  font-weight: 700;
+  color: var(--color-label-primary);
+}
+
+.add-drive__oauth-guide-list {
+  margin: 0;
+  padding-left: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+  line-height: 1.5;
+}
+
+.add-drive__primary-cta {
+  width: 100%;
+}
+
+.add-drive__optin-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg-tertiary);
+}
+
+.add-drive__optin-row--compact {
+  padding: 0;
+  background-color: transparent;
+}
+
+.add-drive__optin-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.add-drive__optin-title {
+  font-size: var(--text-subheadline);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.add-drive__proxy-card {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg-tertiary);
+}
+
+.add-drive__proxy-inputs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-separator);
+}
+
+.add-drive__proxy-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.add-drive__oauth-fallback {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.add-drive__mono-input {
+  font-family: var(--font-mono);
+  font-size: var(--text-footnote);
+}
+
+.add-drive__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.add-drive__inline-form {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.add-drive__textarea {
+  min-height: 5.5rem;
+  padding: var(--space-2) var(--space-3);
+  font-family: var(--font-mono);
+  resize: vertical;
+}
+
+.add-drive__optional {
+  border: 1px solid var(--color-separator);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.add-drive__optional-toggle {
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0 var(--space-3);
+  border: none;
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-group);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.add-drive__optional-body {
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  border-top: 1px solid var(--color-separator);
+}
+
+.add-drive__hint--ok {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--color-green-text);
+}
+
+.add-drive__hint--err {
+  color: var(--color-red-text);
+}
+
+.add-drive__switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-separator);
+  font-size: var(--text-footnote);
+}
+
+.add-drive__switcher-label {
+  color: var(--color-label-secondary);
+}
+
+.add-drive__text-link {
+  min-height: 2.75rem;
+  padding: 0 var(--space-1);
+  border: none;
+  background: transparent;
+  color: var(--color-accent-text);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.add-drive__spin {
+  animation: addDriveSpin 900ms linear infinite;
+}
+
+@keyframes addDriveSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+</style>

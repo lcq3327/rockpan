@@ -1,0 +1,590 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/lcq3327/rockpan/core/errs"
+)
+
+func TestIdempotentMigrationAndCascadeDelete(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "rockpan.db")
+
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	// 重复执行 3 次迁移，验证完全幂等无报错。
+	for i := 0; i < 3; i++ {
+		if err := st.Migrate(ctx); err != nil {
+			t.Fatalf("第 %d 次重复 Migrate 失败: %v", i+1, err)
+		}
+	}
+
+	acc := Account{
+		ID:            "acc-gdrive-01",
+		Driver:        "GoogleDrive",
+		Label:         "工作谷歌盘",
+		Proxy:         "http://127.0.0.1:7890",
+		PrimaryDriver: "GoogleDrive",
+	}
+	cred := Credential{
+		AccountID: acc.ID,
+		Cipher:    []byte{0xde, 0xad, 0xbe, 0xef},
+		Nonce:     []byte("123456789012"),
+	}
+	if err := st.SaveAccountWithCredential(ctx, acc, cred); err != nil {
+		t.Fatalf("SaveAccountWithCredential 失败: %v", err)
+	}
+
+	mnt := Mount{
+		ID:        "mnt-01",
+		AccountID: acc.ID,
+		VFSPath:   "/gdrive",
+		Letter:    "Z:",
+		Profile:   "docs",
+		AutoMount: true,
+	}
+	if err := st.SaveMount(ctx, mnt); err != nil {
+		t.Fatalf("SaveMount 失败: %v", err)
+	}
+	if err := st.AppendProbeLog(ctx, ProbeLog{AccountID: acc.ID, OK: true, LatencyMs: 42}); err != nil {
+		t.Fatalf("AppendProbeLog 失败: %v", err)
+	}
+
+	gotAcc, err := st.GetAccount(ctx, acc.ID)
+	if err != nil || gotAcc.Proxy != "http://127.0.0.1:7890" {
+		t.Fatalf("GetAccount 异常: got=%+v err=%v", gotAcc, err)
+	}
+
+	// 删除账号后，外键 ON DELETE CASCADE 必须同步删除 credential、mount 与 probe_log。
+	if err := st.DeleteAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("DeleteAccount 失败: %v", err)
+	}
+	if _, err := st.GetCredential(ctx, acc.ID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("级联删除后 credential 应返回 ErrNotFound，实际: %v", err)
+	}
+	if _, err := st.GetMount(ctx, mnt.ID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("级联删除后 mount 应返回 ErrNotFound，实际: %v", err)
+	}
+	probes, err := st.ListRecentProbes(ctx, acc.ID, 10)
+	if err != nil || len(probes) != 0 {
+		t.Fatalf("级联删除后 probe_log 应为空，实际: len=%d err=%v", len(probes), err)
+	}
+}
+
+func TestMigrationV2XferAndBackupCascade(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "xfer.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	acc := Account{ID: "acc-xf-1", Driver: "Quark", Label: "夸克备份盘", PrimaryDriver: "Quark"}
+	if err := st.SaveAccountWithCredential(ctx, acc, Credential{
+		AccountID: acc.ID,
+		Cipher:    []byte{1, 2, 3},
+		Nonce:     []byte("123456789012"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	task := XferTask{
+		ID:         "xf-001",
+		AccountID:  acc.ID,
+		Direction:  "download",
+		LocalPath:  `D:\Downloads\video.mp4`,
+		VFSPath:    "/quark/video.mp4",
+		TotalBytes: 16 * 1024 * 1024,
+		Status:     "queued",
+	}
+	if err := st.SaveXferTask(ctx, task); err != nil {
+		t.Fatalf("SaveXferTask 失败: %v", err)
+	}
+	if err := st.SaveXferChunks(ctx, []XferChunk{
+		{TaskID: task.ID, ChunkIdx: 0, OffsetBytes: 0, LengthBytes: 8 * 1024 * 1024},
+		{TaskID: task.ID, ChunkIdx: 1, OffsetBytes: 8 * 1024 * 1024, LengthBytes: 8 * 1024 * 1024},
+	}); err != nil {
+		t.Fatalf("SaveXferChunks 失败: %v", err)
+	}
+	if err := st.MarkXferChunkDone(ctx, task.ID, 8*1024*1024); err != nil {
+		t.Fatal(err)
+	}
+
+	job := BackupJob{
+		ID:           "bk-001",
+		AccountID:    acc.ID,
+		Label:        "桌面文档备份",
+		LocalDir:     `D:\Docs`,
+		RemoteVFSDir: "/quark/Backup",
+		Enabled:      true,
+	}
+	if err := st.SaveBackupJob(ctx, job); err != nil {
+		t.Fatalf("SaveBackupJob 失败: %v", err)
+	}
+
+	// 验证账号删除后级联清理 xfer_task、xfer_chunk 与 backup_job
+	if err := st.DeleteAccount(ctx, acc.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetXferTask(ctx, task.ID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("级联删除后 xfer_task 应不存在: %v", err)
+	}
+	chunks, _ := st.ListXferChunks(ctx, task.ID)
+	if len(chunks) != 0 {
+		t.Fatalf("级联删除后 xfer_chunk 应为空: %+v", chunks)
+	}
+	jobs, _ := st.ListBackupJobs(ctx)
+	if len(jobs) != 0 {
+		t.Fatalf("级联删除后 backup_job 应为空: %+v", jobs)
+	}
+}
+
+func TestConcurrentCredentialUpdatesNoBusy(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "concurrent.db")
+
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	const workers = 10
+	for i := 0; i < workers; i++ {
+		id := fmt.Sprintf("acc-%02d", i)
+		err := st.SaveAccountWithCredential(ctx,
+			Account{ID: id, Driver: "139Yun", Label: id},
+			Credential{AccountID: id, Cipher: []byte{1}, Nonce: []byte("123456789012")},
+		)
+		if err != nil {
+			t.Fatalf("预置账号失败: %v", err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*5)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id := fmt.Sprintf("acc-%02d", idx)
+			for round := 0; round < 5; round++ {
+				payload := []byte(fmt.Sprintf("cipher-%d-%d", idx, round))
+				if err := st.UpdateCredential(ctx, id, payload, []byte("nonce12bytes")); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+
+	for e := range errCh {
+		t.Fatalf("并发写凭据发生错误（不应出现 SQLITE_BUSY）: %v", e)
+	}
+
+	last, err := st.GetCredential(ctx, "acc-09")
+	if err != nil || !bytes.Equal(last.Cipher, []byte("cipher-9-4")) {
+		t.Fatalf("最终凭据内容不符合预期: got=%q err=%v", string(last.Cipher), err)
+	}
+}
+
+func TestMigrationV3BackupBatchIndexAndFTS5(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "v3.db"))
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 验证连续重复 Migrate 3 次幂等且 schema_version 包含版本 3
+	for i := 0; i < 3; i++ {
+		if mErr := st.Migrate(ctx); mErr != nil {
+			t.Fatalf("重复 Migrate #%d 失败: %v", i+1, mErr)
+		}
+	}
+	var verCount int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_version WHERE version = 3;`).Scan(&verCount); qErr != nil || verCount != 1 {
+		t.Fatalf("schema_version 缺少版本 3: count=%d err=%v", verCount, qErr)
+	}
+
+	// 2. 验证 backup_job 扩展 5 列存取及 DeletePolicy 默认 "keep"
+	acc := Account{ID: "acc-v3-1", Driver: "139Yun", Label: "测试盘", PrimaryDriver: "139Yun"}
+	if sErr := st.SaveAccountWithCredential(ctx, acc, Credential{
+		AccountID: acc.ID,
+		Cipher:    []byte{9, 8, 7},
+		Nonce:     []byte("123456789012"),
+	}); sErr != nil {
+		t.Fatal(sErr)
+	}
+
+	job := BackupJob{
+		ID:           "bk-v3-1",
+		AccountID:    acc.ID,
+		Label:        "相册备份",
+		LocalDir:     `D:\Photos`,
+		RemoteVFSDir: "/139/Photos",
+		Enabled:      true,
+		ScheduleCron: "0 */6 * * *",
+		IgnoreRules:  "*.tmp\nnode_modules/\n",
+		VerifyHash:   true,
+		WifiOnly:     true,
+	}
+	if sErr := st.SaveBackupJob(ctx, job); sErr != nil {
+		t.Fatalf("SaveBackupJob V3 失败: %v", sErr)
+	}
+	gotJob, gErr := st.GetBackupJob(ctx, job.ID)
+	if gErr != nil {
+		t.Fatalf("GetBackupJob 失败: %v", gErr)
+	}
+	if gotJob.ScheduleCron != "0 */6 * * *" || gotJob.DeletePolicy != BackupDeleteKeep || !gotJob.VerifyHash || !gotJob.WifiOnly {
+		t.Fatalf("backup_job V3 扩展列读回不一致: %+v", gotJob)
+	}
+	jobs, lErr := st.ListBackupJobs(ctx)
+	if lErr != nil || len(jobs) != 1 || jobs[0].IgnoreRules != "*.tmp\nnode_modules/\n" {
+		t.Fatalf("ListBackupJobs V3 异常: jobs=%+v err=%v", jobs, lErr)
+	}
+
+	// 3. 验证 backup_state 插入及随 backup_job 删除级联清理
+	if _, eErr := st.db.ExecContext(ctx, `
+		INSERT INTO backup_state(job_id, rel_path, size, mtime, hash, synced_at, fail_count, last_err)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+	`, job.ID, "2026/a.jpg", 1024, 1700000000, "sha256:abcd", 1700000100, 1, "temp error"); eErr != nil {
+		t.Fatalf("插入 backup_state 失败: %v", eErr)
+	}
+	if dErr := st.DeleteBackupJob(ctx, job.ID); dErr != nil {
+		t.Fatalf("DeleteBackupJob 失败: %v", dErr)
+	}
+	var stateCnt int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM backup_state WHERE job_id = ?;`, job.ID).Scan(&stateCnt); qErr != nil || stateCnt != 0 {
+		t.Fatalf("backup_job 删除后 backup_state 应级联清空: count=%d err=%v", stateCnt, qErr)
+	}
+
+	// 4. 验证 op_log 写入与按 batch_id 查询
+	if _, eErr := st.db.ExecContext(ctx, `
+		INSERT INTO op_log(batch_id, op_type, src_path, dst_path, status, err_msg, ts)
+		VALUES('batch-01', 'copy', '/139/a.txt', '/baidu/a.txt', 'ok', '', 1700000200)
+	`); eErr != nil {
+		t.Fatalf("插入 op_log 失败: %v", eErr)
+	}
+	var opType string
+	if qErr := st.db.QueryRowContext(ctx, `SELECT op_type FROM op_log WHERE batch_id = 'batch-01';`).Scan(&opType); qErr != nil || opType != "copy" {
+		t.Fatalf("查询 op_log 失败: opType=%q err=%v", opType, qErr)
+	}
+
+	// 5. 验证 file_index_fts (FTS5 trigram) 中文与英文子串检索
+	if _, eErr := st.db.ExecContext(ctx, `
+		INSERT INTO file_index_fts(account_id, vfs_path, name, ext, size, mtime)
+		VALUES(?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?)
+	`, acc.ID, "/139/工作/2026年项目设计方案.pdf", "2026年项目设计方案.pdf", ".pdf", 204800, 1700000300,
+		acc.ID, "/139/docs/ArchitectureSpec.md", "ArchitectureSpec.md", ".md", 4096, 1700000301); eErr != nil {
+		t.Fatalf("插入 file_index_fts 失败: %v", eErr)
+	}
+
+	// >=3 字符中文走 FTS5 trigram MATCH
+	var matchedName string
+	if qErr := st.db.QueryRowContext(ctx, `SELECT name FROM file_index_fts WHERE file_index_fts MATCH ?;`, `"设计方"`).Scan(&matchedName); qErr != nil || matchedName != "2026年项目设计方案.pdf" {
+		t.Fatalf("FTS5 trigram 中文3字 MATCH 失败: name=%q err=%v", matchedName, qErr)
+	}
+	// 1~2 字符短中文词走 LIKE 兜底
+	matchedName = ""
+	if qErr := st.db.QueryRowContext(ctx, `SELECT name FROM file_index_fts WHERE name LIKE ?;`, `%设计%`).Scan(&matchedName); qErr != nil || matchedName != "2026年项目设计方案.pdf" {
+		t.Fatalf("FTS5 短词 LIKE 查询失败: name=%q err=%v", matchedName, qErr)
+	}
+	// >=3 字符英文大小写不敏感 trigram MATCH
+	matchedName = ""
+	if qErr := st.db.QueryRowContext(ctx, `SELECT name FROM file_index_fts WHERE file_index_fts MATCH ?;`, `"architect"`).Scan(&matchedName); qErr != nil || matchedName != "ArchitectureSpec.md" {
+		t.Fatalf("FTS5 trigram 英文 MATCH 失败: name=%q err=%v", matchedName, qErr)
+	}
+}
+
+func TestMigrationV4MountVolumeName(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "v4.db"))
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 验证连续重复 Migrate 3 次完全幂等且 schema_version 包含版本 4
+	for i := 0; i < 3; i++ {
+		if mErr := st.Migrate(ctx); mErr != nil {
+			t.Fatalf("重复 Migrate #%d 失败: %v", i+1, mErr)
+		}
+	}
+	var verCount int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_version WHERE version = 4;`).Scan(&verCount); qErr != nil || verCount != 1 {
+		t.Fatalf("schema_version 缺少版本 4: count=%d err=%v", verCount, qErr)
+	}
+
+	// 2. 验证 mount.volume_name 存取、中文卷标及更新后一致性
+	acc := Account{ID: "acc-v4-1", Driver: "189CloudPC", Label: "天翼云盘-a3f9", PrimaryDriver: "189CloudPC"}
+	if sErr := st.SaveAccountWithCredential(ctx, acc, Credential{
+		AccountID: acc.ID,
+		Cipher:    []byte{1, 2, 3},
+		Nonce:     []byte("123456789012"),
+	}); sErr != nil {
+		t.Fatal(sErr)
+	}
+
+	mnt := Mount{
+		ID:         "mnt-v4-1",
+		AccountID:  acc.ID,
+		VFSPath:    "/cloud189",
+		Letter:     "W:",
+		Profile:    "stream",
+		AutoMount:  true,
+		VolumeName: "天翼云盘 - A3F9",
+	}
+	if sErr := st.SaveMount(ctx, mnt); sErr != nil {
+		t.Fatalf("SaveMount V4 失败: %v", sErr)
+	}
+
+	got, gErr := st.GetMount(ctx, mnt.ID)
+	if gErr != nil || got.VolumeName != "天翼云盘 - A3F9" {
+		t.Fatalf("GetMount volume_name 读回不一致: got=%+v err=%v", got, gErr)
+	}
+	gotByPath, pErr := st.GetMountByPath(ctx, mnt.VFSPath)
+	if pErr != nil || gotByPath.VolumeName != "天翼云盘 - A3F9" {
+		t.Fatalf("GetMountByPath volume_name 读回不一致: got=%+v err=%v", gotByPath, pErr)
+	}
+
+	// 更新自定义名称
+	mnt.VolumeName = "我的工作云盘"
+	if sErr := st.SaveMount(ctx, mnt); sErr != nil {
+		t.Fatalf("更新 SaveMount volume_name 失败: %v", sErr)
+	}
+	all, lErr := st.ListMounts(ctx)
+	if lErr != nil || len(all) != 1 || all[0].VolumeName != "我的工作云盘" {
+		t.Fatalf("ListMounts 更新后 volume_name 不一致: all=%+v err=%v", all, lErr)
+	}
+}
+
+func TestMigrationV5CloudXferTask(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v5.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 验证幂等迁移及 schema_version 包含版本 5
+	for i := 0; i < 3; i++ {
+		if mErr := st.Migrate(ctx); mErr != nil {
+			t.Fatalf("重复 Migrate #%d 失败: %v", i+1, mErr)
+		}
+	}
+	var verCount int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_version WHERE version = 5;`).Scan(&verCount); qErr != nil || verCount != 1 {
+		t.Fatalf("schema_version 缺少版本 5: count=%d err=%v", verCount, qErr)
+	}
+
+	// 2. 插入账号与遗留下载任务 + 分片，验证外键与更新能力
+	acc := Account{ID: "acc-v5-1", Driver: "BaiduNetdisk", Label: "百度盘", PrimaryDriver: "BaiduNetdisk"}
+	if sErr := st.SaveAccountWithCredential(ctx, acc, Credential{
+		AccountID: acc.ID,
+		Cipher:    []byte{1, 2, 3},
+		Nonce:     []byte("123456789012"),
+	}); sErr != nil {
+		t.Fatal(sErr)
+	}
+
+	dlTask := XferTask{
+		ID:         "xf-dl-v5",
+		AccountID:  acc.ID,
+		Direction:  "download",
+		LocalPath:  `D:\Downloads\sample.bin`,
+		VFSPath:    "/baidu/sample.bin",
+		TotalBytes: 2048,
+		Status:     "queued",
+	}
+	if err := st.SaveXferTask(ctx, dlTask); err != nil {
+		t.Fatalf("SaveXferTask download 失败: %v", err)
+	}
+	if err := st.SaveXferChunks(ctx, []XferChunk{
+		{TaskID: dlTask.ID, ChunkIdx: 0, OffsetBytes: 0, LengthBytes: 1024, Done: true},
+		{TaskID: dlTask.ID, ChunkIdx: 1, OffsetBytes: 1024, LengthBytes: 1024},
+	}); err != nil {
+		t.Fatalf("SaveXferChunks 失败: %v", err)
+	}
+
+	// 3. 保存 cloud_copy 与 cloud_move 任务
+	ccTask := XferTask{
+		ID:             "xf-cc-1",
+		AccountID:      acc.ID,
+		Direction:      "cloud_copy",
+		LocalPath:      "",
+		SrcVFSPath:     "/baidu/report.pdf",
+		VFSPath:        "/quark/report.pdf",
+		ConflictPolicy: "rename",
+		BatchID:        "cb-001",
+		TotalBytes:     4096,
+		Status:         "queued",
+	}
+	if err := st.SaveXferTask(ctx, ccTask); err != nil {
+		t.Fatalf("SaveXferTask cloud_copy 失败: %v", err)
+	}
+	cmTask := XferTask{
+		ID:             "xf-cm-1",
+		AccountID:      acc.ID,
+		Direction:      "cloud_move",
+		LocalPath:      `D:\Temp\xf-cm-1.staged`,
+		SrcVFSPath:     "/baidu/video.mp4",
+		VFSPath:        "/quark/video.mp4",
+		ConflictPolicy: "overwrite",
+		BatchID:        "cb-001",
+		TotalBytes:     100 * 1024 * 1024,
+		Status:         "queued",
+	}
+	if err := st.SaveXferTask(ctx, cmTask); err != nil {
+		t.Fatalf("SaveXferTask cloud_move 失败: %v", err)
+	}
+
+	if err := st.UpdateXferDestination(ctx, ccTask.ID, "/quark/report (1).pdf"); err != nil {
+		t.Fatalf("UpdateXferDestination 失败: %v", err)
+	}
+	gotCC, err := st.GetXferTask(ctx, ccTask.ID)
+	if err != nil {
+		t.Fatalf("GetXferTask cloud_copy 失败: %v", err)
+	}
+	if gotCC.SrcVFSPath != "/baidu/report.pdf" || gotCC.VFSPath != "/quark/report (1).pdf" || gotCC.ConflictPolicy != "rename" || gotCC.BatchID != "cb-001" {
+		t.Fatalf("cloud_copy 读回不一致: %+v", gotCC)
+	}
+
+	list, err := st.ListXferTasks(ctx, 10)
+	if err != nil || len(list) != 3 {
+		t.Fatalf("ListXferTasks 数量异常: len=%d err=%v", len(list), err)
+	}
+
+	// 4. 验证删除任务仍级联清除 xfer_chunk
+	if err := st.DeleteXferTask(ctx, dlTask.ID); err != nil {
+		t.Fatalf("DeleteXferTask 失败: %v", err)
+	}
+	chunks, err := st.ListXferChunks(ctx, dlTask.ID)
+	if err != nil || len(chunks) != 0 {
+		t.Fatalf("删除 xfer_task 后 xfer_chunk 应级联清除: chunks=%+v err=%v", chunks, err)
+	}
+}
+
+func TestMigrationV6CloudBackupJob(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v6.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 验证连续重复 Migrate 3 次完全幂等且 schema_version 包含版本 6
+	for i := 0; i < 3; i++ {
+		if mErr := st.Migrate(ctx); mErr != nil {
+			t.Fatalf("重复 Migrate #%d 失败: %v", i+1, mErr)
+		}
+	}
+	var verCount int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_version WHERE version = 6;`).Scan(&verCount); qErr != nil || verCount != 1 {
+		t.Fatalf("schema_version 缺少版本 6: count=%d err=%v", verCount, qErr)
+	}
+
+	srcAcc := Account{ID: "acc-v6-src", Driver: "BaiduNetdisk", Label: "源百度盘", PrimaryDriver: "BaiduNetdisk"}
+	dstAcc := Account{ID: "acc-v6-dst", Driver: "Quark", Label: "目标夸克盘", PrimaryDriver: "Quark"}
+	for _, a := range []Account{srcAcc, dstAcc} {
+		if sErr := st.SaveAccountWithCredential(ctx, a, Credential{
+			AccountID: a.ID,
+			Cipher:    []byte{1, 2, 3},
+			Nonce:     []byte("123456789012"),
+		}); sErr != nil {
+			t.Fatal(sErr)
+		}
+	}
+
+	// 2. 验证未指定 SourceKind 时默认为 local
+	localJob := BackupJob{
+		ID:           "bk-v6-local",
+		AccountID:    dstAcc.ID,
+		Label:        "本地备份",
+		LocalDir:     `D:\Work`,
+		RemoteVFSDir: "/quark/Work",
+		Enabled:      true,
+	}
+	if err := st.SaveBackupJob(ctx, localJob); err != nil {
+		t.Fatalf("SaveBackupJob local 失败: %v", err)
+	}
+	gotLocal, err := st.GetBackupJob(ctx, localJob.ID)
+	if err != nil {
+		t.Fatalf("GetBackupJob local 失败: %v", err)
+	}
+	if gotLocal.SourceKind != BackupSourceLocal || gotLocal.SourceAccountID != "" || gotLocal.SourceVFSDir != "" {
+		t.Fatalf("local BackupJob 默认 SourceKind 不符合预期: %+v", gotLocal)
+	}
+
+	// 3. 验证 cloud 类型跨盘同步规则完整存取与更新
+	cloudJob := BackupJob{
+		ID:              "bk-v6-cloud",
+		AccountID:       dstAcc.ID,
+		Label:           "多盘冗余同步",
+		RemoteVFSDir:    "/quark/Redundancy",
+		SourceKind:      BackupSourceCloud,
+		SourceAccountID: srcAcc.ID,
+		SourceVFSDir:    "/baidu/Work",
+		Enabled:         true,
+		ScheduleCron:    "0 */6 * * *",
+		DeletePolicy:    BackupDeleteMirror,
+		IgnoreRules:     "*.tmp\nnode_modules/\n",
+		VerifyHash:      true,
+		WifiOnly:        true,
+	}
+	if err := st.SaveBackupJob(ctx, cloudJob); err != nil {
+		t.Fatalf("SaveBackupJob cloud 失败: %v", err)
+	}
+	gotCloud, err := st.GetBackupJob(ctx, cloudJob.ID)
+	if err != nil {
+		t.Fatalf("GetBackupJob cloud 失败: %v", err)
+	}
+	if gotCloud.SourceKind != BackupSourceCloud ||
+		gotCloud.SourceAccountID != srcAcc.ID ||
+		gotCloud.SourceVFSDir != "/baidu/Work" ||
+		gotCloud.RemoteVFSDir != "/quark/Redundancy" ||
+		gotCloud.ScheduleCron != "0 */6 * * *" ||
+		gotCloud.DeletePolicy != BackupDeleteMirror ||
+		gotCloud.IgnoreRules != "*.tmp\nnode_modules/\n" ||
+		!gotCloud.VerifyHash ||
+		!gotCloud.WifiOnly {
+		t.Fatalf("cloud BackupJob 字段读回不一致: %+v", gotCloud)
+	}
+
+	// 更新源目录及目标目录并验证 ListBackupJobs 同步生效
+	cloudJob.SourceVFSDir = "/baidu/Work2"
+	cloudJob.DeletePolicy = BackupDeleteKeep
+	if err := st.SaveBackupJob(ctx, cloudJob); err != nil {
+		t.Fatalf("更新 SaveBackupJob cloud 失败: %v", err)
+	}
+	jobs, err := st.ListBackupJobs(ctx)
+	if err != nil || len(jobs) != 2 {
+		t.Fatalf("ListBackupJobs 数量异常: jobs=%+v err=%v", jobs, err)
+	}
+	var found bool
+	for _, j := range jobs {
+		if j.ID == cloudJob.ID {
+			found = true
+			if j.SourceVFSDir != "/baidu/Work2" || j.DeletePolicy != BackupDeleteKeep {
+				t.Fatalf("ListBackupJobs 更新后字段不一致: %+v", j)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("ListBackupJobs 未包含更新后的 cloud 规则")
+	}
+}

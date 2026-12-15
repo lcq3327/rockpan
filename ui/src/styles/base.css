@@ -1,0 +1,281 @@
+@font-face {
+  font-family: "RockPan Inter";
+  src: url("/fonts/inter-subset.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "RockPan Noto Sans SC";
+  src: url("/fonts/noto-sans-sc-regular.woff2") format("woff2");
+  font-weight: 400 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "RockPan Noto Sans SC";
+  src: url("/fonts/noto-sans-sc-semibold.woff2") format("woff2");
+  font-weight: 600 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  transition: background-color var(--dur-normal) var(--ease-sheet),
+    color var(--dur-normal) var(--ease-sheet);
+}
+
+#app {
+  height: 100%;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  font-size: var(--text-body);
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+::-webkit-scrollbar {
+  width: 0.4375rem;
+  height: 0.4375rem;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: var(--color-separator-strong);
+  border-radius: var(--radius-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--color-gray);
+}
+
+.rp-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 767px) {
+  :root {
+    --text-body: var(--text-body-mobile);
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --color-separator: var(--color-separator-high);
+    --color-label-secondary: var(--color-label-secondary-high);
+    --color-label-group: var(--color-label-group-high);
+    --color-accent: var(--color-accent-high);
+    --color-accent-text: var(--color-accent-high);
+    --color-focus: var(--color-focus-high);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --color-material-glass: var(--color-material-solid);
+  }
+  .rp-sidebar,
+  .rp-toolbar,
+  .rp-mobile-nav,
+  .rp-sheet,
+  .rp-ctx-menu,
+  .rp-preview,
+  .rp-tabbar,
+  .rp-insp {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background-color: var(--color-material-solid) !important;
+  }
+}
+
+.rp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: 2.5rem;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  font-size: var(--text-subheadline);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform var(--dur-fast) var(--ease-press),
+    opacity var(--dur-fast) var(--ease-press),
+    border-color var(--dur-fast) var(--ease-press),
+    background-color var(--dur-fast) var(--ease-press),
+    box-shadow var(--dur-fast) var(--ease-press);
+}
+
+.rp-btn--sm {
+  min-height: 2rem;
+  padding: 0 var(--space-2);
+  font-size: var(--text-footnote);
+  gap: 0.375rem;
+}
+
+.rp-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.rp-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.rp-btn--primary {
+  background-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+  box-shadow: var(--shadow-xs);
+}
+
+.rp-btn--primary:hover:not(:disabled) {
+  background-color: var(--color-accent-hover);
+}
+
+.rp-btn--secondary {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
+.rp-btn--secondary:hover:not(:disabled) {
+  background-color: var(--color-bg-active);
+}
+
+.rp-btn--subtle {
+  background-color: var(--color-bg-subtle);
+  border-color: var(--color-separator);
+  color: var(--color-label-primary);
+}
+
+.rp-btn--subtle:hover:not(:disabled) {
+  background-color: var(--color-bg-hover);
+  border-color: var(--color-separator-strong);
+}
+
+.rp-btn--ghost {
+  background-color: transparent;
+  border-color: var(--color-separator);
+  color: var(--color-label-primary);
+}
+
+.rp-btn--ghost:hover:not(:disabled) {
+  background-color: var(--color-bg-hover);
+  border-color: var(--color-separator-strong);
+}
+
+.rp-btn--danger-text {
+  background-color: transparent;
+  color: var(--color-red-text);
+}
+
+.rp-btn--danger-text:hover:not(:disabled) {
+  background-color: var(--color-red-tint);
+}
+
+.rp-btn--danger-solid {
+  background-color: var(--color-red);
+  color: var(--color-accent-contrast);
+}
+
+.rp-input,
+.rp-select {
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-label-primary);
+  font-size: var(--text-body);
+  transition: border-color var(--dur-fast) var(--ease-press),
+    box-shadow var(--dur-fast) var(--ease-press);
+}
+
+.rp-input:focus,
+.rp-select:focus {
+  border-color: var(--color-accent);
+  outline: none;
+  box-shadow: 0 0 0 2px var(--color-accent-tint);
+}
+
+.rp-label {
+  display: block;
+  margin-bottom: var(--space-1);
+  font-size: var(--text-subheadline);
+  font-weight: 600;
+  color: var(--color-label-secondary);
+}
+
+.rp-hint {
+  margin-top: var(--space-1);
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+}
+
+.rp-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+}
+
+.rp-badge--ok {
+  background-color: var(--color-green-tint);
+  color: var(--color-green-text);
+}
+
+.rp-badge--warn {
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
+}
+
+.rp-badge--err {
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
+}
+
+.rp-badge--neutral {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}

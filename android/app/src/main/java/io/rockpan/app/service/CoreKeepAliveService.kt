@@ -1,0 +1,163 @@
+package io.rockpan.app.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import io.rockpan.app.MainActivity
+import io.rockpan.app.R
+import io.rockpan.app.core.CoreBridge
+import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * 设计方案 §11.2 / §11.4：常驻前台服务 + 30 秒健康探针断线自愈。
+ * 通知栏实时显示已激活挂载数量；若连续 3 次健康检查失败，自动重启 Go 核心恢复挂载。
+ */
+class CoreKeepAliveService : Service() {
+
+    private val worker = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val consecutiveFailures = AtomicInteger(0)
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var networkMonitor: NetworkMonitor? = null
+
+    private val healthTickRunnable = object : Runnable {
+        override fun run() {
+            worker.execute { checkHealthAndSelfHeal() }
+            mainHandler.postDelayed(this, HEALTH_INTERVAL_MS)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureChannel()
+        startForeground(NOTIFICATION_ID, buildNotification(0, "正在初始化加密保险箱与挂载核心..."))
+        acquireLightWakeLock()
+        networkMonitor = NetworkMonitor(applicationContext, worker).also { it.start() }
+
+        worker.execute {
+            runCatching {
+                CoreBridge.ensureStarted(applicationContext, foregroundRunning = true)
+                CoreBridge.syncRuntimeHints(applicationContext, foregroundRunning = true)
+                networkMonitor?.pushCurrentState(force = true)
+                checkHealthAndSelfHeal()
+            }
+        }
+        mainHandler.postDelayed(healthTickRunnable, HEALTH_INTERVAL_MS)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        worker.execute {
+            runCatching { CoreBridge.syncRuntimeHints(applicationContext, foregroundRunning = true) }
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(healthTickRunnable)
+        networkMonitor?.stop()
+        networkMonitor = null
+        releaseWakeLock()
+        worker.shutdownNow()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun checkHealthAndSelfHeal() {
+        try {
+            val health = CoreBridge.call(JSONObject().put("op", "health"))
+            val alive = health.optBoolean("alive", false)
+            if (!alive) {
+                throw IllegalStateException("core reported not alive")
+            }
+            consecutiveFailures.set(0)
+            val activeCount = health.optInt("active_mounts", 0)
+            val summary = if (activeCount > 0) {
+                "$activeCount 个网盘挂载运行中 · 系统文件管理器可直接访问"
+            } else {
+                "核心就绪 · 点击进入添加并挂载网盘"
+            }
+            updateNotification(activeCount, summary)
+        } catch (_: Exception) {
+            val fails = consecutiveFailures.incrementAndGet()
+            if (fails >= MAX_FAILURES_BEFORE_RESTART) {
+                consecutiveFailures.set(0)
+                runCatching {
+                    CoreBridge.restartCore(applicationContext, foregroundRunning = true)
+                    networkMonitor?.pushCurrentState(force = true)
+                    updateNotification(0, "已完成核心自动自愈重连")
+                }
+            }
+        }
+    }
+
+    private fun updateNotification(activeMounts: Int, contentText: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        nm.notify(NOTIFICATION_ID, buildNotification(activeMounts, contentText))
+    }
+
+    private fun buildNotification(activeMounts: Int, contentText: String): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentTitle(getString(R.string.keepalive_notification_title))
+            .setContentText(contentText)
+            .setNumber(activeMounts)
+            .setOngoing(true)
+            .setContentIntent(pi)
+            .build()
+    }
+
+    private fun ensureChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.keepalive_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            setShowBadge(false)
+            description = "保持 DocumentsProvider 与后台传输在息屏期间不断流"
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun acquireLightWakeLock() {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RockPan::KeepAliveLock").apply {
+            setReferenceCounted(false)
+            acquire(10 * 60 * 1000L)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let {
+            if (it.isHeld) it.release()
+        }
+        wakeLock = null
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "rockpan_keepalive_v1"
+        private const val NOTIFICATION_ID = 8730
+        private const val HEALTH_INTERVAL_MS = 30_000L
+        private const val MAX_FAILURES_BEFORE_RESTART = 3
+    }
+}

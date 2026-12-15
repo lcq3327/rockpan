@@ -1,0 +1,32 @@
+RockPan
+Copyright (C) 2026 Peng (lcq3327)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, version 3 of the License (AGPL-3.0).
+
+---
+
+Upstream Attribution (AGPL-3.0 §5 / §7)
+
+This project incorporates and adapts driver components from OpenList:
+- Upstream Repository: https://github.com/OpenListTeam/OpenList
+- Fork Repository:     https://github.com/lcq3327/OpenList (branch: rockpan)
+- Locked Release Tag:  v4.2.10 (published 2026-11-19)
+- Locked Commit Hash:  7c26f1012c2951441233dce4ef309753fc76165d
+- Original License:    GNU Affero General Public License v3.0 (AGPL-3.0)
+- Original Copyright:  Copyright (C) OpenListTeam and AlistGo contributors
+
+All modifications made on the fork's `rockpan` branch relative to upstream are
+summarized in `patches/SUMMARY.md` and `patches/openlist-rockpan.patch`, and marked
+in the modified source files per AGPL-3.0 §5(a):
+
+- Modified: internal/op/storage.go (2026-12-06, patch: patches/openlist-rockpan.patch) — add SaveDriverStorageHook to route rotating credentials to RockPan vault.
+- Modified: internal/op/setting.go (2026-12-06, patch: patches/openlist-rockpan.patch) — add SettingGetterHook and nil-db guard for headless driver runtime.
+- Added:    rockpanfacade/*        (2026-12-06, patch: patches/openlist-rockpan.patch) — export type aliases, headless runtime bootstrap, and nine-drive adapter registrations.
+
+Design References:
+- Portions of transfer budget, slow-connection watchdog, header handling, share-link parsing UX, and scan/embedded-webview login interaction draw design inspiration from GeZi-downloader (AGPL-3.0, https://github.com/huaotem-bot/GeZi-downloader).
+
+Third-Party Dependencies:
+- Full direct dependency list and license notices (including MIT-licensed `github.com/winfsp/cgofuse`, `github.com/webview/webview_go`, `modernc.org/sqlite` BSD-3-Clause, Vue 3 MIT, and Lucide ISC) are documented in `THIRD-PARTY-NOTICES.md` and `sbom.json`.

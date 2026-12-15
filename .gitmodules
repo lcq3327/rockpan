@@ -1,0 +1,4 @@
+[submodule "third_party/openlist"]
+	path = third_party/openlist
+	url = https://github.com/lcq3327/OpenList.git
+	branch = rockpan

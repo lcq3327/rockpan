@@ -1,0 +1,403 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import {
+  Activity,
+  Check,
+  Copy,
+  ExternalLink,
+  FileArchive,
+  RefreshCw,
+  Smartphone
+} from 'lucide-vue-next'
+import {
+  api,
+  type PreflightItem,
+  type PreflightResponse,
+  type ProbesSummaryResponse,
+  type ROMGuideItem
+} from '../../api/client'
+import RpInsetList from '../RpInsetList.vue'
+import RpRow from '../RpRow.vue'
+
+const props = defineProps<{
+  preflight?: PreflightResponse | null
+  preflightLoading?: boolean
+  probeSummary?: ProbesSummaryResponse | null
+  probeRunning?: boolean
+  appVersion?: string
+  appCommit?: string
+}>()
+
+const emit = defineEmits<{
+  refreshPreflight: []
+  runProbes: []
+  notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
+}>()
+
+const localPreflight = ref<PreflightResponse | null>(null)
+const effectivePreflight = computed(() => props.preflight ?? localPreflight.value)
+const copiedKey = ref('')
+const romGuides = ref<ROMGuideItem[]>([])
+const activeVendorKey = ref('xiaomi')
+const hasAndroidHost = computed(() => Boolean(window.RockPanAndroid))
+const selectedGuide = computed(
+  () => romGuides.value.find((g) => g.vendor_key === activeVendorKey.value) ?? romGuides.value[0]
+)
+const localProbeSummary = ref<ProbesSummaryResponse | null>(null)
+const effectiveProbeSummary = computed(() => props.probeSummary ?? localProbeSummary.value)
+const diagExportBusy = ref(false)
+const localProbeBusy = ref(false)
+
+const fixableScript = computed(() => {
+  const rep = effectivePreflight.value
+  if (!rep) return ''
+  return rep.items
+    .filter((i) => (i.status === 'error' || i.status === 'warn') && i.fix_powershell)
+    .map((i) => i.fix_powershell)
+    .join('\n')
+})
+
+function mapDot(s: PreflightItem['status']): 'ok' | 'degraded' | 'error' | 'idle' {
+  if (s === 'ok') return 'ok'
+  if (s === 'warn') return 'degraded'
+  if (s === 'error') return 'error'
+  return 'idle'
+}
+
+async function copyDiagText(key: string, text: string, label = '修复命令') {
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedKey.value = key
+    emit('notify', 'success', `${label}已复制到剪贴板，请在管理员 PowerShell 中粘贴运行`)
+    setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = ''
+    }, 2000)
+  } catch {
+    emit('notify', 'warn', '当前环境剪贴板受限，请手动选中复制命令')
+  }
+}
+
+async function loadDiagnosticsAndGuides() {
+  try {
+    const [pfRes, pbRes] = await Promise.all([
+      props.preflight ? Promise.resolve(props.preflight) : api.getPreflight().catch(() => null),
+      props.probeSummary
+        ? Promise.resolve(props.probeSummary)
+        : api.getProbesSummary().catch(() => null)
+    ])
+    if (pfRes) localPreflight.value = pfRes
+    if (pbRes) localProbeSummary.value = pbRes
+
+    let mfr = ''
+    let brand = ''
+    const rawDev = window.RockPanAndroid?.getDeviceInfo?.()
+    if (rawDev) {
+      const parsed = JSON.parse(rawDev) as { manufacturer?: string; brand?: string }
+      mfr = parsed.manufacturer || ''
+      brand = parsed.brand || ''
+    }
+    const romRes = await api.getROMGuides({ manufacturer: mfr, brand })
+    romGuides.value = romRes.guides
+    if (romRes.matched?.vendor_key) {
+      activeVendorKey.value = romRes.matched.vendor_key
+    }
+  } catch {
+    // 忽略加载异常
+  }
+}
+
+async function handleRefreshDiagnostics() {
+  emit('refreshPreflight')
+  try {
+    localPreflight.value = await api.getPreflight()
+  } catch {
+    // 交由主界面通知
+  }
+}
+
+async function handleTriggerProbeRun() {
+  emit('runProbes')
+  localProbeBusy.value = true
+  try {
+    localProbeSummary.value = await api.runProbes()
+  } catch {
+    // 主视图已有提示
+  } finally {
+    localProbeBusy.value = false
+  }
+}
+
+async function handleExportDiagnostics() {
+  diagExportBusy.value = true
+  try {
+    const res = await api.exportDiagnosticsZip()
+    emit('notify', 'success', `已导出脱敏诊断包：${res.filename}（${res.size_bytes} 字节）`)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '导出脱敏诊断包失败')
+  } finally {
+    diagExportBusy.value = false
+  }
+}
+
+function openAndroidKeepAliveSettings() {
+  const g = selectedGuide.value
+  if (!g || !window.RockPanAndroid?.openKeepAliveSettings) return
+  window.RockPanAndroid.hapticTick?.()
+  const ok = window.RockPanAndroid.openKeepAliveSettings(g.primary_intent, g.vendor_component)
+  if (!ok) {
+    emit('notify', 'info', '已打开系统应用设置页，请按下方分步指引调整省电策略')
+  }
+}
+
+onMounted(() => {
+  void loadDiagnosticsAndGuides()
+})
+</script>
+
+<template>
+  <RpInsetList
+    title="运行体检与诊断导出"
+    footer="诊断包 .zip 已对所有密钥、Cookie、OAuth 令牌和完整路径进行自动脱敏，可安全用于排查问题。"
+  >
+    <div class="rp-diag-actions">
+      <button
+        v-if="fixableScript"
+        type="button"
+        class="rp-btn rp-btn--secondary"
+        @click="copyDiagText('all', fixableScript, '全部修复命令')"
+      >
+        <Copy :size="15" :stroke-width="1.5" />
+        <span>一键复制管理员修复脚本</span>
+      </button>
+      <button
+        type="button"
+        class="rp-btn rp-btn--secondary"
+        :disabled="preflightLoading"
+        @click="handleRefreshDiagnostics"
+      >
+        <RefreshCw :size="15" :stroke-width="1.5" />
+        <span>重新体检</span>
+      </button>
+      <button
+        type="button"
+        class="rp-btn rp-btn--secondary"
+        :disabled="probeRunning || localProbeBusy"
+        @click="handleTriggerProbeRun"
+      >
+        <Activity :size="15" :stroke-width="1.5" />
+        <span>{{ probeRunning || localProbeBusy ? '巡检中…' : '一键巡检探针' }}</span>
+      </button>
+      <button
+        type="button"
+        class="rp-btn rp-btn--primary"
+        :disabled="diagExportBusy"
+        @click="handleExportDiagnostics"
+      >
+        <FileArchive :size="15" :stroke-width="1.5" />
+        <span>{{ diagExportBusy ? '正在打包…' : '导出脱敏诊断包 (.zip)' }}</span>
+      </button>
+    </div>
+
+    <RpRow
+      title="客户端运行版本"
+      :subtitle="
+        appCommit && appCommit !== 'unknown'
+          ? `当前内核与界面版本 ${appVersion || 'v2.3.1'}（提交 ${appCommit}）`
+          : `当前内核与界面版本 ${appVersion || 'v2.3.1'}`
+      "
+      status-dot="ok"
+    >
+      <template #trailing>
+        <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
+          {{ appVersion || 'v2.3.1' }}
+        </span>
+      </template>
+    </RpRow>
+
+    <template v-if="effectivePreflight">
+      <RpRow
+        title="本机鉴权服务"
+        :subtitle="`监听于 ${effectivePreflight.gateway_addr}（仅本机回环访问，随机会话保护）`"
+        status-dot="ok"
+      >
+        <template #trailing>
+          <span class="rp-badge rp-badge--ok">运行中</span>
+        </template>
+      </RpRow>
+      <RpRow
+        title="网盘与本地盘符状态"
+        :subtitle="`已托管 ${effectivePreflight.accounts_count} 个网盘 · 当前已开启 ${effectivePreflight.active_mounts_count} 个本地盘符`"
+        :status-dot="effectivePreflight.active_mounts_count > 0 ? 'ok' : 'idle'"
+      />
+    </template>
+
+    <template v-if="effectiveProbeSummary">
+      <RpRow
+        title="后台健康探针摘要"
+        :subtitle="
+          effectiveProbeSummary.alert_count > 0
+            ? `共监测 ${effectiveProbeSummary.items.length} 个网盘，发现 ${effectiveProbeSummary.alert_count} 个异常预警`
+            : `共监测 ${effectiveProbeSummary.items.length} 个网盘，全部授权与网络连通正常`
+        "
+        :status-dot="effectiveProbeSummary.alert_count > 0 ? 'degraded' : 'ok'"
+      />
+    </template>
+  </RpInsetList>
+
+  <RpInsetList
+    :title="effectivePreflight?.os === 'android' ? 'Android 挂载与保活检查' : '本机挂载前置检查'"
+    footer="超过 4GB 的原盘视频可直接点击工作区右侧「外部播放」，通过本机直连流流畅拖动无需等待下载完。"
+    :loading="Boolean(preflightLoading && !effectivePreflight)"
+    :empty="!effectivePreflight || effectivePreflight.items.length === 0"
+    empty-text="尚未获取到系统环境体检项"
+  >
+    <RpRow
+      title="客户端运行版本"
+      :subtitle="
+        appCommit && appCommit !== 'unknown'
+          ? `当前内核与界面版本 ${appVersion || 'v2.3.1'}（提交 ${appCommit}）`
+          : `当前内核与界面版本 ${appVersion || 'v2.3.1'}`
+      "
+      status-dot="ok"
+    >
+      <template #trailing>
+        <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
+          {{ appVersion || 'v2.3.1' }}
+        </span>
+      </template>
+    </RpRow>
+
+    <template v-if="effectivePreflight">
+      <RpRow
+        v-for="item in effectivePreflight.items"
+        :key="item.key"
+        :title="item.title"
+        :subtitle="`${item.message}（当前：${item.current}｜建议：${item.recommended}）`"
+        :status-dot="mapDot(item.status)"
+      >
+        <template #trailing>
+          <button
+            v-if="(item.status === 'error' || item.status === 'warn') && item.fix_powershell"
+            type="button"
+            class="rp-btn rp-btn--ghost"
+            :aria-label="copiedKey === item.key ? `已复制：${item.title}` : `复制命令：${item.title}`"
+            @click="copyDiagText(item.key, item.fix_powershell)"
+          >
+            <Check v-if="copiedKey === item.key" :size="16" :stroke-width="1.5" />
+            <Copy v-else :size="16" :stroke-width="1.5" />
+            <span>{{ copiedKey === item.key ? '已复制' : '复制命令' }}</span>
+          </button>
+          <span
+            v-else
+            class="rp-badge"
+            :class="item.status === 'ok' ? 'rp-badge--ok' : 'rp-badge--neutral'"
+          >
+            {{ item.status === 'ok' ? '就绪' : '正常' }}
+          </span>
+        </template>
+      </RpRow>
+    </template>
+  </RpInsetList>
+
+  <RpInsetList
+    v-if="romGuides.length > 0"
+    title="Android 分机型后台保活向导（WPS / 微信文件选择不断流）"
+    :footer="selectedGuide?.summary"
+  >
+    <div class="rp-vendor-bar" role="tablist" aria-label="选择手机厂商查看保活步骤">
+      <button
+        v-for="g in romGuides"
+        :key="g.vendor_key"
+        type="button"
+        role="tab"
+        class="rp-vendor-pill"
+        :class="{ 'rp-vendor-pill--active': activeVendorKey === g.vendor_key }"
+        :aria-selected="activeVendorKey === g.vendor_key"
+        @click="activeVendorKey = g.vendor_key"
+      >
+        <Smartphone :size="14" :stroke-width="1.6" />
+        <span>{{ g.display_name.split('（')[0] }}</span>
+      </button>
+    </div>
+
+    <template v-if="selectedGuide">
+      <RpRow
+        v-for="(stepText, idx) in selectedGuide.steps"
+        :key="`${selectedGuide.vendor_key}-${idx}`"
+        :title="`第 ${idx + 1} 步`"
+        :subtitle="stepText"
+        status-dot="ok"
+      />
+      <RpRow
+        v-if="hasAndroidHost"
+        title="快捷跳转系统省电与自启动设置"
+        :subtitle="selectedGuide.display_name"
+      >
+        <template #trailing>
+          <button
+            type="button"
+            class="rp-btn rp-btn--primary"
+            aria-label="打开当前手机系统省电策略设置：去设置"
+            @click="openAndroidKeepAliveSettings"
+          >
+            <ExternalLink :size="15" :stroke-width="1.5" />
+            <span>去设置</span>
+          </button>
+        </template>
+      </RpRow>
+    </template>
+  </RpInsetList>
+</template>
+
+<style scoped>
+.rp-diag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--color-separator);
+}
+
+.rp-vendor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--color-separator);
+}
+
+.rp-vendor-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 2.25rem;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-separator);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-secondary);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rp-vendor-pill--active {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
+.rp-settings-ver-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+</style>

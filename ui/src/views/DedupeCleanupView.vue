@@ -1,0 +1,1825 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  Check,
+  Copy,
+  File as FileIcon,
+  FolderOpen,
+  HardDrive,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
+  X
+} from 'lucide-vue-next'
+import {
+  api,
+  formatByteSize,
+  formatTimestampSec,
+  type DedupeCleanResponse,
+  type DedupeDriveStatusDTO,
+  type DedupeFileDTO,
+  type DedupeGroupDTO,
+  type DedupeMatchMode,
+  type DedupeScanDTO,
+  type DriveEntityDTO,
+  type QuickAccessItemDTO
+} from '../api/client'
+import RpSegmented, { type SegmentedOption } from '../components/RpSegmented.vue'
+import RpSheet from '../components/RpSheet.vue'
+import RpSwitch from '../components/RpSwitch.vue'
+
+type GroupFilterKey = 'all' | 'exact' | 'likely' | 'cross_drive'
+type SmartKeepPreset = 'keep_newest' | 'keep_oldest' | 'keep_shortest_path'
+
+const props = defineProps<{
+  drives: DriveEntityDTO[]
+  allowDelete: boolean
+}>()
+
+const emit = defineEmits<{
+  notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
+  jumpToFile: [item: QuickAccessItemDTO]
+  openSecuritySettings: []
+  cleaned: []
+}>()
+
+const scan = ref<DedupeScanDTO | null>(null)
+const loadingLatest = ref(false)
+const startingScan = ref(false)
+const cancellingScan = ref(false)
+
+// 扫描配置参数
+const selectedDriveIds = ref<string[]>([])
+const hasTouchedDrives = ref(false)
+const matchMode = ref<DedupeMatchMode>('smart')
+const minSizeBytes = ref<number>(1024 * 1024)
+const includeEncrypted = ref(false)
+
+const matchModeOptions: SegmentedOption[] = [
+  { value: 'smart', label: '智能精准（摘要优先）' },
+  { value: 'hash_only', label: '仅摘要完全一致' },
+  { value: 'name_size', label: '同名同大小' }
+]
+
+const sizePresets: Array<{ label: string; bytes: number }> = [
+  { label: '≥ 1 MiB（推荐）', bytes: 1024 * 1024 },
+  { label: '≥ 100 KiB', bytes: 100 * 1024 },
+  { label: '≥ 10 MiB', bytes: 10 * 1024 * 1024 },
+  { label: '≥ 100 MiB', bytes: 100 * 1024 * 1024 },
+  { label: '全部非空文件', bytes: 0 }
+]
+
+// 分组筛选与勾选集合
+const groupFilter = ref<GroupFilterKey>('all')
+const selectedKeys = ref<Record<string, boolean>>({})
+const preferredKeepDriveId = ref('')
+
+// 清理确认弹窗状态
+const confirmSheetOpen = ref(false)
+const confirmText = ref('')
+const cleaningBusy = ref(false)
+const lastCleanReport = ref<DedupeCleanResponse | null>(null)
+
+let pollTimer: number | null = null
+
+watch(
+  () => props.drives,
+  (list) => {
+    const validIds = new Set(list.map((d) => d.id))
+    const preserved = selectedDriveIds.value.filter((id) => validIds.has(id))
+    if (!hasTouchedDrives.value) {
+      selectedDriveIds.value = list.filter((d) => !d.is_temp_share).map((d) => d.id)
+    } else {
+      selectedDriveIds.value = preserved
+    }
+    if (preferredKeepDriveId.value && !validIds.has(preferredKeepDriveId.value)) {
+      preferredKeepDriveId.value = ''
+    }
+  },
+  { immediate: true }
+)
+
+const isRunning = computed(() => scan.value?.status === 'running')
+
+const scanProgressPercent = computed(() => {
+  const s = scan.value
+  if (!s) return 0
+  if (s.status === 'completed') return 100
+  if (s.total_drives <= 0) return 0
+  return Math.min(96, Math.max(6, Math.round((s.scanned_drives / s.total_drives) * 100)))
+})
+
+const scanStatusLabel = computed(() => {
+  switch (scan.value?.status) {
+    case 'running':
+      return '扫描中'
+    case 'completed':
+      return '已完成'
+    case 'cancelled':
+      return '已停止'
+    case 'failed':
+      return '扫描异常'
+    default:
+      return '未开始'
+  }
+})
+
+function fileKey(driveId: string, relPath: string): string {
+  return `${driveId}::${relPath}`
+}
+
+function isFileSelected(file: DedupeFileDTO): boolean {
+  return Boolean(selectedKeys.value[fileKey(file.drive_id, file.path)])
+}
+
+function toggleFileSelect(file: DedupeFileDTO) {
+  if (!file.can_delete) return
+  const k = fileKey(file.drive_id, file.path)
+  const next = { ...selectedKeys.value }
+  if (next[k]) {
+    delete next[k]
+  } else {
+    next[k] = true
+  }
+  selectedKeys.value = next
+}
+
+function toggleDriveSelection(driveId: string) {
+  hasTouchedDrives.value = true
+  if (selectedDriveIds.value.includes(driveId)) {
+    selectedDriveIds.value = selectedDriveIds.value.filter((id) => id !== driveId)
+  } else {
+    selectedDriveIds.value = [...selectedDriveIds.value, driveId]
+  }
+}
+
+function selectAllRegularDrives() {
+  hasTouchedDrives.value = true
+  selectedDriveIds.value = props.drives.filter((d) => !d.is_temp_share).map((d) => d.id)
+}
+
+function pruneSelectionAgainstScan(nextScan: DedupeScanDTO | null) {
+  if (!nextScan || nextScan.groups.length === 0) {
+    selectedKeys.value = {}
+    return
+  }
+  const deletable = new Set<string>()
+  for (const grp of nextScan.groups) {
+    for (const f of grp.files) {
+      if (f.can_delete) {
+        deletable.add(fileKey(f.drive_id, f.path))
+      }
+    }
+  }
+  const next: Record<string, boolean> = {}
+  for (const k of Object.keys(selectedKeys.value)) {
+    if (selectedKeys.value[k] && deletable.has(k)) {
+      next[k] = true
+    }
+  }
+  selectedKeys.value = next
+}
+
+const allGroups = computed<DedupeGroupDTO[]>(() => scan.value?.groups ?? [])
+
+const crossDriveGroupCount = computed(() =>
+  allGroups.value.filter((g) => g.cross_drive).length
+)
+
+const visibleGroups = computed<DedupeGroupDTO[]>(() => {
+  switch (groupFilter.value) {
+    case 'exact':
+      return allGroups.value.filter((g) => g.confidence === 'exact')
+    case 'likely':
+      return allGroups.value.filter((g) => g.confidence !== 'exact')
+    case 'cross_drive':
+      return allGroups.value.filter((g) => g.cross_drive)
+    default:
+      return allGroups.value
+  }
+})
+
+function isGroupAllSelected(grp: DedupeGroupDTO): boolean {
+  if (grp.files.length === 0) return false
+  return grp.files.every((f) => isFileSelected(f))
+}
+
+const hasAllCopiesSelectedGroup = computed(() =>
+  allGroups.value.some((grp) => isGroupAllSelected(grp))
+)
+
+const selectedFilesList = computed<DedupeFileDTO[]>(() => {
+  const seen = new Set<string>()
+  const out: DedupeFileDTO[] = []
+  for (const grp of allGroups.value) {
+    for (const f of grp.files) {
+      const k = fileKey(f.drive_id, f.path)
+      if (selectedKeys.value[k] && !seen.has(k)) {
+        seen.add(k)
+        out.push(f)
+      }
+    }
+  }
+  return out
+})
+
+const selectedCount = computed(() => selectedFilesList.value.length)
+const selectedBytes = computed(() =>
+  selectedFilesList.value.reduce((acc, f) => acc + Math.max(0, f.size), 0)
+)
+
+const selectedDriveBreakdown = computed(() => {
+  const map = new Map<string, { driveId: string; driveName: string; count: number; bytes: number }>()
+  for (const f of selectedFilesList.value) {
+    const existing = map.get(f.drive_id)
+    if (existing) {
+      existing.count += 1
+      existing.bytes += Math.max(0, f.size)
+    } else {
+      map.set(f.drive_id, {
+        driveId: f.drive_id,
+        driveName: f.drive_name,
+        count: 1,
+        bytes: Math.max(0, f.size)
+      })
+    }
+  }
+  return Array.from(map.values())
+})
+
+const confirmTextReady = computed(
+  () => confirmText.value.trim().toUpperCase() === 'DELETE'
+)
+
+function pathDepthScore(p: string): number {
+  const trimmed = p.replace(/^\/+|\/+$/g, '')
+  if (!trimmed) return 0
+  return trimmed.split('/').length
+}
+
+function chooseKeepFile(files: DedupeFileDTO[], preset: SmartKeepPreset, driveId = ''): DedupeFileDTO | null {
+  if (files.length === 0) return null
+  // 若组内存在不可删除副本（例如只读盘/临时分享），天然将其作为保留副本，避免误留全部可删副本或浪费空间。
+  const immutable = files.find((f) => !f.can_delete)
+  if (immutable) return immutable
+
+  const candidates =
+    driveId && files.some((f) => f.drive_id === driveId)
+      ? files.filter((f) => f.drive_id === driveId)
+      : [...files]
+
+  candidates.sort((a, b) => {
+    if (preset === 'keep_newest') {
+      if (a.mod_time !== b.mod_time) return b.mod_time - a.mod_time
+      return a.path.length - b.path.length
+    }
+    if (preset === 'keep_oldest') {
+      const am = a.mod_time > 0 ? a.mod_time : Number.MAX_SAFE_INTEGER
+      const bm = b.mod_time > 0 ? b.mod_time : Number.MAX_SAFE_INTEGER
+      if (am !== bm) return am - bm
+      return a.path.length - b.path.length
+    }
+    // keep_shortest_path
+    const da = pathDepthScore(a.path)
+    const db = pathDepthScore(b.path)
+    if (da !== db) return da - db
+    if (a.path.length !== b.path.length) return a.path.length - b.path.length
+    return b.mod_time - a.mod_time
+  })
+  return candidates[0] ?? null
+}
+
+function applySmartSelect(preset: SmartKeepPreset, driveId = '') {
+  const targetGroups = visibleGroups.value
+  if (targetGroups.length === 0) {
+    emit('notify', 'info', '当前筛选视图暂无可勾选的重复文件组')
+    return
+  }
+  const next: Record<string, boolean> = { ...selectedKeys.value }
+  let marked = 0
+  for (const grp of targetGroups) {
+    if (grp.files.length < 2) continue
+    const keep = chooseKeepFile(grp.files, preset, driveId)
+    const keepKey = keep ? fileKey(keep.drive_id, keep.path) : ''
+    for (const f of grp.files) {
+      const k = fileKey(f.drive_id, f.path)
+      delete next[k]
+      if (f.can_delete && k !== keepKey) {
+        next[k] = true
+        marked += 1
+      }
+    }
+  }
+  selectedKeys.value = next
+  if (marked === 0) {
+    emit('notify', 'info', '当前重复组中的冗余副本均为只读或受限状态，未勾选任何文件')
+  }
+}
+
+function handlePreferredDriveChange(ev: Event) {
+  const val = (ev.target as HTMLSelectElement).value
+  preferredKeepDriveId.value = val
+  if (val) {
+    applySmartSelect('keep_newest', val)
+  }
+}
+
+function clearSelection() {
+  selectedKeys.value = {}
+  preferredKeepDriveId.value = ''
+}
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+
+function schedulePoll(scanId: string) {
+  stopPolling()
+  pollTimer = window.setTimeout(async () => {
+    pollTimer = null
+    try {
+      const latest = await api.getDedupeScan(scanId)
+      scan.value = latest
+      pruneSelectionAgainstScan(latest)
+      if (latest.status === 'running') {
+        schedulePoll(scanId)
+      }
+    } catch {
+      // 忽略单次轮询失败，交由用户手动重试或重启扫描
+    }
+  }, 700)
+}
+
+async function fetchLatestScan() {
+  loadingLatest.value = true
+  try {
+    const res = await api.getLatestDedupeScan()
+    scan.value = res
+    pruneSelectionAgainstScan(res)
+    if (res.status === 'running' && res.id) {
+      schedulePoll(res.id)
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '读取查重扫描状态失败')
+  } finally {
+    loadingLatest.value = false
+  }
+}
+
+async function handleStartScan() {
+  if (startingScan.value || isRunning.value) return
+  if (props.drives.length === 0) {
+    emit('notify', 'warn', '请先添加至少一个网盘后再执行跨盘查重')
+    return
+  }
+  if (selectedDriveIds.value.length === 0) {
+    emit('notify', 'warn', '请至少选择一个要扫描的网盘')
+    return
+  }
+  startingScan.value = true
+  lastCleanReport.value = null
+  selectedKeys.value = {}
+  try {
+    const res = await api.startDedupeScan({
+      drive_ids: selectedDriveIds.value,
+      min_size_bytes: minSizeBytes.value,
+      match_mode: matchMode.value,
+      include_encrypted: includeEncrypted.value
+    })
+    scan.value = res
+    if (res.status === 'running' && res.id) {
+      schedulePoll(res.id)
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '启动跨盘查重扫描失败')
+  } finally {
+    startingScan.value = false
+  }
+}
+
+async function handleCancelScan() {
+  if (!scan.value?.id || cancellingScan.value) return
+  cancellingScan.value = true
+  try {
+    stopPolling()
+    const res = await api.cancelDedupeScan(scan.value.id)
+    scan.value = res
+    emit('notify', 'info', '已停止当前查重扫描')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '停止扫描失败')
+  } finally {
+    cancellingScan.value = false
+  }
+}
+
+function openCleanConfirm() {
+  if (selectedCount.value === 0 || hasAllCopiesSelectedGroup.value) return
+  confirmText.value = ''
+  confirmSheetOpen.value = true
+}
+
+function applyFallbackCleanedScan(cleanedItems: Array<{ drive_id: string; path: string }>) {
+  if (!scan.value) return
+  const removed = new Set(cleanedItems.map((it) => fileKey(it.drive_id, it.path)))
+  const nextGroups: DedupeGroupDTO[] = []
+  let exactCount = 0
+  let likelyCount = 0
+  let dupFiles = 0
+  let reclaimable = 0
+  for (const grp of scan.value.groups) {
+    const remFiles = grp.files.filter((f) => !removed.has(fileKey(f.drive_id, f.path)))
+    if (remFiles.length < 2) continue
+    const groupReclaim = grp.size > 0 ? grp.size * (remFiles.length - 1) : 0
+    const driveSet = new Set(remFiles.map((f) => f.drive_id))
+    const nextGrp: DedupeGroupDTO = {
+      ...grp,
+      files: remFiles,
+      cross_drive: driveSet.size >= 2,
+      deletable_count: remFiles.filter((f) => f.can_delete).length,
+      reclaimable_bytes: groupReclaim
+    }
+    nextGroups.push(nextGrp)
+    if (nextGrp.confidence === 'exact') exactCount += 1
+    else likelyCount += 1
+    dupFiles += remFiles.length - 1
+    reclaimable += groupReclaim
+  }
+  scan.value = {
+    ...scan.value,
+    groups: nextGroups,
+    group_count: nextGroups.length,
+    exact_group_count: exactCount,
+    likely_group_count: likelyCount,
+    duplicate_file_count: dupFiles,
+    reclaimable_bytes: reclaimable
+  }
+}
+
+async function handleCleanSubmit() {
+  if (cleaningBusy.value || !props.allowDelete || !confirmTextReady.value) return
+  const items = selectedFilesList.value.map((f) => ({
+    drive_id: f.drive_id,
+    path: f.path
+  }))
+  if (items.length === 0) return
+
+  cleaningBusy.value = true
+  try {
+    const res = await api.cleanDuplicates({
+      scan_id: scan.value?.id || '',
+      items,
+      confirm_count: items.length,
+      confirm_text: confirmText.value.trim(),
+      allow_delete_all_in_group: false
+    })
+    lastCleanReport.value = res
+    if (res.scan) {
+      scan.value = res.scan
+    } else if (res.deleted.length > 0) {
+      applyFallbackCleanedScan(res.deleted)
+    }
+    pruneSelectionAgainstScan(scan.value)
+    confirmSheetOpen.value = false
+    confirmText.value = ''
+
+    if (res.failed_count > 0) {
+      emit(
+        'notify',
+        'warn',
+        `已清理 ${res.deleted_count} 个副本释放 ${formatByteSize(res.freed_bytes)}，另有 ${res.failed_count} 项清理失败`
+      )
+    } else {
+      emit(
+        'notify',
+        'success',
+        `已安全清理 ${res.deleted_count} 个冗余副本，释放 ${formatByteSize(res.freed_bytes)} 空间`
+      )
+    }
+    emit('cleaned')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '批量清理失败')
+  } finally {
+    cleaningBusy.value = false
+  }
+}
+
+function handleJumpFile(f: DedupeFileDTO) {
+  emit('jumpToFile', {
+    drive_id: f.drive_id,
+    path: f.path,
+    name: f.name,
+    is_dir: false,
+    category: f.category,
+    size: f.size,
+    in_crypt_scope: f.in_crypt_scope,
+    timestamp: f.mod_time,
+    drive_name: f.drive_name,
+    drive_title: f.drive_title,
+    drive_letter: f.drive_letter,
+    mounted: f.mounted
+  })
+}
+
+function driveStatusText(st: DedupeDriveStatusDTO): string {
+  switch (st.status) {
+    case 'scanning':
+      return '扫描中'
+    case 'done':
+      return `${st.scanned_files} 文件`
+    case 'skipped':
+      return st.reason || '已跳过'
+    case 'error':
+      return st.reason || '扫描失败'
+    default:
+      return '等待中'
+  }
+}
+
+function shortSignature(sig: string): string {
+  if (!sig) return ''
+  if (sig.length <= 24) return sig
+  return `${sig.slice(0, 18)}…${sig.slice(-6)}`
+}
+
+onMounted(() => {
+  void fetchLatestScan()
+})
+
+onUnmounted(() => {
+  stopPolling()
+})
+</script>
+
+<template>
+  <div class="rp-view rp-dedupe">
+    <header class="rp-view__header rp-dedupe__header">
+      <div>
+        <h1 class="rp-view__title">跨盘重复文件查重与空间清理</h1>
+        <p class="rp-view__subtitle">
+          零下载扫描多个网盘的云端摘要与文件大小元数据，精准定位跨盘/同盘冗余副本并在安全护栏下清理释放空间
+        </p>
+      </div>
+      <div class="rp-dedupe__header-actions">
+        <button
+          v-if="!isRunning"
+          type="button"
+          class="rp-btn rp-btn--primary"
+          :disabled="startingScan || drives.length === 0"
+          @click="handleStartScan"
+        >
+          <Play :size="15" :stroke-width="1.8" />
+          <span>{{ startingScan ? '正在启动…' : scan?.status === 'completed' ? '重新扫描' : '开始查重扫描' }}</span>
+        </button>
+        <button
+          v-else
+          type="button"
+          class="rp-btn rp-btn--danger"
+          :disabled="cancellingScan"
+          @click="handleCancelScan"
+        >
+          <X :size="15" :stroke-width="1.8" />
+          <span>{{ cancellingScan ? '正在停止…' : '停止扫描' }}</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 删除保护全局开关提醒 -->
+    <section
+      v-if="!allowDelete"
+      class="rp-dedupe__gate-banner"
+      role="status"
+      aria-label="云端防误删保护提示"
+    >
+      <div class="rp-dedupe__gate-body">
+        <ShieldAlert :size="18" :stroke-width="1.7" class="rp-dedupe__gate-icon" />
+        <div>
+          <p class="rp-dedupe__gate-title">云端删除保护开关当前已关闭（仅可查重与预选副本）</p>
+          <p class="rp-dedupe__gate-desc">
+            您仍可自由扫描全盘重复文件并预选待清理项；正式执行删除前请先前往「设置 → 安全与保险箱」开启云端删除保护开关。
+          </p>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="rp-btn rp-btn--secondary rp-btn--sm"
+        @click="emit('openSecuritySettings')"
+      >
+        <SlidersHorizontal :size="14" :stroke-width="1.7" />
+        <span>前往安全设置开启</span>
+      </button>
+    </section>
+
+    <!-- 上次清理战报 -->
+    <section
+      v-if="lastCleanReport"
+      class="rp-dedupe__clean-banner"
+      aria-label="最近一次清理结果"
+    >
+      <div class="rp-dedupe__gate-body">
+        <ShieldCheck :size="18" :stroke-width="1.7" class="rp-dedupe__ok-icon" />
+        <div>
+          <p class="rp-dedupe__gate-title">
+            清理完成：已移除 {{ lastCleanReport.deleted_count }} 个冗余副本，释放
+            <span class="rp-tabular">{{ formatByteSize(lastCleanReport.freed_bytes) }}</span>
+            <template v-if="lastCleanReport.failed_count > 0">
+              （{{ lastCleanReport.failed_count }} 项失败）
+            </template>
+          </p>
+          <p class="rp-dedupe__gate-desc">
+            批次号 <span class="rp-mono">{{ lastCleanReport.batch_id }}</span> 已写入系统操作审计日志。
+          </p>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="rp-dedupe__dismiss-btn"
+        aria-label="关闭清理结果提示"
+        @click="lastCleanReport = null"
+      >
+        <X :size="15" :stroke-width="1.7" />
+      </button>
+    </section>
+
+    <!-- 扫描范围与匹配规则配置卡 -->
+    <section class="rp-dedupe__card" aria-labelledby="dedupe-config-heading">
+      <div class="rp-dedupe__card-head">
+        <h2 id="dedupe-config-heading" class="rp-dedupe__section-title">扫描范围与匹配策略</h2>
+        <button
+          type="button"
+          class="rp-dedupe__text-btn"
+          :disabled="isRunning || drives.length === 0"
+          @click="selectAllRegularDrives"
+        >
+          全选常规网盘
+        </button>
+      </div>
+
+      <div class="rp-dedupe__drive-pills" role="group" aria-label="选择参与查重的网盘">
+        <button
+          v-for="drv in drives"
+          :key="drv.id"
+          type="button"
+          class="rp-dedupe__drive-pill"
+          :class="{ 'rp-dedupe__drive-pill--active': selectedDriveIds.includes(drv.id) }"
+          :aria-pressed="selectedDriveIds.includes(drv.id)"
+          :disabled="isRunning"
+          @click="toggleDriveSelection(drv.id)"
+        >
+          <HardDrive :size="13" :stroke-width="1.7" />
+          <span>{{ drv.name || drv.driver_title }}</span>
+          <span v-if="drv.letter && drv.mounted" class="rp-dedupe__pill-tag rp-tabular">
+            {{ drv.letter }}
+          </span>
+          <span v-else-if="drv.is_temp_share" class="rp-dedupe__pill-tag">只读分享</span>
+        </button>
+        <span v-if="drives.length === 0" class="rp-dedupe__hint">尚未添加任何网盘</span>
+      </div>
+
+      <div class="rp-dedupe__config-grid">
+        <div class="rp-dedupe__field">
+          <span class="rp-dedupe__field-label">判重方式</span>
+          <RpSegmented
+            :model-value="matchMode"
+            :options="matchModeOptions"
+            aria-label="查重匹配策略"
+            :disabled="isRunning"
+            @update:model-value="(v) => (matchMode = v as DedupeMatchMode)"
+          />
+        </div>
+
+        <div class="rp-dedupe__field">
+          <span class="rp-dedupe__field-label">最小文件体积门槛</span>
+          <div class="rp-dedupe__size-pills" role="group" aria-label="最小文件体积筛选">
+            <button
+              v-for="preset in sizePresets"
+              :key="preset.bytes"
+              type="button"
+              class="rp-dedupe__size-pill"
+              :class="{ 'rp-dedupe__size-pill--active': minSizeBytes === preset.bytes }"
+              :aria-pressed="minSizeBytes === preset.bytes"
+              :disabled="isRunning"
+              @click="minSizeBytes = preset.bytes"
+            >
+              {{ preset.label }}
+            </button>
+          </div>
+        </div>
+
+        <div class="rp-dedupe__field rp-dedupe__field--switch">
+          <div>
+            <span class="rp-dedupe__field-label">扫描已解锁的加密保险箱目录</span>
+            <p class="rp-dedupe__field-help">默认关闭，仅当保险箱已解锁且主动勾选时纳入学录</p>
+          </div>
+          <RpSwitch
+            v-model="includeEncrypted"
+            :disabled="isRunning"
+            label="扫描已解锁的加密保险箱目录"
+          />
+        </div>
+      </div>
+    </section>
+
+    <!-- 实时扫描进度卡 -->
+    <section
+      v-if="scan && (isRunning || scan.status === 'cancelled' || scan.status === 'failed')"
+      class="rp-dedupe__card rp-dedupe__progress-card"
+      aria-labelledby="dedupe-progress-heading"
+    >
+      <div class="rp-dedupe__card-head">
+        <h2 id="dedupe-progress-heading" class="rp-dedupe__section-title">
+          <RefreshCw
+            v-if="isRunning"
+            :size="15"
+            :stroke-width="1.8"
+            class="rp-dedupe__spin"
+          />
+          <span>扫描状态：{{ scanStatusLabel }}</span>
+        </h2>
+        <span class="rp-dedupe__hint rp-tabular">
+          已完成 {{ scan.scanned_drives }} / {{ scan.total_drives }} 个网盘 ·
+          {{ scan.scanned_dirs }} 目录 · {{ scan.scanned_files }} 文件（{{ formatByteSize(scan.scanned_bytes) }}）
+        </span>
+      </div>
+
+      <div class="rp-dedupe__progress-track" aria-hidden="true">
+        <div class="rp-dedupe__progress-fill" :style="{ width: `${scanProgressPercent}%` }" />
+      </div>
+
+      <p v-if="scan.current_drive" class="rp-dedupe__current-path">
+        正在枚举：{{ scan.current_drive }} · <span class="rp-mono">{{ scan.current_path || '/' }}</span>
+      </p>
+
+      <div v-if="scan.drive_statuses.length > 0" class="rp-dedupe__drive-status-list">
+        <div
+          v-for="ds in scan.drive_statuses"
+          :key="ds.drive_id"
+          class="rp-dedupe__drive-status-chip"
+        >
+          <span class="rp-dedupe__drive-status-name">{{ ds.drive_name }}</span>
+          <span class="rp-dedupe__drive-status-meta rp-tabular">{{ driveStatusText(ds) }}</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 汇总 KPI 指标卡 -->
+    <section class="rp-dedupe__kpi-grid" aria-label="重复文件空间统计">
+      <article class="rp-dedupe__kpi">
+        <span class="rp-dedupe__kpi-label">预计可释放空间</span>
+        <strong class="rp-dedupe__kpi-value rp-tabular">
+          {{ formatByteSize(scan?.reclaimable_bytes ?? 0) }}
+        </strong>
+        <span class="rp-dedupe__kpi-sub">每组至少保留 1 个副本</span>
+      </article>
+      <article class="rp-dedupe__kpi">
+        <span class="rp-dedupe__kpi-label">重复文件组</span>
+        <strong class="rp-dedupe__kpi-value rp-tabular">{{ scan?.group_count ?? 0 }}</strong>
+        <span class="rp-dedupe__kpi-sub rp-tabular">
+          摘要一致 {{ scan?.exact_group_count ?? 0 }} · 同名同大小 {{ scan?.likely_group_count ?? 0 }}
+        </span>
+      </article>
+      <article class="rp-dedupe__kpi">
+        <span class="rp-dedupe__kpi-label">冗余副本数</span>
+        <strong class="rp-dedupe__kpi-value rp-tabular">{{ scan?.duplicate_file_count ?? 0 }}</strong>
+        <span class="rp-dedupe__kpi-sub rp-tabular">
+          总计扫描 {{ scan?.scanned_files ?? 0 }} 文件
+        </span>
+      </article>
+      <article class="rp-dedupe__kpi">
+        <span class="rp-dedupe__kpi-label">已勾选待清理</span>
+        <strong class="rp-dedupe__kpi-value rp-dedupe__kpi-value--danger rp-tabular">
+          {{ formatByteSize(selectedBytes) }}
+        </strong>
+        <span class="rp-dedupe__kpi-sub rp-tabular">已选中 {{ selectedCount }} 个副本</span>
+      </article>
+    </section>
+
+    <!-- 重复文件分组与智能选留工具条 -->
+    <section class="rp-dedupe__card rp-dedupe__results" aria-labelledby="dedupe-results-heading">
+      <div class="rp-dedupe__toolbar">
+        <div class="rp-dedupe__toolbar-left">
+          <h2 id="dedupe-results-heading" class="rp-dedupe__section-title">重复文件清理清单</h2>
+          <div class="rp-dedupe__filter-pills" role="group" aria-label="按匹配可信度筛选重复组">
+            <button
+              type="button"
+              class="rp-dedupe__filter-pill"
+              :class="{ 'rp-dedupe__filter-pill--active': groupFilter === 'all' }"
+              :aria-pressed="groupFilter === 'all'"
+              @click="groupFilter = 'all'"
+            >
+              全部 ({{ allGroups.length }})
+            </button>
+            <button
+              type="button"
+              class="rp-dedupe__filter-pill"
+              :class="{ 'rp-dedupe__filter-pill--active': groupFilter === 'exact' }"
+              :aria-pressed="groupFilter === 'exact'"
+              @click="groupFilter = 'exact'"
+            >
+              摘要完全一致 ({{ scan?.exact_group_count ?? 0 }})
+            </button>
+            <button
+              type="button"
+              class="rp-dedupe__filter-pill"
+              :class="{ 'rp-dedupe__filter-pill--active': groupFilter === 'likely' }"
+              :aria-pressed="groupFilter === 'likely'"
+              @click="groupFilter = 'likely'"
+            >
+              同名同大小 ({{ scan?.likely_group_count ?? 0 }})
+            </button>
+            <button
+              type="button"
+              class="rp-dedupe__filter-pill"
+              :class="{ 'rp-dedupe__filter-pill--active': groupFilter === 'cross_drive' }"
+              :aria-pressed="groupFilter === 'cross_drive'"
+              @click="groupFilter = 'cross_drive'"
+            >
+              跨网盘重复 ({{ crossDriveGroupCount }})
+            </button>
+          </div>
+        </div>
+
+        <div class="rp-dedupe__toolbar-right">
+          <div class="rp-dedupe__preset-group" role="group" aria-label="智能保留规则">
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary rp-btn--sm"
+              :disabled="visibleGroups.length === 0 || isRunning"
+              @click="applySmartSelect('keep_newest')"
+            >
+              保留最新
+            </button>
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary rp-btn--sm"
+              :disabled="visibleGroups.length === 0 || isRunning"
+              @click="applySmartSelect('keep_oldest')"
+            >
+              保留最早
+            </button>
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary rp-btn--sm"
+              :disabled="visibleGroups.length === 0 || isRunning"
+              @click="applySmartSelect('keep_shortest_path')"
+            >
+              保留最浅路径
+            </button>
+            <select
+              v-if="drives.length >= 2"
+              class="rp-dedupe__drive-select"
+              aria-label="优先保留指定网盘副本"
+              :value="preferredKeepDriveId"
+              :disabled="visibleGroups.length === 0 || isRunning"
+              @change="handlePreferredDriveChange"
+            >
+              <option value="">优先保留某网盘…</option>
+              <option v-for="d in drives" :key="d.id" :value="d.id">
+                优先保留「{{ d.name || d.driver_title }}」
+              </option>
+            </select>
+            <button
+              v-if="selectedCount > 0"
+              type="button"
+              class="rp-btn rp-btn--ghost rp-btn--sm"
+              @click="clearSelection"
+            >
+              清空勾选
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="rp-btn rp-btn--danger rp-dedupe__clean-btn"
+            :disabled="selectedCount === 0 || hasAllCopiesSelectedGroup || isRunning"
+            @click="openCleanConfirm"
+          >
+            <Trash2 :size="15" :stroke-width="1.7" />
+            <span class="rp-tabular">
+              清理已选副本 ({{ selectedCount }} 项 · {{ formatByteSize(selectedBytes) }})
+            </span>
+          </button>
+        </div>
+      </div>
+
+      <p v-if="scan?.truncated" class="rp-dedupe__truncate-note" role="note">
+        已达到单次扫描上限（目录深度或文件数保护），仅展示已收集范围内的重复组。
+      </p>
+
+      <!-- 空态提示 -->
+      <div v-if="loadingLatest && !scan" class="rp-dedupe__empty">
+        <RefreshCw :size="24" :stroke-width="1.6" class="rp-dedupe__spin" />
+        <p>正在加载最近一次查重结果…</p>
+      </div>
+      <div v-else-if="allGroups.length === 0" class="rp-dedupe__empty">
+        <Copy :size="28" :stroke-width="1.5" />
+        <p v-if="!scan || scan.status === 'idle'">
+          点击上方「开始查重扫描」检查所有选定网盘的云端摘要与同名同大小文件
+        </p>
+        <p v-else-if="isRunning">正在逐目录扫描各网盘元数据，完成后将自动汇总重复组…</p>
+        <p v-else>未发现符合当前体积与匹配规则的重复文件</p>
+      </div>
+      <div v-else-if="visibleGroups.length === 0" class="rp-dedupe__empty">
+        <Copy :size="26" :stroke-width="1.5" />
+        <p>当前筛选分类下暂无重复文件组，请切换「全部」查看</p>
+      </div>
+
+      <!-- 重复文件组列表 -->
+      <div v-else class="rp-dedupe__groups">
+        <article
+          v-for="grp in visibleGroups"
+          :key="grp.id"
+          class="rp-dedupe__group"
+        >
+          <header class="rp-dedupe__group-head">
+            <div class="rp-dedupe__group-title-wrap">
+              <FileIcon :size="16" :stroke-width="1.6" class="rp-dedupe__file-icon" />
+              <h3 class="rp-dedupe__group-name">{{ grp.name }}</h3>
+              <span
+                class="rp-dedupe__badge"
+                :class="grp.confidence === 'exact' ? 'rp-dedupe__badge--exact' : 'rp-dedupe__badge--likely'"
+              >
+                {{ grp.confidence === 'exact' ? '摘要完全一致' : '同名同大小' }}
+              </span>
+              <span v-if="grp.cross_drive" class="rp-dedupe__badge rp-dedupe__badge--cross">
+                跨网盘
+              </span>
+            </div>
+
+            <div class="rp-dedupe__group-meta rp-tabular">
+              <span>单文件 {{ formatByteSize(grp.size) }}</span>
+              <span>{{ grp.files.length }} 份副本</span>
+              <span class="rp-dedupe__reclaim">可释放 {{ formatByteSize(grp.reclaimable_bytes) }}</span>
+              <span v-if="grp.signature" class="rp-dedupe__sig rp-mono">{{ shortSignature(grp.signature) }}</span>
+            </div>
+          </header>
+
+          <p
+            v-if="isGroupAllSelected(grp)"
+            class="rp-dedupe__group-warn"
+            role="alert"
+          >
+            警告：当前已勾选该文件组的全部 {{ grp.files.length }} 个副本，请至少取消勾选 1 个副本以保留数据。
+          </p>
+
+          <ul class="rp-dedupe__file-list">
+            <li
+              v-for="file in grp.files"
+              :key="fileKey(file.drive_id, file.path)"
+              class="rp-dedupe__file-row"
+              :class="{ 'rp-dedupe__file-row--selected': isFileSelected(file) }"
+            >
+              <label class="rp-dedupe__check-label">
+                <input
+                  type="checkbox"
+                  class="rp-dedupe__checkbox"
+                  :checked="isFileSelected(file)"
+                  :disabled="!file.can_delete || isRunning"
+                  :aria-label="`选择清理 ${file.drive_name} 中的 ${file.path}`"
+                  @change="toggleFileSelect(file)"
+                />
+                <span
+                  class="rp-dedupe__state-pill"
+                  :class="
+                    !file.can_delete
+                      ? 'rp-dedupe__state-pill--ro'
+                      : isFileSelected(file)
+                        ? 'rp-dedupe__state-pill--del'
+                        : 'rp-dedupe__state-pill--keep'
+                  "
+                >
+                  {{ !file.can_delete ? '只读保留' : isFileSelected(file) ? '待清理' : '保留' }}
+                </span>
+              </label>
+
+              <span class="rp-dedupe__drive-tag">
+                {{ file.drive_name }}
+                <template v-if="file.drive_letter && file.mounted"> {{ file.drive_letter }}</template>
+              </span>
+
+              <div class="rp-dedupe__file-path-col">
+                <span class="rp-dedupe__file-path rp-mono" :title="file.path">{{ file.path }}</span>
+                <span v-if="!file.can_delete && file.delete_disabled_reason" class="rp-dedupe__ro-reason">
+                  {{ file.delete_disabled_reason }}
+                </span>
+              </div>
+
+              <span class="rp-dedupe__file-time rp-tabular">
+                {{ formatTimestampSec(file.mod_time) }}
+              </span>
+
+              <button
+                type="button"
+                class="rp-dedupe__jump-btn"
+                :aria-label="`定位目录：${file.drive_name} ${file.path}`"
+                @click="handleJumpFile(file)"
+              >
+                <FolderOpen :size="13" :stroke-width="1.7" />
+                <span>定位目录</span>
+              </button>
+            </li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <!-- 不可逆清理强二次确认抽屉 -->
+    <RpSheet
+      :open="confirmSheetOpen"
+      title="确认永久清理重复文件副本"
+      @close="confirmSheetOpen = false"
+    >
+      <div class="rp-dedupe__confirm-body">
+        <div class="rp-dedupe__confirm-summary">
+          <div class="rp-dedupe__confirm-stat">
+            <span class="rp-dedupe__confirm-k">待删除副本数</span>
+            <strong class="rp-dedupe__confirm-v rp-tabular">{{ selectedCount }} 个文件</strong>
+          </div>
+          <div class="rp-dedupe__confirm-stat">
+            <span class="rp-dedupe__confirm-k">预计释放空间</span>
+            <strong class="rp-dedupe__confirm-v rp-tabular">{{ formatByteSize(selectedBytes) }}</strong>
+          </div>
+        </div>
+
+        <ul class="rp-dedupe__breakdown">
+          <li v-for="row in selectedDriveBreakdown" :key="row.driveId" class="rp-dedupe__breakdown-row">
+            <span>{{ row.driveName }}</span>
+            <span class="rp-tabular">{{ row.count }} 项 · {{ formatByteSize(row.bytes) }}</span>
+          </li>
+        </ul>
+
+        <p class="rp-dedupe__confirm-warn" role="note">
+          不可逆删除警告：清理操作将直接调用各网盘删除接口并同步更新本地文件索引，所选冗余副本将从对应网盘删除。
+        </p>
+
+        <div v-if="!allowDelete" class="rp-dedupe__confirm-locked" role="alert">
+          <p>当前未开启云端删除保护开关，确认清理按钮已锁定。</p>
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary rp-btn--sm"
+            @click="
+              () => {
+                confirmSheetOpen = false
+                emit('openSecuritySettings')
+              }
+            "
+          >
+            前往安全设置开启
+          </button>
+        </div>
+
+        <div v-else class="rp-dedupe__confirm-input-wrap">
+          <label class="rp-label" for="dedupe-confirm-delete-input">
+            请输入 <strong>DELETE</strong> 以确认删除以上 {{ selectedCount }} 个冗余副本
+          </label>
+          <input
+            id="dedupe-confirm-delete-input"
+            v-model="confirmText"
+            type="text"
+            class="rp-input rp-mono"
+            placeholder="输入 DELETE"
+            autocomplete="off"
+            :disabled="cleaningBusy"
+          />
+        </div>
+      </div>
+
+      <template #footer>
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost"
+          :disabled="cleaningBusy"
+          @click="confirmSheetOpen = false"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--danger"
+          :disabled="cleaningBusy || !allowDelete || !confirmTextReady || selectedCount === 0"
+          @click="handleCleanSubmit"
+        >
+          <Check :size="15" :stroke-width="1.8" />
+          <span>{{ cleaningBusy ? '正在安全清理…' : '确认永久清理' }}</span>
+        </button>
+      </template>
+    </RpSheet>
+  </div>
+</template>
+
+<style scoped>
+.rp-dedupe {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.rp-dedupe__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.rp-dedupe__header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-dedupe__gate-banner,
+.rp-dedupe__clean-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-separator-strong);
+  background-color: var(--color-bg-tertiary);
+}
+
+.rp-dedupe__gate-banner {
+  border-color: var(--color-orange);
+  background-color: var(--color-orange-tint);
+}
+
+.rp-dedupe__clean-banner {
+  border-color: var(--color-green);
+  background-color: var(--color-green-tint);
+}
+
+.rp-dedupe__gate-body {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
+}
+
+.rp-dedupe__gate-icon {
+  color: var(--color-orange-text);
+  flex-shrink: 0;
+  margin-top: 0.125rem;
+}
+
+.rp-dedupe__ok-icon {
+  color: var(--color-green-text);
+  flex-shrink: 0;
+  margin-top: 0.125rem;
+}
+
+.rp-dedupe__gate-title {
+  margin: 0;
+  font-size: var(--text-callout);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-dedupe__gate-desc {
+  margin: 0.1875rem 0 0;
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+}
+
+.rp-dedupe__dismiss-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-secondary);
+  cursor: pointer;
+}
+
+.rp-dedupe__dismiss-btn:hover {
+  background-color: var(--color-bg-hover);
+  color: var(--color-label-primary);
+}
+
+.rp-dedupe__card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  box-shadow: var(--shadow-card);
+}
+
+.rp-dedupe__card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rp-dedupe__section-title {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-title-3);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-dedupe__text-btn {
+  border: none;
+  background: transparent;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-xs);
+  color: var(--color-accent-text);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rp-dedupe__text-btn:hover:not(:disabled) {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-dedupe__text-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.rp-dedupe__drive-pills,
+.rp-dedupe__size-pills,
+.rp-dedupe__filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.rp-dedupe__drive-pill,
+.rp-dedupe__size-pill,
+.rp-dedupe__filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 2rem;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-separator-strong);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-secondary);
+  font-size: var(--text-footnote);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-press),
+    border-color var(--dur-fast) var(--ease-press),
+    color var(--dur-fast) var(--ease-press);
+}
+
+.rp-dedupe__drive-pill--active,
+.rp-dedupe__size-pill--active,
+.rp-dedupe__filter-pill--active {
+  border-color: var(--color-accent);
+  background-color: var(--color-bg-active);
+  color: var(--color-accent-text);
+  font-weight: 600;
+}
+
+.rp-dedupe__pill-tag {
+  padding: 0 0.375rem;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-bg-subtle);
+  color: var(--color-label-primary);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.rp-dedupe__config-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: var(--space-3);
+  align-items: start;
+}
+
+.rp-dedupe__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rp-dedupe__field--switch {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-dedupe__field-label {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-dedupe__field-help,
+.rp-dedupe__hint {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-dedupe__progress-track {
+  height: 0.5rem;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-bg-subtle);
+  overflow: hidden;
+}
+
+.rp-dedupe__progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  transition: width var(--dur-normal) var(--ease-press);
+}
+
+.rp-dedupe__current-path {
+  margin: 0;
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+  word-break: break-all;
+}
+
+.rp-dedupe__drive-status-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.rp-dedupe__drive-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-xs);
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-separator);
+  font-size: var(--text-caption);
+}
+
+.rp-dedupe__drive-status-name {
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-dedupe__drive-status-meta {
+  color: var(--color-label-secondary);
+}
+
+.rp-dedupe__kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: var(--space-3);
+}
+
+.rp-dedupe__kpi {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  box-shadow: var(--shadow-card);
+}
+
+.rp-dedupe__kpi-label {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--color-label-secondary);
+}
+
+.rp-dedupe__kpi-value {
+  font-size: var(--text-title-2);
+  font-weight: 700;
+  color: var(--color-label-primary);
+}
+
+.rp-dedupe__kpi-value--danger {
+  color: var(--color-red-text);
+}
+
+.rp-dedupe__kpi-sub {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-dedupe__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.rp-dedupe__toolbar-left {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rp-dedupe__toolbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-dedupe__preset-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-dedupe__drive-select {
+  min-height: 2rem;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator-strong);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-primary);
+  font-size: var(--text-footnote);
+}
+
+.rp-dedupe__truncate-note {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
+  font-size: var(--text-footnote);
+}
+
+.rp-dedupe__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-8) var(--space-4);
+  color: var(--color-label-secondary);
+  text-align: center;
+  font-size: var(--text-callout);
+}
+
+.rp-dedupe__groups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.rp-dedupe__group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-dedupe__group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rp-dedupe__group-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.rp-dedupe__file-icon {
+  color: var(--color-accent-text);
+  flex-shrink: 0;
+}
+
+.rp-dedupe__group-name {
+  margin: 0;
+  font-size: var(--text-headline);
+  font-weight: 600;
+  color: var(--color-label-primary);
+  word-break: break-all;
+}
+
+.rp-dedupe__badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.rp-dedupe__badge--exact {
+  background-color: var(--color-green-tint);
+  color: var(--color-green-text);
+}
+
+.rp-dedupe__badge--likely {
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
+}
+
+.rp-dedupe__badge--cross {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
+.rp-dedupe__group-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+}
+
+.rp-dedupe__reclaim {
+  font-weight: 600;
+  color: var(--color-green-text);
+}
+
+.rp-dedupe__sig {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-dedupe__group-warn {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+}
+
+.rp-dedupe__file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.rp-dedupe__file-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+}
+
+.rp-dedupe__file-row--selected {
+  border-color: var(--color-red);
+  background-color: var(--color-red-tint);
+}
+
+.rp-dedupe__check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  cursor: pointer;
+}
+
+.rp-dedupe__checkbox {
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--color-red);
+  cursor: pointer;
+}
+
+.rp-dedupe__checkbox:disabled {
+  cursor: not-allowed;
+}
+
+.rp-dedupe__state-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.rp-dedupe__state-pill--keep {
+  background-color: var(--color-bg-subtle);
+  color: var(--color-label-primary);
+}
+
+.rp-dedupe__state-pill--del {
+  background-color: var(--color-red);
+  color: var(--color-accent-contrast);
+}
+
+.rp-dedupe__state-pill--ro {
+  background-color: var(--color-bg-subtle);
+  color: var(--color-label-secondary);
+}
+
+.rp-dedupe__drive-tag {
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-xs);
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-separator);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--color-label-primary);
+  white-space: nowrap;
+}
+
+.rp-dedupe__file-path-col {
+  flex: 1;
+  min-width: 12rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.rp-dedupe__file-path {
+  font-size: var(--text-footnote);
+  color: var(--color-label-primary);
+  word-break: break-all;
+}
+
+.rp-dedupe__ro-reason {
+  font-size: var(--text-caption);
+  color: var(--color-orange-text);
+}
+
+.rp-dedupe__file-time {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+  white-space: nowrap;
+}
+
+.rp-dedupe__jump-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 1.875rem;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--color-separator-strong);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-primary);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rp-dedupe__jump-btn:hover {
+  background-color: var(--color-bg-hover);
+  border-color: var(--color-accent);
+  color: var(--color-accent-text);
+}
+
+.rp-dedupe__confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.rp-dedupe__confirm-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.rp-dedupe__confirm-stat {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-dedupe__confirm-k {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-dedupe__confirm-v {
+  font-size: var(--text-title-3);
+  font-weight: 700;
+  color: var(--color-label-primary);
+}
+
+.rp-dedupe__breakdown {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.rp-dedupe__breakdown-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-xs);
+  background-color: var(--color-bg-secondary);
+  font-size: var(--text-footnote);
+  color: var(--color-label-primary);
+}
+
+.rp-dedupe__confirm-warn {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
+  font-size: var(--text-footnote);
+  font-weight: 500;
+}
+
+.rp-dedupe__confirm-locked {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+}
+
+.rp-dedupe__confirm-locked p {
+  margin: 0;
+}
+
+.rp-dedupe__confirm-input-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rp-btn--danger {
+  background-color: var(--color-red);
+  color: var(--color-accent-contrast);
+  border: 1px solid var(--color-red);
+}
+
+.rp-btn--danger:hover:not(:disabled) {
+  filter: brightness(0.94);
+}
+
+.rp-btn--danger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.rp-dedupe__spin {
+  animation: rp-dedupe-spin 1s linear infinite;
+}
+
+@keyframes rp-dedupe-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.rp-mono {
+  font-family: var(--font-mono);
+}
+</style>

@@ -1,0 +1,31 @@
+# 本地快捷方式与种子包原件（已拆入仓库根目录）
+*.url
+rockpan-agents-seed.zip
+rockpan-seed/
+/开发执行规划-Antigravity.md
+/网盘统一客户端设计方案.md
+
+# 凭据与本地测试配置（铁律 6）
+.env
+.env.*
+*.vault
+testdata/secrets/
+
+# 构建产物（禁区）
+build/
+dist/
+ui/dist/
+ui/node_modules/
+*.exe
+*.so
+*.apk
+
+# 运行数据
+data/
+*.db
+*.db-*
+*.log
+
+# 编辑器
+.vscode/
+.idea/

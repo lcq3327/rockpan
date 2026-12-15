@@ -1,0 +1,131 @@
+// Package driver 封装上游 OpenList 驱动的隔离适配、账号级代理路由、凭据自动加密写回与错误归类。
+package driver
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/lcq3327/rockpan/core/guard"
+	"github.com/lcq3327/rockpan/core/store"
+)
+
+// LinkPolicy 定义直链可否由网关直接签发 302 或必须本机中继。
+type LinkPolicy string
+
+const (
+	LinkAuto        LinkPolicy = "auto"
+	LinkPreferProxy LinkPolicy = "prefer_proxy"
+	LinkMustProxy   LinkPolicy = "must_proxy"
+)
+
+// Entry 表示统一的文件或目录元数据。
+type Entry struct {
+	ID      string
+	Path    string
+	Name    string
+	Size    int64
+	ModTime time.Time
+	IsDir   bool
+	// Hash 为网盘原生内容摘要（如 "sha256:..." / "sha1:..." / "md5:..."），供 WebDAV ETag 优先使用。
+	Hash string
+}
+
+// ResolvedLink 表示驱动解析出的下载源信息，既支持带自定义 Header 的 URL 也支持流式 RangeReader。
+type ResolvedLink struct {
+	URL           string
+	Header        http.Header
+	Policy        LinkPolicy
+	ContentLength int64
+	OpenRange     func(ctx context.Context, start, length int64) (io.ReadCloser, error)
+}
+
+// QuotaInfo 表示网盘空间容量（单位字节）。
+type QuotaInfo struct {
+	Total int64
+	Used  int64
+}
+
+// FSDriver 是提供给 core/vfs 与 cmd/rockpan-cli 调用的统一受控文件系统驱动接口。
+// 所有方法均已经过 core/guard 包装（超时、熔断、限速、panic 隔离与错误分类）。
+type FSDriver interface {
+	AccountID() string
+	DriverName() string
+	List(ctx context.Context, dirPath string) ([]Entry, error)
+	Stat(ctx context.Context, relPath string) (Entry, error)
+	ResolveLink(ctx context.Context, relPath string, clientHeader http.Header) (*ResolvedLink, error)
+	MakeDir(ctx context.Context, parentPath, name string) error
+	Rename(ctx context.Context, relPath, newName string) error
+	Move(ctx context.Context, srcPath, dstDirPath string) error
+	Remove(ctx context.Context, relPath string) error
+	Put(ctx context.Context, dstDirPath, name string, r io.Reader, size int64, modTime time.Time) error
+	Quota(ctx context.Context) (QuotaInfo, error)
+	Close(ctx context.Context) error
+}
+
+// Searcher 为支持云盘原生关键词检索的驱动可选扩展接口（S7-04 跨盘聚合搜索优先调用；未实现时自动降级本地索引/缓存）。
+type Searcher interface {
+	Search(ctx context.Context, dirPath, keyword string, limit int) ([]Entry, error)
+}
+
+// Copier 为支持网盘服务端原生同盘复制的驱动可选扩展接口（S8-01 接入 rockpanfacade.Copy；未实现时由 VFS 自动回退流式/递归复制）。
+type Copier interface {
+	Copy(ctx context.Context, srcPath, dstDirPath string) error
+}
+
+// RouteUpdater 允许自定义原生驱动在运行时热更新账号代理路由，无需重建驱动实例。
+type RouteUpdater interface {
+	UpdateAccountRoute(route AccountRoute)
+}
+
+// CustomDriverDeps 为原生自研驱动实例（如百度免密扫码网页会话驱动）提供安全隔离依赖。
+type CustomDriverDeps struct {
+	Account               store.Account
+	SanitizedAdditionJSON string
+	HTTPClient            *http.Client
+	Route                 AccountRoute
+	Runner                *guard.Runner
+	IdleTimeout           time.Duration
+}
+
+// AdapterSpec 定义单个上游网盘驱动在 RockPan 中的合规清洗、直链策略与错误映射规则。
+type AdapterSpec struct {
+	// DriverName 对应上游 Config.Name（如 "139Yun"、"WoPan"、"189CloudPC"、"BaiduNetdisk"、"GoogleDrive"）。
+	DriverName string
+	// DefaultLinkPolicy 指定该盘默认的 302/中继策略。
+	DefaultLinkPolicy LinkPolicy
+	// FallbackDomains 指定无 ctx 请求（如 GoogleDrive 后台刷新）匹配代理时的域名后缀列表。
+	FallbackDomains []string
+	// SanitizeAddition 在传给上游前清洗配置 JSON（例如强制禁用在线 API、锁死百度 DownloadAPI="official"）。
+	SanitizeAddition func(rawJSON string, allowOnlineAPI bool) (string, error)
+	// InstantiateCustom 可选：为特定认证模式（如百度网页扫码会话）构造自研受控 FSDriver。
+	// 返回 (drv, true, nil) 时绕过上游 rockpanfacade，直接使用自研驱动。
+	InstantiateCustom func(ctx context.Context, deps CustomDriverDeps) (FSDriver, bool, error)
+	// MapError 将上游驱动抛出的原始错误归类为 core/errs 标准错误（即 AGENTS.md §4 的 toRockErr）。
+	MapError func(op string, err error) error
+}
+
+var (
+	adapterMu sync.RWMutex
+	adapters  = make(map[string]AdapterSpec)
+)
+
+// RegisterAdapter 注册一个具体网盘的适配规范。
+func RegisterAdapter(spec AdapterSpec) {
+	if spec.DriverName == "" {
+		panic("driver: AdapterSpec.DriverName 不能为空")
+	}
+	adapterMu.Lock()
+	adapters[spec.DriverName] = spec
+	adapterMu.Unlock()
+}
+
+// LookupAdapter 查询指定驱动注册名的适配规范。
+func LookupAdapter(driverName string) (AdapterSpec, bool) {
+	adapterMu.RLock()
+	spec, ok := adapters[driverName]
+	adapterMu.RUnlock()
+	return spec, ok
+}
