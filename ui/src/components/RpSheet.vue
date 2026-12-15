@@ -17,8 +17,20 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onUnmounted(() => window.removeEventListener('keydown', onKeydown))
+function onAndroidBack(e: Event) {
+  if (!props.open) return
+  e.preventDefault()
+  emit('close')
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+  window.addEventListener('rockpan:back', onAndroidBack)
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('rockpan:back', onAndroidBack)
+})
 </script>
 
 <template>
@@ -114,5 +126,30 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   gap: var(--space-3);
   padding: var(--space-3) var(--space-4);
   border-top: 1px solid var(--color-separator);
+}
+
+@media (max-width: 767px) {
+  .rp-sheet-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .rp-sheet {
+    max-width: 100%;
+    max-height: 90dvh;
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+    border-bottom: none;
+    padding-bottom: var(--safe-bottom);
+  }
+
+  .rp-sheet__body {
+    padding: var(--space-3);
+    gap: var(--space-3);
+  }
+
+  .rp-sheet__footer {
+    flex-wrap: wrap;
+    padding: var(--space-3);
+  }
 }
 </style>

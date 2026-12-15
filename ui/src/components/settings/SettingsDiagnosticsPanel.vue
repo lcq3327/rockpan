@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   Activity,
+  Bell,
   Check,
   Copy,
   ExternalLink,
   FileArchive,
+  FolderOpen,
   RefreshCw,
   Smartphone
 } from 'lucide-vue-next'
@@ -34,12 +36,23 @@ const emit = defineEmits<{
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
 }>()
 
+interface AndroidRuntimeHintsView {
+  manufacturer?: string
+  brand?: string
+  sdk_int?: number
+  battery_unrestricted?: boolean
+  foreground_service?: boolean
+  notifications_granted?: boolean
+  storage_all_files_granted?: boolean
+}
+
 const localPreflight = ref<PreflightResponse | null>(null)
 const effectivePreflight = computed(() => props.preflight ?? localPreflight.value)
 const copiedKey = ref('')
 const romGuides = ref<ROMGuideItem[]>([])
 const activeVendorKey = ref('xiaomi')
 const hasAndroidHost = computed(() => Boolean(window.RockPanAndroid))
+const androidHints = ref<AndroidRuntimeHintsView>({})
 const selectedGuide = computed(
   () => romGuides.value.find((g) => g.vendor_key === activeVendorKey.value) ?? romGuides.value[0]
 )
@@ -77,6 +90,18 @@ async function copyDiagText(key: string, text: string, label = '修复命令') {
   }
 }
 
+function readAndroidRuntimeHints(): AndroidRuntimeHintsView {
+  try {
+    const rawDev = window.RockPanAndroid?.getDeviceInfo?.()
+    if (!rawDev) return {}
+    const parsed = JSON.parse(rawDev) as AndroidRuntimeHintsView
+    androidHints.value = parsed
+    return parsed
+  } catch {
+    return {}
+  }
+}
+
 async function loadDiagnosticsAndGuides() {
   try {
     const [pfRes, pbRes] = await Promise.all([
@@ -88,14 +113,9 @@ async function loadDiagnosticsAndGuides() {
     if (pfRes) localPreflight.value = pfRes
     if (pbRes) localProbeSummary.value = pbRes
 
-    let mfr = ''
-    let brand = ''
-    const rawDev = window.RockPanAndroid?.getDeviceInfo?.()
-    if (rawDev) {
-      const parsed = JSON.parse(rawDev) as { manufacturer?: string; brand?: string }
-      mfr = parsed.manufacturer || ''
-      brand = parsed.brand || ''
-    }
+    const parsed = readAndroidRuntimeHints()
+    const mfr = parsed.manufacturer || ''
+    const brand = parsed.brand || ''
     const romRes = await api.getROMGuides({ manufacturer: mfr, brand })
     romGuides.value = romRes.guides
     if (romRes.matched?.vendor_key) {
@@ -149,8 +169,43 @@ function openAndroidKeepAliveSettings() {
   }
 }
 
+function handleRequestNotificationPermission() {
+  window.RockPanAndroid?.hapticTick?.()
+  const ok = window.RockPanAndroid?.requestNotificationPermission?.()
+  if (ok) {
+    readAndroidRuntimeHints()
+    void handleRefreshDiagnostics()
+  }
+}
+
+function handleOpenStoragePermissionSettings() {
+  window.RockPanAndroid?.hapticTick?.()
+  const ok = window.RockPanAndroid?.openStoragePermissionSettings?.()
+  if (!ok) {
+    emit('notify', 'info', '请在系统应用设置中授予存储访问权限')
+  }
+}
+
+function handleOpenSystemFilesApp() {
+  window.RockPanAndroid?.hapticTick?.()
+  const ok = window.RockPanAndroid?.openSystemFilesApp?.()
+  if (!ok) {
+    emit('notify', 'warn', '未能直接跳转系统「文件」应用，可手动从桌面打开「文件」浏览 RockPan')
+  }
+}
+
+function handleAndroidHintsUpdated() {
+  readAndroidRuntimeHints()
+  void handleRefreshDiagnostics()
+}
+
 onMounted(() => {
   void loadDiagnosticsAndGuides()
+  window.addEventListener('rockpan:android-hints-updated', handleAndroidHintsUpdated)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('rockpan:android-hints-updated', handleAndroidHintsUpdated)
 })
 </script>
 
@@ -297,6 +352,82 @@ onMounted(() => {
         </template>
       </RpRow>
     </template>
+  </RpInsetList>
+
+  <RpInsetList
+    v-if="hasAndroidHost"
+    title="Android 真机权限与系统文件入口"
+    footer="仅在使用手机相册/本地目录自动备份时按需授权全部文件访问；通过系统「文件」读写网盘始终免此权限。"
+  >
+    <RpRow
+      title="常驻保活与传输通知权限"
+      :subtitle="
+        androidHints.notifications_granted
+          ? '已授予通知权限，息屏与后台大文件传输期间状态常驻可见'
+          : 'Android 13+ 建议允许通知权限，否则系统状态栏无法显示挂载与传输进度'
+      "
+      :status-dot="androidHints.notifications_granted ? 'ok' : 'degraded'"
+    >
+      <template #icon>
+        <Bell :size="18" :stroke-width="1.6" />
+      </template>
+      <template #trailing>
+        <button
+          v-if="!androidHints.notifications_granted"
+          type="button"
+          class="rp-btn rp-btn--secondary rp-btn--sm"
+          @click="handleRequestNotificationPermission"
+        >
+          <span>允许通知</span>
+        </button>
+        <span v-else class="rp-badge rp-badge--ok">已授权</span>
+      </template>
+    </RpRow>
+
+    <RpRow
+      title="手机相册与本地目录自动备份权限"
+      :subtitle="
+        androidHints.storage_all_files_granted
+          ? '已授权本地相册、下载与文档目录读写，可用于定时增量备份'
+          : '未授权时仍可正常用系统「文件」挂载网盘；若需备份手机相册可点击授权'
+      "
+      :status-dot="androidHints.storage_all_files_granted ? 'ok' : 'idle'"
+    >
+      <template #icon>
+        <FolderOpen :size="18" :stroke-width="1.6" />
+      </template>
+      <template #trailing>
+        <button
+          v-if="!androidHints.storage_all_files_granted"
+          type="button"
+          class="rp-btn rp-btn--secondary rp-btn--sm"
+          @click="handleOpenStoragePermissionSettings"
+        >
+          <span>去授权</span>
+        </button>
+        <span v-else class="rp-badge rp-badge--ok">已授权</span>
+      </template>
+    </RpRow>
+
+    <RpRow
+      title="系统「文件」App（DocumentsProvider）"
+      subtitle="在手机原生文件管理器中直接浏览、导入并直连流播已挂载云盘"
+      status-dot="ok"
+    >
+      <template #icon>
+        <Smartphone :size="18" :stroke-width="1.6" />
+      </template>
+      <template #trailing>
+        <button
+          type="button"
+          class="rp-btn rp-btn--secondary rp-btn--sm"
+          @click="handleOpenSystemFilesApp"
+        >
+          <ExternalLink :size="15" :stroke-width="1.5" />
+          <span>打开系统文件</span>
+        </button>
+      </template>
+    </RpRow>
   </RpInsetList>
 
   <RpInsetList

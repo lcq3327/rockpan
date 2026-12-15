@@ -289,6 +289,14 @@ function handleItemClick(entry: DriveFileEntryDTO, idx: number, ev: MouseEvent) 
     return
   }
   focusedIndex.value = idx
+  if (props.isCoarsePointer && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+    if (props.selectedPaths.length > 0) {
+      emit('toggleItem', entry)
+    } else {
+      handleItemDblClick(entry)
+    }
+    return
+  }
   emit('select', {
     entry,
     multi: ev.ctrlKey || ev.metaKey,

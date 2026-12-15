@@ -1,7 +1,10 @@
 package io.rockpan.app.core
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Environment
 import android.os.PowerManager
 import io.rockpan.app.security.KeystoreManager
 import org.json.JSONObject
@@ -39,11 +42,13 @@ object CoreBridge {
         val appCtx = context.applicationContext
         val dataDir = File(appCtx.filesDir, "rockpan").apply { mkdirs() }
         val cacheDir = File(appCtx.cacheDir, "rockpan-staging").apply { mkdirs() }
+        val extDownloadsDir = resolveExternalDownloadsDir(appCtx)
         val seedB64 = KeystoreManager.loadOrCreateSeedBase64(appCtx)
 
         val cfg = JSONObject().apply {
             put("data_dir", dataDir.absolutePath)
             put("cache_dir", cacheDir.absolutePath)
+            put("external_downloads_dir", extDownloadsDir)
             put("keystore_seed_b64", seedB64)
             put("authority", AUTHORITY)
             put("hints", buildRuntimeHints(appCtx, foregroundRunning))
@@ -79,14 +84,44 @@ object CoreBridge {
     fun buildRuntimeHints(appCtx: Context, foregroundRunning: Boolean): JSONObject {
         val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val unrestricted = pm?.isIgnoringBatteryOptimizations(appCtx.packageName) ?: false
+        val notificationsGranted = isNotificationsGranted(appCtx)
+        val storageGranted = isStorageAllFilesGranted(appCtx)
+        val extDownloadsDir = resolveExternalDownloadsDir(appCtx)
         return JSONObject().apply {
             put("manufacturer", Build.MANUFACTURER ?: "")
             put("brand", Build.BRAND ?: "")
             put("sdk_int", Build.VERSION.SDK_INT)
             put("battery_unrestricted", unrestricted)
             put("foreground_service", foregroundRunning)
+            put("notifications_granted", notificationsGranted)
+            put("storage_all_files_granted", storageGranted)
+            put("external_downloads_dir", extDownloadsDir)
             put("authority", AUTHORITY)
         }
+    }
+
+    private fun resolveExternalDownloadsDir(appCtx: Context): String {
+        return runCatching {
+            appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?.apply { mkdirs() }
+                ?.absolutePath ?: ""
+        }.getOrDefault("")
+    }
+
+    private fun isNotificationsGranted(appCtx: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return true
+        }
+        return appCtx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun isStorageAllFilesGranted(appCtx: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return Environment.isExternalStorageManager()
+        }
+        return appCtx.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
     }
 
     private fun parseEnvelope(rawJson: String): JSONObject {

@@ -1437,8 +1437,26 @@ defineExpose({
   jumpToQuickAccess
 })
 
-onMounted(() => window.addEventListener('keydown', handlePaneKeydown))
-onUnmounted(() => window.removeEventListener('keydown', handlePaneKeydown))
+function handlePaneAndroidBack(ev: Event) {
+  if (ctxMenu.value.open) {
+    ctxMenu.value.open = false
+    ev.preventDefault()
+    return
+  }
+  if (sel.selectedPaths.value.length > 0) {
+    sel.handleClearSelection()
+    ev.preventDefault()
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handlePaneKeydown)
+  window.addEventListener('rockpan:back', handlePaneAndroidBack)
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', handlePaneKeydown)
+  window.removeEventListener('rockpan:back', handlePaneAndroidBack)
+})
 </script>
 
 <template>

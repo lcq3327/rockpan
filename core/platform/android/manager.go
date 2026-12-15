@@ -27,12 +27,15 @@ func init() {
 
 // RuntimeHints 由 Kotlin 宿主在启动或状态变更时同步给 Go 核心的设备运行态信息。
 type RuntimeHints struct {
-	Manufacturer        string `json:"manufacturer"`
-	Brand               string `json:"brand"`
-	SDKInt              int    `json:"sdk_int"`
-	BatteryUnrestricted bool   `json:"battery_unrestricted"`
-	ForegroundService   bool   `json:"foreground_service"`
-	Authority           string `json:"authority"`
+	Manufacturer           string `json:"manufacturer"`
+	Brand                  string `json:"brand"`
+	SDKInt                 int    `json:"sdk_int"`
+	BatteryUnrestricted    bool   `json:"battery_unrestricted"`
+	ForegroundService      bool   `json:"foreground_service"`
+	NotificationsGranted   bool   `json:"notifications_granted"`
+	StorageAllFilesGranted bool   `json:"storage_all_files_granted"`
+	ExternalDownloadsDir   string `json:"external_downloads_dir,omitempty"`
+	Authority              string `json:"authority"`
 }
 
 // Manager 管理 Android SAF DocumentsProvider 的活动挂载根与环境体检状态。
@@ -117,12 +120,41 @@ func (m *Manager) PreflightCheck(_ context.Context) (platform.PreflightReport, e
 		Message:     "已挂载网盘将自动出现在系统「文件」及第三方应用的打开/保存菜单中",
 	}
 
+	notifItem := platform.PreflightItem{
+		Key:         "android_notifications",
+		Title:       "常驻保活与传输通知权限",
+		Status:      platform.StatusOK,
+		Current:     "已允许常驻通知",
+		Recommended: "允许常驻通知",
+		Message:     "息屏与后台大文件传输期间可稳定展示常驻运行状态",
+	}
+	if h.SDKInt >= 33 && !h.NotificationsGranted {
+		notifItem.Status = platform.StatusWarn
+		notifItem.Current = "未授予通知权限"
+		notifItem.Message = "Android 13+ 需允许通知权限，息屏与后台大文件传输期间常驻保活状态才会可见"
+	}
+
+	storageItem := platform.PreflightItem{
+		Key:         "android_local_storage",
+		Title:       "手机相册与本地目录自动备份权限",
+		Status:      platform.StatusOK,
+		Current:     "已授权本地相册/文件目录访问",
+		Recommended: "相册与本地目录自动备份已就绪",
+		Message:     "可浏览并自动备份手机 DCIM 相册、Pictures 与 Download 目录至云端网盘",
+	}
+	if !h.StorageAllFilesGranted {
+		storageItem.Status = platform.StatusWarn
+		storageItem.Current = "未开启所有文件访问（不影响 SAF 挂盘）"
+		storageItem.Recommended = "仅在使用手机相册/本地目录自动备份时按需授权"
+		storageItem.Message = "通过系统「文件」读写网盘无需此权限；如需自动备份手机相册或下载目录到网盘，请点击下方一键授权"
+	}
+
 	return platform.PreflightReport{
 		OS:         "android",
 		Ready:      true,
 		Backend:    platform.BackendSAF,
 		IsElevated: false,
-		Items:      []platform.PreflightItem{safItem, ksItem, batItem},
+		Items:      []platform.PreflightItem{safItem, ksItem, batItem, notifItem, storageItem},
 	}, nil
 }
 

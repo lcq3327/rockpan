@@ -322,3 +322,105 @@ func TestCompactJSONBridgeDocumentsProviderLifecycleAndOver4GBStream(t *testing.
 		t.Fatalf("update_hints 未返回匹配的 ROM 保活向导: %v", hintsRes)
 	}
 }
+
+func TestPreflightAndroidPermissionsAndHints(t *testing.T) {
+	mgr := NewManager(RuntimeHints{
+		Manufacturer:           "Xiaomi",
+		Brand:                  "Redmi",
+		SDKInt:                 34,
+		BatteryUnrestricted:    false,
+		ForegroundService:      true,
+		NotificationsGranted:   false,
+		StorageAllFilesGranted: false,
+	})
+	rep, err := mgr.PreflightCheck(context.Background())
+	if err != nil {
+		t.Fatalf("PreflightCheck 失败: %v", err)
+	}
+	findItem := func(key string) (platform.PreflightItem, bool) {
+		for _, it := range rep.Items {
+			if it.Key == key {
+				return it, true
+			}
+		}
+		return platform.PreflightItem{}, false
+	}
+
+	notif, ok := findItem("android_notifications")
+	if !ok || notif.Status != platform.StatusWarn {
+		t.Fatalf("SDK 34 未授通知权时 android_notifications 应为 warn，实际: ok=%v item=%+v", ok, notif)
+	}
+	stItem, ok := findItem("android_local_storage")
+	if !ok || stItem.Status != platform.StatusWarn {
+		t.Fatalf("未授权本地存储时 android_local_storage 应为 warn，实际: ok=%v item=%+v", ok, stItem)
+	}
+
+	mgr.UpdateHints(RuntimeHints{
+		Manufacturer:           "Xiaomi",
+		Brand:                  "Redmi",
+		SDKInt:                 34,
+		BatteryUnrestricted:    true,
+		ForegroundService:      true,
+		NotificationsGranted:   true,
+		StorageAllFilesGranted: true,
+		ExternalDownloadsDir:   filepath.Join(t.TempDir(), "dl"),
+	})
+	repGranted, err := mgr.PreflightCheck(context.Background())
+	if err != nil {
+		t.Fatalf("授予权限后 PreflightCheck 失败: %v", err)
+	}
+	findGranted := func(key string) (platform.PreflightItem, bool) {
+		for _, it := range repGranted.Items {
+			if it.Key == key {
+				return it, true
+			}
+		}
+		return platform.PreflightItem{}, false
+	}
+	if it, ok := findGranted("android_notifications"); !ok || it.Status != platform.StatusOK {
+		t.Fatalf("授通知权后 android_notifications 应为 ok，实际: %+v", it)
+	}
+	if it, ok := findGranted("android_local_storage"); !ok || it.Status != platform.StatusOK {
+		t.Fatalf("授存储权后 android_local_storage 应为 ok，实际: %+v", it)
+	}
+	if it, ok := findGranted("android_battery_keepalive"); !ok || it.Status != platform.StatusOK {
+		t.Fatalf("加入省电白名单后 android_battery_keepalive 应为 ok，实际: %+v", it)
+	}
+
+	vault.ClearAndroidHardwareKEK()
+	tmp := t.TempDir()
+	extDL := filepath.Join(tmp, "ext_downloads")
+	origEnv, hadEnv := os.LookupEnv("ROCKPAN_ANDROID_DOWNLOADS_DIR")
+	t.Cleanup(func() {
+		if hadEnv {
+			_ = os.Setenv("ROCKPAN_ANDROID_DOWNLOADS_DIR", origEnv)
+		} else {
+			_ = os.Unsetenv("ROCKPAN_ANDROID_DOWNLOADS_DIR")
+		}
+	})
+	rt := NewRuntime()
+	t.Cleanup(func() {
+		_ = rt.Stop()
+		vault.ClearAndroidHardwareKEK()
+	})
+	seedB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x24}, 32))
+	if _, err := rt.Start(StartConfig{
+		DataDir:              filepath.Join(tmp, "data"),
+		CacheDir:             filepath.Join(tmp, "cache"),
+		ExternalDownloadsDir: extDL,
+		KeystoreSeedB64:      seedB64,
+		Hints: RuntimeHints{
+			SDKInt:                 34,
+			NotificationsGranted:   true,
+			StorageAllFilesGranted: true,
+		},
+	}); err != nil {
+		t.Fatalf("带 ExternalDownloadsDir 启动 Runtime 失败: %v", err)
+	}
+	if fi, err := os.Stat(extDL); err != nil || !fi.IsDir() {
+		t.Fatalf("Start 后应自动创建 ExternalDownloadsDir，实际 err=%v", err)
+	}
+	if got := os.Getenv("ROCKPAN_ANDROID_DOWNLOADS_DIR"); got != filepath.Clean(extDL) {
+		t.Fatalf("ROCKPAN_ANDROID_DOWNLOADS_DIR = %q, want %q", got, filepath.Clean(extDL))
+	}
+}

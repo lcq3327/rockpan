@@ -236,3 +236,45 @@ func TestLocalRootsActiveMountExclusionCacheAndRace(t *testing.T) {
 	}
 	_ = time.Now()
 }
+
+func TestDiscoverAndroidQuickRoots(t *testing.T) {
+	storageRoot := t.TempDir()
+	appDL := filepath.Join(t.TempDir(), "rockpan-dl")
+
+	mustDirs := []string{
+		filepath.Join(storageRoot, "DCIM", "Camera"),
+		filepath.Join(storageRoot, "Pictures"),
+		filepath.Join(storageRoot, "Download"),
+		filepath.Join(storageRoot, "Documents"),
+		appDL,
+	}
+	for _, d := range mustDirs {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	roots := discoverAndroidQuickRoots(storageRoot, appDL)
+	if len(roots) != 7 {
+		t.Fatalf("期望发现 7 个去重目录（含 DCIM 与共享存储根），实际=%+v", roots)
+	}
+	if roots[0].Label != "手机相册 (DCIM/Camera)" || roots[0].Category != "image" {
+		t.Fatalf("首项应为手机相册且分类为 image，实际=%+v", roots[0])
+	}
+	if roots[len(roots)-1].Label != "RockPan 应用下载目录" || roots[len(roots)-1].Category != "downloads" {
+		t.Fatalf("末项应为 RockPan 应用下载目录，实际=%+v", roots[len(roots)-1])
+	}
+
+	// 验证缺失目录不会被加入，且与 storageRoot 重复的 appDownloadsDir 会被去重。
+	partialRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(partialRoot, "Download"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	partialRoots := discoverAndroidQuickRoots(partialRoot, partialRoot)
+	if len(partialRoots) != 2 {
+		t.Fatalf("缺失 DCIM/Pictures/Documents 时应仅返回 Download 与共享存储根（去重后 2 项），实际=%+v", partialRoots)
+	}
+	if partialRoots[0].Label != "系统下载 (Download)" || partialRoots[1].Label != "共享存储 (/storage/emulated/0)" {
+		t.Fatalf("顺序与去重结果不符合预期: %+v", partialRoots)
+	}
+}

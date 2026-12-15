@@ -709,6 +709,17 @@ function onKeydownCapture(e: KeyboardEvent) {
   }
 }
 
+function onAndroidBackCapture(e: Event) {
+  if (!props.open) return
+  e.preventDefault()
+  e.stopImmediatePropagation()
+  if (maintOp.value) {
+    maintOp.value = null
+    return
+  }
+  emit('close')
+}
+
 watch(keyword, () => {
   resetListScroll()
 })
@@ -749,9 +760,13 @@ watch(
   { immediate: true }
 )
 
-onMounted(() => window.addEventListener('keydown', onKeydownCapture, true))
+onMounted(() => {
+  window.addEventListener('keydown', onKeydownCapture, true)
+  window.addEventListener('rockpan:back', onAndroidBackCapture, true)
+})
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydownCapture, true)
+  window.removeEventListener('rockpan:back', onAndroidBackCapture, true)
   abortInFlight()
   clearSkeletonTimer()
   listResizeObs?.disconnect()

@@ -946,6 +946,46 @@ func discoverLocalRootsExcluding(excludeLetters map[byte]bool) []LocalFSRoot {
 	return roots
 }
 
+// discoverAndroidQuickRoots 探测 Android 共享存储常见相册、图片、下载与文档目录及应用私有下载目录，供移动端目录选择器使用。
+func discoverAndroidQuickRoots(storageRoot, appDownloadsDir string) []LocalFSRoot {
+	roots := make([]LocalFSRoot, 0, 7)
+	seen := make(map[string]bool)
+	appendIfDir := func(label, rawPath, category string) {
+		trimmed := strings.TrimSpace(rawPath)
+		if trimmed == "" {
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		if seen[clean] {
+			return
+		}
+		fi, err := os.Stat(clean)
+		if err != nil || !fi.IsDir() {
+			return
+		}
+		seen[clean] = true
+		roots = append(roots, LocalFSRoot{
+			Label:    label,
+			Path:     clean,
+			Category: category,
+		})
+	}
+
+	if strings.TrimSpace(storageRoot) != "" {
+		base := filepath.Clean(storageRoot)
+		appendIfDir("手机相册 (DCIM/Camera)", filepath.Join(base, "DCIM", "Camera"), "image")
+		appendIfDir("相册与截屏 (DCIM)", filepath.Join(base, "DCIM"), "image")
+		appendIfDir("图片目录 (Pictures)", filepath.Join(base, "Pictures"), "image")
+		appendIfDir("系统下载 (Download)", filepath.Join(base, "Download"), "downloads")
+		appendIfDir("文档目录 (Documents)", filepath.Join(base, "Documents"), "docs")
+		appendIfDir("共享存储 (/storage/emulated/0)", base, "drive")
+	}
+	if strings.TrimSpace(appDownloadsDir) != "" {
+		appendIfDir("RockPan 应用下载目录", appDownloadsDir, "downloads")
+	}
+	return roots
+}
+
 func buildLocalBreadcrumbs(cleanPath string) []BrowserBreadcrumb {
 	crumbs := []BrowserBreadcrumb{{Label: "本机位置", Path: ""}}
 	if cleanPath == "" {

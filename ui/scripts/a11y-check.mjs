@@ -88,7 +88,8 @@ function startStaticServer() {
   })
 }
 
-function buildApiMockPayload(pathname) {
+function buildApiMockPayload(pathname, opts = {}) {
+  const isAndroidMock = opts.os === 'android'
   const nowSec = Math.floor(Date.now() / 1000)
   const drives = [
     {
@@ -276,6 +277,25 @@ function buildApiMockPayload(pathname) {
     }
   }
   if (pathname === '/api/preflight') {
+    if (isAndroidMock) {
+      return {
+        os: 'android',
+        ready: true,
+        backend: 'saf',
+        winfsp_installed: false,
+        is_elevated: false,
+        gateway_addr: '127.0.0.1:8730',
+        accounts_count: 2,
+        active_mounts_count: 1,
+        app_version: 'v2.3.1',
+        git_commit: 'release-check',
+        items: [
+          { key: 'android_saf_provider', title: '系统级 DocumentsProvider 存储入口', status: 'ok', current: 'content://io.rockpan.documents', recommended: '已启用', message: '已挂载网盘已注册至系统文件菜单' },
+          { key: 'android_notifications', title: '常驻保活与传输通知权限', status: 'warn', current: '未授予通知权限', recommended: '允许常驻通知', message: 'Android 13+ 需允许通知权限' },
+          { key: 'android_local_storage', title: '手机相册与本地目录自动备份权限', status: 'warn', current: '未开启所有文件访问', recommended: '仅备份时按需授权', message: '可通过上方按钮一键授权相册目录访问' }
+        ]
+      }
+    }
     return {
       os: 'windows',
       ready: true,
@@ -394,7 +414,7 @@ function buildApiMockPayload(pathname) {
         { id: 'motrix', label: 'Motrix 默认 (16800)', rpc_endpoint: 'http://127.0.0.1:16800/jsonrpc' },
         { id: 'aria2', label: 'Aria2 默认 (6800)', rpc_endpoint: 'http://127.0.0.1:6800/jsonrpc' }
       ],
-      os: 'windows'
+      os: isAndroidMock ? 'android' : 'windows'
     }
   }
   if (pathname === '/api/vfs/settings') {
@@ -433,6 +453,528 @@ async function runAxeAudit(page, axeContent, label) {
   return { label, blocking }
 }
 
+async function assertNoHorizontalOverflow(page, label) {
+  const info = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth
+  }))
+  if (info.scrollWidth > info.innerWidth + 1) {
+    throw new Error(`[a11y] ${label} 存在横向溢出: scrollWidth=${info.scrollWidth} > innerWidth=${info.innerWidth}`)
+  }
+}
+
+async function attachMockApiRouter(page, opts = {}) {
+  const cloudBatchCalls = opts.cloudBatchCalls ?? []
+  const quickNow = Math.floor(Date.now() / 1000)
+  const quickDriveMeta = {
+    'acc-baidu-1': { drive_name: '工作文档', drive_title: '百度网盘', drive_letter: 'R:', mounted: true },
+    'acc-quark-1': { drive_name: '个人资料', drive_title: '夸克网盘', drive_letter: '', mounted: false },
+    'shmnt-demo1': { drive_name: '公开技术合集', drive_title: '夸克网盘', drive_letter: '', mounted: true, is_temp_share: true }
+  }
+  const normQuickPath = (p) => {
+    const s = String(p || '/').trim().replaceAll('\\', '/')
+    if (!s || s === '/') return '/'
+    const trimmed = s.replace(/^\/+|\/+$/g, '')
+    return trimmed ? `/${trimmed}` : '/'
+  }
+  let quickFavorites = [
+    {
+      drive_id: 'acc-baidu-1',
+      path: '/私密保险箱',
+      name: '私密保险箱',
+      is_dir: true,
+      category: '',
+      size: 0,
+      in_crypt_scope: true,
+      timestamp: quickNow - 120,
+      drive_name: '工作文档',
+      drive_title: '百度网盘',
+      drive_letter: 'R:',
+      mounted: true
+    }
+  ]
+  let quickRecents = [
+    {
+      drive_id: 'acc-baidu-1',
+      path: '/项目设计与规范文档.pdf',
+      name: '项目设计与规范文档.pdf',
+      is_dir: false,
+      category: 'doc',
+      size: 2457600,
+      in_crypt_scope: false,
+      timestamp: quickNow - 45,
+      drive_name: '工作文档',
+      drive_title: '百度网盘',
+      drive_letter: 'R:',
+      mounted: true
+    }
+  ]
+  let dedupeScanState = {
+    id: 'dedupe-a11y-1',
+    status: 'completed',
+    match_mode: 'smart',
+    min_size_bytes: 1048576,
+    include_encrypted: false,
+    started_at: quickNow - 30,
+    finished_at: quickNow - 18,
+    total_drives: 2,
+    scanned_drives: 2,
+    scanned_dirs: 18,
+    scanned_files: 128,
+    scanned_bytes: 536870912,
+    current_drive: '',
+    current_path: '',
+    truncated: false,
+    group_count: 2,
+    exact_group_count: 1,
+    likely_group_count: 1,
+    duplicate_file_count: 2,
+    reclaimable_bytes: 62914560,
+    drive_statuses: [
+      { drive_id: 'acc-baidu-1', drive_name: '工作文档', drive_title: '百度网盘', status: 'done', scanned_dirs: 10, scanned_files: 76, scanned_bytes: 335544320 },
+      { drive_id: 'acc-quark-1', drive_name: '个人资料', drive_title: '夸克网盘', status: 'done', scanned_dirs: 8, scanned_files: 52, scanned_bytes: 201326592 }
+    ],
+    groups: [
+      {
+        id: 'grp-exact-1',
+        match_type: 'hash',
+        confidence: 'exact',
+        signature: 'sha256:4f9a8c12e01b77c9082b44e8c9d01a3f229b6f00d31a',
+        name: '设计原稿.psd',
+        category: 'image',
+        size: 52428800,
+        reclaimable_bytes: 52428800,
+        cross_drive: true,
+        deletable_count: 2,
+        files: [
+          {
+            drive_id: 'acc-baidu-1',
+            drive_name: '工作文档',
+            drive_title: '百度网盘',
+            drive_letter: 'R:',
+            mounted: true,
+            path: '/项目归档/设计原稿.psd',
+            name: '设计原稿.psd',
+            size: 52428800,
+            mod_time: quickNow - 600,
+            category: 'image',
+            hash: 'sha256:4f9a8c12e01b77c9082b44e8c9d01a3f229b6f00d31a',
+            in_crypt_scope: false,
+            can_delete: true
+          },
+          {
+            drive_id: 'acc-quark-1',
+            drive_name: '个人资料',
+            drive_title: '夸克网盘',
+            drive_letter: '',
+            mounted: false,
+            path: '/备份/设计原稿.psd',
+            name: '设计原稿.psd',
+            size: 52428800,
+            mod_time: quickNow - 7200,
+            category: 'image',
+            hash: 'sha256:4f9a8c12e01b77c9082b44e8c9d01a3f229b6f00d31a',
+            in_crypt_scope: false,
+            can_delete: true
+          }
+        ]
+      },
+      {
+        id: 'grp-likely-1',
+        match_type: 'name_size',
+        confidence: 'likely',
+        signature: 'name_size:技术手册.pdf:10485760',
+        name: '技术手册.pdf',
+        category: 'doc',
+        size: 10485760,
+        reclaimable_bytes: 10485760,
+        cross_drive: true,
+        deletable_count: 1,
+        files: [
+          {
+            drive_id: 'acc-baidu-1',
+            drive_name: '工作文档',
+            drive_title: '百度网盘',
+            drive_letter: 'R:',
+            mounted: true,
+            path: '/技术手册.pdf',
+            name: '技术手册.pdf',
+            size: 10485760,
+            mod_time: quickNow - 1800,
+            category: 'doc',
+            in_crypt_scope: false,
+            can_delete: true
+          },
+          {
+            drive_id: 'shmnt-demo1',
+            drive_name: '公开技术合集',
+            drive_title: '夸克网盘',
+            drive_letter: '',
+            mounted: true,
+            path: '/技术手册.pdf',
+            name: '技术手册.pdf',
+            size: 10485760,
+            mod_time: quickNow - 3600,
+            category: 'doc',
+            in_crypt_scope: false,
+            can_delete: false,
+            delete_disabled_reason: '临时分享挂载仅支持只读浏览'
+          }
+        ]
+      }
+    ]
+  }
+
+  await page.route('**/api/**', async (route) => {
+    const u = new URL(route.request().url())
+    const method = route.request().method()
+    if (
+      u.pathname === '/api/quick-access' ||
+      u.pathname === '/api/quick-access/favorites' ||
+      u.pathname === '/api/quick-access/recents'
+    ) {
+      const parseBody = () => {
+        try {
+          return JSON.parse(route.request().postData() || '{}')
+        } catch {
+          return {}
+        }
+      }
+      if (u.pathname === '/api/quick-access/favorites' && method === 'POST') {
+        const body = parseBody()
+        const p = normQuickPath(body.path)
+        const dm = quickDriveMeta[body.drive_id] || quickDriveMeta['acc-baidu-1']
+        const entry = {
+          drive_id: body.drive_id,
+          path: p,
+          name: body.name || dm.drive_name,
+          is_dir: Boolean(body.is_dir),
+          category: body.category || '',
+          size: Number(body.size || 0),
+          in_crypt_scope: Boolean(body.in_crypt_scope),
+          timestamp: Math.floor(Date.now() / 1000),
+          ...dm
+        }
+        quickFavorites = [
+          entry,
+          ...quickFavorites.filter((it) => !(it.drive_id === entry.drive_id && normQuickPath(it.path) === p))
+        ]
+      } else if (u.pathname === '/api/quick-access/favorites' && method === 'DELETE') {
+        const body = parseBody()
+        const did = u.searchParams.get('drive_id') || body.drive_id || ''
+        const p = normQuickPath(u.searchParams.get('path') || body.path || '/')
+        quickFavorites = quickFavorites.filter((it) => !(it.drive_id === did && normQuickPath(it.path) === p))
+      } else if (u.pathname === '/api/quick-access/recents' && method === 'POST') {
+        const body = parseBody()
+        const p = normQuickPath(body.path)
+        const dm = quickDriveMeta[body.drive_id] || quickDriveMeta['acc-baidu-1']
+        const entry = {
+          drive_id: body.drive_id,
+          path: p,
+          name: body.name || dm.drive_name,
+          is_dir: Boolean(body.is_dir),
+          category: body.category || '',
+          size: Number(body.size || 0),
+          in_crypt_scope: Boolean(body.in_crypt_scope),
+          timestamp: Math.floor(Date.now() / 1000),
+          ...dm
+        }
+        quickRecents = [
+          entry,
+          ...quickRecents.filter((it) => !(it.drive_id === entry.drive_id && normQuickPath(it.path) === p))
+        ].slice(0, 20)
+      } else if (u.pathname === '/api/quick-access/recents' && method === 'DELETE') {
+        const clearAll = u.searchParams.get('clear') === '1'
+        const body = parseBody()
+        const did = u.searchParams.get('drive_id') || body.drive_id || ''
+        if (clearAll || !did) {
+          quickRecents = []
+        } else {
+          const p = normQuickPath(u.searchParams.get('path') || body.path || '/')
+          quickRecents = quickRecents.filter((it) => !(it.drive_id === did && normQuickPath(it.path) === p))
+        }
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({ ok: true, favorites: quickFavorites, recents: quickRecents })
+      })
+      return
+    }
+    if (u.pathname === '/api/dedupe/scans/latest' || (u.pathname.startsWith('/api/dedupe/scans/') && method === 'GET')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(dedupeScanState)
+      })
+      return
+    }
+    if (u.pathname === '/api/dedupe/scans' && method === 'POST') {
+      dedupeScanState = { ...dedupeScanState, id: 'dedupe-a11y-1', status: 'completed' }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(dedupeScanState)
+      })
+      return
+    }
+    if (u.pathname.startsWith('/api/dedupe/scans/') && u.pathname.endsWith('/cancel') && method === 'POST') {
+      dedupeScanState = { ...dedupeScanState, status: 'cancelled' }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(dedupeScanState)
+      })
+      return
+    }
+    if (u.pathname === '/api/dedupe/clean' && method === 'POST') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({
+          ok: true,
+          batch_id: 'dedupe-a11y-clean',
+          deleted_count: 0,
+          failed_count: 0,
+          freed_bytes: 0,
+          deleted: [],
+          failed: [],
+          scan: dedupeScanState
+        })
+      })
+      return
+    }
+    if (u.pathname.startsWith('/api/drives/') && u.pathname.endsWith('/preview')) {
+      const reqPath = (u.searchParams.get('path') || '').toLowerCase()
+      if (reqPath.endsWith('.md')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/markdown; charset=utf-8',
+          body: '# 备份说明\n\n> 安全沙箱 Markdown 预览\n\n- 支持标题、列表与代码块\n- 自动拦截危险协议：[安全外链](https://example.com) / [危险链接](javascript:alert(1))\n\n```sh\nrockpan --verify\n```\n'
+        })
+        return
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/plain; charset=utf-8',
+        body: 'mock preview content'
+      })
+      return
+    }
+    if (u.pathname === '/api/settings/update/config' && method === 'POST') {
+      const raw = route.request().postData() || '{}'
+      const body = JSON.parse(raw)
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({
+          current_version: 'v2.3.1',
+          git_commit: 'release-check',
+          release_api_url: body.release_api_url || '',
+          effective_url:
+            body.release_api_url || 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
+          use_proxy: Boolean(body.use_proxy)
+        })
+      })
+      return
+    }
+    if (u.pathname === '/api/settings/update/check' && method === 'POST') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({
+          status: 'update_available',
+          current_version: 'v2.3.1',
+          latest_version: 'v2.4.0',
+          has_update: true,
+          release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.4.0',
+          release_notes: '- 内置 Markdown / PDF / 音视频预览\n- 手动更新检测与跨设备收藏迁移',
+          published_at: '2026-12-15T12:00:00Z',
+          checked_at: quickNow,
+          effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
+          message: '发现可用新版本 v2.4.0（当前 v2.3.1）'
+        })
+      })
+      return
+    }
+    if (u.pathname === '/api/xfer/cloud-batch' && method === 'POST') {
+      cloudBatchCalls.push(route.request().postData() || '')
+    }
+    const payload = buildApiMockPayload(u.pathname, opts)
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json; charset=utf-8',
+      body: JSON.stringify(payload)
+    })
+  })
+}
+
+async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
+  const phoneCtx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true
+  })
+  await phoneCtx.addInitScript(() => {
+    window.RockPanAndroid = {
+      hapticTick: () => {},
+      getDeviceInfo: () =>
+        JSON.stringify({
+          manufacturer: 'Xiaomi',
+          brand: 'Redmi',
+          sdk_int: 34,
+          battery_unrestricted: false,
+          foreground_service: true,
+          notifications_granted: false,
+          storage_all_files_granted: false,
+          authority: 'io.rockpan.documents'
+        }),
+      openKeepAliveSettings: () => true,
+      openExternalUrl: () => true,
+      openMediaStream: () => true,
+      saveExportBase64: (name) => JSON.stringify({ ok: true, display_path: `Download/RockPan/${name}` }),
+      openStoragePermissionSettings: () => true,
+      requestNotificationPermission: () => true,
+      openSystemFilesApp: () => true
+    }
+  })
+
+  try {
+    const phonePage = await phoneCtx.newPage()
+    await attachMockApiRouter(phonePage, { os: 'android' })
+    await phonePage.goto(baseUrl, { waitUntil: 'networkidle' })
+    await phonePage.addScriptTag({ content: axeContent })
+
+    const themes = ['light', 'dark']
+    for (const theme of themes) {
+      await phonePage.emulateMedia({ colorScheme: theme })
+      await phonePage.evaluate((mode) => {
+        document.documentElement.setAttribute('data-theme', mode)
+      }, theme)
+      await phonePage.waitForTimeout(160)
+
+      // 1. 手机端首页「全部网盘」+ 底部 RpTabBar（4 项）
+      await phonePage.locator('.rp-root__quick').first().waitFor({ state: 'visible', timeout: 5000 })
+      const tabCount = await phonePage.locator('.rp-tabbar__item').count()
+      if (tabCount !== 4) {
+        throw new Error(`[phone-${theme}] 移动端 RpTabBar 应固定 4 项，实际为 ${tabCount}`)
+      }
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / unified-root`)
+      const rRoot = await runAxeAudit(phonePage, axeContent, `phone-${theme} / unified-root`)
+      if (rRoot.blocking.length > 0) failures.push(rRoot)
+
+      // 2. 手机端单盘文件工作区
+      await phonePage.locator('.rp-dw__phone-pill', { hasText: '工作文档' }).first().click()
+      await phonePage.locator('.rp-vfl__row').first().waitFor({ state: 'visible', timeout: 5000 })
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / drives`)
+      const rDrives = await runAxeAudit(phonePage, axeContent, `phone-${theme} / drives`)
+      if (rDrives.blocking.length > 0) failures.push(rDrives)
+
+      // 3. 手机端全屏安全 Markdown 预览 + 返回键协议关闭浮层验证（单次点击直接预览）
+      await phonePage.locator('.rp-dw__phone-pill', { hasText: '个人资料' }).first().click()
+      const mdRow = phonePage.locator('.rp-vfl__row', { hasText: '备份说明.md' }).first()
+      await mdRow.waitFor({ state: 'visible', timeout: 5000 })
+      await mdRow.click()
+      await phonePage.locator('.rp-preview[role="dialog"]').waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.locator('.rp-md__h1').waitFor({ state: 'visible', timeout: 5000 })
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / preview-markdown`)
+      const rPreview = await runAxeAudit(phonePage, axeContent, `phone-${theme} / preview-markdown`)
+      if (rPreview.blocking.length > 0) failures.push(rPreview)
+
+      const handledPreviewBack = await phonePage.evaluate(() => window.__rockpanHandleBack?.() === true)
+      if (!handledPreviewBack) {
+        throw new Error(`[phone-${theme}] 按下返回键应优先关闭预览弹窗`)
+      }
+      await phonePage.locator('.rp-preview[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 })
+
+      // 4. 手机端传输与自动备份 + 手机相册快捷目录、Wi-Fi 默认守卫与底部 Sheet 返回关闭验证
+      await phonePage.locator('.rp-tabbar__item', { hasText: '传输' }).first().click()
+      await phonePage.locator('button[aria-controls="transfers-policy-panel"]').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(220)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / transfers`)
+      const rXfer = await runAxeAudit(phonePage, axeContent, `phone-${theme} / transfers`)
+      if (rXfer.blocking.length > 0) failures.push(rXfer)
+
+      const backupTab = phonePage.locator('button', { hasText: '自动备份' }).first()
+      await backupTab.click()
+      await phonePage.waitForTimeout(150)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / transfers-backup`)
+      const rBackup = await runAxeAudit(phonePage, axeContent, `phone-${theme} / transfers-backup`)
+      if (rBackup.blocking.length > 0) failures.push(rBackup)
+
+      const newBackupBtn = phonePage.locator('button', { hasText: '新建同步 / 备份' }).first()
+      await newBackupBtn.waitFor({ state: 'visible', timeout: 5000 })
+      await newBackupBtn.click()
+      const albumBtn = phonePage.locator('button', { hasText: '手机相册 (DCIM/Camera)' }).first()
+      await albumBtn.waitFor({ state: 'visible', timeout: 5000 })
+      await albumBtn.click()
+      await phonePage.waitForTimeout(160)
+      const localInputVal = await phonePage.locator('#bk-local').inputValue()
+      if (localInputVal !== '/storage/emulated/0/DCIM/Camera') {
+        throw new Error(`[phone-${theme}] 点击手机相册快捷按钮后路径应填为 DCIM/Camera，实际=${localInputVal}`)
+      }
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / backup-sheet`)
+      const rBackupSheet = await runAxeAudit(phonePage, axeContent, `phone-${theme} / backup-sheet`)
+      if (rBackupSheet.blocking.length > 0) failures.push(rBackupSheet)
+      const handledSheetBack = await phonePage.evaluate(() => window.__rockpanHandleBack?.() === true)
+      if (!handledSheetBack) {
+        throw new Error(`[phone-${theme}] 按下返回键应关闭底部备份抽屉`)
+      }
+      await albumBtn.waitFor({ state: 'hidden', timeout: 5000 })
+
+      // 5. 手机端分享解析
+      await phonePage.locator('.rp-tabbar__item', { hasText: '分享' }).first().click()
+      await phonePage.locator('.rp-view__title').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(220)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / share`)
+      const rShare = await runAxeAudit(phonePage, axeContent, `phone-${theme} / share`)
+      if (rShare.blocking.length > 0) failures.push(rShare)
+
+      // 6. 手机端设置（常规更新卡片 + Android 权限与系统文件入口）
+      await phonePage.locator('.rp-tabbar__item', { hasText: '设置' }).first().click()
+      await phonePage.locator('#settings-tab-general').waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(220)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / settings:general`)
+      const rSetGen = await runAxeAudit(phonePage, axeContent, `phone-${theme} / settings:general`)
+      if (rSetGen.blocking.length > 0) failures.push(rSetGen)
+
+      await phonePage.locator('button', { hasText: '更新源配置' }).first().click()
+      await phonePage.locator('button', { hasText: '检查更新' }).first().click()
+      await phonePage.locator('.rp-update-banner').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(220)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / settings:general-update`)
+      const rSetUpd = await runAxeAudit(phonePage, axeContent, `phone-${theme} / settings:general-update`)
+      if (rSetUpd.blocking.length > 0) failures.push(rSetUpd)
+      await phonePage.locator('button', { hasText: '收起配置' }).first().click()
+
+      await phonePage.locator('#settings-tab-diagnostics').click()
+      await phonePage.locator('button', { hasText: '打开系统文件' }).first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(220)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / settings:diagnostics`)
+      const rDiag = await runAxeAudit(phonePage, axeContent, `phone-${theme} / settings:diagnostics`)
+      if (rDiag.blocking.length > 0) failures.push(rDiag)
+
+      // 7. 返回键分级链路：设置 -> 网盘工作区(个人资料) -> 全部网盘根视图 -> 返回 false 允许二次按退出后台
+      const backFromSettings = await phonePage.evaluate(() => window.__rockpanHandleBack?.() === true)
+      if (!backFromSettings) {
+        throw new Error(`[phone-${theme}] 设置页按返回键应回到网盘页`)
+      }
+      await phonePage.locator('.rp-dw__phone-switcher').waitFor({ state: 'visible', timeout: 5000 })
+      const backToRoot = await phonePage.evaluate(() => window.__rockpanHandleBack?.() === true)
+      if (!backToRoot) {
+        throw new Error(`[phone-${theme}] 单盘根目录按返回键应退回「全部网盘」根视图`)
+      }
+      await phonePage.locator('.rp-root__quick').first().waitFor({ state: 'visible', timeout: 5000 })
+      const backAtRoot = await phonePage.evaluate(() => window.__rockpanHandleBack?.() === false)
+      if (!backAtRoot) {
+        throw new Error(`[phone-${theme}] 在首页根视图且无浮层时返回键应交由宿主触发二次确认退后台`)
+      }
+    }
+  } finally {
+    await phoneCtx.close().catch(() => {})
+  }
+}
+
 async function main() {
   const browserExec = findBrowserExecutable()
   if (!browserExec) {
@@ -454,348 +996,7 @@ async function main() {
     const context = await browser.newContext({ viewport: { width: 1280, height: 840 } })
     const page = await context.newPage()
     const cloudBatchCalls = []
-    const quickNow = Math.floor(Date.now() / 1000)
-    const quickDriveMeta = {
-      'acc-baidu-1': { drive_name: '工作文档', drive_title: '百度网盘', drive_letter: 'R:', mounted: true },
-      'acc-quark-1': { drive_name: '个人资料', drive_title: '夸克网盘', drive_letter: '', mounted: false },
-      'shmnt-demo1': { drive_name: '公开技术合集', drive_title: '夸克网盘', drive_letter: '', mounted: true, is_temp_share: true }
-    }
-    const normQuickPath = (p) => {
-      const s = String(p || '/').trim().replaceAll('\\', '/')
-      if (!s || s === '/') return '/'
-      const trimmed = s.replace(/^\/+|\/+$/g, '')
-      return trimmed ? `/${trimmed}` : '/'
-    }
-    let quickFavorites = [
-      {
-        drive_id: 'acc-baidu-1',
-        path: '/私密保险箱',
-        name: '私密保险箱',
-        is_dir: true,
-        category: '',
-        size: 0,
-        in_crypt_scope: true,
-        timestamp: quickNow - 120,
-        drive_name: '工作文档',
-        drive_title: '百度网盘',
-        drive_letter: 'R:',
-        mounted: true
-      }
-    ]
-    let quickRecents = [
-      {
-        drive_id: 'acc-baidu-1',
-        path: '/项目设计与规范文档.pdf',
-        name: '项目设计与规范文档.pdf',
-        is_dir: false,
-        category: 'doc',
-        size: 2457600,
-        in_crypt_scope: false,
-        timestamp: quickNow - 45,
-        drive_name: '工作文档',
-        drive_title: '百度网盘',
-        drive_letter: 'R:',
-        mounted: true
-      }
-    ]
-    let dedupeScanState = {
-      id: 'dedupe-a11y-1',
-      status: 'completed',
-      match_mode: 'smart',
-      min_size_bytes: 1048576,
-      include_encrypted: false,
-      started_at: quickNow - 30,
-      finished_at: quickNow - 18,
-      total_drives: 2,
-      scanned_drives: 2,
-      scanned_dirs: 18,
-      scanned_files: 128,
-      scanned_bytes: 536870912,
-      current_drive: '',
-      current_path: '',
-      truncated: false,
-      group_count: 2,
-      exact_group_count: 1,
-      likely_group_count: 1,
-      duplicate_file_count: 2,
-      reclaimable_bytes: 62914560,
-      drive_statuses: [
-        { drive_id: 'acc-baidu-1', drive_name: '工作文档', drive_title: '百度网盘', status: 'done', scanned_dirs: 10, scanned_files: 76, scanned_bytes: 335544320 },
-        { drive_id: 'acc-quark-1', drive_name: '个人资料', drive_title: '夸克网盘', status: 'done', scanned_dirs: 8, scanned_files: 52, scanned_bytes: 201326592 }
-      ],
-      groups: [
-        {
-          id: 'grp-exact-1',
-          match_type: 'hash',
-          confidence: 'exact',
-          signature: 'sha256:4f9a8c12e01b77c9082b44e8c9d01a3f229b6f00d31a',
-          name: '设计原稿.psd',
-          category: 'image',
-          size: 52428800,
-          reclaimable_bytes: 52428800,
-          cross_drive: true,
-          deletable_count: 2,
-          files: [
-            {
-              drive_id: 'acc-baidu-1',
-              drive_name: '工作文档',
-              drive_title: '百度网盘',
-              drive_letter: 'R:',
-              mounted: true,
-              path: '/项目归档/设计原稿.psd',
-              name: '设计原稿.psd',
-              size: 52428800,
-              mod_time: quickNow - 600,
-              category: 'image',
-              hash: 'sha256:4f9a8c12e01b77c9082b44e8c9d01a3f229b6f00d31a',
-              in_crypt_scope: false,
-              can_delete: true
-            },
-            {
-              drive_id: 'acc-quark-1',
-              drive_name: '个人资料',
-              drive_title: '夸克网盘',
-              drive_letter: '',
-              mounted: false,
-              path: '/备份/设计原稿.psd',
-              name: '设计原稿.psd',
-              size: 52428800,
-              mod_time: quickNow - 7200,
-              category: 'image',
-              hash: 'sha256:4f9a8c12e01b77c9082b44e8c9d01a3f229b6f00d31a',
-              in_crypt_scope: false,
-              can_delete: true
-            }
-          ]
-        },
-        {
-          id: 'grp-likely-1',
-          match_type: 'name_size',
-          confidence: 'likely',
-          signature: 'name_size:技术手册.pdf:10485760',
-          name: '技术手册.pdf',
-          category: 'doc',
-          size: 10485760,
-          reclaimable_bytes: 10485760,
-          cross_drive: true,
-          deletable_count: 1,
-          files: [
-            {
-              drive_id: 'acc-baidu-1',
-              drive_name: '工作文档',
-              drive_title: '百度网盘',
-              drive_letter: 'R:',
-              mounted: true,
-              path: '/技术手册.pdf',
-              name: '技术手册.pdf',
-              size: 10485760,
-              mod_time: quickNow - 1800,
-              category: 'doc',
-              in_crypt_scope: false,
-              can_delete: true
-            },
-            {
-              drive_id: 'shmnt-demo1',
-              drive_name: '公开技术合集',
-              drive_title: '夸克网盘',
-              drive_letter: '',
-              mounted: true,
-              path: '/技术手册.pdf',
-              name: '技术手册.pdf',
-              size: 10485760,
-              mod_time: quickNow - 3600,
-              category: 'doc',
-              in_crypt_scope: false,
-              can_delete: false,
-              delete_disabled_reason: '临时分享挂载仅支持只读浏览'
-            }
-          ]
-        }
-      ]
-    }
-
-    await page.route('**/api/**', async (route) => {
-      const u = new URL(route.request().url())
-      const method = route.request().method()
-      if (
-        u.pathname === '/api/quick-access' ||
-        u.pathname === '/api/quick-access/favorites' ||
-        u.pathname === '/api/quick-access/recents'
-      ) {
-        const parseBody = () => {
-          try {
-            return JSON.parse(route.request().postData() || '{}')
-          } catch {
-            return {}
-          }
-        }
-        if (u.pathname === '/api/quick-access/favorites' && method === 'POST') {
-          const body = parseBody()
-          const p = normQuickPath(body.path)
-          const dm = quickDriveMeta[body.drive_id] || quickDriveMeta['acc-baidu-1']
-          const entry = {
-            drive_id: body.drive_id,
-            path: p,
-            name: body.name || dm.drive_name,
-            is_dir: Boolean(body.is_dir),
-            category: body.category || '',
-            size: Number(body.size || 0),
-            in_crypt_scope: Boolean(body.in_crypt_scope),
-            timestamp: Math.floor(Date.now() / 1000),
-            ...dm
-          }
-          quickFavorites = [
-            entry,
-            ...quickFavorites.filter((it) => !(it.drive_id === entry.drive_id && normQuickPath(it.path) === p))
-          ]
-        } else if (u.pathname === '/api/quick-access/favorites' && method === 'DELETE') {
-          const body = parseBody()
-          const did = u.searchParams.get('drive_id') || body.drive_id || ''
-          const p = normQuickPath(u.searchParams.get('path') || body.path || '/')
-          quickFavorites = quickFavorites.filter((it) => !(it.drive_id === did && normQuickPath(it.path) === p))
-        } else if (u.pathname === '/api/quick-access/recents' && method === 'POST') {
-          const body = parseBody()
-          const p = normQuickPath(body.path)
-          const dm = quickDriveMeta[body.drive_id] || quickDriveMeta['acc-baidu-1']
-          const entry = {
-            drive_id: body.drive_id,
-            path: p,
-            name: body.name || dm.drive_name,
-            is_dir: Boolean(body.is_dir),
-            category: body.category || '',
-            size: Number(body.size || 0),
-            in_crypt_scope: Boolean(body.in_crypt_scope),
-            timestamp: Math.floor(Date.now() / 1000),
-            ...dm
-          }
-          quickRecents = [
-            entry,
-            ...quickRecents.filter((it) => !(it.drive_id === entry.drive_id && normQuickPath(it.path) === p))
-          ].slice(0, 20)
-        } else if (u.pathname === '/api/quick-access/recents' && method === 'DELETE') {
-          const clearAll = u.searchParams.get('clear') === '1'
-          const body = parseBody()
-          const did = u.searchParams.get('drive_id') || body.drive_id || ''
-          if (clearAll || !did) {
-            quickRecents = []
-          } else {
-            const p = normQuickPath(u.searchParams.get('path') || body.path || '/')
-            quickRecents = quickRecents.filter((it) => !(it.drive_id === did && normQuickPath(it.path) === p))
-          }
-        }
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json; charset=utf-8',
-          body: JSON.stringify({ ok: true, favorites: quickFavorites, recents: quickRecents })
-        })
-        return
-      }
-      if (u.pathname === '/api/dedupe/scans/latest' || (u.pathname.startsWith('/api/dedupe/scans/') && method === 'GET')) {
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json; charset=utf-8',
-          body: JSON.stringify(dedupeScanState)
-        })
-        return
-      }
-      if (u.pathname === '/api/dedupe/scans' && method === 'POST') {
-        dedupeScanState = { ...dedupeScanState, id: 'dedupe-a11y-1', status: 'completed' }
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json; charset=utf-8',
-          body: JSON.stringify(dedupeScanState)
-        })
-        return
-      }
-      if (u.pathname.startsWith('/api/dedupe/scans/') && u.pathname.endsWith('/cancel') && method === 'POST') {
-        dedupeScanState = { ...dedupeScanState, status: 'cancelled' }
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json; charset=utf-8',
-          body: JSON.stringify(dedupeScanState)
-        })
-        return
-      }
-      if (u.pathname === '/api/dedupe/clean' && method === 'POST') {
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json; charset=utf-8',
-          body: JSON.stringify({
-            ok: true,
-            batch_id: 'dedupe-a11y-clean',
-            deleted_count: 0,
-            failed_count: 0,
-            freed_bytes: 0,
-            deleted: [],
-            failed: [],
-            scan: dedupeScanState
-          })
-        })
-        return
-      }
-      if (u.pathname.startsWith('/api/drives/') && u.pathname.endsWith('/preview')) {
-        const reqPath = (u.searchParams.get('path') || '').toLowerCase()
-        if (reqPath.endsWith('.md')) {
-          await route.fulfill({
-            status: 200,
-            contentType: 'text/markdown; charset=utf-8',
-            body: '# 备份说明\n\n> 安全沙箱 Markdown 预览\n\n- 支持标题、列表与代码块\n- 自动拦截危险协议：[安全外链](https://example.com) / [危险链接](javascript:alert(1))\n\n```sh\nrockpan --verify\n```\n'
-          })
-          return
-        }
-        await route.fulfill({
-          status: 200,
-          contentType: 'text/plain; charset=utf-8',
-          body: 'mock preview content'
-        })
-        return
-      }
-      if (u.pathname === '/api/settings/update/config' && method === 'POST') {
-        const raw = route.request().postData() || '{}'
-        const body = JSON.parse(raw)
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json; charset=utf-8',
-          body: JSON.stringify({
-            current_version: 'v2.3.1',
-            git_commit: 'release-check',
-            release_api_url: body.release_api_url || '',
-            effective_url:
-              body.release_api_url || 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
-            use_proxy: Boolean(body.use_proxy)
-          })
-        })
-        return
-      }
-      if (u.pathname === '/api/settings/update/check' && method === 'POST') {
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json; charset=utf-8',
-          body: JSON.stringify({
-            status: 'update_available',
-            current_version: 'v2.3.1',
-            latest_version: 'v2.4.0',
-            has_update: true,
-            release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.4.0',
-            release_notes: '- 内置 Markdown / PDF / 音视频预览\n- 手动更新检测与跨设备收藏迁移',
-            published_at: '2026-12-15T12:00:00Z',
-            checked_at: quickNow,
-            effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
-            message: '发现可用新版本 v2.4.0（当前 v2.3.1）'
-          })
-        })
-        return
-      }
-      if (u.pathname === '/api/xfer/cloud-batch' && method === 'POST') {
-        cloudBatchCalls.push(route.request().postData() || '')
-      }
-      const payload = buildApiMockPayload(u.pathname)
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json; charset=utf-8',
-        body: JSON.stringify(payload)
-      })
-    })
+    await attachMockApiRouter(page, { cloudBatchCalls, os: 'windows' })
 
     await page.goto(baseUrl, { waitUntil: 'networkidle' })
     await page.addScriptTag({ content: axeContent })
@@ -1063,6 +1264,9 @@ async function main() {
       }
     }
 
+    await context.close().catch(() => {})
+    await runPhoneAudit(browser, baseUrl, axeContent, failures)
+
     if (failures.length > 0) {
       console.error('\n发现阻断性无障碍对比度/ARIA 违例 (serious / critical):')
       for (const f of failures) {
@@ -1078,7 +1282,7 @@ async function main() {
       process.exitCode = 1
       return
     }
-    console.log('\n[a11y] Light/Dark 全部网盘根视图、单盘工作区、多标签页、双栏分屏、传输与备份、分享与 7 大设置分组校验通过，0 serious/critical 违例')
+    console.log('\n[a11y] 桌面端与手机端(390x844) Light/Dark 全视图、Android 权限/预览/返回键链路校验通过，0 serious/critical 违例')
   } finally {
     if (browser) await browser.close().catch(() => {})
     await new Promise((r) => server.close(r))

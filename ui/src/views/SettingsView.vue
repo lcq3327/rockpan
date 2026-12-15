@@ -406,7 +406,7 @@ onMounted(async () => {
                   <button
                     type="button"
                     class="rp-btn rp-btn--primary rp-btn--sm"
-                    :disabled="updateChecking || updateLoading"
+                    :disabled="updateChecking"
                     @click="handleCheckUpdate"
                   >
                     {{ updateChecking ? '检查中…' : '检查更新' }}
@@ -677,6 +677,8 @@ onMounted(async () => {
     position: static;
     flex-direction: row;
     overflow-x: auto;
+    max-width: 100%;
+    min-width: 0;
     gap: var(--space-2);
   }
 
@@ -693,6 +695,7 @@ onMounted(async () => {
 
 .rp-theme-select {
   width: 11rem;
+  max-width: 100%;
 }
 
 .rp-settings-ver-pill {

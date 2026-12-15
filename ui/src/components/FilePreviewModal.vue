@@ -329,9 +329,19 @@ function handleKeydown(event: KeyboardEvent) {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', handleKeydown))
+function handleAndroidBack(event: Event) {
+  if (!props.open) return
+  event.preventDefault()
+  emit('close')
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleKeydown)
+  window.addEventListener('rockpan:back', handleAndroidBack)
+})
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeydown)
+  window.removeEventListener('rockpan:back', handleAndroidBack)
   loadSeq += 1
   revokeBlobUrls()
 })
@@ -1198,6 +1208,48 @@ onBeforeUnmount(() => {
   }
   to {
     transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 767px) {
+  .rp-preview-backdrop {
+    padding: 0;
+  }
+
+  .rp-preview {
+    width: 100%;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    border: none;
+  }
+
+  .rp-preview__header {
+    padding: max(var(--space-2), var(--safe-top)) max(var(--space-3), var(--safe-right)) var(--space-2) max(var(--space-3), var(--safe-left));
+    gap: var(--space-2);
+  }
+
+  .rp-preview__controls {
+    width: 100%;
+    justify-content: flex-end;
+    gap: var(--space-1);
+  }
+
+  .rp-preview__icon-btn {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    width: 2.75rem;
+    height: 2.75rem;
+  }
+
+  .rp-preview__body {
+    padding-bottom: var(--safe-bottom);
+  }
+
+  .rp-preview__md-wrap,
+  .rp-preview__text-wrap,
+  .rp-preview__media-wrap {
+    padding: var(--space-3);
   }
 }
 </style>

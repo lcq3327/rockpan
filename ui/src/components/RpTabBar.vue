@@ -34,7 +34,7 @@ function handleTap(key: NavKey) {
       type="button"
       class="rp-tabbar__item"
       :class="{ 'rp-tabbar__item--active': active === tab.key }"
-      :aria-label="tab.ariaLabel"
+      :title="tab.ariaLabel"
       :aria-current="active === tab.key ? 'page' : undefined"
       @click="handleTap(tab.key)"
     >

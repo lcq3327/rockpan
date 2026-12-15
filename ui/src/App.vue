@@ -822,7 +822,50 @@ function handleVaultChanged(next: VaultStatusResponse) {
   }
 }
 
+function handleAndroidBack(): boolean {
+  const ev = new CustomEvent('rockpan:back', { cancelable: true })
+  window.dispatchEvent(ev)
+  if (ev.defaultPrevented) {
+    return true
+  }
+  if (insp.inspectorDeleteConfirmTask.value) {
+    insp.inspectorDeleteConfirmTask.value = null
+    return true
+  }
+  if (insp.inspectorOpen.value) {
+    insp.closeInspector()
+    return true
+  }
+  if (drawerOpen.value) {
+    drawerOpen.value = false
+    return true
+  }
+  if (addDriveOpen.value) {
+    addDriveOpen.value = false
+    return true
+  }
+  if (driveSettingsOpen.value) {
+    driveSettingsOpen.value = false
+    return true
+  }
+  if (activeNav.value !== 'drives') {
+    selectNav('drives')
+    return true
+  }
+  const tab = workspaceTabs.focusedTab.value
+  if (tab && workspaceTabs.canGoUp(tab.id)) {
+    workspaceTabs.goUpTab(tab.id)
+    return true
+  }
+  if (tab && tab.location.kind === 'drive') {
+    workspaceTabs.navigateFocused({ kind: 'root' })
+    return true
+  }
+  return false
+}
+
 onMounted(() => {
+  window.__rockpanHandleBack = handleAndroidBack
   coarseMql = window.matchMedia('(pointer: coarse)')
   coarseMql.addEventListener?.('change', handleViewportUpdate)
   window.addEventListener('resize', handleViewportUpdate)
@@ -852,6 +895,9 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  if (window.__rockpanHandleBack === handleAndroidBack) {
+    delete window.__rockpanHandleBack
+  }
   coarseMql?.removeEventListener?.('change', handleViewportUpdate)
   window.removeEventListener('resize', handleViewportUpdate)
   window.removeEventListener('paste', handleGlobalPaste)

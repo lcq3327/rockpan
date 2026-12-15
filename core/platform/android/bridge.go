@@ -68,15 +68,16 @@ type BridgeResponse struct {
 
 // StartConfig 定义 Kotlin 宿主启动 Go 核心动态库时的配置参数。
 type StartConfig struct {
-	DataDir           string       `json:"data_dir"`
-	CacheDir          string       `json:"cache_dir,omitempty"`
-	KeystoreSeedB64   string       `json:"keystore_seed_b64,omitempty"`
-	MasterPassphrase  string       `json:"master_passphrase,omitempty"`
-	GatewayAddr       string       `json:"gw_addr,omitempty"`
-	APIAddr           string       `json:"api_addr,omitempty"`
-	Authority         string       `json:"authority,omitempty"`
-	Hints             RuntimeHints `json:"hints,omitempty"`
-	AutoRestoreMounts *bool        `json:"auto_restore_mounts,omitempty"`
+	DataDir              string       `json:"data_dir"`
+	CacheDir             string       `json:"cache_dir,omitempty"`
+	ExternalDownloadsDir string       `json:"external_downloads_dir,omitempty"`
+	KeystoreSeedB64      string       `json:"keystore_seed_b64,omitempty"`
+	MasterPassphrase     string       `json:"master_passphrase,omitempty"`
+	GatewayAddr          string       `json:"gw_addr,omitempty"`
+	APIAddr              string       `json:"api_addr,omitempty"`
+	Authority            string       `json:"authority,omitempty"`
+	Hints                RuntimeHints `json:"hints,omitempty"`
+	AutoRestoreMounts    *bool        `json:"auto_restore_mounts,omitempty"`
 }
 
 // BridgeRequest 定义单次紧凑 JSON 调度请求。
@@ -194,6 +195,15 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 	}
 	if err := os.MkdirAll(stageDir, 0o700); err != nil {
 		return nil, err
+	}
+	extDL := strings.TrimSpace(cfg.ExternalDownloadsDir)
+	if extDL == "" {
+		extDL = strings.TrimSpace(cfg.Hints.ExternalDownloadsDir)
+	}
+	if extDL != "" {
+		extDL = filepath.Clean(extDL)
+		_ = os.MkdirAll(extDL, 0o755)
+		_ = os.Setenv("ROCKPAN_ANDROID_DOWNLOADS_DIR", extDL)
 	}
 
 	// 1. 注入由 Kotlin AndroidKeyStore 解封的 32B 硬件根密钥并擦除中转切片。

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { FolderOpen, RefreshCw, ShieldAlert } from 'lucide-vue-next'
 import {
   api,
@@ -37,6 +37,45 @@ const backupInspectJob = ref<BackupJobItem | null>(null)
 const backupInspectLoading = ref(false)
 const backupInspectState = ref<BackupStateResponse | null>(null)
 const backupInspectFailures = ref<BackupFailureDTO[]>([])
+
+const hasAndroidHost = computed(() => typeof window !== 'undefined' && Boolean(window.RockPanAndroid))
+const androidStorageGranted = ref(true)
+
+function syncAndroidStorageState() {
+  if (typeof window === 'undefined' || !window.RockPanAndroid?.getDeviceInfo) {
+    androidStorageGranted.value = true
+    return
+  }
+  try {
+    const parsed = JSON.parse(window.RockPanAndroid.getDeviceInfo()) as {
+      storage_all_files_granted?: boolean
+    }
+    androidStorageGranted.value = Boolean(parsed.storage_all_files_granted)
+  } catch {
+    androidStorageGranted.value = false
+  }
+}
+
+function selectAndroidQuickDir(dirPath: string, defaultLabel: string) {
+  backupForm.localDir = dirPath
+  if (!backupForm.label.trim()) {
+    backupForm.label = defaultLabel
+  }
+}
+
+function openAndroidStorageSettings() {
+  window.RockPanAndroid?.hapticTick?.()
+  window.RockPanAndroid?.openStoragePermissionSettings?.()
+}
+
+onMounted(() => {
+  syncAndroidStorageState()
+  window.addEventListener('rockpan:android-hints-updated', syncAndroidStorageState)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('rockpan:android-hints-updated', syncAndroidStorageState)
+})
 
 const backupSourceKindOptions: SegmentedOption[] = [
   { value: 'local', label: '本地 → 网盘' },
@@ -191,7 +230,7 @@ function openNewBackup() {
   backupForm.confirmMirror = ''
   backupForm.ignoreRules = ''
   backupForm.verifyHash = true
-  backupForm.wifiOnly = false
+  backupForm.wifiOnly = hasAndroidHost.value
   backupForm.enabled = true
   backupForm.runNow = true
   showBackupSheet.value = true
@@ -576,6 +615,35 @@ defineExpose({
           <span>浏览选择…</span>
         </button>
       </div>
+      <div v-if="hasAndroidHost" class="rp-android-quick-dirs">
+        <button
+          type="button"
+          class="rp-btn rp-btn--secondary rp-btn--sm"
+          @click="selectAndroidQuickDir('/storage/emulated/0/DCIM/Camera', '手机相册自动备份')"
+        >
+          手机相册 (DCIM/Camera)
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--secondary rp-btn--sm"
+          @click="selectAndroidQuickDir('/storage/emulated/0/Download', '手机下载目录备份')"
+        >
+          系统下载 (Download)
+        </button>
+      </div>
+      <div v-if="hasAndroidHost && !androidStorageGranted" class="rp-android-storage-warn" role="status">
+        <ShieldAlert :size="15" :stroke-width="1.6" />
+        <span class="rp-android-storage-warn__text">
+          需授予“所有文件访问”权限后，后台增量扫描才能读取手机相册与系统下载目录。
+        </span>
+        <button
+          type="button"
+          class="rp-btn rp-btn--secondary rp-btn--sm"
+          @click="openAndroidStorageSettings"
+        >
+          授权本地存储
+        </button>
+      </div>
     </div>
 
     <div>
@@ -921,5 +989,32 @@ defineExpose({
   margin-top: var(--space-1);
   font-size: var(--text-caption);
   color: var(--color-red-text);
+}
+
+.rp-android-quick-dirs {
+  margin-top: var(--space-2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.rp-android-storage-warn {
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-separator-strong);
+  border-left: 3px solid var(--color-orange);
+  color: var(--color-label-primary);
+  font-size: var(--text-caption);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.rp-android-storage-warn__text {
+  flex: 1 1 12rem;
+  line-height: 1.4;
 }
 </style>

@@ -558,6 +558,11 @@ export interface AndroidHostBridge {
   hapticTick?: () => void
   openKeepAliveSettings?: (intentAction: string, vendorComponent?: string) => boolean
   openExternalUrl?: (url: string) => boolean
+  openMediaStream?: (streamUrl: string, mimeType?: string, title?: string) => boolean
+  saveExportBase64?: (filename: string, mimeType: string, base64Data: string) => string
+  openStoragePermissionSettings?: () => boolean
+  requestNotificationPermission?: () => boolean
+  openSystemFilesApp?: () => boolean
   getDeviceInfo?: () => string
 }
 
@@ -579,7 +584,103 @@ declare global {
   interface Window {
     RockPanAndroid?: AndroidHostBridge
     RockPanDesktop?: DesktopHostBridge
+    __rockpanHandleBack?: () => boolean
   }
+}
+
+function inferMediaMimeFromFilename(name?: string): string {
+  const lower = (name || '').toLowerCase()
+  const idx = lower.lastIndexOf('.')
+  const ext = idx > 0 ? lower.slice(idx) : ''
+  switch (ext) {
+    case '.mp4':
+    case '.m4v':
+      return 'video/mp4'
+    case '.mkv':
+      return 'video/x-matroska'
+    case '.webm':
+      return 'video/webm'
+    case '.mov':
+      return 'video/quicktime'
+    case '.avi':
+      return 'video/x-msvideo'
+    case '.flv':
+      return 'video/x-flv'
+    case '.ts':
+    case '.m2ts':
+      return 'video/mp2t'
+    case '.mp3':
+      return 'audio/mpeg'
+    case '.flac':
+      return 'audio/flac'
+    case '.wav':
+      return 'audio/wav'
+    case '.m4a':
+    case '.aac':
+      return 'audio/mp4'
+    case '.ogg':
+    case '.opus':
+      return 'audio/ogg'
+    default:
+      return 'video/*'
+  }
+}
+
+const MAX_ANDROID_EXPORT_BRIDGE_BYTES = 32 * 1024 * 1024
+
+function blobToBase64Payload(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : ''
+      const commaIdx = result.indexOf(',')
+      if (commaIdx < 0) {
+        reject(new Error('编码导出数据失败'))
+        return
+      }
+      resolve(result.slice(commaIdx + 1))
+    }
+    reader.onerror = () => reject(new Error('读取导出数据失败'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+async function saveBlobToHostOrBrowser(blob: Blob, filename: string, mimeType: string): Promise<string> {
+  const androidBridge = typeof window !== 'undefined' ? window.RockPanAndroid : undefined
+  if (
+    typeof androidBridge?.saveExportBase64 === 'function' &&
+    blob.size > 0 &&
+    blob.size <= MAX_ANDROID_EXPORT_BRIDGE_BYTES
+  ) {
+    const b64 = await blobToBase64Payload(blob)
+    const rawResp = androidBridge.saveExportBase64(filename, mimeType, b64)
+    try {
+      const parsed = JSON.parse(rawResp) as { ok?: boolean; display_path?: string; error?: string }
+      if (parsed.ok) {
+        return parsed.display_path || filename
+      }
+      throw new Error(parsed.error || 'Android 保存导出文件失败')
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        return filename
+      }
+      throw err
+    }
+  }
+
+  const objURL = URL.createObjectURL(blob)
+  try {
+    const a = document.createElement('a')
+    a.href = objURL
+    a.download = filename
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(objURL), 3000)
+  }
+  return filename
 }
 
 export async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
@@ -816,20 +917,9 @@ export const api = {
     const blob = await resp.blob()
     const disp = resp.headers.get('Content-Disposition') || ''
     const match = /filename="?([^";]+)"?/i.exec(disp)
-    const filename = match?.[1] || `rockpan-diagnostics-${Date.now()}.zip`
-    const objURL = URL.createObjectURL(blob)
-    try {
-      const a = document.createElement('a')
-      a.href = objURL
-      a.download = filename
-      a.style.display = 'none'
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-    } finally {
-      window.setTimeout(() => URL.revokeObjectURL(objURL), 3000)
-    }
-    return { filename, size_bytes: blob.size }
+    const rawName = match?.[1] || `rockpan-diagnostics-${Date.now()}.zip`
+    const savedName = await saveBlobToHostOrBrowser(blob, rawName, 'application/zip')
+    return { filename: savedName, size_bytes: blob.size }
   },
   saveMount(body: {
     id?: string
@@ -1322,7 +1412,7 @@ export const api = {
       body: JSON.stringify(body)
     })
   },
-  openExternalPlayer(body: {
+  async openExternalPlayer(body: {
     vfs_path?: string
     xfer_task_id?: string
     share_session_id?: string
@@ -1330,10 +1420,28 @@ export const api = {
     share_fid?: string
     player_path?: string
   }): Promise<ExternalOpenPlayerResponse> {
-    return requestJSON('/api/external/open-player', {
+    const res = await requestJSON<ExternalOpenPlayerResponse>('/api/external/open-player', {
       method: 'POST',
       body: JSON.stringify(body)
     })
+    const androidBridge = typeof window !== 'undefined' ? window.RockPanAndroid : undefined
+    if (
+      !res.launched &&
+      res.stream_url &&
+      typeof androidBridge?.openMediaStream === 'function' &&
+      androidBridge.openMediaStream(
+        res.stream_url,
+        inferMediaMimeFromFilename(res.file_name),
+        res.file_name || ''
+      )
+    ) {
+      return {
+        ...res,
+        launched: true,
+        message: `已唤起手机外部播放器打开「${res.file_name || '媒体文件'}」`
+      }
+    }
+    return res
   },
   getAuthCapabilities(): Promise<AuthCapabilitiesResponse> {
     return requestJSON('/api/auth/capabilities')
@@ -1619,20 +1727,9 @@ export const api = {
     const blob = await resp.blob()
     const disp = resp.headers.get('Content-Disposition') || ''
     const match = /filename="?([^";]+)"?/i.exec(disp)
-    const filename = match?.[1] || `rockpan-backup-${Date.now()}.rpbak`
-    const objURL = URL.createObjectURL(blob)
-    try {
-      const a = document.createElement('a')
-      a.href = objURL
-      a.download = filename
-      a.style.display = 'none'
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-    } finally {
-      window.setTimeout(() => URL.revokeObjectURL(objURL), 3000)
-    }
-    return { filename, size_bytes: blob.size }
+    const rawName = match?.[1] || `rockpan-backup-${Date.now()}.rpbak`
+    const savedName = await saveBlobToHostOrBrowser(blob, rawName, 'application/octet-stream')
+    return { filename: savedName, size_bytes: blob.size }
   },
   importMigrationBundle(params: {
     file: File
