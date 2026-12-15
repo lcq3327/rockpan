@@ -1,7 +1,7 @@
 # RockPan 已接入网盘驱动能力与安全策略矩阵
 
-> 依据 `AGENTS.md`、`DECISIONS.md`（D-002、D-010～D-015）与 `.agents/skills/add-driver/SKILL.md` 维护。
-> **九大目标网盘已全量集齐**。所有驱动实现均由 `third_party/openlist` submodule 原生提供（零修改上游驱动源码），由 `core/driver/*` 适配层完成清洗、安全策略锁死、多通道扫码登录及四类错误映射。
+> 依据 `AGENTS.md`、`DECISIONS.md`（D-002、D-010～D-015、D-020）与 `.agents/skills/add-driver/SKILL.md` 维护。
+> **核心 9 大主流网盘 + 4 类扩展生态（WebDAV / S3 兼容对象存储 / Microsoft OneDrive / PikPak）共 13 套驱动已全面接入**。除 S3 兼容对象存储采用纯 Go 标准库 SigV4 定制实现（`core/driver/s3`）以便 100% 经由 `PolicyTransport` 路由外，其余驱动均由 `third_party/openlist` submodule 原生提供（零修改上游驱动源码），并由 `core/driver/*` 适配层统一完成清洗、安全策略锁死、登录通道接入及四类错误映射。
 
 ---
 
@@ -34,3 +34,18 @@
 | `UC` | ✅（每页 100 循环拉全） | ✅ | ✅（MD5/SHA1 秒传探测） | ✅ | ✅ | ✅ | ✅（`__puus`） |
 | `AliyundriveOpen` | ✅（`next_marker` 循环拉全） | ✅（受控并发 `RangeReader`） | ✅ | ✅ | ✅ | ✅（默认回收站） | ✅（`refresh_token`） |
 | `Thunder` / `ThunderExpert` | ✅（`next_page_token` 循环拉全） | ✅ | ✅（GCID 秒传 + S3 分片） | ✅ | ✅ | ✅（回收站） | ✅（`captcha_token` / `device_id`） |
+| `WebDav` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 按配对/凭据配置保存 |
+| `S3` | ✅（ListObjects V2/V1） | ✅（Stdlib SigV4 + Range） | ✅（PutObject） | ✅（目录占位符） | ✅（CopyObject + Delete） | ✅ | 静态 AK/SK 或 Vault 密封 |
+| `Onedrive` | ✅（Graph 分页拉全） | ✅ | ✅（分片会话上传） | ✅ | ✅ | ✅ | ✅（`refresh_token`） |
+| `PikPak` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅（可选回收站） | ✅（`refresh_token`） |
+
+---
+
+## 3. 扩展网盘与对象存储驱动（WebDAV / S3 / OneDrive / PikPak）
+
+| 驱动名 | 适配目录 | 接入/登录方式 | 直链策略 | 关键安全与策略约束 |
+|---|---|---|---|---|
+| `WebDav` | `core/driver/webdav` | URL + 账号口令 / 配对二维码自动接入 | `LinkMustProxy` | 硬锁 `tls_insecure_skip_verify=false`；禁止本地挂载口令明文泄漏 |
+| `S3` | `core/driver/s3` | `s3_config`（Endpoint / Bucket / Region / AccessKey / SecretKey / PathStyle） | `LinkMustProxy` | 纯标准库 SigV4（`AWS4-HMAC-SHA256`）定制实现（零 `go.mod` 新增依赖）；全部请求经 `deps.HTTPClient`（`PolicyTransport`）；内置 SSRF / Metadata / 非本机明文 HTTP 拦截与原生 `Copier` |
+| `Onedrive` | `core/driver/onedrive` | `onedrive_token`（Global / 世纪互联 China / SharePoint，`refresh_token` + 自建应用或 OAuth 授权） | `LinkPreferProxy` | **强制锁定 `use_online_api=false`（D-010）**；Microsoft/Graph 域名走 `FallbackDomains` 账号代理兜底；规范化 SharePoint SiteURL/Region 参数 |
+| `PikPak` | `core/driver/pikpak` | 账密密码（`password`）+ 平台标识归一化 + 可选账号代理 | `LinkPreferProxy` | **强制锁定 `skip_verification=false`**；PikPak 域名走 `FallbackDomains` 账号代理兜底；不依赖任何第三方开放中转服务 |

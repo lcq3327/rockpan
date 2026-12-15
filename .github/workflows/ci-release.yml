@@ -142,7 +142,7 @@ jobs:
         run: |
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v2.3.1-ci" }
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v2.4.0-ci" }
           go run ./tools/release --sync-patch-summary --build-local-bundles --version $ver --out-dir dist
           Remove-Item dist/*linux* -Force -ErrorAction SilentlyContinue
 
@@ -207,7 +207,7 @@ jobs:
         run: |
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
-          VER="v2.3.1-ci"
+          VER="v2.4.0-ci"
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             VER="${GITHUB_REF_NAME}"
           fi
@@ -294,7 +294,7 @@ jobs:
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
 
-          VER="v2.3.1-ci"
+          VER="v2.4.0-ci"
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             VER="${GITHUB_REF_NAME}"
           fi
@@ -318,7 +318,7 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          VER="v2.3.1-ci"
+          VER="v2.4.0-ci"
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             VER="${GITHUB_REF_NAME}"
           fi
@@ -409,7 +409,7 @@ jobs:
           for z in release-bundles/*.zip; do
             go run ./tools/release --verify-zip "$z"
           done
-          (cd release-bundles && sha256sum *.zip > SHA256SUMS.txt)
+          (cd release-bundles && sha256sum *.zip *.apk > SHA256SUMS.txt)
           go run ./tools/release --sync-patch-summary
 
       - name: Create GitHub Release with patch summary
@@ -418,4 +418,5 @@ jobs:
           body_path: patches/SUMMARY.md
           files: |
             release-bundles/*.zip
+            release-bundles/*.apk
             release-bundles/SHA256SUMS.txt

@@ -150,7 +150,7 @@ const updateStatusHeadline = computed(() => {
 })
 
 const updateStatusSubtitle = computed(() => {
-  const ver = updateInfo.value?.current_version || props.appVersion || 'v2.3.1'
+  const ver = updateInfo.value?.current_version || props.appVersion || 'v2.4.0'
   const checkedAt = updateResult.value?.checked_at || updateInfo.value?.last_checked_at || 0
   const msg = updateResult.value?.message || updateInfo.value?.last_message || ''
   const parts = [`当前版本：${ver}`]
@@ -483,7 +483,7 @@ onMounted(async () => {
 
           <RpInsetList title="关于与开源合规">
             <RpRow
-              :title="`RockPan 统一网盘挂载客户端 · ${appVersion || 'v2.3.1'} (Windows / Linux / Android)`"
+              :title="`RockPan 统一网盘挂载客户端 · ${appVersion || 'v2.4.0'} (Windows / Linux / Android)`"
               :subtitle="
                 appCommit && appCommit !== 'unknown'
                   ? `构建提交：${appCommit} · 许可证：GNU AGPL-3.0 · 底层驱动基于 OpenList v4.2.10 公开派生分支`
@@ -492,7 +492,7 @@ onMounted(async () => {
             >
               <template #trailing>
                 <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
-                  {{ appVersion || 'v2.3.1' }}
+                  {{ appVersion || 'v2.4.0' }}
                 </span>
               </template>
             </RpRow>
