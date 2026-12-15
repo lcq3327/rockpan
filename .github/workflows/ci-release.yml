@@ -266,10 +266,24 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Setup Android SDK & NDK r26
-        uses: android-actions/setup-android@v3
+      - name: Setup Android SDK 34 & NDK r26
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(ls -1 "${SDK_ROOT}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n1)"
+          if [ -z "${SDKMANAGER}" ] || [ ! -x "${SDKMANAGER}" ]; then
+            echo "sdkmanager not found under ${SDK_ROOT}/cmdline-tools" >&2
+            exit 1
+          fi
+          echo "Using sdkmanager: ${SDKMANAGER} (SDK_ROOT=${SDK_ROOT})"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "$(dirname "${SDKMANAGER}")" >> "${GITHUB_PATH}"
+          yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --install "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
 
-      - name: Install NDK 26.3.11579264 & Build librockpan.so (arm64-v8a / armeabi-v7a / x86_64)
+      - name: Build librockpan.so (arm64-v8a / armeabi-v7a / x86_64)
         env:
           ROCKPAN_BAIDU_CLIENT_ID: ${{ secrets.ROCKPAN_BAIDU_CLIENT_ID }}
           ROCKPAN_BAIDU_CLIENT_SECRET: ${{ secrets.ROCKPAN_BAIDU_CLIENT_SECRET }}
@@ -277,8 +291,6 @@ jobs:
           ROCKPAN_GOOGLE_CLIENT_SECRET: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_SECRET }}
           ROCKPAN_OAUTH_WORKER_URL: ${{ secrets.ROCKPAN_OAUTH_WORKER_URL }}
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
 
@@ -325,6 +337,8 @@ jobs:
               --key-pass "env:ANDROID_KEY_PASSWORD" \
               --out "${APK_OUT}" \
               /tmp/rockpan-aligned.apk
+            rm -f "${APK_OUT}.idsig"
+            "${BUILD_TOOLS}/apksigner" verify --verbose "${APK_OUT}"
             rm -f /tmp/rockpan-aligned.apk
           else
             gradle -p android assembleDebug
