@@ -1,26 +1,19 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
   ArrowLeftRight,
   ArrowUpFromLine,
-  FolderOpen,
   FolderSync,
-  Gauge,
   Plus,
   RefreshCw,
-  ShieldAlert,
   SlidersHorizontal,
-  Trash2,
-  Wifi,
-  X
+  Trash2
 } from 'lucide-vue-next'
 import {
   api,
   type AccountItem,
-  type BackupFailureDTO,
   type BackupJobItem,
-  type BackupStateResponse,
   type CloudConflictPolicy,
   type DriveEntityDTO,
   type MountItem,
@@ -29,15 +22,13 @@ import {
   type XferSpeedTier,
   type XferTaskItem
 } from '../api/client'
-import RpFileBrowserSheet, {
-  type BrowserSelectedResult
-} from '../components/RpFileBrowserSheet.vue'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpProgressRing from '../components/RpProgressRing.vue'
-import RpRow from '../components/RpRow.vue'
 import RpSegmented, { type SegmentedOption } from '../components/RpSegmented.vue'
 import RpSheet from '../components/RpSheet.vue'
-import RpSwitch from '../components/RpSwitch.vue'
+import BackupJobsPanel from '../components/transfers/BackupJobsPanel.vue'
+import NewTransferTaskSheet from '../components/transfers/NewTransferTaskSheet.vue'
+import TransferPolicyControls from '../components/transfers/TransferPolicyControls.vue'
 
 const props = defineProps<{
   drives?: DriveEntityDTO[]
@@ -62,6 +53,7 @@ const tasks = ref<XferTaskItem[]>([])
 const backupJobs = ref<BackupJobItem[]>([])
 const loading = ref(false)
 const busy = ref(false)
+
 const speedTier = ref<XferSpeedTier>('normal')
 const activeChunkWorkers = ref(0)
 const tierBusy = ref(false)
@@ -78,29 +70,14 @@ const networkPolicy = ref<NetworkPolicyDTO>({
 const networkPolicyBusy = ref(false)
 const cloudConflictPolicy = ref<CloudConflictPolicy>('rename')
 const cloudConflictBusy = ref(false)
+const liveSummary = ref<XferEngineSummary | null>(null)
+
 const limitTargetTask = ref<XferTaskItem | null>(null)
 const taskLimitKBs = ref(0)
 const taskLimitBusy = ref(false)
-
-const cloudConflictOptions: SegmentedOption[] = [
-  { value: 'rename', label: '自动重命名' },
-  { value: 'skip', label: '跳过同名' },
-  { value: 'overwrite', label: '覆盖目标' }
-]
-
-const speedTierOptions: SegmentedOption[] = [
-  { value: 'eco', label: '省流 ×0.5' },
-  { value: 'normal', label: '标准 ×1.0' },
-  { value: 'turbo', label: '超载 ×3.0' }
-]
-
-const globalLimitPresets = [
-  { label: '不限速', kbps: 0 },
-  { label: '512 KB/s', kbps: 512 },
-  { label: '2 MB/s', kbps: 2048 },
-  { label: '10 MB/s', kbps: 10240 },
-  { label: '50 MB/s', kbps: 51200 }
-]
+const deleteConfirmTask = ref<XferTaskItem | null>(null)
+const showTaskSheet = ref(false)
+const backupPanelRef = ref<InstanceType<typeof BackupJobsPanel> | null>(null)
 
 const taskLimitPresets = [
   { label: '跟随全局 (0)', kbps: 0 },
@@ -110,91 +87,6 @@ const taskLimitPresets = [
   { label: '5 MB/s', kbps: 5120 },
   { label: '10 MB/s', kbps: 10240 }
 ]
-
-const showBackupSheet = ref(false)
-const showTaskSheet = ref(false)
-const deleteConfirmTask = ref<XferTaskItem | null>(null)
-const backupInspectJob = ref<BackupJobItem | null>(null)
-const backupInspectLoading = ref(false)
-const backupInspectState = ref<BackupStateResponse | null>(null)
-const backupInspectFailures = ref<BackupFailureDTO[]>([])
-
-const backupSourceKindOptions: SegmentedOption[] = [
-  { value: 'local', label: '本地 → 网盘' },
-  { value: 'cloud', label: '网盘 → 网盘' }
-]
-
-const backupDeletePolicyOptions: SegmentedOption[] = [
-  { value: 'keep', label: '保留目标独有' },
-  { value: 'mirror', label: '镜像严格一致' }
-]
-
-const backupSchedulePresets = [
-  { value: '', label: '仅手动执行' },
-  { value: '0 * * * *', label: '每小时整点 (0 * * * *)' },
-  { value: '0 */6 * * *', label: '每 6 小时 (0 */6 * * *)' },
-  { value: '0 2 * * *', label: '每天凌晨 2 点 (0 2 * * *)' },
-  { value: 'custom', label: '自定义 Cron 表达式' }
-]
-
-const backupForm = reactive({
-  id: '',
-  sourceKind: 'local' as 'local' | 'cloud',
-  sourceAccountId: '',
-  sourceVFSDir: '',
-  accountId: '',
-  label: '',
-  localDir: '',
-  remoteVFSDir: '',
-  extraSubdir: '',
-  schedulePreset: '',
-  scheduleCron: '',
-  deletePolicy: 'keep' as 'keep' | 'mirror',
-  confirmMirror: '',
-  ignoreRules: '',
-  verifyHash: true,
-  wifiOnly: false,
-  enabled: true,
-  runNow: true
-})
-
-const taskForm = reactive({
-  accountId: '',
-  direction: 'download' as 'upload' | 'download',
-  localPath: '',
-  vfsPath: '',
-  sequentialPlay: false
-})
-
-const taskBatchPaths = ref<string[]>([])
-const taskPickedDirMode = ref(false)
-
-type PickerTarget =
-  | 'backup-local-dir'
-  | 'backup-source-cloud-dir'
-  | 'backup-remote-dir'
-  | 'task-dl-vfs-multi'
-  | 'task-dl-local-dir'
-  | 'task-up-local-multi'
-  | 'task-up-vfs-dir'
-
-const pickerState = reactive<{
-  open: boolean
-  target: PickerTarget
-  source: 'vfs' | 'local'
-  mode: 'dir' | 'multi'
-  initialPath: string
-  title: string
-  confirmLabel: string
-}>({
-  open: false,
-  target: 'backup-local-dir',
-  source: 'local',
-  mode: 'dir',
-  initialPath: '',
-  title: '',
-  confirmLabel: ''
-})
 
 let pollTimer: number | null = null
 
@@ -213,29 +105,16 @@ const segmentOptions = computed<SegmentedOption[]>(() => [
 const runningOrQueuedCount = computed(
   () => tasks.value.filter((t) => t.status === 'running' || t.status === 'queued').length
 )
-
 const hasDoneTasks = computed(() => doneTasks.value.length > 0)
 
-const backupCloudOptions = computed(() => {
-  const seen = new Set<string>()
-  const list: Array<{ accountId: string; displayName: string }> = []
-  for (const d of props.drives ?? []) {
-    if (d.is_temp_share || !d.id || seen.has(d.id)) continue
-    seen.add(d.id)
-    list.push({
-      accountId: d.id,
-      displayName: d.name || d.driver_title || d.driver
-    })
-  }
-  for (const a of props.accounts) {
-    if (seen.has(a.id)) continue
-    seen.add(a.id)
-    list.push({
-      accountId: a.id,
-      displayName: `${a.label} (${a.driver})`
-    })
-  }
-  return list
+const throughputSummaryText = computed(() => {
+  const down = liveSummary.value?.total_download_bps ?? 0
+  const up = liveSummary.value?.total_upload_bps ?? 0
+  if (down <= 0 && up <= 0) return '0 B/s'
+  const parts: string[] = []
+  if (down > 0) parts.push(`↓ ${formatSpeed(down)}`)
+  if (up > 0) parts.push(`↑ ${formatSpeed(up)}`)
+  return parts.join(' · ')
 })
 
 function readableDriveName(accId?: string, vfsPath?: string): string {
@@ -256,41 +135,6 @@ function readableDriveName(accId?: string, vfsPath?: string): string {
   return '我的网盘'
 }
 
-function formatCloudLocation(vfsPath: string, accId?: string): string {
-  const raw = (vfsPath || '').replace(/\\/g, '/').trim()
-  const driveName = readableDriveName(accId, raw)
-  if (!raw || raw === '/') {
-    return `${driveName} / 根目录`
-  }
-  const sortedMounts = [...props.mounts].sort((a, b) => b.vfs_path.length - a.vfs_path.length)
-  for (const m of sortedMounts) {
-    const base = m.vfs_path.replace(/\/+$/, '')
-    if (!base) continue
-    if (raw === base) {
-      return `${readableDriveName(m.account_id || accId)} / 根目录`
-    }
-    if (raw.startsWith(base + '/')) {
-      const rel = raw.slice(base.length + 1)
-      return `${readableDriveName(m.account_id || accId)} / ${rel}`
-    }
-  }
-  const stripped = raw.replace(/^\/+/, '')
-  return stripped ? `${driveName} / ${stripped}` : `${driveName} / 根目录`
-}
-
-function mountRootForAccount(accId: string): string {
-  const m = props.mounts.find((item) => item.account_id === accId && item.active)
-  if (m) return m.vfs_path
-  const anyM = props.mounts.find((item) => item.account_id === accId)
-  return anyM ? anyM.vfs_path : '/'
-}
-
-function defaultMountPrefixForAccount(accId: string): string {
-  const m = props.mounts.find((item) => item.account_id === accId)
-  if (m) return m.vfs_path
-  return '/'
-}
-
 function bytesPerSecToKBs(bps?: number): number {
   if (!bps || bps <= 0) return 0
   return Math.round(bps / 1024)
@@ -299,18 +143,6 @@ function bytesPerSecToKBs(bps?: number): number {
 function kbsToBytesPerSec(kbs: number): number {
   if (!Number.isFinite(kbs) || kbs <= 0) return 0
   return Math.round(kbs) * 1024
-}
-
-function formatNetworkStatusLabel(pol: NetworkPolicyDTO): string {
-  const typeMap: Record<string, string> = {
-    wifi: 'Wi-Fi',
-    cellular: '蜂窝移动网络',
-    ethernet: '有线网络',
-    none: '无网络连接',
-    unknown: '常规网络'
-  }
-  const base = typeMap[pol.network_type] || '常规网络'
-  return pol.metered ? `${base}（计费）` : base
 }
 
 async function loadData(silent = false) {
@@ -327,6 +159,7 @@ async function loadData(silent = false) {
     const jobList = Array.isArray(bRes?.jobs) ? bRes.jobs : []
     tasks.value = taskList
     backupJobs.value = jobList
+    liveSummary.value = tRes?.summary ?? null
     if (tRes?.speed_tier) {
       speedTier.value = tRes.speed_tier
     }
@@ -366,15 +199,15 @@ async function loadData(silent = false) {
 watch(
   () => props.refreshTick,
   () => {
-    loadData(true)
+    void loadData(true)
   }
 )
 
 onMounted(() => {
-  loadData()
+  void loadData()
   pollTimer = window.setInterval(() => {
     if (runningOrQueuedCount.value > 0) {
-      loadData(true)
+      void loadData(true)
     }
   }, 1500)
 })
@@ -521,450 +354,6 @@ async function handleSaveTaskLimit() {
   }
 }
 
-function openNewBackup() {
-  const firstAcc = props.mounts[0]?.account_id || props.accounts[0]?.id || ''
-  const secondAcc =
-    backupCloudOptions.value.find((o) => o.accountId !== firstAcc)?.accountId || firstAcc
-  backupForm.id = ''
-  backupForm.sourceKind = 'local'
-  backupForm.sourceAccountId = firstAcc
-  backupForm.sourceVFSDir = defaultMountPrefixForAccount(firstAcc)
-  backupForm.accountId = secondAcc
-  backupForm.label = ''
-  backupForm.localDir = ''
-  backupForm.remoteVFSDir = defaultMountPrefixForAccount(secondAcc)
-  backupForm.extraSubdir = 'Backup'
-  backupForm.schedulePreset = ''
-  backupForm.scheduleCron = ''
-  backupForm.deletePolicy = 'keep'
-  backupForm.confirmMirror = ''
-  backupForm.ignoreRules = ''
-  backupForm.verifyHash = true
-  backupForm.wifiOnly = false
-  backupForm.enabled = true
-  backupForm.runNow = true
-  showBackupSheet.value = true
-}
-
-function openEditBackup(job: BackupJobItem) {
-  const srcKind = job.source_kind === 'cloud' ? 'cloud' : 'local'
-  const knownPresets = ['', '0 * * * *', '0 */6 * * *', '0 2 * * *']
-  const cron = job.schedule_cron || ''
-  backupForm.id = job.id
-  backupForm.sourceKind = srcKind
-  backupForm.sourceAccountId =
-    job.source_account_id || props.mounts[0]?.account_id || props.accounts[0]?.id || ''
-  backupForm.sourceVFSDir =
-    job.source_vfs_dir || defaultMountPrefixForAccount(backupForm.sourceAccountId)
-  backupForm.accountId = job.account_id
-  backupForm.label = job.label
-  backupForm.localDir = job.local_dir
-  backupForm.remoteVFSDir = job.remote_vfs_dir
-  backupForm.extraSubdir = ''
-  backupForm.schedulePreset = knownPresets.includes(cron) ? cron : 'custom'
-  backupForm.scheduleCron = cron
-  backupForm.deletePolicy = job.delete_policy === 'mirror' ? 'mirror' : 'keep'
-  backupForm.confirmMirror = ''
-  backupForm.ignoreRules = job.ignore_rules || ''
-  backupForm.verifyHash = job.verify_hash !== false
-  backupForm.wifiOnly = Boolean(job.wifi_only)
-  backupForm.enabled = job.enabled !== false
-  backupForm.runNow = false
-  showBackupSheet.value = true
-}
-
-function handleBackupSourceKindChange(val: string) {
-  const next = val === 'cloud' ? 'cloud' : 'local'
-  backupForm.sourceKind = next
-  if (next === 'cloud') {
-    if (!backupForm.sourceAccountId) {
-      backupForm.sourceAccountId = props.mounts[0]?.account_id || props.accounts[0]?.id || ''
-    }
-    if (!backupForm.sourceVFSDir || backupForm.sourceVFSDir === '/') {
-      backupForm.sourceVFSDir = defaultMountPrefixForAccount(backupForm.sourceAccountId)
-    }
-    if (backupForm.accountId === backupForm.sourceAccountId) {
-      const alt = backupCloudOptions.value.find(
-        (o) => o.accountId !== backupForm.sourceAccountId
-      )?.accountId
-      if (alt) {
-        backupForm.accountId = alt
-        backupForm.remoteVFSDir = defaultMountPrefixForAccount(alt)
-      }
-    }
-  }
-}
-
-function handleBackupSchedulePresetChange() {
-  if (backupForm.schedulePreset !== 'custom') {
-    backupForm.scheduleCron = backupForm.schedulePreset
-  }
-}
-
-async function openBackupDetails(job: BackupJobItem) {
-  backupInspectJob.value = job
-  backupInspectLoading.value = true
-  backupInspectState.value = null
-  backupInspectFailures.value = []
-  try {
-    const [stRes, failRes] = await Promise.all([
-      api.getBackupState(job.id).catch(() => null),
-      api.listBackupFailures(job.id).catch(() => null)
-    ])
-    backupInspectState.value = stRes
-    backupInspectFailures.value = failRes?.failures ?? []
-  } finally {
-    backupInspectLoading.value = false
-  }
-}
-
-function backupJobSubtitle(job: BackupJobItem): string {
-  const isCloud = job.source_kind === 'cloud'
-  const srcPart = isCloud
-    ? `[云盘同步] ${formatCloudLocation(job.source_vfs_dir || '/', job.source_account_id)}`
-    : `[本地备份] ${job.local_dir || '--'}`
-  const dstPart = formatCloudLocation(job.remote_vfs_dir, job.account_id)
-  const tags: string[] = []
-  if (!job.enabled) tags.push('已停用')
-  if (job.schedule_cron) tags.push(`定时 ${job.schedule_cron}`)
-  if (job.delete_policy === 'mirror') tags.push('镜像一致')
-  if (job.wifi_only) tags.push('仅 Wi-Fi')
-  if (job.last_status) tags.push(job.last_status)
-  return `${srcPart}  →  ${dstPart}${tags.length > 0 ? ' · ' + tags.join(' · ') : ''}`
-}
-
-function openNewTask() {
-  const firstAcc = props.mounts[0]?.account_id || props.accounts[0]?.id || ''
-  const rootVFS = mountRootForAccount(firstAcc)
-  taskForm.accountId = firstAcc
-  taskForm.direction = 'download'
-  taskForm.localPath = localStorage.getItem('rockpan_last_dl_dir') || ''
-  taskForm.vfsPath = rootVFS !== '/' ? rootVFS : '/'
-  taskForm.sequentialPlay = false
-  taskBatchPaths.value = []
-  taskPickedDirMode.value = Boolean(taskForm.localPath)
-  showTaskSheet.value = true
-}
-
-function handleTaskDirectionChange() {
-  taskBatchPaths.value = []
-  taskForm.sequentialPlay = false
-  if (taskForm.direction === 'download') {
-    taskForm.localPath = localStorage.getItem('rockpan_last_dl_dir') || ''
-    taskForm.vfsPath = mountRootForAccount(taskForm.accountId)
-    taskPickedDirMode.value = Boolean(taskForm.localPath)
-  } else {
-    taskForm.localPath = ''
-    taskForm.vfsPath = mountRootForAccount(taskForm.accountId)
-    taskPickedDirMode.value = taskForm.vfsPath !== '/'
-  }
-}
-
-function clearTaskBatchSelection() {
-  taskBatchPaths.value = []
-}
-
-function openPicker(target: PickerTarget) {
-  pickerState.target = target
-  switch (target) {
-    case 'backup-local-dir':
-      pickerState.source = 'local'
-      pickerState.mode = 'dir'
-      pickerState.initialPath = backupForm.localDir.trim()
-      pickerState.title = '选择本地待备份源文件夹'
-      pickerState.confirmLabel = '使用此本地目录'
-      break
-    case 'backup-source-cloud-dir':
-      pickerState.source = 'vfs'
-      pickerState.mode = 'dir'
-      pickerState.initialPath =
-        backupForm.sourceVFSDir.trim() || mountRootForAccount(backupForm.sourceAccountId)
-      pickerState.title = '选择同步源网盘目录'
-      pickerState.confirmLabel = '以此目录为同步源'
-      break
-    case 'backup-remote-dir':
-      pickerState.source = 'vfs'
-      pickerState.mode = 'dir'
-      pickerState.initialPath =
-        backupForm.remoteVFSDir.trim() || mountRootForAccount(backupForm.accountId)
-      pickerState.title = '选择云端备份目标目录'
-      pickerState.confirmLabel = '使用此云端目录'
-      break
-    case 'task-dl-vfs-multi':
-      pickerState.source = 'vfs'
-      pickerState.mode = 'multi'
-      pickerState.initialPath = mountRootForAccount(taskForm.accountId)
-      pickerState.title = '勾选待下载的云端文件或单层目录'
-      pickerState.confirmLabel = '确认加入待下载列表'
-      break
-    case 'task-dl-local-dir':
-      pickerState.source = 'local'
-      pickerState.mode = 'dir'
-      pickerState.initialPath =
-        taskForm.localPath.trim() || localStorage.getItem('rockpan_last_dl_dir') || ''
-      pickerState.title = '选择本地下载保存目录'
-      pickerState.confirmLabel = '保存到此目录'
-      break
-    case 'task-up-local-multi':
-      pickerState.source = 'local'
-      pickerState.mode = 'multi'
-      pickerState.initialPath = localStorage.getItem('rockpan_last_up_dir') || ''
-      pickerState.title = '勾选待上传的本地文件或单层目录'
-      pickerState.confirmLabel = '确认加入待上传列表'
-      break
-    case 'task-up-vfs-dir':
-      pickerState.source = 'vfs'
-      pickerState.mode = 'dir'
-      pickerState.initialPath =
-        taskForm.vfsPath.trim() || mountRootForAccount(taskForm.accountId)
-      pickerState.title = '选择云端上传目标目录'
-      pickerState.confirmLabel = '上传到此云端目录'
-      break
-  }
-  pickerState.open = true
-}
-
-function handlePickerConfirm(res: BrowserSelectedResult) {
-  pickerState.open = false
-  switch (pickerState.target) {
-    case 'backup-local-dir':
-      backupForm.localDir = res.currentPath
-      break
-    case 'backup-source-cloud-dir':
-      backupForm.sourceVFSDir = res.currentPath
-      if (res.accountId) {
-        backupForm.sourceAccountId = res.accountId
-      }
-      break
-    case 'backup-remote-dir':
-      backupForm.remoteVFSDir = res.currentPath
-      if (res.accountId) {
-        backupForm.accountId = res.accountId
-      }
-      break
-    case 'task-dl-vfs-multi':
-      taskBatchPaths.value = res.paths
-      if (res.paths.length === 1) {
-        taskForm.vfsPath = res.paths[0]
-      }
-      if (res.accountId) {
-        taskForm.accountId = res.accountId
-      }
-      break
-    case 'task-dl-local-dir':
-      taskForm.localPath = res.currentPath
-      taskPickedDirMode.value = true
-      localStorage.setItem('rockpan_last_dl_dir', res.currentPath)
-      break
-    case 'task-up-local-multi':
-      taskBatchPaths.value = res.paths
-      if (res.paths.length === 1) {
-        taskForm.localPath = res.paths[0]
-      }
-      if (res.currentPath) {
-        localStorage.setItem('rockpan_last_up_dir', res.currentPath)
-      }
-      break
-    case 'task-up-vfs-dir':
-      taskForm.vfsPath = res.currentPath
-      taskPickedDirMode.value = true
-      if (res.accountId) {
-        taskForm.accountId = res.accountId
-      }
-      break
-  }
-}
-
-function shortLeafName(p: string): string {
-  const norm = p.replace(/\\/g, '/').replace(/\/+$/, '')
-  const idx = norm.lastIndexOf('/')
-  return idx >= 0 ? norm.slice(idx + 1) : norm
-}
-
-async function handleSaveBackup() {
-  const baseRemote = backupForm.remoteVFSDir.trim().replace(/\/+$/, '') || '/'
-  const sub = backupForm.extraSubdir.trim().replace(/^[\\/]+|[\\/]+$/g, '')
-  const targetRemoteDir = sub ? (baseRemote === '/' ? `/${sub}` : `${baseRemote}/${sub}`) : baseRemote
-  if (!backupForm.accountId || !targetRemoteDir || targetRemoteDir === '/') {
-    emit('notify', 'warn', '请选择目标网盘与目标存储目录')
-    return
-  }
-  if (backupForm.sourceKind === 'cloud') {
-    const cleanSrc = backupForm.sourceVFSDir.trim().replace(/\/+$/, '') || '/'
-    if (cleanSrc === '/') {
-      emit('notify', 'warn', '请选择具体的源云端同步文件夹')
-      return
-    }
-    if (
-      targetRemoteDir === cleanSrc ||
-      targetRemoteDir.startsWith(`${cleanSrc}/`) ||
-      cleanSrc.startsWith(`${targetRemoteDir}/`)
-    ) {
-      emit('notify', 'warn', '源云端目录与目标云端目录不能相同或互为父子目录')
-      return
-    }
-  } else if (!backupForm.localDir.trim()) {
-    emit('notify', 'warn', '请选择待备份的本地源文件夹')
-    return
-  }
-  if (backupForm.deletePolicy === 'mirror') {
-    if (!backupForm.label.trim()) {
-      emit('notify', 'warn', '启用镜像删除模式必须先填写规则名称')
-      return
-    }
-    if (backupForm.confirmMirror.trim() !== backupForm.label.trim()) {
-      emit('notify', 'warn', '请准确输入上方规则名称以确认开启镜像删除模式')
-      return
-    }
-  }
-
-  busy.value = true
-  try {
-    const cronVal =
-      backupForm.schedulePreset === 'custom'
-        ? backupForm.scheduleCron.trim()
-        : backupForm.schedulePreset
-    const res = await api.saveBackupJob({
-      id: backupForm.id || undefined,
-      source_kind: backupForm.sourceKind,
-      source_account_id: backupForm.sourceKind === 'cloud' ? backupForm.sourceAccountId : '',
-      source_vfs_dir: backupForm.sourceKind === 'cloud' ? backupForm.sourceVFSDir.trim() : '',
-      account_id: backupForm.accountId,
-      label: backupForm.label.trim(),
-      local_dir: backupForm.sourceKind === 'local' ? backupForm.localDir.trim() : '',
-      remote_vfs_dir: targetRemoteDir,
-      schedule_cron: cronVal,
-      delete_policy: backupForm.deletePolicy,
-      confirm_mirror: backupForm.deletePolicy === 'mirror' ? backupForm.confirmMirror.trim() : '',
-      ignore_rules: backupForm.ignoreRules,
-      verify_hash: backupForm.verifyHash,
-      wifi_only: backupForm.wifiOnly,
-      enabled: backupForm.enabled,
-      run_now: backupForm.runNow
-    })
-    showBackupSheet.value = false
-    const kindWord = backupForm.sourceKind === 'cloud' ? '跨盘同步规则' : '本地备份规则'
-    emit(
-      'notify',
-      'success',
-      res.summary ? `${kindWord}已启动：${res.summary.message}` : `${kindWord}已保存`
-    )
-    await loadData(true)
-  } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '保存同步规则失败')
-  } finally {
-    busy.value = false
-  }
-}
-
-async function handleTriggerBackup(job: BackupJobItem) {
-  busy.value = true
-  try {
-    const sum = await api.runBackupJob(job.id)
-    emit('notify', 'success', sum.message)
-    await loadData(true)
-  } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '执行增量扫描失败')
-  } finally {
-    busy.value = false
-  }
-}
-
-async function handleDeleteBackup(job: BackupJobItem) {
-  busy.value = true
-  try {
-    await api.deleteBackupJob(job.id)
-    emit('notify', 'info', `已移除备份规则「${job.label}」`)
-    await loadData(true)
-  } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '删除备份规则失败')
-  } finally {
-    busy.value = false
-  }
-}
-
-async function handleCreateTask() {
-  if (!taskForm.accountId) {
-    emit('notify', 'warn', '请先选择所属网盘账号')
-    return
-  }
-  const cleanLocal = taskForm.localPath.trim()
-  const cleanVFS = taskForm.vfsPath.trim()
-
-  if (taskForm.direction === 'download') {
-    const sources = taskBatchPaths.value.length > 0 ? taskBatchPaths.value : cleanVFS ? [cleanVFS] : []
-    if (sources.length === 0 || !cleanLocal) {
-      emit('notify', 'warn', '请浏览勾选待下载的云端文件，并指定本地保存目录')
-      return
-    }
-    busy.value = true
-    try {
-      if (taskBatchPaths.value.length > 0 || taskPickedDirMode.value) {
-        const res = await api.createXferBatch({
-          account_id: taskForm.accountId,
-          direction: 'download',
-          vfs_paths: sources,
-          target_local_dir: cleanLocal
-        })
-        localStorage.setItem('rockpan_last_dl_dir', cleanLocal)
-        showTaskSheet.value = false
-        emit('notify', 'success', `已批量加入 ${res.enqueued_count} 条断点下载任务`)
-      } else {
-        await api.createXferTask({
-          account_id: taskForm.accountId,
-          direction: 'download',
-          local_path: cleanLocal,
-          vfs_path: cleanVFS,
-          sequential_play: taskForm.sequentialPlay || undefined
-        })
-        showTaskSheet.value = false
-        emit('notify', 'success', '断点下载任务已加入队列')
-      }
-      await loadData(true)
-    } catch (err) {
-      emit('notify', 'error', err instanceof Error ? err.message : '创建下载任务失败')
-    } finally {
-      busy.value = false
-    }
-    return
-  }
-
-  // 上传方向：支持多选本地文件/单层目录批量上传到目标云端目录，也保留单文件精确路径上传。
-  const localSources =
-    taskBatchPaths.value.length > 0 ? taskBatchPaths.value : cleanLocal ? [cleanLocal] : []
-  if (localSources.length === 0 || !cleanVFS) {
-    emit('notify', 'warn', '请浏览勾选待上传的本地文件，并指定网盘目标目录')
-    return
-  }
-  busy.value = true
-  try {
-    if (taskBatchPaths.value.length > 0 || taskPickedDirMode.value || cleanVFS.endsWith('/')) {
-      const res = await api.createXferBatch({
-        account_id: taskForm.accountId,
-        direction: 'upload',
-        local_paths: localSources,
-        target_vfs_dir: cleanVFS
-      })
-      showTaskSheet.value = false
-      emit('notify', 'success', `已批量加入 ${res.enqueued_count} 条分片上传任务`)
-    } else {
-      await api.createXferTask({
-        account_id: taskForm.accountId,
-        direction: 'upload',
-        local_path: cleanLocal,
-        vfs_path: cleanVFS
-      })
-      showTaskSheet.value = false
-      emit('notify', 'success', '分片上传任务已加入队列')
-    }
-    await loadData(true)
-  } catch (err) {
-    emit('notify', 'error', err instanceof Error ? err.message : '创建上传任务失败')
-  } finally {
-    busy.value = false
-  }
-}
-
 async function handlePauseTask(t: XferTaskItem) {
   try {
     await api.pauseXferTask(t.id)
@@ -1031,6 +420,12 @@ async function handleClearDone() {
   } finally {
     busy.value = false
   }
+}
+
+function shortLeafName(p: string): string {
+  const norm = p.replace(/\\/g, '/').replace(/\/+$/, '')
+  const idx = norm.lastIndexOf('/')
+  return idx >= 0 ? norm.slice(idx + 1) : norm
 }
 
 function formatBytes(bytes: number): string {
@@ -1175,16 +570,40 @@ function taskSummaryLine(t: XferTaskItem): string {
         </p>
       </div>
       <div class="rp-view__actions">
-        <button type="button" class="rp-btn rp-btn--secondary" @click="openNewTask">
+        <button type="button" class="rp-btn rp-btn--secondary" @click="showTaskSheet = true">
           <Plus :size="16" :stroke-width="1.5" />
           <span>新建传输</span>
         </button>
-        <button type="button" class="rp-btn rp-btn--primary" @click="openNewBackup">
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary"
+          @click="backupPanelRef?.openNewBackup()"
+        >
           <FolderSync :size="16" :stroke-width="1.5" />
           <span>新建同步 / 备份</span>
         </button>
       </div>
     </header>
+
+    <!-- 极简 4 格队列总览 KPI Strip -->
+    <section class="rp-xfer-kpis" aria-label="传输与同步运行总览">
+      <article class="rp-xfer-kpi">
+        <span class="rp-xfer-kpi__k">进行中任务</span>
+        <strong class="rp-xfer-kpi__v rp-tabular">{{ activeTasks.length }}</strong>
+      </article>
+      <article class="rp-xfer-kpi">
+        <span class="rp-xfer-kpi__k">已完成任务</span>
+        <strong class="rp-xfer-kpi__v rp-tabular">{{ doneTasks.length }}</strong>
+      </article>
+      <article class="rp-xfer-kpi">
+        <span class="rp-xfer-kpi__k">实时吞吐速率</span>
+        <strong class="rp-xfer-kpi__v rp-tabular">{{ throughputSummaryText }}</strong>
+      </article>
+      <article class="rp-xfer-kpi">
+        <span class="rp-xfer-kpi__k">自动同步规则</span>
+        <strong class="rp-xfer-kpi__v rp-tabular">{{ backupJobs.length }}</strong>
+      </article>
+    </section>
 
     <div class="rp-section-bar">
       <RpSegmented
@@ -1210,203 +629,43 @@ function taskSummaryLine(t: XferTaskItem): string {
       </div>
     </div>
 
-    <!-- S5-03：多线程分片下载并发倍率切换与活跃并发实时指示 -->
-    <div v-if="activeSegment !== 'backup'" class="rp-speed-tier-card">
-      <div class="rp-speed-tier-card__row">
-        <div class="rp-speed-tier-card__info">
-          <div class="rp-speed-tier-card__title">
-            <Gauge :size="16" :stroke-width="1.6" class="rp-speed-tier-card__icon" />
-            <span>大文件多线程分片倍率</span>
-            <span class="rp-speed-tier-card__badge">
-              活跃分片并发：{{ activeChunkWorkers }} 路
-            </span>
-          </div>
-          <p class="rp-speed-tier-card__desc">
-            仅对 ≥16 MiB 非边下边播且支持 Range 的下载启用多线程分片共写，分片进度自动持久化支持断点续传。
-          </p>
-        </div>
-        <RpSegmented
-          :model-value="speedTier"
-          :options="speedTierOptions"
-          :disabled="tierBusy"
-          aria-label="选择大文件多线程分片速度倍率"
-          @update:model-value="handleChangeSpeedTier"
-        />
-      </div>
-      <div v-if="speedTier === 'turbo'" class="rp-speed-tier-card__warn" role="status">
-        <ShieldAlert :size="15" :stroke-width="1.6" />
-        <span>
-          超载 ×3.0 风险提示：同时仅对 1 个大文件放宽 3 倍分片连接预算，部分网盘高并发可能触发临时限流或风控降速。
-        </span>
-      </div>
-    </div>
+    <TransferPolicyControls
+      v-if="activeSegment !== 'backup'"
+      :speed-tier="speedTier"
+      :active-chunk-workers="activeChunkWorkers"
+      :tier-busy="tierBusy"
+      :network-policy="networkPolicy"
+      :network-policy-busy="networkPolicyBusy"
+      :global-down-k-bs="globalDownKBs"
+      :global-up-k-bs="globalUpKBs"
+      :limits-busy="limitsBusy"
+      :cloud-conflict-policy="cloudConflictPolicy"
+      :cloud-conflict-busy="cloudConflictBusy"
+      @change-speed-tier="handleChangeSpeedTier"
+      @toggle-wifi-only="handleToggleWifiOnly"
+      @update:global-down-k-bs="globalDownKBs = $event"
+      @update:global-up-k-bs="globalUpKBs = $event"
+      @save-global-limits="handleSaveGlobalLimits"
+      @apply-limit-preset="applyGlobalLimitPreset"
+      @change-cloud-conflict-policy="handleChangeCloudConflictPolicy"
+    />
 
-    <!-- S7-03：全局上下行令牌桶限速与仅 Wi-Fi 网络守卫 -->
-    <section v-if="activeSegment !== 'backup'" class="rp-throttle-card" aria-label="全局限速与仅 Wi-Fi 传输守卫">
-      <div v-if="networkPolicy.paused_by_network" class="rp-throttle-card__alert" role="status">
-        <ShieldAlert :size="15" :stroke-width="1.6" />
-        <span>
-          已自动挂起传输与备份队列：当前处于{{ formatNetworkStatusLabel(networkPolicy) }}，连回非计费 Wi-Fi 后将自动恢复。
-        </span>
-      </div>
-
-      <div class="rp-throttle-card__top">
-        <div class="rp-throttle-card__wifi">
-          <div class="rp-throttle-card__title">
-            <Wifi :size="16" :stroke-width="1.6" class="rp-speed-tier-card__icon" />
-            <span>仅 Wi-Fi 自动传输与备份</span>
-            <span
-              class="rp-throttle-card__net-badge rp-tabular"
-              :class="{ 'rp-throttle-card__net-badge--blocked': networkPolicy.paused_by_network }"
-            >
-              {{ formatNetworkStatusLabel(networkPolicy) }}
-            </span>
-          </div>
-          <p class="rp-speed-tier-card__desc">
-            开启后，检测到蜂窝移动网络或计费连接时自动暂停在途队列，连回非计费 Wi-Fi 仅恢复网络挂起任务。
-          </p>
-        </div>
-        <RpSwitch
-          :model-value="networkPolicy.wifi_only"
-          :disabled="networkPolicyBusy"
-          label="仅 Wi-Fi 自动传输与备份"
-          @update:model-value="handleToggleWifiOnly"
-        />
-      </div>
-
-      <div class="rp-throttle-card__limits">
-        <div class="rp-throttle-card__inputs">
-          <div class="rp-throttle-card__field">
-            <label class="rp-label" for="xfer-global-down-kb">全局下载限速 (KB/s，0 不限速)</label>
-            <input
-              id="xfer-global-down-kb"
-              v-model.number="globalDownKBs"
-              type="number"
-              min="0"
-              step="64"
-              class="rp-input rp-tabular"
-              :disabled="limitsBusy"
-            />
-          </div>
-          <div class="rp-throttle-card__field">
-            <label class="rp-label" for="xfer-global-up-kb">全局上传限速 (KB/s，0 不限速)</label>
-            <input
-              id="xfer-global-up-kb"
-              v-model.number="globalUpKBs"
-              type="number"
-              min="0"
-              step="64"
-              class="rp-input rp-tabular"
-              :disabled="limitsBusy"
-            />
-          </div>
-          <div class="rp-throttle-card__apply">
-            <button
-              type="button"
-              class="rp-btn rp-btn--primary"
-              :disabled="limitsBusy"
-              @click="handleSaveGlobalLimits"
-            >
-              应用限速
-            </button>
-          </div>
-        </div>
-
-        <div class="rp-throttle-card__presets" role="group" aria-label="全局上下行限速预设">
-          <button
-            v-for="preset in globalLimitPresets"
-            :key="preset.kbps"
-            type="button"
-            class="rp-limit-chip rp-tabular"
-            :class="{
-              'rp-limit-chip--active':
-                globalDownKBs === preset.kbps && globalUpKBs === preset.kbps
-            }"
-            :disabled="limitsBusy"
-            @click="applyGlobalLimitPreset(preset.kbps)"
-          >
-            {{ preset.label }}
-          </button>
-        </div>
-      </div>
-
-      <div class="rp-throttle-card__cloud">
-        <div class="rp-throttle-card__wifi">
-          <div class="rp-throttle-card__title">
-            <ArrowLeftRight :size="16" :stroke-width="1.6" class="rp-speed-tier-card__icon" />
-            <span>跨盘迁移默认冲突策略</span>
-          </div>
-          <p class="rp-speed-tier-card__desc">
-            &lt;50 MiB 文件内存流式直通零落盘，≥50 MiB 自动分片暂存支持断点续传；后台遇到同名目标默认按此处策略处理。
-          </p>
-        </div>
-        <RpSegmented
-          :model-value="cloudConflictPolicy"
-          :options="cloudConflictOptions"
-          :disabled="cloudConflictBusy"
-          aria-label="选择跨盘迁移默认同名冲突策略"
-          @update:model-value="handleChangeCloudConflictPolicy"
-        />
-      </div>
-    </section>
-
-    <!-- 本地 / 云盘 -> 目标云盘单向增量同步与多盘冗余规则 -->
-    <RpInsetList
-      v-if="activeSegment === 'backup'"
-      title="自动增量同步与多盘冗余规则"
-      :loading="loading && backupJobs.length === 0"
-      :empty="backupJobs.length === 0"
-      empty-text="尚未配置同步规则 — 点击右上角「新建同步 / 备份」支持本地文件夹备份或网盘→网盘多盘冗余同步"
-      footer="支持零下载元数据/Hash 差异比对、Cron 定时触发、忽略规则过滤与单文件 3 次失败重试，默认仅增量追加不删除目标文件。"
-    >
-      <RpRow
-        v-for="job in backupJobs"
-        :key="job.id"
-        :title="job.label"
-        :subtitle="backupJobSubtitle(job)"
-        :status-dot="job.enabled ? 'ok' : undefined"
-      >
-        <template #trailing>
-          <button
-            type="button"
-            class="rp-btn rp-btn--primary"
-            :disabled="busy"
-            @click="handleTriggerBackup(job)"
-          >
-            <RefreshCw :size="15" :stroke-width="1.5" />
-            <span>立即同步</span>
-          </button>
-          <button
-            type="button"
-            class="rp-btn rp-btn--secondary"
-            :disabled="busy"
-            @click="openBackupDetails(job)"
-          >
-            <span>明细</span>
-          </button>
-          <button
-            type="button"
-            class="rp-btn rp-btn--ghost"
-            :disabled="busy"
-            @click="openEditBackup(job)"
-          >
-            <span>编辑</span>
-          </button>
-          <button
-            type="button"
-            class="rp-btn rp-btn--danger-text"
-            :disabled="busy"
-            @click="handleDeleteBackup(job)"
-          >
-            <span>移除</span>
-          </button>
-        </template>
-      </RpRow>
-    </RpInsetList>
+    <!-- 本地 / 云盘 -> 目标云盘单向增量同步与多盘冗余面板（常驻挂载以确保编辑弹层任意切换可见） -->
+    <BackupJobsPanel
+      ref="backupPanelRef"
+      :show-list="activeSegment === 'backup'"
+      :jobs="backupJobs"
+      :drives="drives"
+      :accounts="accounts"
+      :mounts="mounts"
+      :loading="loading"
+      @refresh="loadData(true)"
+      @notify="(t, m) => emit('notify', t, m)"
+    />
 
     <!-- 分片断点传输队列（单行严格 ≤ 3 要素，详情收归 Inspector） -->
     <RpInsetList
-      v-else
+      v-if="activeSegment !== 'backup'"
       :loading="loading && displayedTasks.length === 0"
       :empty="displayedTasks.length === 0"
       :empty-text="
@@ -1490,485 +749,15 @@ function taskSummaryLine(t: XferTaskItem): string {
       </div>
     </RpInsetList>
 
-    <!-- 新建 / 编辑增量同步与多盘冗余备份规则 Sheet -->
-    <RpSheet
-      :open="showBackupSheet"
-      :title="backupForm.id ? '编辑自动增量同步规则' : '新建自动增量同步 / 冗余备份'"
-      @close="showBackupSheet = false"
-    >
-      <div>
-        <div class="rp-label">同步源类型</div>
-        <RpSegmented
-          :model-value="backupForm.sourceKind"
-          :options="backupSourceKindOptions"
-          aria-label="选择同步源类型"
-          @update:model-value="handleBackupSourceKindChange"
-        />
-      </div>
-
-      <div>
-        <label class="rp-label" for="bk-label">规则名称{{ backupForm.deletePolicy === 'mirror' ? '（镜像模式必填）' : '（可选）' }}</label>
-        <input
-          id="bk-label"
-          v-model="backupForm.label"
-          class="rp-input"
-          :placeholder="backupForm.sourceKind === 'cloud' ? '例如：百度盘工作目录冗余同步至夸克盘' : '例如：工作文档每日备份'"
-        />
-      </div>
-
-      <template v-if="backupForm.sourceKind === 'cloud'">
-        <div>
-          <label class="rp-label" for="bk-src-acc">同步源网盘</label>
-          <select
-            id="bk-src-acc"
-            v-model="backupForm.sourceAccountId"
-            class="rp-select"
-            @change="backupForm.sourceVFSDir = defaultMountPrefixForAccount(backupForm.sourceAccountId)"
-          >
-            <option v-for="opt in backupCloudOptions" :key="opt.accountId" :value="opt.accountId">
-              {{ opt.displayName }}
-            </option>
-          </select>
-        </div>
-
-        <div>
-          <label class="rp-label" for="bk-src-vfs">源云端文件夹</label>
-          <div class="rp-picker-field">
-            <div id="bk-src-vfs" class="rp-location-pill" role="status">
-              {{ formatCloudLocation(backupForm.sourceVFSDir, backupForm.sourceAccountId) }}
-            </div>
-            <button
-              type="button"
-              class="rp-btn rp-btn--secondary rp-picker-field__btn"
-              @click="openPicker('backup-source-cloud-dir')"
-            >
-              <FolderOpen :size="15" :stroke-width="1.5" />
-              <span>浏览源目录…</span>
-            </button>
-          </div>
-        </div>
-      </template>
-
-      <div v-else>
-        <label class="rp-label" for="bk-local">本地源文件夹路径</label>
-        <div class="rp-picker-field">
-          <input
-            id="bk-local"
-            v-model="backupForm.localDir"
-            class="rp-input"
-            placeholder="点击右侧浏览选择，或手动输入本地绝对路径"
-          />
-          <button
-            type="button"
-            class="rp-btn rp-btn--secondary rp-picker-field__btn"
-            @click="openPicker('backup-local-dir')"
-          >
-            <FolderOpen :size="15" :stroke-width="1.5" />
-            <span>浏览选择…</span>
-          </button>
-        </div>
-      </div>
-
-      <div>
-        <label class="rp-label" for="bk-acc">目标冗余网盘</label>
-        <select
-          id="bk-acc"
-          v-model="backupForm.accountId"
-          class="rp-select"
-          @change="backupForm.remoteVFSDir = defaultMountPrefixForAccount(backupForm.accountId)"
-        >
-          <option v-for="opt in backupCloudOptions" :key="opt.accountId" :value="opt.accountId">
-            {{ opt.displayName }}
-          </option>
-        </select>
-      </div>
-
-      <div>
-        <label class="rp-label" for="bk-remote">目标云端文件夹（可选附加子目录）</label>
-        <div class="rp-picker-field">
-          <div id="bk-remote" class="rp-location-pill" role="status">
-            {{ formatCloudLocation(backupForm.remoteVFSDir, backupForm.accountId) }}
-          </div>
-          <button
-            type="button"
-            class="rp-btn rp-btn--secondary rp-picker-field__btn"
-            @click="openPicker('backup-remote-dir')"
-          >
-            <FolderOpen :size="15" :stroke-width="1.5" />
-            <span>浏览目标…</span>
-          </button>
-        </div>
-        <div class="rp-subdir-row">
-          <label class="rp-label" for="bk-subdir">新建或指定子目录名（可选，留空直接存入所选目录）</label>
-          <input
-            id="bk-subdir"
-            v-model="backupForm.extraSubdir"
-            class="rp-input"
-            placeholder="例如：BackupNotes（留空则直接使用上方目录）"
-          />
-        </div>
-      </div>
-
-      <div>
-        <label class="rp-label" for="bk-cron-preset">自动定时调度（Cron）</label>
-        <select
-          id="bk-cron-preset"
-          v-model="backupForm.schedulePreset"
-          class="rp-select"
-          @change="handleBackupSchedulePresetChange"
-        >
-          <option v-for="p in backupSchedulePresets" :key="p.value" :value="p.value">
-            {{ p.label }}
-          </option>
-        </select>
-        <div v-if="backupForm.schedulePreset === 'custom'" class="rp-subdir-row">
-          <label class="rp-label" for="bk-cron-custom">自定义 Cron 表达式（5 段：分 时 日 月 周）</label>
-          <input
-            id="bk-cron-custom"
-            v-model="backupForm.scheduleCron"
-            class="rp-input rp-tabular"
-            placeholder="例如：*/30 * * * * 或 0 3 * * 1-5"
-          />
-        </div>
-      </div>
-
-      <div>
-        <div class="rp-label">源端已删除文件处理策略</div>
-        <RpSegmented
-          :model-value="backupForm.deletePolicy"
-          :options="backupDeletePolicyOptions"
-          aria-label="选择源端删除处理策略"
-          @update:model-value="(val) => (backupForm.deletePolicy = val as 'keep' | 'mirror')"
-        />
-        <div v-if="backupForm.deletePolicy === 'mirror'" class="rp-backup-warn-box">
-          <div class="rp-backup-warn-box__msg">
-            <ShieldAlert :size="15" :stroke-width="1.6" />
-            <span>
-              警告：镜像一致模式下，源端删除的文件也会在目标网盘删除！为防止误操作，请完整输入上方规则名称确认。
-            </span>
-          </div>
-          <label class="rp-label" for="bk-confirm-mirror">二次确认规则名称</label>
-          <input
-            id="bk-confirm-mirror"
-            v-model="backupForm.confirmMirror"
-            class="rp-input"
-            :placeholder="`请输入「${backupForm.label.trim() || '规则名称'}」`"
-          />
-        </div>
-      </div>
-
-      <div>
-        <label class="rp-label" for="bk-ignore">忽略规则（支持通配符与目录斜杠，一行一条）</label>
-        <textarea
-          id="bk-ignore"
-          v-model="backupForm.ignoreRules"
-          rows="3"
-          class="rp-input rp-textarea"
-          placeholder="例如：&#10;*.tmp&#10;node_modules/&#10;.git/"
-        />
-      </div>
-
-      <div class="rp-inline-toggle">
-        <div>
-          <div class="rp-label">
-            {{ backupForm.sourceKind === 'cloud' ? '零下载元数据与同算法 Hash 校验' : '启用 Hash 内容校验' }}
-          </div>
-          <div class="rp-hint">
-            {{
-              backupForm.sourceKind === 'cloud'
-                ? '仅对比大小/修改时间与两盘返回的同算法摘要，绝不耗费流量下载源文件算哈希'
-                : '当文件大小或时间戳变更时对比本地与云端哈希，避免内容相同重复上传'
-            }}
-          </div>
-        </div>
-        <RpSwitch v-model="backupForm.verifyHash" label="启用摘要比对" />
-      </div>
-
-      <div class="rp-inline-toggle">
-        <div>
-          <div class="rp-label">仅在非计费 Wi-Fi 下自动运行</div>
-          <div class="rp-hint">处于蜂窝网络或计费连接时自动跳过本次自动扫描与传输</div>
-        </div>
-        <RpSwitch v-model="backupForm.wifiOnly" label="仅 Wi-Fi 运行" />
-      </div>
-
-      <div class="rp-inline-toggle">
-        <div>
-          <div class="rp-label">启用规则</div>
-          <div class="rp-hint">关闭后将暂停该规则的 Cron 定时触发，仍可手动点立即同步</div>
-        </div>
-        <RpSwitch v-model="backupForm.enabled" label="启用同步规则" />
-      </div>
-
-      <div class="rp-inline-toggle">
-        <div>
-          <div class="rp-label">保存后立即执行一次增量扫描</div>
-          <div class="rp-hint">自动对比差异并把新增/变更文件推入后台异步迁移队列</div>
-        </div>
-        <RpSwitch v-model="backupForm.runNow" label="保存后立即扫描" />
-      </div>
-
-      <template #footer>
-        <button type="button" class="rp-btn rp-btn--ghost" @click="showBackupSheet = false">
-          取消
-        </button>
-        <button
-          type="button"
-          class="rp-btn rp-btn--primary"
-          :disabled="busy"
-          @click="handleSaveBackup"
-        >
-          {{ backupForm.id ? '保存修改' : '保存规则' }}
-        </button>
-      </template>
-    </RpSheet>
-
-    <!-- 同步状态与单文件 3 次重试失败明细 Sheet -->
-    <RpSheet
-      :open="Boolean(backupInspectJob)"
-      :title="backupInspectJob ? `同步明细 · ${backupInspectJob.label}` : '同步明细'"
-      @close="backupInspectJob = null"
-    >
-      <template v-if="backupInspectJob">
-        <div class="rp-backup-detail-meta">
-          <div>{{ backupJobSubtitle(backupInspectJob) }}</div>
-          <div v-if="backupInspectState" class="rp-backup-detail-stats rp-tabular">
-            已记录基线 {{ backupInspectState.total }} 项 · 成功 {{ backupInspectState.synced_count }} 项 ·
-            失败 {{ backupInspectState.failed_count }} 项
-          </div>
-        </div>
-
-        <div v-if="backupInspectLoading" class="rp-hint">正在读取同步状态与失败明细…</div>
-        <div v-else-if="backupInspectFailures.length === 0" class="rp-hint">
-          当前同步规则暂无单文件失败记录。
-        </div>
-        <div v-else class="rp-backup-fail-list">
-          <div
-            v-for="item in backupInspectFailures"
-            :key="item.rel_path"
-            class="rp-backup-fail-item"
-          >
-            <div class="rp-backup-fail-item__top">
-              <span class="rp-backup-fail-item__path">{{ item.rel_path }}</span>
-              <span class="rp-backup-fail-item__badge rp-tabular">失败 {{ item.fail_count }} 次</span>
-            </div>
-            <div class="rp-backup-fail-item__err">{{ item.last_err }}</div>
-          </div>
-        </div>
-      </template>
-      <template #footer>
-        <button type="button" class="rp-btn rp-btn--primary" @click="backupInspectJob = null">
-          关闭
-        </button>
-      </template>
-    </RpSheet>
-
-    <!-- 新建批量/单文件上传与断点下载 Sheet -->
-    <RpSheet :open="showTaskSheet" title="新建批量或大文件断点传输" @close="showTaskSheet = false">
-      <div>
-        <label class="rp-label" for="tk-dir">传输方向</label>
-        <select
-          id="tk-dir"
-          v-model="taskForm.direction"
-          class="rp-select"
-          @change="handleTaskDirectionChange"
-        >
-          <option value="download">批量/断点下载（云端挂载文件 → 本地目录 .part 续传）</option>
-          <option value="upload">批量/分片上传（本地文件或单层目录 → 云端挂载目录）</option>
-        </select>
-      </div>
-
-      <div>
-        <label class="rp-label" for="tk-acc">所属网盘</label>
-        <select id="tk-acc" v-model="taskForm.accountId" class="rp-select">
-          <option v-for="opt in backupCloudOptions" :key="opt.accountId" :value="opt.accountId">
-            {{ opt.displayName }}
-          </option>
-        </select>
-      </div>
-
-      <template v-if="taskForm.direction === 'download'">
-        <div>
-          <label class="rp-label" for="tk-vfs-dl">待下载的云端文件或目录</label>
-          <div v-if="taskBatchPaths.length > 0" class="rp-picked-summary">
-            <div class="rp-picked-summary__top">
-              <span class="rp-picked-summary__count">
-                已勾选 {{ taskBatchPaths.length }} 项云端条目
-              </span>
-              <div class="rp-picked-summary__actions">
-                <button
-                  type="button"
-                  class="rp-btn rp-btn--secondary"
-                  @click="openPicker('task-dl-vfs-multi')"
-                >
-                  <FolderOpen :size="14" :stroke-width="1.5" />
-                  <span>重新勾选…</span>
-                </button>
-                <button
-                  type="button"
-                  class="rp-btn rp-btn--ghost"
-                  aria-label="清空已选云端条目"
-                  @click="clearTaskBatchSelection"
-                >
-                  <X :size="14" :stroke-width="1.5" />
-                </button>
-              </div>
-            </div>
-            <div class="rp-picked-summary__chips">
-              <span
-                v-for="p in taskBatchPaths.slice(0, 4)"
-                :key="p"
-                class="rp-picked-chip"
-              >
-                {{ shortLeafName(p) }}
-              </span>
-              <span v-if="taskBatchPaths.length > 4" class="rp-picked-chip">
-                +{{ taskBatchPaths.length - 4 }} 项
-              </span>
-            </div>
-          </div>
-          <div v-else class="rp-picker-field">
-            <div id="tk-vfs-dl" class="rp-location-pill" role="status">
-              {{ formatCloudLocation(taskForm.vfsPath, taskForm.accountId) }}
-            </div>
-            <button
-              type="button"
-              class="rp-btn rp-btn--secondary rp-picker-field__btn"
-              @click="openPicker('task-dl-vfs-multi')"
-            >
-              <FolderOpen :size="15" :stroke-width="1.5" />
-              <span>浏览勾选…</span>
-            </button>
-          </div>
-        </div>
-
-        <div>
-          <label class="rp-label" for="tk-local-dl">本地保存目录</label>
-          <div class="rp-picker-field">
-            <input
-              id="tk-local-dl"
-              v-model="taskForm.localPath"
-              class="rp-input"
-              placeholder="点击右侧选择本地保存文件夹"
-              @input="taskPickedDirMode = false"
-            />
-            <button
-              type="button"
-              class="rp-btn rp-btn--secondary rp-picker-field__btn"
-              @click="openPicker('task-dl-local-dir')"
-            >
-              <FolderOpen :size="15" :stroke-width="1.5" />
-              <span>浏览选择…</span>
-            </button>
-          </div>
-        </div>
-
-        <div
-          v-if="taskBatchPaths.length === 0 && !taskPickedDirMode"
-          class="rp-inline-toggle"
-        >
-          <div>
-            <div class="rp-label">边下边播优先模式</div>
-            <div class="rp-hint">优先顺序拉取文件首部并预取尾部 1 MiB 索引，就绪后可立即调用外部播放器</div>
-          </div>
-          <RpSwitch v-model="taskForm.sequentialPlay" label="开启边下边播优先模式" />
-        </div>
-      </template>
-
-      <template v-else>
-        <div>
-          <label class="rp-label" for="tk-local-up">待上传的本地文件或单层目录</label>
-          <div v-if="taskBatchPaths.length > 0" class="rp-picked-summary">
-            <div class="rp-picked-summary__top">
-              <span class="rp-picked-summary__count">
-                已勾选 {{ taskBatchPaths.length }} 项本地条目
-              </span>
-              <div class="rp-picked-summary__actions">
-                <button
-                  type="button"
-                  class="rp-btn rp-btn--secondary"
-                  @click="openPicker('task-up-local-multi')"
-                >
-                  <FolderOpen :size="14" :stroke-width="1.5" />
-                  <span>重新勾选…</span>
-                </button>
-                <button
-                  type="button"
-                  class="rp-btn rp-btn--ghost"
-                  aria-label="清空已选本地条目并改回手动输入"
-                  @click="clearTaskBatchSelection"
-                >
-                  <X :size="14" :stroke-width="1.5" />
-                </button>
-              </div>
-            </div>
-            <div class="rp-picked-summary__chips">
-              <span
-                v-for="p in taskBatchPaths.slice(0, 4)"
-                :key="p"
-                class="rp-picked-chip"
-              >
-                {{ shortLeafName(p) }}
-              </span>
-              <span v-if="taskBatchPaths.length > 4" class="rp-picked-chip">
-                +{{ taskBatchPaths.length - 4 }} 项
-              </span>
-            </div>
-          </div>
-          <div v-else class="rp-picker-field">
-            <input
-              id="tk-local-up"
-              v-model="taskForm.localPath"
-              class="rp-input"
-              placeholder="点击右侧浏览多选本地文件，或手动输入绝对路径"
-            />
-            <button
-              type="button"
-              class="rp-btn rp-btn--secondary rp-picker-field__btn"
-              @click="openPicker('task-up-local-multi')"
-            >
-              <FolderOpen :size="15" :stroke-width="1.5" />
-              <span>浏览勾选…</span>
-            </button>
-          </div>
-        </div>
-
-        <div>
-          <label class="rp-label" for="tk-vfs-up">网盘上传目标目录</label>
-          <div class="rp-picker-field">
-            <div id="tk-vfs-up" class="rp-location-pill" role="status">
-              {{ formatCloudLocation(taskForm.vfsPath, taskForm.accountId) }}
-            </div>
-            <button
-              type="button"
-              class="rp-btn rp-btn--secondary rp-picker-field__btn"
-              @click="openPicker('task-up-vfs-dir')"
-            >
-              <FolderOpen :size="15" :stroke-width="1.5" />
-              <span>浏览云端…</span>
-            </button>
-          </div>
-        </div>
-      </template>
-
-      <template #footer>
-        <button type="button" class="rp-btn rp-btn--ghost" @click="showTaskSheet = false">
-          取消
-        </button>
-        <button
-          type="button"
-          class="rp-btn rp-btn--primary"
-          :disabled="busy"
-          @click="handleCreateTask"
-        >
-          {{
-            taskBatchPaths.length > 1
-              ? `批量入队 (${taskBatchPaths.length} 项)`
-              : '加入传输队列'
-          }}
-        </button>
-      </template>
-    </RpSheet>
+    <NewTransferTaskSheet
+      :open="showTaskSheet"
+      :drives="drives"
+      :accounts="accounts"
+      :mounts="mounts"
+      @close="showTaskSheet = false"
+      @created="loadData(true)"
+      @notify="(t, m) => emit('notify', t, m)"
+    />
 
     <!-- 双态取消/删除未完成传输确认 Sheet（隔离保留 .part 与彻底删除） -->
     <RpSheet
@@ -1977,7 +766,10 @@ function taskSummaryLine(t: XferTaskItem): string {
       @close="deleteConfirmTask = null"
     >
       <template v-if="deleteConfirmTask">
-        <p v-if="isCloudTransferTask(deleteConfirmTask) && !deleteConfirmTask.local_path" class="rp-del-sheet__desc">
+        <p
+          v-if="isCloudTransferTask(deleteConfirmTask) && !deleteConfirmTask.local_path"
+          class="rp-del-sheet__desc"
+        >
           跨盘迁移任务「{{ taskTitle(deleteConfirmTask) }}」尚未完成。确认取消并移除该任务记录吗？源网盘文件不会被删除。
         </p>
         <p v-else class="rp-del-sheet__desc">
@@ -2045,7 +837,7 @@ function taskSummaryLine(t: XferTaskItem): string {
           />
         </div>
 
-        <div class="rp-throttle-card__presets" role="group" aria-label="单任务限速快捷预设">
+        <div class="rp-limit-presets" role="group" aria-label="单任务限速快捷预设">
           <button
             v-for="preset in taskLimitPresets"
             :key="preset.kbps"
@@ -2073,18 +865,6 @@ function taskSummaryLine(t: XferTaskItem): string {
         </button>
       </template>
     </RpSheet>
-
-    <!-- 可复用云端 / 本地安全目录与多文件选择器 Sheet -->
-    <RpFileBrowserSheet
-      :open="pickerState.open"
-      :source="pickerState.source"
-      :mode="pickerState.mode"
-      :initial-path="pickerState.initialPath"
-      :title="pickerState.title"
-      :confirm-label="pickerState.confirmLabel"
-      @close="pickerState.open = false"
-      @confirm="handlePickerConfirm"
-    />
   </div>
 </template>
 
@@ -2094,7 +874,7 @@ function taskSummaryLine(t: XferTaskItem): string {
   align-items: flex-start;
   justify-content: space-between;
   gap: var(--space-4);
-  margin-bottom: var(--space-6);
+  margin-bottom: var(--space-4);
 }
 
 .rp-view__title {
@@ -2113,6 +893,36 @@ function taskSummaryLine(t: XferTaskItem): string {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+}
+
+.rp-xfer-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+
+.rp-xfer-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  box-shadow: var(--shadow-card);
+}
+
+.rp-xfer-kpi__k {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--color-label-secondary);
+}
+
+.rp-xfer-kpi__v {
+  font-size: var(--text-title-3);
+  font-weight: 700;
+  color: var(--color-label-primary);
 }
 
 .rp-section-bar {
@@ -2281,273 +1091,7 @@ function taskSummaryLine(t: XferTaskItem): string {
   color: var(--color-accent-contrast);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .rp-task-item,
-  .rp-task-item__del {
-    transition: none;
-  }
-}
-
-.rp-inline-toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-}
-
-.rp-picker-field {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.rp-picker-field__btn {
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.rp-picked-summary {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  padding: var(--space-3);
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--color-separator);
-  background-color: var(--color-bg-secondary);
-}
-
-.rp-picked-summary__top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-}
-
-.rp-picked-summary__count {
-  font-size: var(--text-subheadline);
-  font-weight: 600;
-  color: var(--color-accent-text);
-}
-
-.rp-location-pill {
-  flex: 1;
-  min-width: 0;
-  min-height: 2.75rem;
-  display: flex;
-  align-items: center;
-  padding: 0 var(--space-3);
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--color-separator);
-  background-color: var(--color-bg-secondary);
-  color: var(--color-label-primary);
-  font-size: var(--text-callout);
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rp-subdir-row {
-  margin-top: var(--space-2);
-}
-
-.rp-picked-summary__actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.rp-picked-summary__chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-1);
-}
-
-.rp-picked-chip {
-  padding: 0.125rem var(--space-2);
-  border-radius: var(--radius-pill);
-  background-color: var(--color-bg-tertiary);
-  border: 1px solid var(--color-separator);
-  font-size: var(--text-caption);
-  color: var(--color-label-primary);
-  max-width: 14rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rp-playable-badge {
-  flex-shrink: 0;
-  padding: 0.125rem var(--space-2);
-  border-radius: var(--radius-pill);
-  background-color: var(--color-green-tint);
-  color: var(--color-green-text);
-  font-size: var(--text-caption);
-  font-weight: 600;
-}
-
-.rp-speed-tier-card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  margin: 0 0 var(--space-4);
-  padding: var(--space-3) var(--space-4);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-separator);
-  background-color: var(--color-bg-secondary);
-}
-
-.rp-speed-tier-card__row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-}
-
-.rp-speed-tier-card__info {
-  flex: 1;
-  min-width: 15rem;
-}
-
-.rp-speed-tier-card__title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-  font-size: var(--text-subheadline);
-  font-weight: 600;
-  color: var(--color-label-primary);
-}
-
-.rp-speed-tier-card__icon {
-  color: var(--color-accent-text);
-  flex-shrink: 0;
-}
-
-.rp-speed-tier-card__badge {
-  padding: 0.125rem var(--space-2);
-  border-radius: var(--radius-pill);
-  background-color: var(--color-accent-tint);
-  color: var(--color-accent-text);
-  font-size: var(--text-caption);
-  font-weight: 600;
-}
-
-.rp-speed-tier-card__desc {
-  margin: var(--space-1) 0 0;
-  font-size: var(--text-caption);
-  color: var(--color-label-secondary);
-}
-
-.rp-speed-tier-card__warn {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-sm);
-  background-color: var(--color-orange-tint);
-  color: var(--color-orange-text);
-  font-size: var(--text-caption);
-  font-weight: 500;
-}
-
-.rp-throttle-card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-  margin: 0 0 var(--space-4);
-  padding: var(--space-3) var(--space-4);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-separator);
-  background-color: var(--color-bg-secondary);
-}
-
-.rp-throttle-card__alert {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-sm);
-  background-color: var(--color-orange-tint);
-  color: var(--color-orange-text);
-  font-size: var(--text-caption);
-  font-weight: 600;
-}
-
-.rp-throttle-card__top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-}
-
-.rp-throttle-card__wifi {
-  flex: 1;
-  min-width: 15rem;
-}
-
-.rp-throttle-card__title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-  font-size: var(--text-subheadline);
-  font-weight: 600;
-  color: var(--color-label-primary);
-}
-
-.rp-throttle-card__net-badge {
-  padding: 0.125rem var(--space-2);
-  border-radius: var(--radius-pill);
-  background-color: var(--color-accent-tint);
-  color: var(--color-accent-text);
-  font-size: var(--text-caption);
-  font-weight: 600;
-}
-
-.rp-throttle-card__net-badge--blocked {
-  background-color: var(--color-orange-tint);
-  color: var(--color-orange-text);
-}
-
-.rp-throttle-card__limits {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  padding-top: var(--space-2);
-  border-top: 1px solid var(--color-separator);
-}
-
-.rp-throttle-card__cloud {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding-top: var(--space-2);
-  border-top: 1px solid var(--color-separator);
-}
-
-.rp-throttle-card__inputs {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: var(--space-3);
-}
-
-.rp-throttle-card__field {
-  flex: 1;
-  min-width: 12rem;
-}
-
-.rp-throttle-card__apply {
-  display: flex;
-  align-items: flex-end;
-}
-
-.rp-throttle-card__presets {
+.rp-limit-presets {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
@@ -2575,94 +1119,10 @@ function taskSummaryLine(t: XferTaskItem): string {
   font-weight: 600;
 }
 
-.rp-textarea {
-  min-height: 4.5rem;
-  resize: vertical;
-  font-family: var(--font-mono);
-  font-size: var(--text-caption);
-  line-height: 1.45;
-  padding-top: var(--space-2);
-  padding-bottom: var(--space-2);
-}
-
-.rp-backup-warn-box {
-  margin-top: var(--space-2);
-  padding: var(--space-3);
-  border-radius: var(--radius-sm);
-  background-color: var(--color-orange-tint);
-  color: var(--color-orange-text);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-
-.rp-backup-warn-box__msg {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-2);
-  font-size: var(--text-caption);
-  font-weight: 600;
-  line-height: 1.4;
-}
-
-.rp-backup-detail-meta {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  padding: var(--space-3);
-  border-radius: var(--radius-sm);
-  background-color: var(--color-bg-secondary);
-  border: 1px solid var(--color-separator);
-  font-size: var(--text-footnote);
-  color: var(--color-label-secondary);
-}
-
-.rp-backup-detail-stats {
-  font-weight: 600;
-  color: var(--color-label-primary);
-}
-
-.rp-backup-fail-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  max-height: 18rem;
-  overflow-y: auto;
-}
-
-.rp-backup-fail-item {
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-sm);
-  background-color: var(--color-red-tint);
-  border: 1px solid var(--color-separator);
-}
-
-.rp-backup-fail-item__top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-}
-
-.rp-backup-fail-item__path {
-  font-size: var(--text-footnote);
-  font-weight: 600;
-  color: var(--color-label-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rp-backup-fail-item__badge {
-  flex-shrink: 0;
-  font-size: var(--text-caption);
-  font-weight: 600;
-  color: var(--color-red-text);
-}
-
-.rp-backup-fail-item__err {
-  margin-top: var(--space-1);
-  font-size: var(--text-caption);
-  color: var(--color-red-text);
+@media (prefers-reduced-motion: reduce) {
+  .rp-task-item,
+  .rp-task-item__del {
+    transition: none;
+  }
 }
 </style>

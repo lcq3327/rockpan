@@ -296,6 +296,22 @@ function buildApiMockPayload(pathname) {
   if (pathname === '/api/settings/developer-mode') {
     return { enabled: false }
   }
+  if (pathname === '/api/settings/proxy') {
+    return {
+      enabled: false,
+      type: 'http',
+      host: '',
+      port: 7890,
+      username: '',
+      has_auth_pass: false,
+      proxied_drive_ids: [],
+      effective_url: '',
+      drives: [
+        { drive_id: 'acc-baidu-1', name: '工作文档', driver: 'BaiduNetdisk', driver_title: '百度网盘', proxy_mode: 'direct', use_proxy: false },
+        { drive_id: 'acc-quark-1', name: '个人资料', driver: 'Quark', driver_title: '夸克网盘', proxy_mode: 'direct', use_proxy: false },
+      ],
+    }
+  }
   if (pathname === '/api/probes/summary') {
     return { total: 2, alert_count: 0, running: false, items: [], alerts: [] }
   }
@@ -885,6 +901,16 @@ async function main() {
       await page.waitForTimeout(150)
       const rTransfers = await runAxeAudit(page, axeContent, `${theme} / transfers`)
       if (rTransfers.blocking.length > 0) failures.push(rTransfers)
+      const policyToggleBtn = page.locator('button[aria-controls="transfers-policy-panel"]').first()
+      if ((await policyToggleBtn.count()) === 0) {
+        throw new Error(`[${theme}] 缺少传输策略折叠面板按钮 button[aria-controls="transfers-policy-panel"]`)
+      }
+      await policyToggleBtn.click()
+      await page.waitForTimeout(120)
+      const rTransfersPolicy = await runAxeAudit(page, axeContent, `${theme} / transfers-policy`)
+      if (rTransfersPolicy.blocking.length > 0) failures.push(rTransfersPolicy)
+      await policyToggleBtn.click()
+      await page.waitForTimeout(80)
       const backupTabBtn = page.locator('button', { hasText: '自动备份' }).first()
       if ((await backupTabBtn.count()) > 0) {
         await backupTabBtn.click()
@@ -926,10 +952,10 @@ async function main() {
       await page.locator('button[aria-label="关闭弹窗面板"]').first().click()
       await page.waitForTimeout(100)
 
-      // 4. 分组统一设置页（遍历全部 6 大分组）
+      // 4. 分组统一设置页（遍历全部 7 大分组）
       await page.locator('aside .rp-sidebar__item[title="系统设置"]').first().click()
       await page.waitForTimeout(150)
-      const tabs = ['general', 'security', 'lan', 'external', 'diagnostics', 'advanced']
+      const tabs = ['general', 'security', 'network', 'lan', 'external', 'diagnostics', 'advanced']
       for (const tabKey of tabs) {
         await page.locator(`#settings-tab-${tabKey}`).click()
         await page.waitForTimeout(100)
@@ -953,7 +979,7 @@ async function main() {
       process.exitCode = 1
       return
     }
-    console.log('\n[a11y] Light/Dark 全部网盘根视图、单盘工作区、多标签页、双栏分屏、传输与备份、分享与 6 大设置分组校验通过，0 serious/critical 违例')
+    console.log('\n[a11y] Light/Dark 全部网盘根视图、单盘工作区、多标签页、双栏分屏、传输与备份、分享与 7 大设置分组校验通过，0 serious/critical 违例')
   } finally {
     if (browser) await browser.close().catch(() => {})
     await new Promise((r) => server.close(r))
