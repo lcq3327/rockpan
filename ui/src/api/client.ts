@@ -1478,6 +1478,14 @@ export const api = {
         blob
       }
     }
+    if (contentType === 'application/pdf' || contentType.startsWith('application/pdf;')) {
+      const blob = await resp.blob()
+      return {
+        kind: 'pdf',
+        contentType,
+        blob
+      }
+    }
     const text = await resp.text()
     return {
       kind: 'text',
@@ -1638,6 +1646,37 @@ export const api = {
     return requestJSON<MigrationImportSummaryDTO>('/api/migration/import', {
       method: 'POST',
       body: form
+    })
+  },
+
+  async getDriveStreamURL(driveId: string, path: string): Promise<DriveStreamURLResponse> {
+    const query = new URLSearchParams({ path })
+    return requestJSON<DriveStreamURLResponse>(
+      `/api/drives/${encodeURIComponent(driveId)}/stream-url?${query.toString()}`
+    )
+  },
+
+  async getUpdateSettings(): Promise<UpdateSettingsDTO> {
+    return requestJSON<UpdateSettingsDTO>('/api/settings/update')
+  },
+
+  async saveUpdateConfig(payload: {
+    release_api_url: string
+    use_proxy: boolean
+  }): Promise<UpdateSettingsDTO> {
+    return requestJSON<UpdateSettingsDTO>('/api/settings/update/config', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    })
+  },
+
+  async checkForUpdates(payload?: {
+    release_api_url?: string
+    use_proxy?: boolean
+  }): Promise<UpdateCheckResultDTO> {
+    return requestJSON<UpdateCheckResultDTO>('/api/settings/update/check', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {})
     })
   }
 }
@@ -1934,10 +1973,46 @@ export interface DriveUploadResponse {
 }
 
 export interface DrivePreviewResult {
-  kind: 'image' | 'text'
+  kind: 'image' | 'text' | 'pdf'
   contentType: string
   blob?: Blob
   text?: string
+}
+
+export interface DriveStreamURLResponse {
+  ok: boolean
+  stream_url: string
+  mime_type: string
+  file_name: string
+  size: number
+  media_kind: 'video' | 'audio' | 'other'
+  inline_supported: boolean
+}
+
+export interface UpdateSettingsDTO {
+  current_version: string
+  git_commit: string
+  release_api_url: string
+  effective_url: string
+  use_proxy: boolean
+  last_checked_at?: number
+  last_status?: string
+  last_latest_version?: string
+  last_release_url?: string
+  last_message?: string
+}
+
+export interface UpdateCheckResultDTO {
+  status: 'up_to_date' | 'update_available' | 'unreachable_private' | 'error'
+  current_version: string
+  latest_version?: string
+  has_update: boolean
+  release_url?: string
+  release_notes?: string
+  published_at?: string
+  checked_at: number
+  effective_url: string
+  message: string
 }
 
 export type SearchScope = 'dir' | 'drive' | 'all'

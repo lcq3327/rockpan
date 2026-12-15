@@ -296,6 +296,26 @@ function buildApiMockPayload(pathname) {
   if (pathname === '/api/settings/developer-mode') {
     return { enabled: false }
   }
+  if (pathname === '/api/settings/update') {
+    return {
+      current_version: 'v2.3.1',
+      git_commit: 'release-check',
+      release_api_url: '',
+      effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
+      use_proxy: false
+    }
+  }
+  if (pathname.startsWith('/api/drives/') && pathname.endsWith('/stream-url')) {
+    return {
+      ok: true,
+      stream_url: '/s/a11y-demo-stream',
+      mime_type: 'video/mp4',
+      file_name: '示例宣传短片.mp4',
+      size: 536870912,
+      media_kind: 'video',
+      inline_supported: true
+    }
+  }
   if (pathname === '/api/settings/proxy') {
     return {
       enabled: false,
@@ -713,6 +733,59 @@ async function main() {
         })
         return
       }
+      if (u.pathname.startsWith('/api/drives/') && u.pathname.endsWith('/preview')) {
+        const reqPath = (u.searchParams.get('path') || '').toLowerCase()
+        if (reqPath.endsWith('.md')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'text/markdown; charset=utf-8',
+            body: '# 备份说明\n\n> 安全沙箱 Markdown 预览\n\n- 支持标题、列表与代码块\n- 自动拦截危险协议：[安全外链](https://example.com) / [危险链接](javascript:alert(1))\n\n```sh\nrockpan --verify\n```\n'
+          })
+          return
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/plain; charset=utf-8',
+          body: 'mock preview content'
+        })
+        return
+      }
+      if (u.pathname === '/api/settings/update/config' && method === 'POST') {
+        const raw = route.request().postData() || '{}'
+        const body = JSON.parse(raw)
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify({
+            current_version: 'v2.3.1',
+            git_commit: 'release-check',
+            release_api_url: body.release_api_url || '',
+            effective_url:
+              body.release_api_url || 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
+            use_proxy: Boolean(body.use_proxy)
+          })
+        })
+        return
+      }
+      if (u.pathname === '/api/settings/update/check' && method === 'POST') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify({
+            status: 'update_available',
+            current_version: 'v2.3.1',
+            latest_version: 'v2.4.0',
+            has_update: true,
+            release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.4.0',
+            release_notes: '- 内置 Markdown / PDF / 音视频预览\n- 手动更新检测与跨设备收藏迁移',
+            published_at: '2026-12-15T12:00:00Z',
+            checked_at: quickNow,
+            effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
+            message: '发现可用新版本 v2.4.0（当前 v2.3.1）'
+          })
+        })
+        return
+      }
       if (u.pathname === '/api/xfer/cloud-batch' && method === 'POST') {
         cloudBatchCalls.push(route.request().postData() || '')
       }
@@ -804,6 +877,21 @@ async function main() {
       await page.waitForTimeout(150)
       const rMultiTab = await runAxeAudit(page, axeContent, `${theme} / drives-multitab`)
       if (rMultiTab.blocking.length > 0) failures.push(rMultiTab)
+
+      // 1c-2. 懒加载快速预览浮层：验证安全 Markdown 渲染与危险协议链接拦截
+      const mdRow = page.locator('.rp-vfl__row', { hasText: '备份说明.md' }).first()
+      await mdRow.waitFor({ state: 'visible', timeout: 5000 })
+      await mdRow.dblclick()
+      await page.locator('.rp-preview[role="dialog"]').waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('.rp-md__h1').waitFor({ state: 'visible', timeout: 5000 })
+      const mdSanitizedBlocked = await page.locator('.rp-md__blocked-link').count()
+      if (mdSanitizedBlocked < 1) {
+        throw new Error(`[${theme}] Markdown 预览应拦截 javascript: 危险链接`)
+      }
+      const rMdPreview = await runAxeAudit(page, axeContent, `${theme} / preview-markdown`)
+      if (rMdPreview.blocking.length > 0) failures.push(rMdPreview)
+      await page.locator('button[aria-label="关闭快速预览"]').click()
+      await page.locator('.rp-preview[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 })
 
       // 1d. 左右双栏分屏工作区 + 聚焦切换 + 交换分栏 + 跨栏拖放异步入队验证
       await page.locator('button[aria-label^="开启双栏分屏"]').click()
@@ -898,13 +986,11 @@ async function main() {
 
       // 2. 传输与备份（排队视图 + 自动增量同步与多盘冗余子页）
       await page.locator('aside .rp-sidebar__item[title="传输与备份"]').first().click()
-      await page.waitForTimeout(150)
+      const policyToggleBtn = page.locator('button[aria-controls="transfers-policy-panel"]').first()
+      await policyToggleBtn.waitFor({ state: 'visible', timeout: 5000 })
+      await page.waitForTimeout(120)
       const rTransfers = await runAxeAudit(page, axeContent, `${theme} / transfers`)
       if (rTransfers.blocking.length > 0) failures.push(rTransfers)
-      const policyToggleBtn = page.locator('button[aria-controls="transfers-policy-panel"]').first()
-      if ((await policyToggleBtn.count()) === 0) {
-        throw new Error(`[${theme}] 缺少传输策略折叠面板按钮 button[aria-controls="transfers-policy-panel"]`)
-      }
       await policyToggleBtn.click()
       await page.waitForTimeout(120)
       const rTransfersPolicy = await runAxeAudit(page, axeContent, `${theme} / transfers-policy`)
@@ -921,13 +1007,15 @@ async function main() {
 
       // 3. 分享解析
       await page.locator('aside .rp-sidebar__item[title="分享解析"]').first().click()
-      await page.waitForTimeout(150)
+      await page.locator('.rp-view__title').first().waitFor({ state: 'visible', timeout: 5000 })
+      await page.waitForTimeout(120)
       const rShare = await runAxeAudit(page, axeContent, `${theme} / share`)
       if (rShare.blocking.length > 0) failures.push(rShare)
 
       // 3b. 跨盘重复文件查重与空间清理（智能保留 + 二次确认弹层）
       await page.locator('aside .rp-sidebar__item[title="重复清理"]').first().click()
-      await page.waitForTimeout(150)
+      await page.locator('.rp-dedupe__group').first().waitFor({ state: 'visible', timeout: 5000 })
+      await page.waitForTimeout(120)
       const dedupeGroupsCount = await page.locator('.rp-dedupe__group').count()
       if (dedupeGroupsCount < 2) {
         throw new Error(`[${theme}] 重复清理页面应展示 2 个示例重复组，实际为 ${dedupeGroupsCount}`)
@@ -952,15 +1040,26 @@ async function main() {
       await page.locator('button[aria-label="关闭弹窗面板"]').first().click()
       await page.waitForTimeout(100)
 
-      // 4. 分组统一设置页（遍历全部 7 大分组）
+      // 4. 分组统一设置页（遍历全部 7 大分组 + 更新检测面板无障碍验证）
       await page.locator('aside .rp-sidebar__item[title="系统设置"]').first().click()
-      await page.waitForTimeout(150)
+      await page.locator('#settings-tab-general').waitFor({ state: 'visible', timeout: 5000 })
+      await page.waitForTimeout(120)
       const tabs = ['general', 'security', 'network', 'lan', 'external', 'diagnostics', 'advanced']
       for (const tabKey of tabs) {
         await page.locator(`#settings-tab-${tabKey}`).click()
-        await page.waitForTimeout(100)
+        await page.locator('#settings-active-panel > *').first().waitFor({ state: 'visible', timeout: 5000 })
+        await page.waitForTimeout(120)
         const rTab = await runAxeAudit(page, axeContent, `${theme} / settings:${tabKey}`)
         if (rTab.blocking.length > 0) failures.push(rTab)
+        if (tabKey === 'general') {
+          await page.locator('button', { hasText: '更新源配置' }).first().click()
+          await page.locator('button', { hasText: '检查更新' }).first().click()
+          await page.locator('.rp-update-banner').first().waitFor({ state: 'visible', timeout: 5000 })
+          await page.waitForTimeout(100)
+          const rUpdate = await runAxeAudit(page, axeContent, `${theme} / settings:general-update`)
+          if (rUpdate.blocking.length > 0) failures.push(rUpdate)
+          await page.locator('button', { hasText: '收起配置' }).first().click()
+        }
       }
     }
 

@@ -1,28 +1,45 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref, watch, type Component } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch, type Component } from 'vue'
 import {
   Code2,
   Download,
+  ExternalLink,
   Globe,
   Palette,
+  RefreshCw,
   ShieldCheck,
   Stethoscope,
   Wifi
 } from 'lucide-vue-next'
 import {
   api,
+  formatTimestampSec,
   type PreflightResponse,
   type ProbesSummaryResponse,
+  type UpdateCheckResultDTO,
+  type UpdateSettingsDTO,
   type VaultStatusResponse
 } from '../api/client'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpRow from '../components/RpRow.vue'
 import RpSwitch from '../components/RpSwitch.vue'
-import SettingsDiagnosticsPanel from '../components/settings/SettingsDiagnosticsPanel.vue'
-import SettingsExternalPanel from '../components/settings/SettingsExternalPanel.vue'
-import SettingsLanPanel from '../components/settings/SettingsLanPanel.vue'
-import SettingsNetworkPanel from '../components/settings/SettingsNetworkPanel.vue'
-import SettingsSecurityPanel from '../components/settings/SettingsSecurityPanel.vue'
+import type SettingsLanPanelType from '../components/settings/SettingsLanPanel.vue'
+
+const SettingsDiagnosticsPanel = defineAsyncComponent(
+  () => import('../components/settings/SettingsDiagnosticsPanel.vue')
+)
+const SettingsExternalPanel = defineAsyncComponent(
+  () => import('../components/settings/SettingsExternalPanel.vue')
+)
+const SettingsLanPanel = defineAsyncComponent(
+  () => import('../components/settings/SettingsLanPanel.vue')
+)
+const SettingsNetworkPanel = defineAsyncComponent(
+  () => import('../components/settings/SettingsNetworkPanel.vue')
+)
+const SettingsSecurityPanel = defineAsyncComponent(
+  () => import('../components/settings/SettingsSecurityPanel.vue')
+)
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type SettingsGroupKey =
@@ -79,7 +96,143 @@ const emit = defineEmits<{
 }>()
 
 const activeGroup = ref<SettingsGroupKey>(props.initialGroup ?? 'general')
-const lanPanelRef = ref<InstanceType<typeof SettingsLanPanel> | null>(null)
+const lanPanelRef = ref<InstanceType<typeof SettingsLanPanelType> | null>(null)
+const pendingPairURI = ref('')
+
+const updateInfo = ref<UpdateSettingsDTO | null>(null)
+const updateResult = ref<UpdateCheckResultDTO | null>(null)
+const updateLoading = ref(false)
+const updateChecking = ref(false)
+const updateSavingConfig = ref(false)
+const showUpdateConfig = ref(false)
+const draftReleaseURL = ref('')
+const draftUseProxy = ref(false)
+
+watch(
+  [() => lanPanelRef.value, pendingPairURI],
+  ([panel, uri]) => {
+    if (!panel || !uri) return
+    pendingPairURI.value = ''
+    void panel.importPairURI(uri)
+  },
+  { flush: 'post' }
+)
+
+const effectiveUpdateStatus = computed(
+  () => updateResult.value?.status || updateInfo.value?.last_status || ''
+)
+
+const effectiveReleaseURL = computed(() => {
+  const raw = updateResult.value?.release_url || updateInfo.value?.last_release_url || ''
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+    return trimmed
+  }
+  return ''
+})
+
+const updateStatusHeadline = computed(() => {
+  const st = effectiveUpdateStatus.value
+  const latest = updateResult.value?.latest_version || updateInfo.value?.last_latest_version || ''
+  if (st === 'update_available') {
+    return latest ? `发现新版本 ${latest}` : '发现可用更新'
+  }
+  if (st === 'up_to_date') {
+    return '当前已是最新版本'
+  }
+  if (st === 'unreachable_private') {
+    return '默认官方仓库不可达或为私有库'
+  }
+  if (st === 'error') {
+    return '检查更新失败'
+  }
+  return '手动版本更新检测（默认关闭后台联网）'
+})
+
+const updateStatusSubtitle = computed(() => {
+  const ver = updateInfo.value?.current_version || props.appVersion || 'v2.3.1'
+  const checkedAt = updateResult.value?.checked_at || updateInfo.value?.last_checked_at || 0
+  const msg = updateResult.value?.message || updateInfo.value?.last_message || ''
+  const parts = [`当前版本：${ver}`]
+  if (checkedAt > 0) {
+    parts.push(`上次检查：${formatTimestampSec(checkedAt)}`)
+  } else {
+    parts.push('尚未执行手动检查')
+  }
+  if (msg) {
+    parts.push(msg)
+  }
+  return parts.join(' · ')
+})
+
+async function loadUpdateSettings() {
+  updateLoading.value = true
+  try {
+    const info = await api.getUpdateSettings()
+    updateInfo.value = info
+    draftReleaseURL.value = info.release_api_url || ''
+    draftUseProxy.value = Boolean(info.use_proxy)
+  } catch {
+    // 非阻断，界面仍可手动点击检查
+  } finally {
+    updateLoading.value = false
+  }
+}
+
+async function handleCheckUpdate() {
+  updateChecking.value = true
+  try {
+    const res = await api.checkForUpdates({
+      release_api_url: draftReleaseURL.value.trim(),
+      use_proxy: draftUseProxy.value
+    })
+    updateResult.value = res
+    if (updateInfo.value) {
+      updateInfo.value = {
+        ...updateInfo.value,
+        current_version: res.current_version || updateInfo.value.current_version,
+        effective_url: res.effective_url || updateInfo.value.effective_url,
+        last_checked_at: res.checked_at,
+        last_status: res.status,
+        last_latest_version: res.latest_version,
+        last_release_url: res.release_url,
+        last_message: res.message
+      }
+    }
+    if (res.status === 'update_available') {
+      emit('notify', 'success', res.message || `发现新版本 ${res.latest_version || ''}`)
+    } else if (res.status === 'up_to_date') {
+      emit('notify', 'info', res.message || '当前已是最新版本')
+    } else if (res.status === 'unreachable_private') {
+      showUpdateConfig.value = true
+      emit('notify', 'info', res.message || '默认更新源不可达，可在「更新源配置」中指定公网镜像或开启代理')
+    } else {
+      emit('notify', 'error', res.message || '检查更新失败')
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '检查更新请求失败')
+  } finally {
+    updateChecking.value = false
+  }
+}
+
+async function handleSaveUpdateConfig() {
+  updateSavingConfig.value = true
+  try {
+    const saved = await api.saveUpdateConfig({
+      release_api_url: draftReleaseURL.value.trim(),
+      use_proxy: draftUseProxy.value
+    })
+    updateInfo.value = saved
+    draftReleaseURL.value = saved.release_api_url || ''
+    draftUseProxy.value = Boolean(saved.use_proxy)
+    emit('notify', 'success', '已保存更新源与代理路由配置')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '保存更新源配置失败')
+  } finally {
+    updateSavingConfig.value = false
+  }
+}
 
 watch(
   [() => props.initialGroup, () => props.initialGroupTick],
@@ -135,13 +288,13 @@ async function handleToggleDeveloperMode(nextVal: boolean) {
 }
 
 onMounted(async () => {
+  void loadUpdateSettings()
   await loadDeveloperMode()
   const params = new URLSearchParams(window.location.search)
   const incomingPair = params.get('pair_uri')
   if (incomingPair) {
+    pendingPairURI.value = incomingPair
     activeGroup.value = 'lan'
-    await nextTick()
-    await lanPanelRef.value?.importPairURI(incomingPair)
   }
 })
 </script>
@@ -218,6 +371,114 @@ onMounted(async () => {
                 />
               </template>
             </RpRow>
+          </RpInsetList>
+
+          <RpInsetList
+            title="版本更新检测"
+            footer="仅在主动点击「检查更新」时发起一次只读版本号比对，不在后台静默联网。"
+          >
+            <RpRow
+              :title="updateChecking ? '正在检查远程版本…' : updateStatusHeadline"
+              :subtitle="updateStatusSubtitle"
+              :status-dot="
+                effectiveUpdateStatus === 'update_available' || effectiveUpdateStatus === 'up_to_date'
+                  ? 'ok'
+                  : effectiveUpdateStatus === 'unreachable_private'
+                    ? 'degraded'
+                    : effectiveUpdateStatus === 'error'
+                      ? 'error'
+                      : 'idle'
+              "
+            >
+              <template #icon>
+                <RefreshCw :size="18" :stroke-width="1.6" />
+              </template>
+              <template #trailing>
+                <div class="rp-update-actions">
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--secondary rp-btn--sm"
+                    :aria-expanded="showUpdateConfig"
+                    @click="showUpdateConfig = !showUpdateConfig"
+                  >
+                    {{ showUpdateConfig ? '收起配置' : '更新源配置' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--primary rp-btn--sm"
+                    :disabled="updateChecking || updateLoading"
+                    @click="handleCheckUpdate"
+                  >
+                    {{ updateChecking ? '检查中…' : '检查更新' }}
+                  </button>
+                </div>
+              </template>
+            </RpRow>
+
+            <div
+              v-if="updateResult"
+              class="rp-update-banner"
+              :class="`rp-update-banner--${updateResult.status}`"
+              :role="updateResult.status === 'error' ? 'alert' : 'status'"
+            >
+              <div class="rp-update-banner__head">
+                <strong>{{ updateStatusHeadline }}</strong>
+                <a
+                  v-if="effectiveReleaseURL"
+                  :href="effectiveReleaseURL"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                >
+                  <ExternalLink :size="14" :stroke-width="1.6" />
+                  <span>打开发布页</span>
+                </a>
+              </div>
+              <p class="rp-update-banner__msg">{{ updateResult.message }}</p>
+              <p v-if="updateResult.release_notes" class="rp-update-banner__notes">
+                {{ updateResult.release_notes }}
+              </p>
+            </div>
+
+            <div v-if="showUpdateConfig" class="rp-update-config">
+              <div class="rp-update-field">
+                <label class="rp-update-label" for="rp-update-release-url">
+                  自定义更新源 URL（HTTPS / Releases API 或 latest.json）
+                </label>
+                <input
+                  id="rp-update-release-url"
+                  v-model="draftReleaseURL"
+                  type="url"
+                  class="rp-input"
+                  placeholder="留空使用默认官方 GitHub Releases，或填写自建 HTTPS latest.json"
+                />
+              </div>
+              <div class="rp-update-proxy-row">
+                <span class="rp-update-label">检查更新时经由当前全局代理通道访问</span>
+                <RpSwitch
+                  v-model="draftUseProxy"
+                  label="检查更新时启用全局代理路由"
+                />
+              </div>
+              <div class="rp-update-config__btns">
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--primary rp-btn--sm"
+                  :disabled="updateSavingConfig"
+                  @click="handleSaveUpdateConfig"
+                >
+                  {{ updateSavingConfig ? '保存中…' : '保存配置' }}
+                </button>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                  :disabled="updateSavingConfig"
+                  @click="draftReleaseURL = ''; draftUseProxy = false"
+                >
+                  恢复默认源
+                </button>
+              </div>
+            </div>
           </RpInsetList>
 
           <RpInsetList title="关于与开源合规">
@@ -445,5 +706,102 @@ onMounted(async () => {
   font-weight: 700;
   line-height: 1.4;
   white-space: nowrap;
+}
+
+.rp-update-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.rp-update-actions .rp-btn--primary:hover:not(:disabled),
+.rp-update-config__btns .rp-btn--primary:hover:not(:disabled) {
+  background-color: var(--color-accent);
+  box-shadow: var(--shadow-card);
+}
+
+.rp-update-banner {
+  margin: 0 var(--space-4) var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-separator-strong);
+  border-left: 3px solid var(--color-accent);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.rp-update-banner--update_available,
+.rp-update-banner--up_to_date {
+  border-left-color: var(--color-green);
+}
+
+.rp-update-banner--unreachable_private {
+  border-left-color: var(--color-orange);
+}
+
+.rp-update-banner--error {
+  border-left-color: var(--color-red);
+}
+
+.rp-update-banner__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  color: var(--color-label-primary);
+  font-size: var(--text-subheadline);
+}
+
+.rp-update-banner__msg {
+  margin: 0;
+  font-size: var(--text-footnote);
+  color: var(--color-label-primary);
+}
+
+.rp-update-banner__notes {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+  white-space: pre-line;
+}
+
+.rp-update-config {
+  margin: 0 var(--space-4) var(--space-4);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-separator);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.rp-update-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.rp-update-label {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-update-proxy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.rp-update-config__btns {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
 }
 </style>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   Copy,
   ExternalLink,
@@ -40,8 +40,8 @@ import {
   type WorkspaceLocation
 } from '../../composables/useWorkspaceNavigation'
 import type { PaneSide, WorkspaceTab } from '../../composables/useWorkspaceTabs'
-import FilePreviewModal from '../FilePreviewModal.vue'
-import OpLogSheet from '../OpLogSheet.vue'
+const FilePreviewModal = defineAsyncComponent(() => import('../FilePreviewModal.vue'))
+const OpLogSheet = defineAsyncComponent(() => import('../OpLogSheet.vue'))
 import RpContextMenu, { type ContextMenuAction } from '../RpContextMenu.vue'
 import RpFileBrowserSheet from '../RpFileBrowserSheet.vue'
 import RpVirtualFileList, { type InternalDragPayload } from '../RpVirtualFileList.vue'
@@ -1771,6 +1771,7 @@ onUnmounted(() => window.removeEventListener('keydown', handlePaneKeydown))
       />
 
       <FilePreviewModal
+        v-if="previewOpen"
         :open="previewOpen"
         :drive-id="activeDrive.id"
         :entry="previewEntry"
@@ -1786,6 +1787,7 @@ onUnmounted(() => window.removeEventListener('keydown', handlePaneKeydown))
       />
 
       <RpFileBrowserSheet
+        v-if="ops.pickerState.open"
         :open="ops.pickerState.open"
         :source="ops.pickerState.source"
         mode="dir"
@@ -1797,6 +1799,7 @@ onUnmounted(() => window.removeEventListener('keydown', handlePaneKeydown))
       />
 
       <OpLogSheet
+        v-if="showOpLogSheet"
         :open="showOpLogSheet"
         @close="showOpLogSheet = false"
         @retried="

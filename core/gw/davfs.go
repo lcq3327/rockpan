@@ -467,7 +467,35 @@ func (fi davFileInfo) ContentType(_ context.Context) (string, error) {
 }
 
 func detectStaticMIME(filename string) string {
-	ext := stdpath.Ext(filename)
+	ext := strings.ToLower(stdpath.Ext(strings.TrimSpace(filename)))
+	switch ext {
+	case ".mp4", ".m4v":
+		return "video/mp4"
+	case ".webm":
+		return "video/webm"
+	case ".mov":
+		return "video/quicktime"
+	case ".mkv":
+		return "video/x-matroska"
+	case ".ogv":
+		return "video/ogg"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".m4a":
+		return "audio/mp4"
+	case ".flac":
+		return "audio/flac"
+	case ".ogg":
+		return "audio/ogg"
+	case ".opus":
+		return "audio/opus"
+	case ".wav":
+		return "audio/wav"
+	case ".aac":
+		return "audio/aac"
+	case ".pdf":
+		return "application/pdf"
+	}
 	if ext != "" {
 		if ct := mime.TypeByExtension(ext); ct != "" {
 			return ct

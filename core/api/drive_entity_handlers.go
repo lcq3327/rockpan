@@ -28,6 +28,7 @@ const (
 	driveUploadConcurrencyPerDrive = 4
 	previewMaxImageBytes           = 10 * 1024 * 1024 // 10 MiB
 	previewMaxTextBytes            = 512 * 1024       // 512 KiB
+	previewMaxPDFBytes             = 25 * 1024 * 1024 // 25 MiB
 	previewCopyBufBytes            = 32 * 1024
 	uploadCopyBufBytes             = 256 * 1024
 )
@@ -178,6 +179,11 @@ func (s *Server) routeDrivesAPI(w http.ResponseWriter, r *http.Request) {
 	case "preview":
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			s.handlePreviewDriveFile(w, r, driveID)
+			return
+		}
+	case "stream-url":
+		if r.Method == http.MethodGet {
+			s.handleDriveStreamURL(w, r, driveID)
 			return
 		}
 	case "stat":
@@ -1580,6 +1586,8 @@ func classifyPreviewFile(filename string) (previewSpec, bool) {
 		return previewSpec{"image", "image/avif", previewMaxImageBytes}, true
 	case ".txt", ".md", ".markdown", ".json", ".yaml", ".yml", ".toml", ".csv", ".tsv", ".log", ".ini", ".conf", ".sql", ".sh", ".ps1", ".py", ".go", ".ts":
 		return previewSpec{"text", "text/plain; charset=utf-8", previewMaxTextBytes}, true
+	case ".pdf":
+		return previewSpec{"pdf", "application/pdf", previewMaxPDFBytes}, true
 	default:
 		return previewSpec{}, false
 	}
@@ -1694,6 +1702,10 @@ func (s *Server) handlePreviewDriveFile(w http.ResponseWriter, r *http.Request, 
 		writeJSONError(w, http.StatusUnsupportedMediaType, "安全拦截：文件内容为可疑脚本或矢量标记（HTML/SVG），禁止作为图片预览")
 		return
 	}
+	if spec.kind == "pdf" && !bytes.HasPrefix(bytes.TrimSpace(sniff), []byte("%PDF-")) {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "安全拦截：文件内容非合法 PDF 头（%PDF-），禁止作为文档预览")
+		return
+	}
 
 	w.Header().Set("Content-Type", spec.mimeType)
 	w.WriteHeader(http.StatusOK)
@@ -1707,4 +1719,98 @@ func (s *Server) handlePreviewDriveFile(w http.ResponseWriter, r *http.Request, 
 		copyBuf := make([]byte, previewCopyBufBytes)
 		_, _ = io.CopyBuffer(w, io.LimitReader(idleRC, remain), copyBuf)
 	}
+}
+
+func classifyStreamMedia(filename string) (mimeType string, mediaKind string, inlineSupported bool) {
+	ext := strings.ToLower(stdpath.Ext(strings.TrimSpace(filename)))
+	switch ext {
+	case ".mp4", ".m4v":
+		return "video/mp4", "video", true
+	case ".webm":
+		return "video/webm", "video", true
+	case ".mov":
+		return "video/quicktime", "video", true
+	case ".ogv":
+		return "video/ogg", "video", true
+	case ".mkv":
+		return "video/x-matroska", "video", false
+	case ".avi":
+		return "video/x-msvideo", "video", false
+	case ".wmv":
+		return "video/x-ms-wmv", "video", false
+	case ".flv":
+		return "video/x-flv", "video", false
+	case ".ts", ".m2ts":
+		return "video/mp2t", "video", false
+	case ".mp3":
+		return "audio/mpeg", "audio", true
+	case ".m4a":
+		return "audio/mp4", "audio", true
+	case ".flac":
+		return "audio/flac", "audio", true
+	case ".ogg":
+		return "audio/ogg", "audio", true
+	case ".opus":
+		return "audio/opus", "audio", true
+	case ".wav":
+		return "audio/wav", "audio", true
+	case ".aac":
+		return "audio/aac", "audio", true
+	case ".wma":
+		return "audio/x-ms-wma", "audio", false
+	case ".ape":
+		return "audio/x-ape", "audio", false
+	default:
+		return "application/octet-stream", "other", false
+	}
+}
+
+func (s *Server) handleDriveStreamURL(w http.ResponseWriter, r *http.Request, driveID string) {
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if hasDotDotSegment(rawPath) {
+		writeJSONError(w, http.StatusBadRequest, "禁止直连流路径越界访问 (..)")
+		return
+	}
+	relPath := normalizeBrowserVFSPath(rawPath)
+	if relPath == "/" {
+		writeJSONError(w, http.StatusBadRequest, "请指定具体的文件路径")
+		return
+	}
+	if s.cfg.StreamSigner == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "签名直连流服务尚未就绪")
+		return
+	}
+
+	metaCtx, metaCancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
+	defer metaCancel()
+
+	binding, _, _, err := s.ensureDriveVFSBinding(metaCtx, driveID)
+	if err != nil {
+		writeAPIStatusError(w, err)
+		return
+	}
+	fullVFSPath := joinDriveVFSPath(binding.Mount.VFSPath, relPath)
+
+	ent, err := s.cfg.VFS.Stat(metaCtx, fullVFSPath)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if ent.IsDir {
+		writeJSONError(w, http.StatusBadRequest, "文件夹不支持直连流")
+		return
+	}
+
+	streamURL := s.cfg.StreamSigner.SignStreamURL(fullVFSPath, 2*time.Hour)
+	fileName := stdpath.Base(relPath)
+	mimeType, mediaKind, inlineSupported := classifyStreamMedia(fileName)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"stream_url":       streamURL,
+		"mime_type":        mimeType,
+		"file_name":        fileName,
+		"size":             ent.Size,
+		"media_kind":       mediaKind,
+		"inline_supported": inlineSupported,
+	})
 }

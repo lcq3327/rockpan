@@ -386,6 +386,8 @@ func (s *Server) buildMigrationExportPayload(ctx context.Context) (vault.Migrati
 		prefVFSAllowDelete,
 		prefShareDirectOptIn,
 		prefDeveloperMode,
+		PrefQuickAccessFavorites,
+		prefUpdateCheckConfig,
 	}
 	for _, k := range scalarPrefKeys {
 		if val, pErr := s.cfg.Store.GetPref(ctx, k); pErr == nil && val != "" {
@@ -684,8 +686,8 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 		rawVal := payload.Prefs[k]
 		if policy == migrationPolicySkip {
 			if existingVal, pErr := s.cfg.Store.GetPref(ctx, k); pErr == nil && strings.TrimSpace(existingVal) != "" {
-				// paired_peer 列表在 skip 模式下尝试合并未冲突的新设备条目
-				if k != prefMobilePairedPeers {
+				// paired_peer 与快捷收藏列表在 skip 模式下合并去重未冲突的新条目，避免覆盖丢失本地条目。
+				if k != prefMobilePairedPeers && k != PrefQuickAccessFavorites {
 					continue
 				}
 			}
@@ -800,6 +802,47 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 				appEnv.NonceB64 = base64.RawStdEncoding.EncodeToString(sp.Nonce)
 			}
 			b, err := json.Marshal(appEnv)
+			if err != nil {
+				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+			}
+			finalVal = string(b)
+
+		case k == PrefQuickAccessFavorites:
+			var incoming []QuickAccessItem
+			if uErr := json.Unmarshal([]byte(rawVal), &incoming); uErr != nil {
+				return MigrationImportSummaryDTO{}, http.StatusBadRequest, uErr
+			}
+			merged := make([]QuickAccessItem, 0, maxQuickAccessFavorites)
+			seenFav := make(map[string]bool, maxQuickAccessFavorites)
+			appendFav := func(item QuickAccessItem) {
+				if len(merged) >= maxQuickAccessFavorites {
+					return
+				}
+				cleanDrive := strings.TrimSpace(item.DriveID)
+				cleanPath := normalizeBrowserVFSPath(item.Path)
+				if cleanDrive == "" {
+					return
+				}
+				key := cleanDrive + "\n" + cleanPath
+				if seenFav[key] {
+					return
+				}
+				seenFav[key] = true
+				item.DriveID = cleanDrive
+				item.Path = cleanPath
+				merged = append(merged, item)
+			}
+			if policy == migrationPolicySkip {
+				if existing, lErr := s.loadQuickAccessList(ctx, PrefQuickAccessFavorites); lErr == nil {
+					for _, ex := range existing {
+						appendFav(ex)
+					}
+				}
+			}
+			for _, inc := range incoming {
+				appendFav(inc)
+			}
+			b, err := json.Marshal(merged)
 			if err != nil {
 				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
 			}

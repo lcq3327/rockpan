@@ -28,7 +28,8 @@ watch(
     if (isOpen) {
       void loadOpLogs()
     }
-  }
+  },
+  { immediate: true }
 )
 
 watch([statusFilter, opTypeFilter], () => {

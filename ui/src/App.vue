@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   Copy,
   File as FileIcon,
@@ -43,8 +43,8 @@ import { useInspector } from './composables/useInspector'
 import { useQuickAccess } from './composables/useQuickAccess'
 import { type WorkspaceLocation } from './composables/useWorkspaceNavigation'
 import { useWorkspaceTabs } from './composables/useWorkspaceTabs'
-import AddDriveSheet from './components/AddDriveSheet.vue'
-import DriveSettingsSheet from './components/DriveSettingsSheet.vue'
+const AddDriveSheet = defineAsyncComponent(() => import('./components/AddDriveSheet.vue'))
+const DriveSettingsSheet = defineAsyncComponent(() => import('./components/DriveSettingsSheet.vue'))
 import type { TreeDropTargetPayload } from './components/DriveTreeNode.vue'
 import RpBanner from './components/RpBanner.vue'
 import RpDropZone, {
@@ -57,11 +57,12 @@ import RpSidebar, { type NavKey } from './components/RpSidebar.vue'
 import RpStatusPill, { type PillToastItem } from './components/RpStatusPill.vue'
 import RpTabBar from './components/RpTabBar.vue'
 import type { InternalDragPayload } from './components/RpVirtualFileList.vue'
-import DedupeCleanupView from './views/DedupeCleanupView.vue'
+const DedupeCleanupView = defineAsyncComponent(() => import('./views/DedupeCleanupView.vue'))
 import DriveWorkspaceView from './views/DriveWorkspaceView.vue'
-import SettingsView, { type SettingsGroupKey, type ThemeMode } from './views/SettingsView.vue'
-import ShareView from './views/ShareView.vue'
-import TransfersBackupView from './views/TransfersBackupView.vue'
+import type { SettingsGroupKey, ThemeMode } from './views/SettingsView.vue'
+const SettingsView = defineAsyncComponent(() => import('./views/SettingsView.vue'))
+const ShareView = defineAsyncComponent(() => import('./views/ShareView.vue'))
+const TransfersBackupView = defineAsyncComponent(() => import('./views/TransfersBackupView.vue'))
 
 export interface IncomingShareIntent extends ShareTriggerPayload {
   seq: number
@@ -1619,6 +1620,7 @@ onUnmounted(() => {
     </div>
 
     <AddDriveSheet
+      v-if="addDriveOpen"
       :open="addDriveOpen"
       :initial-driver="addDriveInitialDriver"
       :developer-mode="developerMode"
@@ -1628,6 +1630,7 @@ onUnmounted(() => {
     />
 
     <DriveSettingsSheet
+      v-if="driveSettingsOpen"
       :open="driveSettingsOpen"
       :drive="settingsTargetDrive"
       :free-letters="freeLetters"

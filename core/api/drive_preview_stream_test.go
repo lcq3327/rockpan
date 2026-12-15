@@ -1,0 +1,272 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/fakedriver"
+	"github.com/lcq3327/rockpan/core/gw"
+	"github.com/lcq3327/rockpan/core/store"
+	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/vfs"
+)
+
+type previewSizedFakeDriver struct {
+	*fakedriver.FakeDriver
+	sizeOverrides map[string]int64
+}
+
+func (d *previewSizedFakeDriver) Stat(ctx context.Context, path string) (driver.Entry, error) {
+	ent, err := d.FakeDriver.Stat(ctx, path)
+	if err == nil {
+		if sz, ok := d.sizeOverrides[path]; ok {
+			ent.Size = sz
+		}
+	}
+	return ent, err
+}
+
+func newPreviewStreamTestEnv(t *testing.T, withGateway bool) (*Server, *gw.Server, *previewSizedFakeDriver, string) {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "rockpan.db"))
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sealer, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vl := vault.New(sealer)
+	metaEnv, err := vl.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: metaEnv.HasMasterPwd,
+		WrappedDEK:   metaEnv.WrappedDEK,
+		Nonce:        metaEnv.Nonce,
+		Salt:         metaEnv.Salt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	driveID := "acc-preview-1"
+	credCipher, credNonce, err := vl.SealCredential(driveID, []byte(`{"cookie":"preview_unit_fixture"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            driveID,
+		Driver:        "Quark",
+		Label:         "预览测试盘",
+		PrimaryDriver: "Quark",
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: driveID,
+		Cipher:    credCipher,
+		Nonce:     credNonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: tmp,
+		TempDir: tmp,
+		Store:   st,
+		Vault:   vl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeDrv := &previewSizedFakeDriver{
+		FakeDriver:    fakedriver.New(driveID, "Quark", nil),
+		sizeOverrides: make(map[string]int64),
+	}
+	mgr.RegisterCustomDriver(driveID, fakeDrv)
+
+	v := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "staging")})
+	var gwSrv *gw.Server
+	if withGateway {
+		gwSrv, err = gw.NewServer(gw.Config{ListenAddr: "127.0.0.1:0", VFS: v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := gwSrv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = gwSrv.Close(ctx) })
+	}
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vl,
+		DriverMgr:  mgr,
+		VFS:        v,
+		Gateway:    gwSrv,
+		Platform:   newFakeMountPlatform(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(ctx) })
+
+	return srv, gwSrv, fakeDrv, driveID
+}
+
+func doAuthedTestRequest(t *testing.T, srv *Server, method, path string) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, srv.BaseURL()+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+	req.Header.Set("X-RockPan-Client", "webview")
+	req.Header.Set("Origin", srv.BaseURL())
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return resp, raw
+}
+
+func TestDrivePreviewPDFSecurityAndValidation(t *testing.T) {
+	ctx := context.Background()
+	srv, _, fakeDrv, driveID := newPreviewStreamTestEnv(t, true)
+
+	pdfBody := []byte("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<<>>\n%%EOF\n")
+	if err := fakeDrv.Put(ctx, "/", "report.pdf", bytes.NewReader(pdfBody), int64(len(pdfBody)), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	scriptBody := []byte("<html><script>alert(1)</script></html>")
+	if err := fakeDrv.Put(ctx, "/", "disguised.pdf", bytes.NewReader(scriptBody), int64(len(scriptBody)), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := fakeDrv.Put(ctx, "/", "huge.pdf", bytes.NewReader(pdfBody), int64(len(pdfBody)), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fakeDrv.sizeOverrides["/huge.pdf"] = previewMaxPDFBytes + 1
+
+	resp, raw := doAuthedTestRequest(t, srv, http.MethodGet, "/api/drives/"+driveID+"/preview?path=/report.pdf")
+	if resp.StatusCode != http.StatusOK ||
+		resp.Header.Get("Content-Type") != "application/pdf" ||
+		resp.Header.Get("X-Content-Type-Options") != "nosniff" ||
+		resp.Header.Get("Content-Security-Policy") != "sandbox" ||
+		resp.Header.Get("Cache-Control") != "private, no-store" ||
+		!bytes.Equal(raw, pdfBody) {
+		t.Fatalf("合法 PDF 预览失败: status=%d hdr=%v len=%d", resp.StatusCode, resp.Header, len(raw))
+	}
+
+	badResp, _ := doAuthedTestRequest(t, srv, http.MethodGet, "/api/drives/"+driveID+"/preview?path=/disguised.pdf")
+	if badResp.StatusCode != http.StatusUnsupportedMediaType ||
+		badResp.Header.Get("X-Content-Type-Options") != "nosniff" ||
+		badResp.Header.Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("伪装 PDF 脚本期望 415 + 沙箱头，实际=%d hdr=%v", badResp.StatusCode, badResp.Header)
+	}
+
+	hugeResp, _ := doAuthedTestRequest(t, srv, http.MethodGet, "/api/drives/"+driveID+"/preview?path=/huge.pdf")
+	if hugeResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("超限 PDF 期望 413，实际=%d", hugeResp.StatusCode)
+	}
+}
+
+func TestDriveStreamURLSignAndClassification(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 未注入 StreamSigner 时返回 503
+	srvNoGW, _, fakeNoGW, idNoGW := newPreviewStreamTestEnv(t, false)
+	_ = fakeNoGW.Put(ctx, "/", "movie.mp4", bytes.NewReader([]byte("mp4-demo")), 8, time.Now())
+	resp503, _ := doAuthedTestRequest(t, srvNoGW, http.MethodGet, "/api/drives/"+idNoGW+"/stream-url?path=/movie.mp4")
+	if resp503.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("无 StreamSigner 期望 503，实际=%d", resp503.StatusCode)
+	}
+
+	// 2. 完整网关签发与类型分类校验
+	srv, gwSrv, fakeDrv, driveID := newPreviewStreamTestEnv(t, true)
+	mp4Payload := []byte("ftypisom-mock-video-payload")
+	_ = fakeDrv.Put(ctx, "/", "movie.mp4", bytes.NewReader(mp4Payload), int64(len(mp4Payload)), time.Now())
+	_ = fakeDrv.Put(ctx, "/", "music.flac", bytes.NewReader([]byte("fLaC-mock-audio")), 15, time.Now())
+	_ = fakeDrv.Put(ctx, "/", "clip.mkv", bytes.NewReader([]byte("mkv-mock-video")), 14, time.Now())
+	_ = fakeDrv.MakeDir(ctx, "/", "Movies")
+
+	cases := []struct {
+		path       string
+		wantMIME   string
+		wantKind   string
+		wantInline bool
+	}{
+		{"/movie.mp4", "video/mp4", "video", true},
+		{"/music.flac", "audio/flac", "audio", true},
+		{"/clip.mkv", "video/x-matroska", "video", false},
+	}
+
+	var signedMP4URL string
+	for _, tc := range cases {
+		r, raw := doAuthedTestRequest(t, srv, http.MethodGet, "/api/drives/"+driveID+"/stream-url?path="+url.QueryEscape(tc.path))
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("stream-url (%s) 期望 200，实际=%d %s", tc.path, r.StatusCode, string(raw))
+		}
+		var dto struct {
+			OK              bool   `json:"ok"`
+			StreamURL       string `json:"stream_url"`
+			MIMEType        string `json:"mime_type"`
+			FileName        string `json:"file_name"`
+			Size            int64  `json:"size"`
+			MediaKind       string `json:"media_kind"`
+			InlineSupported bool   `json:"inline_supported"`
+		}
+		if err := json.Unmarshal(raw, &dto); err != nil {
+			t.Fatal(err)
+		}
+		if !dto.OK || dto.MIMEType != tc.wantMIME || dto.MediaKind != tc.wantKind || dto.InlineSupported != tc.wantInline {
+			t.Fatalf("stream-url (%s) 分类不符: got=%+v want=(%s,%s,%v)", tc.path, dto, tc.wantMIME, tc.wantKind, tc.wantInline)
+		}
+		if !strings.HasPrefix(dto.StreamURL, gwSrv.BaseURL()+"/s/") {
+			t.Fatalf("stream_url 必须指向本机签名流 %s/s/...，实际=%s", gwSrv.BaseURL(), dto.StreamURL)
+		}
+		if tc.path == "/movie.mp4" {
+			signedMP4URL = dto.StreamURL
+		}
+	}
+
+	// 验证经签名直连流实际读取 MP4 返回显式 video/mp4 MIME（不依赖 Windows 注册表）
+	streamResp, err := (&http.Client{Timeout: 10 * time.Second}).Get(signedMP4URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamBody, _ := io.ReadAll(streamResp.Body)
+	_ = streamResp.Body.Close()
+	if streamResp.StatusCode != http.StatusOK ||
+		!strings.HasPrefix(streamResp.Header.Get("Content-Type"), "video/mp4") ||
+		!bytes.Equal(streamBody, mp4Payload) {
+		t.Fatalf("签名直连流播放响应异常: status=%d ct=%q len=%d", streamResp.StatusCode, streamResp.Header.Get("Content-Type"), len(streamBody))
+	}
+
+	// 3. 目录与路径越界拦截 (400)
+	dirResp, _ := doAuthedTestRequest(t, srv, http.MethodGet, "/api/drives/"+driveID+"/stream-url?path=/Movies")
+	if dirResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("目录获取 stream-url 期望 400，实际=%d", dirResp.StatusCode)
+	}
+	dotResp, _ := doAuthedTestRequest(t, srv, http.MethodGet, "/api/drives/"+driveID+"/stream-url?path="+url.QueryEscape("/../etc/passwd"))
+	if dotResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("越界路径期望 400，实际=%d", dotResp.StatusCode)
+	}
+}

@@ -580,6 +580,12 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/settings/oauth-apps/") && r.Method == http.MethodDelete:
 		drv := strings.TrimPrefix(path, "/api/settings/oauth-apps/")
 		s.handleDeleteOAuthApp(w, r, drv)
+	case path == "/api/settings/update" && r.Method == http.MethodGet:
+		s.handleGetUpdateSettings(w, r)
+	case path == "/api/settings/update/config" && r.Method == http.MethodPost:
+		s.handleSaveUpdateConfig(w, r)
+	case path == "/api/settings/update/check" && r.Method == http.MethodPost:
+		s.handleCheckForUpdates(w, r)
 	case path == "/api/drives/connect/catalog" && r.Method == http.MethodGet:
 		s.handleDriveConnectCatalog(w, r)
 	case path == "/api/drives/connect/start" && r.Method == http.MethodPost:
