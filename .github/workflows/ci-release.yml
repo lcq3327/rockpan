@@ -16,11 +16,30 @@ jobs:
     name: Seven-Gate Verify & Race Tests
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout with full OpenList submodule history
+      - name: Checkout main repository without public submodule fork
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: recursive
+
+      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf third_party/openlist
+          git -c core.autocrlf=false -c core.eol=lf clone --depth 1 --branch v4.2.10 https://github.com/OpenListTeam/OpenList.git third_party/openlist
+          git -C third_party/openlist -c core.autocrlf=false -c core.eol=lf checkout --detach 7c26f1012c2951441233dce4ef309753fc76165d
+          git -C third_party/openlist -c core.autocrlf=false apply --whitespace=nowarn ../../patches/openlist-rockpan.patch
+          git -C third_party/openlist add -A
+          GIT_AUTHOR_NAME="lcq3327" \
+          GIT_AUTHOR_EMAIL="200391359+lcq3327@users.noreply.github.com" \
+          GIT_AUTHOR_DATE="1796533944 +0800" \
+          GIT_COMMITTER_NAME="lcq3327" \
+          GIT_COMMITTER_EMAIL="200391359+lcq3327@users.noreply.github.com" \
+          GIT_COMMITTER_DATE="1796534004 +0800" \
+          git -C third_party/openlist commit -q -m "feat(rockpan): S1-02 add storage/setting hooks and rockpanfacade package"
+          HEAD_SHA="$(git -C third_party/openlist rev-parse HEAD)"
+          echo "Hydrated third_party/openlist HEAD=${HEAD_SHA}"
+          test "${HEAD_SHA}" = "69fb77238273e2104fd9453ab5c31a124f50f5fc"
 
       - name: Setup Node.js & pnpm
         uses: pnpm/action-setup@v4
@@ -78,7 +97,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: recursive
+
+      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf third_party/openlist
+          git -c core.autocrlf=false -c core.eol=lf clone --depth 1 --branch v4.2.10 https://github.com/OpenListTeam/OpenList.git third_party/openlist
+          git -C third_party/openlist -c core.autocrlf=false -c core.eol=lf checkout --detach 7c26f1012c2951441233dce4ef309753fc76165d
+          git -C third_party/openlist -c core.autocrlf=false apply --whitespace=nowarn ../../patches/openlist-rockpan.patch
+          git -C third_party/openlist add -A
+          GIT_AUTHOR_NAME="lcq3327" \
+          GIT_AUTHOR_EMAIL="200391359+lcq3327@users.noreply.github.com" \
+          GIT_AUTHOR_DATE="1796533944 +0800" \
+          GIT_COMMITTER_NAME="lcq3327" \
+          GIT_COMMITTER_EMAIL="200391359+lcq3327@users.noreply.github.com" \
+          GIT_COMMITTER_DATE="1796534004 +0800" \
+          git -C third_party/openlist commit -q -m "feat(rockpan): S1-02 add storage/setting hooks and rockpanfacade package"
+          HEAD_SHA="$(git -C third_party/openlist rev-parse HEAD)"
+          echo "Hydrated third_party/openlist HEAD=${HEAD_SHA}"
+          test "${HEAD_SHA}" = "69fb77238273e2104fd9453ab5c31a124f50f5fc"
 
       - uses: pnpm/action-setup@v4
         with:
@@ -104,7 +142,7 @@ jobs:
         run: |
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v2.1.0-ci" }
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v2.3.1-ci" }
           go run ./tools/release --sync-patch-summary --build-local-bundles --version $ver --out-dir dist
           Remove-Item dist/*linux* -Force -ErrorAction SilentlyContinue
 
@@ -125,7 +163,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: recursive
+
+      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf third_party/openlist
+          git -c core.autocrlf=false -c core.eol=lf clone --depth 1 --branch v4.2.10 https://github.com/OpenListTeam/OpenList.git third_party/openlist
+          git -C third_party/openlist -c core.autocrlf=false -c core.eol=lf checkout --detach 7c26f1012c2951441233dce4ef309753fc76165d
+          git -C third_party/openlist -c core.autocrlf=false apply --whitespace=nowarn ../../patches/openlist-rockpan.patch
+          git -C third_party/openlist add -A
+          GIT_AUTHOR_NAME="lcq3327" \
+          GIT_AUTHOR_EMAIL="200391359+lcq3327@users.noreply.github.com" \
+          GIT_AUTHOR_DATE="1796533944 +0800" \
+          GIT_COMMITTER_NAME="lcq3327" \
+          GIT_COMMITTER_EMAIL="200391359+lcq3327@users.noreply.github.com" \
+          GIT_COMMITTER_DATE="1796534004 +0800" \
+          git -C third_party/openlist commit -q -m "feat(rockpan): S1-02 add storage/setting hooks and rockpanfacade package"
+          HEAD_SHA="$(git -C third_party/openlist rev-parse HEAD)"
+          echo "Hydrated third_party/openlist HEAD=${HEAD_SHA}"
+          test "${HEAD_SHA}" = "69fb77238273e2104fd9453ab5c31a124f50f5fc"
 
       - uses: pnpm/action-setup@v4
         with:
@@ -150,7 +207,7 @@ jobs:
         run: |
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
-          VER="v2.1.0-ci"
+          VER="v2.3.1-ci"
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             VER="${GITHUB_REF_NAME}"
           fi
@@ -170,7 +227,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: recursive
+
+      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf third_party/openlist
+          git -c core.autocrlf=false -c core.eol=lf clone --depth 1 --branch v4.2.10 https://github.com/OpenListTeam/OpenList.git third_party/openlist
+          git -C third_party/openlist -c core.autocrlf=false -c core.eol=lf checkout --detach 7c26f1012c2951441233dce4ef309753fc76165d
+          git -C third_party/openlist -c core.autocrlf=false apply --whitespace=nowarn ../../patches/openlist-rockpan.patch
+          git -C third_party/openlist add -A
+          GIT_AUTHOR_NAME="lcq3327" \
+          GIT_AUTHOR_EMAIL="200391359+lcq3327@users.noreply.github.com" \
+          GIT_AUTHOR_DATE="1796533944 +0800" \
+          GIT_COMMITTER_NAME="lcq3327" \
+          GIT_COMMITTER_EMAIL="200391359+lcq3327@users.noreply.github.com" \
+          GIT_COMMITTER_DATE="1796534004 +0800" \
+          git -C third_party/openlist commit -q -m "feat(rockpan): S1-02 add storage/setting hooks and rockpanfacade package"
+          HEAD_SHA="$(git -C third_party/openlist rev-parse HEAD)"
+          echo "Hydrated third_party/openlist HEAD=${HEAD_SHA}"
+          test "${HEAD_SHA}" = "69fb77238273e2104fd9453ab5c31a124f50f5fc"
 
       - uses: pnpm/action-setup@v4
         with:
@@ -201,11 +277,12 @@ jobs:
           ROCKPAN_GOOGLE_CLIENT_SECRET: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_SECRET }}
           ROCKPAN_OAUTH_WORKER_URL: ${{ secrets.ROCKPAN_OAUTH_WORKER_URL }}
         run: |
+          yes | sdkmanager --licenses >/dev/null || true
           sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
 
-          VER="v2.1.0-ci"
+          VER="v2.3.1-ci"
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             VER="${GITHUB_REF_NAME}"
           fi
@@ -227,10 +304,11 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          VER="v2.1.0-ci"
+          VER="v2.3.1-ci"
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             VER="${GITHUB_REF_NAME}"
           fi
+          APK_OUT="RockPan-${VER}-android-universal.apk"
           if [ -n "${ANDROID_KEYSTORE_B64}" ]; then
             gradle -p android assembleRelease
             printf '%s' "${ANDROID_KEYSTORE_B64}" | base64 -d > /tmp/rockpan-release.jks
@@ -242,22 +320,22 @@ jobs:
               --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
               --ks-key-alias "${ANDROID_KEY_ALIAS}" \
               --key-pass "env:ANDROID_KEY_PASSWORD" \
-              --out build-rockpan-android.apk \
+              --out "${APK_OUT}" \
               /tmp/rockpan-aligned.apk
             rm -f /tmp/rockpan-aligned.apk
           else
             gradle -p android assembleDebug
-            cp android/app/build/outputs/apk/debug/app-debug.apk build-rockpan-android.apk
+            cp android/app/build/outputs/apk/debug/app-debug.apk "${APK_OUT}"
           fi
 
           go run ./tools/release \
             --sync-patch-summary \
             --version "${VER}" \
             --platform "android-universal" \
-            --package-binary build-rockpan-android.apk \
+            --package-binary "${APK_OUT}" \
             --sbom-binary android/app/src/main/jniLibs/arm64-v8a/librockpan.so \
             --out-dir dist
-          rm -f build-rockpan-android.apk
+          rm -f "${APK_OUT}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -273,7 +351,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: recursive
+
+      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf third_party/openlist
+          git -c core.autocrlf=false -c core.eol=lf clone --depth 1 --branch v4.2.10 https://github.com/OpenListTeam/OpenList.git third_party/openlist
+          git -C third_party/openlist -c core.autocrlf=false -c core.eol=lf checkout --detach 7c26f1012c2951441233dce4ef309753fc76165d
+          git -C third_party/openlist -c core.autocrlf=false apply --whitespace=nowarn ../../patches/openlist-rockpan.patch
+          git -C third_party/openlist add -A
+          GIT_AUTHOR_NAME="lcq3327" \
+          GIT_AUTHOR_EMAIL="200391359+lcq3327@users.noreply.github.com" \
+          GIT_AUTHOR_DATE="1796533944 +0800" \
+          GIT_COMMITTER_NAME="lcq3327" \
+          GIT_COMMITTER_EMAIL="200391359+lcq3327@users.noreply.github.com" \
+          GIT_COMMITTER_DATE="1796534004 +0800" \
+          git -C third_party/openlist commit -q -m "feat(rockpan): S1-02 add storage/setting hooks and rockpanfacade package"
+          HEAD_SHA="$(git -C third_party/openlist rev-parse HEAD)"
+          echo "Hydrated third_party/openlist HEAD=${HEAD_SHA}"
+          test "${HEAD_SHA}" = "69fb77238273e2104fd9453ab5c31a124f50f5fc"
 
       - uses: actions/setup-go@v5
         with:
