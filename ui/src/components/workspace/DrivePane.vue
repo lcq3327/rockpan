@@ -15,6 +15,7 @@ import {
   api,
   encodeVFSURLPath,
   formatByteSize,
+  type CryptMigrateResponse,
   type DriveEntityDTO,
   type DriveFileEntryDTO,
   type DrivePermissionsDTO,
@@ -42,6 +43,7 @@ import {
 import type { PaneSide, WorkspaceTab } from '../../composables/useWorkspaceTabs'
 const FilePreviewModal = defineAsyncComponent(() => import('../FilePreviewModal.vue'))
 const OpLogSheet = defineAsyncComponent(() => import('../OpLogSheet.vue'))
+const CryptMigrateModal = defineAsyncComponent(() => import('../CryptMigrateModal.vue'))
 import RpContextMenu, { type ContextMenuAction } from '../RpContextMenu.vue'
 import RpFileBrowserSheet from '../RpFileBrowserSheet.vue'
 import RpVirtualFileList, { type InternalDragPayload } from '../RpVirtualFileList.vue'
@@ -130,6 +132,8 @@ const topBarRef = ref<InstanceType<typeof WorkspaceTopBar> | null>(null)
 const virtualListRef = ref<InstanceType<typeof RpVirtualFileList> | null>(null)
 const fileInputEl = ref<HTMLInputElement | null>(null)
 const showOpLogSheet = ref(false)
+const showCryptMigrateModal = ref(false)
+const cryptMigrateDirection = ref<'encrypt_in' | 'decrypt_out'>('encrypt_in')
 const workspaceDragDepth = ref(0)
 const internalDropState = ref<'idle' | 'active' | 'forbidden'>('idle')
 const internalDropMode = ref<'copy' | 'move'>('copy')
@@ -366,6 +370,48 @@ const isCurrentPathInCryptScope = computed(() => {
   if (!sp || sp === '/') return true
   return currentPath.value === sp || currentPath.value.startsWith(`${sp}/`)
 })
+
+function isRelPathScopeRootOrAncestor(scopePrefix: string, relPath: string): boolean {
+  const normScope = normalizeRelPath(scopePrefix)
+  const normRel = normalizeRelPath(relPath)
+  if (!normScope || normScope === '/') return false
+  return normRel === normScope || normScope.startsWith(`${normRel === '/' ? '' : normRel}/`)
+}
+
+const cryptMigrateAction = computed<'encrypt_in' | 'decrypt_out' | ''>(() => {
+  const drv = activeDrive.value
+  const list = sel.selectedEntries.value
+  if (!drv || drv.is_temp_share || !drv.crypt?.enabled || list.length === 0) return ''
+  const scopePrefix = (drv.crypt.scope_prefix || '').trim()
+  const allInCrypt = list.every((e) => Boolean(e.in_crypt_scope))
+  if (allInCrypt) {
+    return 'decrypt_out'
+  }
+  const allPlain = list.every((e) => !e.in_crypt_scope)
+  if (allPlain && scopePrefix) {
+    const hitsScope = list.some((e) => isRelPathScopeRootOrAncestor(scopePrefix, e.path))
+    if (!hitsScope) {
+      return 'encrypt_in'
+    }
+  }
+  return ''
+})
+
+function openCryptMigrateModal() {
+  const act = cryptMigrateAction.value
+  if (!act) return
+  cryptMigrateDirection.value = act
+  showCryptMigrateModal.value = true
+}
+
+function handleCryptMigrateSubmitted(_res: CryptMigrateResponse) {
+  showCryptMigrateModal.value = false
+  sel.handleClearSelection()
+  void fetchDirectory(currentPath.value)
+  if (activeDrive.value) {
+    emit('driveMutated', activeDrive.value.id)
+  }
+}
 
 const isCurrentDirFavorited = computed(() =>
   Boolean(activeDrive.value && props.quickAccess.isFavorited(activeDrive.value.id, currentPath.value))
@@ -1283,7 +1329,8 @@ function hasBlockingModalOpen(): boolean {
       deleteSheet.value.open ||
       ops.showMountHintSheet.value ||
       ops.pickerState.open ||
-      showOpLogSheet.value
+      showOpLogSheet.value ||
+      showCryptMigrateModal.value
   )
 }
 
@@ -1454,6 +1501,11 @@ defineExpose({
 })
 
 function handlePaneAndroidBack(ev: Event) {
+  if (showCryptMigrateModal.value) {
+    showCryptMigrateModal.value = false
+    ev.preventDefault()
+    return
+  }
   if (ctxMenu.value.open) {
     ctxMenu.value.open = false
     ev.preventDefault()
@@ -1567,6 +1619,7 @@ onUnmounted(() => {
         :can-copy-here="canCopyHere"
         :can-delete="!isHardReadOnly && canDeleteEntry"
         :disabled-reason-for="disabledReasonFor"
+        :crypt-migrate-action="cryptMigrateAction"
         :toolbar-label-prefix="paneLabelPrefix"
         @upload="triggerFileUploadInput"
         @new-folder="openMkdirModal"
@@ -1583,6 +1636,7 @@ onUnmounted(() => {
         @move="
           sel.selectedEntries.value.length > 0 && handleMenuAction('move', sel.selectedEntries.value[0])
         "
+        @crypt-migrate="openCryptMigrateModal"
         @rename="openRenameForSelected()"
         @delete="openDeleteForEntries(sel.selectedEntries.value)"
         @properties="openPropertiesForEntry()"
@@ -1844,6 +1898,19 @@ onUnmounted(() => {
             if (activeDrive) emit('driveMutated', activeDrive.id)
           }
         "
+        @notify="(t, m) => emit('notify', t, m)"
+      />
+
+      <CryptMigrateModal
+        v-if="showCryptMigrateModal"
+        :open="showCryptMigrateModal"
+        :direction="cryptMigrateDirection"
+        :source-drive="activeDrive"
+        :source-paths="sel.selectedEntries.value.map((e) => e.path)"
+        :drives="drives"
+        :allow-delete="allowDelete"
+        @close="showCryptMigrateModal = false"
+        @submitted="handleCryptMigrateSubmitted"
         @notify="(t, m) => emit('notify', t, m)"
       />
     </template>

@@ -30,13 +30,81 @@ const (
 	maxReindexEntries      = 10000
 )
 
-// SearchRequest 描述 VFS 跨盘聚合搜索的请求参数。
+// SearchRequest 描述 VFS 跨盘聚合搜索的请求与多维筛选参数。
 type SearchRequest struct {
-	Query         string
-	Scope         string // dir | drive | all
-	CurrentPath   string
-	Limit         int
-	PerMountDelay time.Duration
+	Query          string
+	Scope          string // dir | drive | all
+	CurrentPath    string
+	Category       string // "" | folder | video | audio | image | doc | archive | other
+	MinSize        int64
+	MaxSize        int64
+	ModifiedAfter  int64
+	ModifiedBefore int64
+	SortBy         string // "" | mtime | size | name
+	Limit          int
+	PerMountDelay  time.Duration
+}
+
+// HasFilters 返回检索请求是否携带非关键词属性过滤条件。
+func (r SearchRequest) HasFilters() bool {
+	return strings.TrimSpace(r.Category) != "" || r.MinSize > 0 || r.MaxSize > 0 || r.ModifiedAfter > 0 || r.ModifiedBefore > 0
+}
+
+// ReindexOptions 控制增量/后台重建索引的遍历深度、每盘条目上限与远端请求节流节奏。
+type ReindexOptions struct {
+	MaxDepth    int
+	MaxEntries  int
+	PerDirDelay time.Duration
+}
+
+// ClassifyFileCategory 根据文件名扩展名与目录标记归一化媒体分类（folder/video/audio/image/doc/archive/other）。
+func ClassifyFileCategory(name string, isDir bool) string {
+	if isDir {
+		return "folder"
+	}
+	ext := strings.ToLower(stdpath.Ext(strings.ReplaceAll(name, `\`, "/")))
+	switch ext {
+	case ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".ts", ".m2ts", ".rmvb", ".m4v":
+		return "video"
+	case ".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".ape", ".opus", ".wma":
+		return "audio"
+	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".heic", ".avif", ".tiff":
+		return "image"
+	case ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".epub":
+		return "doc"
+	case ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst", ".iso":
+		return "archive"
+	default:
+		return "other"
+	}
+}
+
+// NormalizeSearchCategory 校验并规范化搜索类型筛选枚举。
+func NormalizeSearchCategory(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "":
+		return "", true
+	case "dir", "folder":
+		return "folder", true
+	case "video", "audio", "image", "doc", "archive", "other":
+		return s, true
+	default:
+		return "", false
+	}
+}
+
+// NormalizeSearchSortBy 校验并规范化搜索结果排序字段（默认按 mtime 倒序）。
+func NormalizeSearchSortBy(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "", "mtime":
+		return "mtime", true
+	case "size", "name":
+		return s, true
+	default:
+		return "mtime", false
+	}
 }
 
 // SearchHit 表示聚合搜索返回的单条跨盘匹配结果。
@@ -110,16 +178,29 @@ func (v *VFS) PurgeEncryptedIndex(ctx context.Context, st *store.Store) (int64, 
 
 // Reindex 为指定挂载目录或全部分区重建本地明文全文索引，严格拦截并清除任何私密保险箱加密路径（D-020）。
 func (v *VFS) Reindex(ctx context.Context, st *store.Store, rootVFSPath string, maxDepth int) (ReindexResult, error) {
+	return v.ReindexWithOptions(ctx, st, rootVFSPath, ReindexOptions{
+		MaxDepth:   maxDepth,
+		MaxEntries: maxReindexEntries,
+	})
+}
+
+// ReindexWithOptions 按指定深度、条目预算与目录间节流间隔执行索引重建，供前端手动触发与后台空闲索引共享。
+func (v *VFS) ReindexWithOptions(ctx context.Context, st *store.Store, rootVFSPath string, opts ReindexOptions) (ReindexResult, error) {
 	if v == nil {
 		return ReindexResult{}, errs.WrapWithDetail(errs.ErrNotSupported, "vfs", "reindex", "nil_vfs", "VFS 未初始化", nil)
 	}
 	if st == nil {
 		return ReindexResult{}, errs.WrapWithDetail(errs.ErrNotSupported, "vfs", "reindex", "nil_store", "本地数据库未初始化", nil)
 	}
+	maxDepth := opts.MaxDepth
 	if maxDepth <= 0 {
 		maxDepth = defaultReindexMaxDepth
 	} else if maxDepth > maxReindexMaxDepth {
 		maxDepth = maxReindexMaxDepth
+	}
+	maxEntries := opts.MaxEntries
+	if maxEntries <= 0 || maxEntries > maxReindexEntries {
+		maxEntries = maxReindexEntries
 	}
 
 	var res ReindexResult
@@ -141,7 +222,7 @@ func (v *VFS) Reindex(ctx context.Context, st *store.Store, rootVFSPath string, 
 		if rErr != nil {
 			return res, rErr
 		}
-		cnt, skipped, wErr := v.reindexMountPrefix(ctx, st, b, cleanRoot, maxDepth)
+		cnt, skipped, wErr := v.reindexMountPrefix(ctx, st, b, cleanRoot, maxDepth, maxEntries, opts.PerDirDelay)
 		res.IndexedCount += cnt
 		res.SkippedVaults += skipped
 		return res, wErr
@@ -153,7 +234,7 @@ func (v *VFS) Reindex(ctx context.Context, st *store.Store, rootVFSPath string, 
 			res.SkippedVaults++
 			continue
 		}
-		cnt, skipped, wErr := v.reindexMountPrefix(ctx, st, b, b.Mount.VFSPath, maxDepth)
+		cnt, skipped, wErr := v.reindexMountPrefix(ctx, st, b, b.Mount.VFSPath, maxDepth, maxEntries, opts.PerDirDelay)
 		if wErr != nil {
 			return res, wErr
 		}
@@ -163,7 +244,48 @@ func (v *VFS) Reindex(ctx context.Context, st *store.Store, rootVFSPath string, 
 	return res, nil
 }
 
-func (v *VFS) reindexMountPrefix(ctx context.Context, st *store.Store, b MountBinding, startVFS string, maxDepth int) (int, int, error) {
+// UpsertDirIndexIncremental 在目录浏览热路径上顺带刷新该层目录的明文直接子项索引（严禁写入任何密区路径）。
+func (v *VFS) UpsertDirIndexIncremental(ctx context.Context, st *store.Store, dirVFS string, items []driver.Entry) error {
+	if v == nil || st == nil {
+		return nil
+	}
+	cleanDir := cleanVFSPath(dirVFS)
+	if cleanDir == "/" || v.isPathBlockedForIndex(cleanDir) {
+		return nil
+	}
+	b, _, err := v.Resolve(cleanDir)
+	if err != nil {
+		return nil
+	}
+	if v.isMountWholeEncrypted(b) {
+		return nil
+	}
+	safeEntries := make([]store.FileIndexEntry, 0, len(items))
+	for _, item := range items {
+		childPath := cleanVFSPath(stdpath.Join(cleanDir, item.Name))
+		if v.isPathBlockedForIndex(childPath) || hasCryptArtifactName(item.Name) {
+			continue
+		}
+		var modUnix int64
+		if !item.ModTime.IsZero() {
+			modUnix = item.ModTime.Unix()
+		}
+		sz := item.Size
+		if item.IsDir {
+			sz = 0
+		}
+		safeEntries = append(safeEntries, store.FileIndexEntry{
+			AccountID: b.Mount.AccountID,
+			VFSPath:   childPath,
+			Name:      item.Name,
+			Size:      sz,
+			MTime:     modUnix,
+		})
+	}
+	return st.ReplaceFileIndexDirChildren(ctx, b.Mount.AccountID, cleanDir, safeEntries)
+}
+
+func (v *VFS) reindexMountPrefix(ctx context.Context, st *store.Store, b MountBinding, startVFS string, maxDepth, maxEntries int, perDirDelay time.Duration) (int, int, error) {
 	type walkItem struct {
 		vfsPath string
 		depth   int
@@ -173,9 +295,18 @@ func (v *VFS) reindexMountPrefix(ctx context.Context, st *store.Store, b MountBi
 	entries := make([]store.FileIndexEntry, 0, 64)
 	skippedVaults := 0
 
-	for len(queue) > 0 {
+	for stepIdx := 0; len(queue) > 0; stepIdx++ {
 		if err := ctx.Err(); err != nil {
 			return 0, skippedVaults, err
+		}
+		if stepIdx > 0 && perDirDelay > 0 {
+			timer := time.NewTimer(perDirDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0, skippedVaults, ctx.Err()
+			case <-timer.C:
+			}
 		}
 		cur := queue[0]
 		queue = queue[1:]
@@ -204,21 +335,25 @@ func (v *VFS) reindexMountPrefix(ctx context.Context, st *store.Store, b MountBi
 			if !item.ModTime.IsZero() {
 				modUnix = item.ModTime.Unix()
 			}
+			sz := item.Size
+			if item.IsDir {
+				sz = 0
+			}
 			entries = append(entries, store.FileIndexEntry{
 				AccountID: b.Mount.AccountID,
 				VFSPath:   childPath,
 				Name:      item.Name,
-				Size:      item.Size,
+				Size:      sz,
 				MTime:     modUnix,
 			})
-			if len(entries) >= maxReindexEntries {
+			if len(entries) >= maxEntries {
 				break
 			}
 			if item.IsDir && cur.depth+1 < maxDepth {
 				queue = append(queue, walkItem{vfsPath: childPath, depth: cur.depth + 1})
 			}
 		}
-		if len(entries) >= maxReindexEntries {
+		if len(entries) >= maxEntries {
 			break
 		}
 	}
@@ -239,15 +374,21 @@ func (v *VFS) reindexMountPrefix(ctx context.Context, st *store.Store, b MountBi
 	return len(safeEntries), skippedVaults, nil
 }
 
-// Search 按作用域（dir/drive/all）并发调度原生驱动检索及本地 FTS5/缓存降级，孤立失败盘而不阻塞全局返回。
+// Search 按作用域（dir/drive/all）并发调度原生驱动检索及本地 FTS5/缓存降级，统一应用多维筛选与排序。
 func (v *VFS) Search(ctx context.Context, st *store.Store, req SearchRequest) (SearchResponse, error) {
 	scope := normalizeSearchScope(req.Scope)
 	query := strings.TrimSpace(req.Query)
+	if normCat, ok := NormalizeSearchCategory(req.Category); ok {
+		req.Category = normCat
+	}
+	if normSort, ok := NormalizeSearchSortBy(req.SortBy); ok {
+		req.SortBy = normSort
+	}
 	resp := SearchResponse{
 		Query: query,
 		Scope: scope,
 	}
-	if v == nil || query == "" {
+	if v == nil || (query == "" && !req.HasFilters()) {
 		return resp, nil
 	}
 
@@ -280,8 +421,8 @@ func (v *VFS) Search(ctx context.Context, st *store.Store, req SearchRequest) (S
 			tokens := splitTokensLower(query)
 			for _, b := range v.ListMounts() {
 				name := strings.TrimPrefix(b.Mount.VFSPath, "/")
-				if matchAllTokens(name, tokens) {
-					resp.Hits = append(resp.Hits, SearchHit{
+				if len(tokens) == 0 || matchAllTokens(name, tokens) {
+					hit := SearchHit{
 						MountPath: b.Mount.VFSPath,
 						AccountID: b.Mount.AccountID,
 						Driver:    b.Driver.DriverName(),
@@ -289,7 +430,10 @@ func (v *VFS) Search(ctx context.Context, st *store.Store, req SearchRequest) (S
 						VFSPath:   b.Mount.VFSPath,
 						IsDir:     true,
 						Source:    SearchSourceCache,
-					})
+					}
+					if matchesSearchFilters(hit, req) {
+						resp.Hits = append(resp.Hits, hit)
+					}
 				}
 				resp.Sources = append(resp.Sources, SearchSourceStatus{
 					MountPath: b.Mount.VFSPath,
@@ -360,7 +504,7 @@ func (v *VFS) Search(ctx context.Context, st *store.Store, req SearchRequest) (S
 			mountCtx, cancel := context.WithTimeout(ctx, perMountDelay)
 			defer cancel()
 
-			hits, status := v.searchSingleMount(ctx, mountCtx, st, target.binding, target.scopeVFS, target.cloudRoot, query, limit, target.allowEpheme)
+			hits, status := v.searchSingleMount(ctx, mountCtx, st, target.binding, target.scopeVFS, target.cloudRoot, req, limit, target.allowEpheme)
 			outcomes[i] = mountOutcome{hits: hits, status: status}
 		}(idx, tgt)
 	}
@@ -374,16 +518,63 @@ func (v *VFS) Search(ctx context.Context, st *store.Store, req SearchRequest) (S
 	sort.SliceStable(resp.Sources, func(i, j int) bool {
 		return resp.Sources[i].MountPath < resp.Sources[j].MountPath
 	})
-	sort.SliceStable(resp.Hits, func(i, j int) bool {
-		if resp.Hits[i].ModTime != resp.Hits[j].ModTime {
-			return resp.Hits[i].ModTime > resp.Hits[j].ModTime
-		}
-		return resp.Hits[i].VFSPath < resp.Hits[j].VFSPath
-	})
+	sortSearchHits(resp.Hits, req.SortBy)
 	if len(resp.Hits) > limit {
 		resp.Hits = resp.Hits[:limit]
 	}
 	return resp, nil
+}
+
+func matchesSearchFilters(hit SearchHit, req SearchRequest) bool {
+	if cat := strings.TrimSpace(req.Category); cat != "" {
+		if ClassifyFileCategory(hit.Name, hit.IsDir) != cat {
+			return false
+		}
+	}
+	if req.MinSize > 0 && hit.Size < req.MinSize {
+		return false
+	}
+	if req.MaxSize > 0 && hit.Size > req.MaxSize {
+		return false
+	}
+	if req.ModifiedAfter > 0 && hit.ModTime < req.ModifiedAfter {
+		return false
+	}
+	if req.ModifiedBefore > 0 && hit.ModTime > req.ModifiedBefore {
+		return false
+	}
+	return true
+}
+
+func sortSearchHits(hits []SearchHit, sortBy string) {
+	switch strings.ToLower(strings.TrimSpace(sortBy)) {
+	case "size":
+		sort.SliceStable(hits, func(i, j int) bool {
+			if hits[i].Size != hits[j].Size {
+				return hits[i].Size > hits[j].Size
+			}
+			if hits[i].ModTime != hits[j].ModTime {
+				return hits[i].ModTime > hits[j].ModTime
+			}
+			return hits[i].VFSPath < hits[j].VFSPath
+		})
+	case "name":
+		sort.SliceStable(hits, func(i, j int) bool {
+			li := strings.ToLower(hits[i].Name)
+			lj := strings.ToLower(hits[j].Name)
+			if li != lj {
+				return li < lj
+			}
+			return hits[i].VFSPath < hits[j].VFSPath
+		})
+	default:
+		sort.SliceStable(hits, func(i, j int) bool {
+			if hits[i].ModTime != hits[j].ModTime {
+				return hits[i].ModTime > hits[j].ModTime
+			}
+			return hits[i].VFSPath < hits[j].VFSPath
+		})
+	}
 }
 
 func (v *VFS) searchSingleMount(
@@ -393,10 +584,11 @@ func (v *VFS) searchSingleMount(
 	b MountBinding,
 	scopeVFS string,
 	cloudRoot string,
-	query string,
+	req SearchRequest,
 	limit int,
 	allowEphemeralVaultDir bool,
 ) ([]SearchHit, SearchSourceStatus) {
+	query := strings.TrimSpace(req.Query)
 	status := SearchSourceStatus{
 		MountPath: b.Mount.VFSPath,
 		AccountID: b.Mount.AccountID,
@@ -418,14 +610,14 @@ func (v *VFS) searchSingleMount(
 		tokens := splitTokensLower(query)
 		hits := make([]SearchHit, 0, len(entries))
 		for _, e := range entries {
-			if !matchAllTokens(e.Name, tokens) {
+			if len(tokens) > 0 && !matchAllTokens(e.Name, tokens) {
 				continue
 			}
 			var modUnix int64
 			if !e.ModTime.IsZero() {
 				modUnix = e.ModTime.Unix()
 			}
-			hits = append(hits, SearchHit{
+			hit := SearchHit{
 				MountPath: b.Mount.VFSPath,
 				AccountID: b.Mount.AccountID,
 				Driver:    b.Driver.DriverName(),
@@ -435,7 +627,11 @@ func (v *VFS) searchSingleMount(
 				ModTime:   modUnix,
 				IsDir:     e.IsDir,
 				Source:    SearchSourceCache,
-			})
+			}
+			if !matchesSearchFilters(hit, req) {
+				continue
+			}
+			hits = append(hits, hit)
 			if len(hits) >= limit {
 				break
 			}
@@ -452,54 +648,70 @@ func (v *VFS) searchSingleMount(
 		return nil, status
 	}
 
-	// 2. 尝试调用驱动原生 Searcher 接口（若为局部加密挂载，仅对其内部明文路径有效且对结果二次做密区过滤）。
+	// 2. 当存在关键词时，优先尝试驱动原生 Searcher 接口并对返回条目统一应用多维过滤（密区依然硬隔离）。
 	var nativeErr error
-	if searcher := resolveNativeSearcher(b.Driver); searcher != nil {
-		rawEntries, err := searcher.Search(mountCtx, cloudRoot, query, limit)
-		if err == nil {
-			hits := make([]SearchHit, 0, len(rawEntries))
-			for _, e := range rawEntries {
-				vfsPath, ok := cloudPathToVFSPath(b, cloudRoot, e.Path, e.Name)
-				if !ok || !isUnderVFSPrefix(vfsPath, scopeVFS) {
-					continue
-				}
-				if v.isPathBlockedForIndex(vfsPath) || hasCryptArtifactName(e.Name) {
-					continue
-				}
-				var modUnix int64
-				if !e.ModTime.IsZero() {
-					modUnix = e.ModTime.Unix()
-				}
-				hits = append(hits, SearchHit{
-					MountPath: b.Mount.VFSPath,
-					AccountID: b.Mount.AccountID,
-					Driver:    b.Driver.DriverName(),
-					Name:      ToWindowsName(e.Name),
-					VFSPath:   vfsPath,
-					Size:      e.Size,
-					ModTime:   modUnix,
-					IsDir:     e.IsDir,
-					Source:    SearchSourceNative,
-				})
-				if len(hits) >= limit {
-					break
-				}
+	if query != "" {
+		if searcher := resolveNativeSearcher(b.Driver); searcher != nil {
+			fetchLimit := limit
+			if req.HasFilters() && fetchLimit < maxSearchLimit {
+				fetchLimit = maxSearchLimit
 			}
-			status.Source = SearchSourceNative
-			return hits, status
+			rawEntries, err := searcher.Search(mountCtx, cloudRoot, query, fetchLimit)
+			if err == nil {
+				hits := make([]SearchHit, 0, len(rawEntries))
+				for _, e := range rawEntries {
+					vfsPath, ok := cloudPathToVFSPath(b, cloudRoot, e.Path, e.Name)
+					if !ok || !isUnderVFSPrefix(vfsPath, scopeVFS) {
+						continue
+					}
+					if v.isPathBlockedForIndex(vfsPath) || hasCryptArtifactName(e.Name) {
+						continue
+					}
+					var modUnix int64
+					if !e.ModTime.IsZero() {
+						modUnix = e.ModTime.Unix()
+					}
+					hit := SearchHit{
+						MountPath: b.Mount.VFSPath,
+						AccountID: b.Mount.AccountID,
+						Driver:    b.Driver.DriverName(),
+						Name:      ToWindowsName(e.Name),
+						VFSPath:   vfsPath,
+						Size:      e.Size,
+						ModTime:   modUnix,
+						IsDir:     e.IsDir,
+						Source:    SearchSourceNative,
+					}
+					if !matchesSearchFilters(hit, req) {
+						continue
+					}
+					hits = append(hits, hit)
+					if len(hits) >= limit {
+						break
+					}
+				}
+				status.Source = SearchSourceNative
+				return hits, status
+			}
+			nativeErr = err
 		}
-		nativeErr = err
 	}
 
-	// 3. 降级检索本地 FTS5 索引表（file_index_fts），使用未受远端超时取消的 parentCtx 并对返回记录二次过滤确保密区 0 泄漏。
+	// 3. 检索本地 FTS5 索引表（file_index_fts），直接利用 SQLite 多维过滤与排序并做二次密区隔离检查。
 	if st != nil {
 		localCtx, localCancel := context.WithTimeout(parentCtx, 2*time.Second)
 		indexedCnt, cntErr := st.CountFileIndexByAccount(localCtx, b.Mount.AccountID)
 		rows, sErr := st.SearchFileIndex(localCtx, store.FileIndexQuery{
-			Keyword:   query,
-			AccountID: b.Mount.AccountID,
-			Prefix:    scopeVFS,
-			Limit:     limit,
+			Keyword:        query,
+			AccountID:      b.Mount.AccountID,
+			Prefix:         scopeVFS,
+			Category:       req.Category,
+			MinSize:        req.MinSize,
+			MaxSize:        req.MaxSize,
+			ModifiedAfter:  req.ModifiedAfter,
+			ModifiedBefore: req.ModifiedBefore,
+			SortBy:         req.SortBy,
+			Limit:          limit,
 		})
 		localCancel()
 		if sErr == nil && (len(rows) > 0 || (cntErr == nil && indexedCnt > 0)) {
@@ -531,18 +743,21 @@ func (v *VFS) searchSingleMount(
 
 	// 4. 最终回退到内存目录缓存快照；若作用域为单目录且缓存为空，则枚举单层目录避免空手返回。
 	tokens := splitTokensLower(query)
-	cacheHits := v.searchMountDirCache(b, scopeVFS, tokens, limit)
+	cacheHits := v.searchMountDirCache(b, scopeVFS, tokens, req, limit)
 	if len(cacheHits) == 0 && scopeVFS != b.Mount.VFSPath && nativeErr == nil {
 		if listEntries, listErr := v.listCachedOrRemoteDir(mountCtx, scopeVFS); listErr == nil {
 			for _, e := range listEntries {
-				if v.isPathBlockedForIndex(e.Path) || hasCryptArtifactName(e.Name) || !matchAllTokens(e.Name, tokens) {
+				if v.isPathBlockedForIndex(e.Path) || hasCryptArtifactName(e.Name) {
+					continue
+				}
+				if len(tokens) > 0 && !matchAllTokens(e.Name, tokens) {
 					continue
 				}
 				var modUnix int64
 				if !e.ModTime.IsZero() {
 					modUnix = e.ModTime.Unix()
 				}
-				cacheHits = append(cacheHits, SearchHit{
+				hit := SearchHit{
 					MountPath: b.Mount.VFSPath,
 					AccountID: b.Mount.AccountID,
 					Driver:    b.Driver.DriverName(),
@@ -552,7 +767,11 @@ func (v *VFS) searchSingleMount(
 					ModTime:   modUnix,
 					IsDir:     e.IsDir,
 					Source:    SearchSourceCache,
-				})
+				}
+				if !matchesSearchFilters(hit, req) {
+					continue
+				}
+				cacheHits = append(cacheHits, hit)
 				if len(cacheHits) >= limit {
 					break
 				}
@@ -566,7 +785,7 @@ func (v *VFS) searchSingleMount(
 	if nativeErr != nil {
 		status.Degraded = true
 		status.Reason = nativeErr.Error()
-	} else {
+	} else if query != "" {
 		status.Degraded = true
 		status.Reason = "no_native_search_or_index"
 	}
@@ -577,8 +796,8 @@ func (v *VFS) listCachedOrRemoteDir(ctx context.Context, dirVFS string) ([]drive
 	return v.List(ctx, dirVFS)
 }
 
-func (v *VFS) searchMountDirCache(b MountBinding, scopeVFS string, tokens []string, limit int) []SearchHit {
-	if v == nil || v.cache == nil || len(tokens) == 0 {
+func (v *VFS) searchMountDirCache(b MountBinding, scopeVFS string, tokens []string, req SearchRequest, limit int) []SearchHit {
+	if v == nil || v.cache == nil || (len(tokens) == 0 && !req.HasFilters()) {
 		return nil
 	}
 	prefixKey := b.Mount.VFSPath + "::"
@@ -604,7 +823,10 @@ func (v *VFS) searchMountDirCache(b MountBinding, scopeVFS string, tokens []stri
 	var hits []SearchHit
 	for _, d := range dirs {
 		for _, e := range d.entries {
-			if !matchAllTokens(e.Name, tokens) || hasCryptArtifactName(e.Name) {
+			if hasCryptArtifactName(e.Name) {
+				continue
+			}
+			if len(tokens) > 0 && !matchAllTokens(e.Name, tokens) {
 				continue
 			}
 			vfsPath, ok := cloudPathToVFSPath(b, d.cloudDir, stdpath.Join(d.cloudDir, e.Name), e.Name)
@@ -615,7 +837,7 @@ func (v *VFS) searchMountDirCache(b MountBinding, scopeVFS string, tokens []stri
 			if !e.ModTime.IsZero() {
 				modUnix = e.ModTime.Unix()
 			}
-			hits = append(hits, SearchHit{
+			hit := SearchHit{
 				MountPath: b.Mount.VFSPath,
 				AccountID: b.Mount.AccountID,
 				Driver:    b.Driver.DriverName(),
@@ -625,7 +847,11 @@ func (v *VFS) searchMountDirCache(b MountBinding, scopeVFS string, tokens []stri
 				ModTime:   modUnix,
 				IsDir:     e.IsDir,
 				Source:    SearchSourceCache,
-			})
+			}
+			if !matchesSearchFilters(hit, req) {
+				continue
+			}
+			hits = append(hits, hit)
 			if len(hits) >= limit {
 				return hits
 			}

@@ -97,6 +97,30 @@ const oauthForm = reactive({
   clientSecret: ''
 })
 
+const s3Form = reactive({
+  endpoint: '',
+  bucket: '',
+  region: 'us-east-1',
+  accessKeyId: '',
+  secretAccessKey: '',
+  sessionToken: '',
+  customHost: '',
+  listVersion: 'v2',
+  forcePathStyle: false
+})
+
+const odForm = reactive({
+  region: 'global',
+  clientId: '',
+  clientSecret: '',
+  refreshToken: '',
+  redirectUri: 'http://localhost',
+  isSharepoint: false,
+  siteId: ''
+})
+
+const pkPlatform = ref<'android' | 'web' | 'pc'>('android')
+
 let pollTimer: number | null = null
 let copyResetTimer: number | null = null
 
@@ -192,6 +216,23 @@ function resetProviderState() {
   form.rawDevPayload = ''
   oauthForm.clientId = ''
   oauthForm.clientSecret = ''
+  s3Form.endpoint = ''
+  s3Form.bucket = ''
+  s3Form.region = 'us-east-1'
+  s3Form.accessKeyId = ''
+  s3Form.secretAccessKey = ''
+  s3Form.sessionToken = ''
+  s3Form.customHost = ''
+  s3Form.listVersion = 'v2'
+  s3Form.forcePathStyle = false
+  odForm.region = 'global'
+  odForm.clientId = ''
+  odForm.clientSecret = ''
+  odForm.refreshToken = ''
+  odForm.redirectUri = 'http://localhost'
+  odForm.isSharepoint = false
+  odForm.siteId = ''
+  pkPlatform.value = 'android'
 }
 
 function resetAll() {
@@ -610,6 +651,10 @@ async function submitPasswordLogin() {
   busy.value = true
   statusError.value = ''
   try {
+    const effectiveProxy = prov.needs_proxy
+      ? (form.useProxy ? form.proxy.trim() || undefined : undefined)
+      : (form.proxy.trim() || undefined)
+
     const res = await api.startDriveConnect({
       driver: prov.driver,
       method: 'password',
@@ -617,16 +662,102 @@ async function submitPasswordLogin() {
       password: form.password,
       label: form.label.trim() || undefined,
       root_dir: form.rootDir.trim() || '/',
-      proxy: form.proxy.trim() || undefined,
+      proxy: effectiveProxy,
+      use_proxy: prov.needs_proxy ? form.useProxy : undefined,
       enable_backup: prov.supports_backup_driver ? form.enableBackup : undefined,
       auto_mount: true,
-      profile: 'stream'
+      profile: 'stream',
+      addition: prov.driver === 'PikPak' ? { platform: pkPlatform.value } : undefined
     })
     if (res.state === 'confirmed') {
       handleConfirmedSession(res)
     }
   } catch (err) {
     statusError.value = err instanceof Error ? err.message : '账号密码登录失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function submitS3Config() {
+  const prov = selectedProvider.value
+  if (!prov || busy.value) return
+  if (
+    !s3Form.endpoint.trim() ||
+    !s3Form.bucket.trim() ||
+    !s3Form.accessKeyId.trim() ||
+    !s3Form.secretAccessKey.trim()
+  ) {
+    statusError.value = '请完整填写 S3 Endpoint、存储桶 Bucket、AccessKey ID 与 SecretAccessKey'
+    return
+  }
+  busy.value = true
+  statusError.value = ''
+  try {
+    const res = await api.startDriveConnect({
+      driver: prov.driver,
+      method: 's3_config',
+      label: form.label.trim() || undefined,
+      root_dir: form.rootDir.trim() || '/',
+      proxy: form.proxy.trim() || undefined,
+      auto_mount: true,
+      profile: 'stream',
+      addition: {
+        endpoint: s3Form.endpoint.trim(),
+        bucket: s3Form.bucket.trim(),
+        region: s3Form.region.trim() || 'us-east-1',
+        access_key_id: s3Form.accessKeyId.trim(),
+        secret_access_key: s3Form.secretAccessKey.trim(),
+        session_token: s3Form.sessionToken.trim() || undefined,
+        custom_host: s3Form.customHost.trim() || undefined,
+        list_object_version: s3Form.listVersion,
+        force_path_style: s3Form.forcePathStyle
+      }
+    })
+    if (res.state === 'confirmed') {
+      handleConfirmedSession(res)
+    }
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : '接入 S3 对象存储失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function submitOneDriveConfig() {
+  const prov = selectedProvider.value
+  if (!prov || busy.value) return
+  if (!odForm.clientId.trim() || !odForm.clientSecret.trim() || !odForm.refreshToken.trim()) {
+    statusError.value = '请完整填写 Client ID、Client Secret 与 Refresh Token'
+    return
+  }
+  busy.value = true
+  statusError.value = ''
+  try {
+    const res = await api.startDriveConnect({
+      driver: prov.driver,
+      method: 'onedrive_token',
+      label: form.label.trim() || undefined,
+      root_dir: form.rootDir.trim() || '/',
+      proxy: form.useProxy ? form.proxy.trim() || undefined : undefined,
+      use_proxy: form.useProxy,
+      auto_mount: true,
+      profile: 'stream',
+      addition: {
+        region: odForm.region,
+        client_id: odForm.clientId.trim(),
+        client_secret: odForm.clientSecret.trim(),
+        refresh_token: odForm.refreshToken.trim(),
+        redirect_uri: odForm.redirectUri.trim() || 'http://localhost',
+        is_sharepoint: odForm.isSharepoint,
+        site_id: odForm.isSharepoint ? odForm.siteId.trim() || undefined : undefined
+      }
+    })
+    if (res.state === 'confirmed') {
+      handleConfirmedSession(res)
+    }
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : '接入 OneDrive 失败'
   } finally {
     busy.value = false
   }
@@ -697,11 +828,11 @@ watch(
   () => form.useProxy,
   async (enabled) => {
     const prov = selectedProvider.value
-    if (!prov || !prov.needs_proxy || activeMethod.value !== 'oauth_browser') return
+    if (!prov || !prov.needs_proxy) return
     if (enabled) {
       await detectProxyForProvider(prov)
     }
-    if (hasAnyOAuthReady.value && !busy.value) {
+    if (activeMethod.value === 'oauth_browser' && hasAnyOAuthReady.value && !busy.value) {
       await startPrimaryFlow()
     }
   }
@@ -785,7 +916,7 @@ onUnmounted(() => {
         :aria-expanded="showExtended"
         @click="showExtended = !showExtended"
       >
-        <span>更多网盘（夸克 · UC · 阿里云盘 · 迅雷）</span>
+        <span>更多网盘与对象存储（夸克 · UC · 阿里云盘 · 迅雷 · OneDrive · PikPak · S3）</span>
         <ChevronUp v-if="showExtended" :size="16" :stroke-width="1.5" />
         <ChevronDown v-else :size="16" :stroke-width="1.5" />
       </button>
@@ -1103,6 +1234,41 @@ onUnmounted(() => {
             placeholder="请输入登录密码"
           />
         </div>
+        <div v-if="selectedProvider.driver === 'PikPak'" class="add-drive__field">
+          <label class="rp-label" for="add-pk-platform">客户端平台标识</label>
+          <select id="add-pk-platform" v-model="pkPlatform" class="rp-select">
+            <option value="android">Android (推荐)</option>
+            <option value="web">Web 网页端</option>
+            <option value="pc">PC 客户端</option>
+          </select>
+        </div>
+        <div v-if="selectedProvider.needs_proxy" class="add-drive__proxy-card">
+          <div class="add-drive__optin-row add-drive__optin-row--compact">
+            <div class="add-drive__optin-text">
+              <div class="add-drive__optin-title">使用代理连接 {{ selectedProvider.name }}</div>
+              <div class="rp-hint">
+                {{ form.useProxy ? '已开启代理通道，授权与读写均经代理出站' : '默认直连；若当前网络受限可开启' }}
+              </div>
+            </div>
+            <RpSwitch v-model="form.useProxy" :label="`使用代理连接 ${selectedProvider.name}`" />
+          </div>
+          <div v-if="form.useProxy" class="add-drive__proxy-inputs">
+            <div class="add-drive__proxy-header">
+              <span class="rp-label">代理地址</span>
+              <span v-if="proxyDetecting" class="rp-badge rp-badge--neutral">正在探测本机代理…</span>
+              <span v-else-if="proxyInfo?.found" class="rp-badge rp-badge--ok">
+                已探测 ({{ proxyInfo.latency_ms }}ms)
+              </span>
+            </div>
+            <input
+              v-model="form.proxy"
+              type="text"
+              class="rp-input"
+              placeholder="例如 http://127.0.0.1:7897 或 socks5://127.0.0.1:10808"
+              :aria-label="`${selectedProvider.name} 代理地址`"
+            />
+          </div>
+        </div>
         <button
           type="button"
           class="rp-btn rp-btn--primary add-drive__primary-cta"
@@ -1110,6 +1276,178 @@ onUnmounted(() => {
           @click="submitPasswordLogin"
         >
           立即登录并挂载
+        </button>
+      </div>
+
+      <!-- 方式 F：S3 兼容对象存储密钥接入 -->
+      <div v-else-if="activeMethod === 's3_config'" class="add-drive__panel add-drive__panel--left">
+        <div class="add-drive__field">
+          <label class="rp-label" for="add-s3-endpoint">服务端点 Endpoint URL</label>
+          <input
+            id="add-s3-endpoint"
+            v-model="s3Form.endpoint"
+            type="text"
+            class="rp-input add-drive__mono-input"
+            placeholder="https://xxx.r2.cloudflarestorage.com 或 http://127.0.0.1:9000"
+          />
+        </div>
+        <div class="add-drive__inline-form">
+          <div class="add-drive__field add-drive__field--grow">
+            <label class="rp-label" for="add-s3-bucket">存储桶 Bucket</label>
+            <input
+              id="add-s3-bucket"
+              v-model="s3Form.bucket"
+              type="text"
+              class="rp-input"
+              placeholder="例如 my-media-bucket"
+            />
+          </div>
+          <div class="add-drive__field add-drive__field--region">
+            <label class="rp-label" for="add-s3-region">Region</label>
+            <input
+              id="add-s3-region"
+              v-model="s3Form.region"
+              type="text"
+              class="rp-input"
+              placeholder="us-east-1 或 auto"
+            />
+          </div>
+        </div>
+        <div class="add-drive__field">
+          <label class="rp-label" for="add-s3-ak">AccessKey ID</label>
+          <input
+            id="add-s3-ak"
+            v-model="s3Form.accessKeyId"
+            type="text"
+            class="rp-input add-drive__mono-input"
+            placeholder="输入 AccessKey ID"
+            autocomplete="off"
+          />
+        </div>
+        <div class="add-drive__field">
+          <label class="rp-label" for="add-s3-sk">SecretAccessKey</label>
+          <input
+            id="add-s3-sk"
+            v-model="s3Form.secretAccessKey"
+            type="password"
+            class="rp-input add-drive__mono-input"
+            placeholder="输入 SecretAccessKey（加密存入保险箱）"
+            autocomplete="new-password"
+          />
+        </div>
+        <div class="add-drive__inline-form">
+          <div class="add-drive__field add-drive__field--grow">
+            <label class="rp-label" for="add-s3-listver">列举分页版本</label>
+            <select id="add-s3-listver" v-model="s3Form.listVersion" class="rp-select">
+              <option value="v2">ListObjects V2（推荐）</option>
+              <option value="v1">ListObjects V1（旧兼容网关）</option>
+            </select>
+          </div>
+        </div>
+        <div class="add-drive__optin-row">
+          <div class="add-drive__optin-text">
+            <div class="add-drive__optin-title">启用 Path-Style 访问路径</div>
+            <div class="rp-hint">MinIO、内网网关或自定义域建议开启</div>
+          </div>
+          <RpSwitch v-model="s3Form.forcePathStyle" label="启用 Path-Style 访问路径" />
+        </div>
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary add-drive__primary-cta"
+          :disabled="busy"
+          @click="submitS3Config"
+        >
+          加密保存并挂载 S3
+        </button>
+      </div>
+
+      <!-- 方式 G：Microsoft OneDrive OAuth 凭据接入 -->
+      <div v-else-if="activeMethod === 'onedrive_token'" class="add-drive__panel add-drive__panel--left">
+        <div class="add-drive__field">
+          <label class="rp-label" for="add-od-region">服务区域</label>
+          <select id="add-od-region" v-model="odForm.region" class="rp-select">
+            <option value="global">Global 国际版（个人 / Microsoft 365）</option>
+            <option value="cn">China 世纪互联</option>
+            <option value="us">US Government</option>
+            <option value="de">Germany</option>
+          </select>
+        </div>
+        <div class="add-drive__field">
+          <label class="rp-label" for="add-od-cid">应用 Client ID</label>
+          <input
+            id="add-od-cid"
+            v-model="odForm.clientId"
+            type="text"
+            class="rp-input add-drive__mono-input"
+            placeholder="输入自建 Entra ID 应用 Client ID"
+            autocomplete="off"
+          />
+        </div>
+        <div class="add-drive__field">
+          <label class="rp-label" for="add-od-csec">应用 Client Secret</label>
+          <input
+            id="add-od-csec"
+            v-model="odForm.clientSecret"
+            type="password"
+            class="rp-input add-drive__mono-input"
+            placeholder="输入应用 Client Secret（加密保存）"
+            autocomplete="new-password"
+          />
+        </div>
+        <div class="add-drive__field">
+          <label class="rp-label" for="add-od-rt">Refresh Token</label>
+          <textarea
+            id="add-od-rt"
+            v-model="odForm.refreshToken"
+            rows="3"
+            class="rp-input add-drive__textarea"
+            placeholder="粘贴有效的 OneDrive refresh_token"
+          />
+        </div>
+        <div class="add-drive__optin-row">
+          <div class="add-drive__optin-text">
+            <div class="add-drive__optin-title">连接 SharePoint 文档库</div>
+            <div class="rp-hint">仅访问 SharePoint 站点时开启并填写 Site ID</div>
+          </div>
+          <RpSwitch v-model="odForm.isSharepoint" label="连接 SharePoint 文档库" />
+        </div>
+        <div v-if="odForm.isSharepoint" class="add-drive__field">
+          <label class="rp-label" for="add-od-site">SharePoint Site ID</label>
+          <input
+            id="add-od-site"
+            v-model="odForm.siteId"
+            type="text"
+            class="rp-input add-drive__mono-input"
+            placeholder="输入 SharePoint Site ID"
+          />
+        </div>
+        <div class="add-drive__proxy-card">
+          <div class="add-drive__optin-row add-drive__optin-row--compact">
+            <div class="add-drive__optin-text">
+              <div class="add-drive__optin-title">使用代理连接 OneDrive</div>
+              <div class="rp-hint">
+                {{ form.useProxy ? '已开启代理通道，将通过指定代理访问 Graph API' : '默认直连；若国际版连接受限可开启' }}
+              </div>
+            </div>
+            <RpSwitch v-model="form.useProxy" label="使用代理连接 OneDrive" />
+          </div>
+          <div v-if="form.useProxy" class="add-drive__proxy-inputs">
+            <input
+              v-model="form.proxy"
+              type="text"
+              class="rp-input"
+              placeholder="例如 http://127.0.0.1:7897"
+              aria-label="OneDrive 代理地址"
+            />
+          </div>
+        </div>
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary add-drive__primary-cta"
+          :disabled="busy"
+          @click="submitOneDriveConfig"
+        >
+          验证并挂载 OneDrive
         </button>
       </div>
 
@@ -1664,6 +2002,16 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
+}
+
+.add-drive__field--grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.add-drive__field--region {
+  width: 9rem;
+  flex-shrink: 0;
 }
 
 .add-drive__inline-form {

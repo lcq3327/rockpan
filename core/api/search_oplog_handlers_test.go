@@ -662,3 +662,110 @@ func TestCrossDriveSearchAllAutoActivatesUnmountedConfiguredDrives(t *testing.T)
 		t.Fatalf("expected lazy drive indexed in FTS5 after global reindex, got %+v err=%v", ftsRows, err)
 	}
 }
+
+func TestSearchFacetFiltersAndIdleIncrementalIndexer(t *testing.T) {
+	srv, st, mgr, _ := setupS804SearchTestServer(t)
+	ctx := context.Background()
+
+	// 1. 添加一个普通明文盘 + 一个整盘私密保险箱盘
+	drvPlain := newS704MemDriver("acc-idx-plain", "OneDrive")
+	drvPlain.files["/影片"] = s704MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drvPlain.files["/影片/demo_4k.mp4"] = s704MemFile{
+		content: bytes.Repeat([]byte("a"), 2048),
+		modTime: time.Unix(1700008000, 0),
+	}
+	drvPlain.files["/notes.md"] = s704MemFile{
+		content: []byte("# hello"),
+		modTime: time.Unix(1700001000, 0),
+	}
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID: "acc-idx-plain", Driver: "Onedrive", Label: "自动索引盘", Status: "ok",
+	}, store.Credential{AccountID: "acc-idx-plain", Cipher: []byte("cipher"), Nonce: []byte("0123456789ab")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMount(ctx, store.Mount{
+		ID: "mnt-idx-plain", AccountID: "acc-idx-plain", VFSPath: "/idx-plain", Profile: vfs.ProfileStream,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.RegisterCustomDriver("acc-idx-plain", drvPlain)
+
+	// 整盘 Crypt 盘应被空闲索引完全跳过
+	drvVault := newS704MemDriver("acc-idx-vault", "WebDAV")
+	drvVault.files["/vault_movie.mp4"] = s704MemFile{content: []byte("vault"), modTime: time.Unix(1700009000, 0)}
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID: "acc-idx-vault", Driver: "WebDAV", Label: "私密全盘", Status: "ok",
+	}, store.Credential{AccountID: "acc-idx-vault", Cipher: []byte("cipher"), Nonce: []byte("0123456789ab")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMount(ctx, store.Mount{
+		ID: "mnt-idx-vault", AccountID: "acc-idx-vault", VFSPath: "/idx-vault", Profile: vfs.ProfileDocs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.RegisterCustomDriver("acc-idx-vault", drvVault)
+	if err := st.SetPref(ctx, prefCryptMountPrefix+"mnt-idx-vault", `{"enabled":true,"scope_prefix":""}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 手动触发单轮后台空闲增量索引
+	indexedCnt, err := srv.RunIdleIndexPass(ctx)
+	if err != nil {
+		t.Fatalf("RunIdleIndexPass failed: %v", err)
+	}
+	if indexedCnt < 2 {
+		t.Fatalf("expected >= 2 items indexed on plain drive, got %d", indexedCnt)
+	}
+	vaultCnt, _ := st.CountFileIndexByAccount(ctx, "acc-idx-vault")
+	if vaultCnt != 0 {
+		t.Fatalf("whole-encrypted vault must have 0 rows in index after idle pass, got %d", vaultCnt)
+	}
+
+	// 3. 验证 /api/search 多维筛选 + 纯筛选（无关键词）+ 非法参数拒绝
+	badRec := httptest.NewRecorder()
+	srv.routeAPI(badRec, httptest.NewRequest(http.MethodGet, "/api/search?category=bad_type", nil))
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid category expected 400, got %d", badRec.Code)
+	}
+
+	fltRec := httptest.NewRecorder()
+	srv.routeAPI(fltRec, httptest.NewRequest(http.MethodGet, "/api/search?category=video&min_size=1024&sort_by=size", nil))
+	if fltRec.Code != http.StatusOK {
+		t.Fatalf("filter-only /api/search failed: %d %s", fltRec.Code, fltRec.Body.String())
+	}
+	var fltResp SearchResponseDTO
+	if err := json.Unmarshal(fltRec.Body.Bytes(), &fltResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(fltResp.Hits) != 1 || fltResp.Hits[0].Name != "demo_4k.mp4" {
+		t.Fatalf("expected only demo_4k.mp4 from filter search, got %+v", fltResp.Hits)
+	}
+
+	// 4. 验证 /api/search/index-status 与 /api/search/index-config
+	stRec := httptest.NewRecorder()
+	srv.routeAPI(stRec, httptest.NewRequest(http.MethodGet, "/api/search/index-status", nil))
+	if stRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/search/index-status failed: %d %s", stRec.Code, stRec.Body.String())
+	}
+	var idxStatus SearchIndexStatusDTO
+	if err := json.Unmarshal(stRec.Body.Bytes(), &idxStatus); err != nil {
+		t.Fatal(err)
+	}
+	if !idxStatus.Config.Enabled || idxStatus.TotalIndexed < 2 {
+		t.Fatalf("unexpected search index status: %+v", idxStatus)
+	}
+
+	cfgRec := httptest.NewRecorder()
+	srv.routeAPI(cfgRec, httptest.NewRequest(http.MethodPost, "/api/search/index-config", bytes.NewBufferString(`{"enabled":false,"interval_minutes":60}`)))
+	if cfgRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/search/index-config failed: %d %s", cfgRec.Code, cfgRec.Body.String())
+	}
+	var nextCfg SearchIndexStatusDTO
+	_ = json.Unmarshal(cfgRec.Body.Bytes(), &nextCfg)
+	if nextCfg.Config.Enabled || nextCfg.Config.IntervalMinutes != 60 {
+		t.Fatalf("index config not updated cleanly: %+v", nextCfg.Config)
+	}
+	if skippedCnt, _ := srv.RunIdleIndexPass(ctx); skippedCnt != 0 {
+		t.Fatalf("disabled idle indexer should index 0 entries, got %d", skippedCnt)
+	}
+}

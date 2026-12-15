@@ -145,10 +145,140 @@ func (s *Store) CountFileIndexByAccount(ctx context.Context, accountID string) (
 	return count, nil
 }
 
-// SearchFileIndex 使用 FTS5 trigram（>=3 字符分词）或大小写不敏感 LIKE 回退（1~2 字符短词）检索本地明文索引。
+// CountFileIndexGroupedByAccount 按账号聚合统计 file_index_fts 当前索引条目数。
+func (s *Store) CountFileIndexGroupedByAccount(ctx context.Context) (map[string]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT account_id, COUNT(*) FROM file_index_fts GROUP BY account_id;`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int64)
+	for rows.Next() {
+		var acc string
+		var cnt int64
+		if err := rows.Scan(&acc, &cnt); err != nil {
+			return nil, err
+		}
+		out[acc] = cnt
+	}
+	return out, rows.Err()
+}
+
+// ReplaceFileIndexDirChildren 仅原子替换指定目录前缀的直接子项，完整保留更深层级子目录的既有索引。
+func (s *Store) ReplaceFileIndexDirChildren(ctx context.Context, accountID, dirPrefix string, entries []FileIndexEntry) error {
+	cleanPrefix := normalizeIndexVFSPath(dirPrefix)
+	if cleanPrefix == "" {
+		cleanPrefix = "/"
+	}
+	accountID = strings.TrimSpace(accountID)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var childPat, nestedPat string
+	if cleanPrefix == "/" {
+		childPat = "/%"
+		nestedPat = "/%/%"
+	} else {
+		esc := escapeLikePattern(cleanPrefix)
+		childPat = esc + "/%"
+		nestedPat = esc + "/%/%"
+	}
+
+	var delConds []string
+	var delArgs []any
+	if accountID != "" {
+		delConds = append(delConds, `account_id = ?`)
+		delArgs = append(delArgs, accountID)
+	}
+	delConds = append(delConds, `vfs_path LIKE ? ESCAPE '\'`, `vfs_path NOT LIKE ? ESCAPE '\'`)
+	delArgs = append(delArgs, childPat, nestedPat)
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM file_index_fts WHERE `+strings.Join(delConds, ` AND `)+`;`, delArgs...); err != nil {
+		return err
+	}
+
+	if len(entries) > 0 {
+		insStmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO file_index_fts(account_id, vfs_path, name, ext, size, mtime)
+			VALUES (?, ?, ?, ?, ?, ?);
+		`)
+		if err != nil {
+			return err
+		}
+		defer insStmt.Close()
+
+		seen := make(map[string]struct{}, len(entries))
+		for _, raw := range entries {
+			entry := normalizeFileIndexEntry(raw)
+			if entry.VFSPath == "" || entry.Name == "" || entry.VFSPath == cleanPrefix {
+				continue
+			}
+			if path.Dir(entry.VFSPath) != cleanPrefix {
+				continue
+			}
+			if accountID != "" && entry.AccountID == "" {
+				entry.AccountID = accountID
+			}
+			key := entry.AccountID + "\x00" + entry.VFSPath
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			if _, err := insStmt.ExecContext(ctx, entry.AccountID, entry.VFSPath, entry.Name, entry.Ext, entry.Size, entry.MTime); err != nil {
+				return err
+			}
+		}
+	}
+
+	return tx.Commit()
+}
+
+var categoryExtGroups = map[string][]string{
+	"video":   {"mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "ts", "m2ts", "rmvb", "m4v"},
+	"audio":   {"mp3", "flac", "wav", "aac", "ogg", "m4a", "ape", "opus", "wma"},
+	"image":   {"jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "heic", "avif", "tiff"},
+	"doc":     {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "json", "yaml", "yml", "epub"},
+	"archive": {"zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "iso"},
+}
+
+func appendCategoryCondition(conds *[]string, args *[]any, rawCat string) {
+	cat := strings.ToLower(strings.TrimSpace(rawCat))
+	switch cat {
+	case "":
+		return
+	case "folder", "dir":
+		*conds = append(*conds, `(ext = '' AND size = 0)`)
+	case "other":
+		var placeholders []string
+		for _, group := range []string{"video", "audio", "image", "doc", "archive"} {
+			for _, ext := range categoryExtGroups[group] {
+				placeholders = append(placeholders, `?`)
+				*args = append(*args, ext)
+			}
+		}
+		*conds = append(*conds, `NOT (ext = '' AND size = 0) AND ext NOT IN (`+strings.Join(placeholders, `,`)+`)`)
+	default:
+		exts, ok := categoryExtGroups[cat]
+		if !ok || len(exts) == 0 {
+			return
+		}
+		placeholders := make([]string, len(exts))
+		for i, ext := range exts {
+			placeholders[i] = `?`
+			*args = append(*args, ext)
+		}
+		*conds = append(*conds, `ext IN (`+strings.Join(placeholders, `,`)+`)`)
+	}
+}
+
+// SearchFileIndex 使用 FTS5 trigram（>=3 字符分词）或 LIKE 回退结合类型/体积/时间过滤条件检索本地明文索引。
 func (s *Store) SearchFileIndex(ctx context.Context, q FileIndexQuery) ([]FileIndexEntry, error) {
 	tokens := splitSearchTokens(q.Keyword)
-	if len(tokens) == 0 {
+	if len(tokens) == 0 && !q.HasFilters() {
 		return nil, nil
 	}
 
@@ -171,20 +301,53 @@ func (s *Store) SearchFileIndex(ctx context.Context, q FileIndexQuery) ([]FileIn
 		args = append(args, prefix, escapeLikePattern(prefix)+`/%`)
 	}
 
-	if allTokensAtLeast3Runes(tokens) {
-		ftsExpr := buildFTS5MatchExpr(tokens)
-		conds = append(conds, `file_index_fts MATCH ?`)
-		args = append(args, ftsExpr)
-	} else {
-		for _, tok := range tokens {
-			pat := `%` + escapeLikePattern(strings.ToLower(tok)) + `%`
-			conds = append(conds, `(LOWER(name) LIKE ? ESCAPE '\' OR LOWER(vfs_path) LIKE ? ESCAPE '\')`)
-			args = append(args, pat, pat)
+	if len(tokens) > 0 {
+		if allTokensAtLeast3Runes(tokens) {
+			ftsExpr := buildFTS5MatchExpr(tokens)
+			conds = append(conds, `file_index_fts MATCH ?`)
+			args = append(args, ftsExpr)
+		} else {
+			for _, tok := range tokens {
+				pat := `%` + escapeLikePattern(strings.ToLower(tok)) + `%`
+				conds = append(conds, `(LOWER(name) LIKE ? ESCAPE '\' OR LOWER(vfs_path) LIKE ? ESCAPE '\')`)
+				args = append(args, pat, pat)
+			}
 		}
 	}
 
-	query := `SELECT account_id, vfs_path, name, ext, size, mtime FROM file_index_fts WHERE ` +
-		strings.Join(conds, ` AND `) + ` ORDER BY mtime DESC, vfs_path ASC LIMIT ?;`
+	if q.MinSize > 0 {
+		conds = append(conds, `size >= ?`)
+		args = append(args, q.MinSize)
+	}
+	if q.MaxSize > 0 {
+		conds = append(conds, `size <= ?`)
+		args = append(args, q.MaxSize)
+	}
+	if q.ModifiedAfter > 0 {
+		conds = append(conds, `mtime >= ?`)
+		args = append(args, q.ModifiedAfter)
+	}
+	if q.ModifiedBefore > 0 {
+		conds = append(conds, `mtime <= ?`)
+		args = append(args, q.ModifiedBefore)
+	}
+	appendCategoryCondition(&conds, &args, q.Category)
+
+	whereSQL := ""
+	if len(conds) > 0 {
+		whereSQL = ` WHERE ` + strings.Join(conds, ` AND `)
+	}
+
+	orderSQL := ` ORDER BY mtime DESC, vfs_path ASC`
+	switch strings.ToLower(strings.TrimSpace(q.SortBy)) {
+	case "size":
+		orderSQL = ` ORDER BY size DESC, mtime DESC, vfs_path ASC`
+	case "name":
+		orderSQL = ` ORDER BY LOWER(name) ASC, vfs_path ASC`
+	}
+
+	query := `SELECT account_id, vfs_path, name, ext, size, mtime FROM file_index_fts` +
+		whereSQL + orderSQL + ` LIMIT ?;`
 	args = append(args, limit)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)

@@ -4883,7 +4883,7 @@ func TestDriveConnectEngineAndNativeWebView2HttpOnlyCapture(t *testing.T) {
 	if err := json.Unmarshal(catRaw, &catOut); err != nil {
 		t.Fatalf("解析 catalog 失败: %v", err)
 	}
-	if len(catOut.Primary) != 5 || len(catOut.Extended) != 4 || catOut.DeveloperMode {
+	if len(catOut.Primary) != 5 || len(catOut.Extended) != 7 || catOut.DeveloperMode {
 		t.Fatalf("catalog 梯队或默认开发者模式异常: primary=%d extended=%d dev=%v", len(catOut.Primary), len(catOut.Extended), catOut.DeveloperMode)
 	}
 	for _, p := range append(catOut.Primary, catOut.Extended...) {

@@ -59,12 +59,23 @@ type FileIndexEntry struct {
 	MTime     int64  `json:"mtime"`
 }
 
-// FileIndexQuery 定义对 file_index_fts 执行关键词检索的作用域与分页参数。
+// FileIndexQuery 定义对 file_index_fts 执行关键词检索的作用域、多维过滤与排序参数。
 type FileIndexQuery struct {
-	Keyword   string `json:"keyword"`
-	AccountID string `json:"account_id,omitempty"`
-	Prefix    string `json:"prefix,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
+	Keyword        string `json:"keyword"`
+	AccountID      string `json:"account_id,omitempty"`
+	Prefix         string `json:"prefix,omitempty"`
+	Category       string `json:"category,omitempty"` // folder | video | audio | image | doc | archive | other
+	MinSize        int64  `json:"min_size,omitempty"`
+	MaxSize        int64  `json:"max_size,omitempty"`
+	ModifiedAfter  int64  `json:"modified_after,omitempty"`
+	ModifiedBefore int64  `json:"modified_before,omitempty"`
+	SortBy         string `json:"sort_by,omitempty"` // mtime | size | name
+	Limit          int    `json:"limit,omitempty"`
+}
+
+// HasFilters 返回检索条件是否包含文件类型、体积区间或时间范围等非关键词过滤项。
+func (q FileIndexQuery) HasFilters() bool {
+	return q.Category != "" || q.MinSize > 0 || q.MaxSize > 0 || q.ModifiedAfter > 0 || q.ModifiedBefore > 0
 }
 
 // PruneResult 汇总定时日志清理删除的记录数。

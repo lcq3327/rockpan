@@ -17,12 +17,14 @@ import {
   LayoutGrid,
   List,
   ListChecks,
+  Lock,
   MoreHorizontal,
   Plus,
   Scissors,
   Settings,
   Square,
   Trash2,
+  Unlock,
   Upload,
   X
 } from 'lucide-vue-next'
@@ -49,9 +51,11 @@ withDefaults(
     disabledReasonFor: (
       op: 'mkdir' | 'create_file' | 'upload' | 'rename' | 'move' | 'delete' | 'paste'
     ) => string
+    cryptMigrateAction?: 'encrypt_in' | 'decrypt_out' | ''
     toolbarLabelPrefix?: string
   }>(),
   {
+    cryptMigrateAction: '',
     toolbarLabelPrefix: ''
   }
 )
@@ -68,6 +72,7 @@ const emit = defineEmits<{
   copy: []
   cut: []
   move: []
+  cryptMigrate: []
   rename: []
   delete: []
   properties: []
@@ -198,6 +203,22 @@ onUnmounted(() => {
       >
         <FolderInput :size="14" :stroke-width="1.7" />
         <span>移动</span>
+      </button>
+
+      <button
+        v-if="cryptMigrateAction"
+        type="button"
+        class="rp-btn rp-btn--ghost rp-btn--sm"
+        :title="
+          cryptMigrateAction === 'encrypt_in'
+            ? '将所选明文加密迁入私密保险箱'
+            : '从私密保险箱解密导出到明文目录'
+        "
+        @click="emit('cryptMigrate')"
+      >
+        <Lock v-if="cryptMigrateAction === 'encrypt_in'" :size="14" :stroke-width="1.7" />
+        <Unlock v-else :size="14" :stroke-width="1.7" />
+        <span>{{ cryptMigrateAction === 'encrypt_in' ? '迁入保险箱' : '解密导出' }}</span>
       </button>
 
       <button

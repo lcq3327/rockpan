@@ -18,8 +18,12 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
+	"github.com/lcq3327/rockpan/core/driver/onedrive"
+	"github.com/lcq3327/rockpan/core/driver/pikpak"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
+	"github.com/lcq3327/rockpan/core/driver/s3"
 	"github.com/lcq3327/rockpan/core/driver/thunder"
+	"github.com/lcq3327/rockpan/core/driver/webdav"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/errs"
@@ -744,7 +748,7 @@ func applyRootDirToAddition(driverName, rootDir string, addition map[string]any)
 		return
 	}
 	switch driverName {
-	case baidu.DriverName:
+	case baidu.DriverName, s3.DriverName, onedrive.DriverName, webdav.DriverName:
 		if cur, _ := addition["root_folder_path"].(string); strings.TrimSpace(cur) == "" {
 			addition["root_folder_path"] = norm
 		}
@@ -993,6 +997,45 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 			PrimaryHint:     "应用内自动加载迅雷官方二维码，手机「迅雷 App」扫码即完成绑定",
 			FallbackMethods: appendDevFallback([]DriveConnectMethodOption{{Method: "password", Label: "账号密码登录", Hint: "输入迅雷手机号/账号与密码直登"}}),
 			SupportsRootDir: true,
+		},
+		{
+			Driver:              onedrive.DriverName,
+			Name:                "OneDrive",
+			Tier:                "extended",
+			Tagline:             "支持 Microsoft OneDrive 国际版、世纪互联与 SharePoint",
+			PrimaryMethod:       "onedrive_token",
+			PrimaryLabel:        "OAuth 凭据接入",
+			PrimaryHint:         "使用自建 Microsoft Entra ID 应用凭据与 refresh_token 安全挂载",
+			FallbackMethods:     appendDevFallback(nil),
+			NeedsProxy:          true,
+			RequiresOnlineOptIn: false,
+			SupportsRootDir:     true,
+		},
+		{
+			Driver:              pikpak.DriverName,
+			Name:                "PikPak 云盘",
+			Tier:                "extended",
+			Tagline:             "海外高速云存储，支持独立代理通道",
+			PrimaryMethod:       "password",
+			PrimaryLabel:        "账号密码登录",
+			PrimaryHint:         "输入 PikPak 邮箱/手机号与登录密码挂载（可按需开启代理）",
+			FallbackMethods:     appendDevFallback(nil),
+			NeedsProxy:          true,
+			RequiresOnlineOptIn: false,
+			SupportsRootDir:     true,
+		},
+		{
+			Driver:              s3.DriverName,
+			Name:                "S3 对象存储",
+			Tier:                "extended",
+			Tagline:             "兼容 Cloudflare R2 / MinIO / 阿里云 OSS / AWS S3",
+			PrimaryMethod:       "s3_config",
+			PrimaryLabel:        "密钥配置接入",
+			PrimaryHint:         "填写 Endpoint、存储桶 Bucket 与 AccessKey 安全接入本机中继",
+			FallbackMethods:     appendDevFallback(nil),
+			NeedsProxy:          false,
+			RequiresOnlineOptIn: false,
+			SupportsRootDir:     true,
 		},
 	}
 
@@ -1284,19 +1327,38 @@ func (s *Server) handleDriveConnectStart(w http.ResponseWriter, r *http.Request)
 			writeJSONError(w, http.StatusBadRequest, "请输入账号与密码")
 			return
 		}
-		addMap := map[string]any{
-			"login_type": "password",
-			"username":   user,
-			"password":   pwd,
+		var addMap map[string]any
+		if drvName == pikpak.DriverName {
+			plat := "android"
+			if pVal, ok := req.Addition["platform"].(string); ok && strings.TrimSpace(pVal) != "" {
+				plat = strings.TrimSpace(pVal)
+			}
+			addMap = map[string]any{
+				"username":           user,
+				"password":           pwd,
+				"platform":           plat,
+				"disable_media_link": true,
+				"skip_verification":  false,
+			}
+		} else {
+			addMap = map[string]any{
+				"login_type": "password",
+				"username":   user,
+				"password":   pwd,
+			}
+			if drvName == cloud189.PrimaryDriverName {
+				addMap["type"] = "personal"
+			}
 		}
-		if drvName == cloud189.PrimaryDriverName {
-			addMap["type"] = "personal"
+		proxyVal := strings.TrimSpace(req.Proxy)
+		if req.UseProxy != nil && !*req.UseProxy {
+			proxyVal = ""
 		}
 		accID, mounted, msg, sealErr := s.sealAndMountAccount(ctx, sealAccountParams{
 			DriverName:   drvName,
 			Label:        req.Label,
 			LoginHint:    maskPhoneHint(user),
-			ProxyURL:     strings.TrimSpace(req.Proxy),
+			ProxyURL:     proxyVal,
 			UseOnlineAPI: req.UseOnlineAPI,
 			EnableBackup: enableBackup,
 			AutoMount:    autoMount,
@@ -1314,6 +1376,125 @@ func (s *Server) handleDriveConnectStart(w http.ResponseWriter, r *http.Request)
 			Kind:          "direct",
 			Driver:        drvName,
 			Method:        "password",
+			State:         "confirmed",
+			Message:       msg,
+			RootDir:       normRootDir,
+			AccountID:     accID,
+			MountedLetter: mounted,
+		})
+
+	case "s3_config":
+		if drvName != s3.DriverName {
+			writeJSONError(w, http.StatusBadRequest, "s3_config 仅适用于 S3 对象存储")
+			return
+		}
+		if len(req.Addition) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "请填写 S3 服务端点、Bucket 与密钥参数")
+			return
+		}
+		addMap := make(map[string]any)
+		for _, k := range []string{
+			"endpoint",
+			"bucket",
+			"region",
+			"access_key_id",
+			"secret_access_key",
+			"session_token",
+			"custom_host",
+			"list_object_version",
+			"root_folder_path",
+		} {
+			if v, exists := req.Addition[k]; exists && v != nil {
+				addMap[k] = v
+			}
+		}
+		if v, exists := req.Addition["force_path_style"]; exists {
+			addMap["force_path_style"] = v
+		}
+		hint := ""
+		if bkt, _ := addMap["bucket"].(string); strings.TrimSpace(bkt) != "" {
+			hint = strings.TrimSpace(bkt)
+		}
+		accID, mounted, msg, sealErr := s.sealAndMountAccount(ctx, sealAccountParams{
+			DriverName:   drvName,
+			Label:        req.Label,
+			LoginHint:    hint,
+			ProxyURL:     strings.TrimSpace(req.Proxy),
+			UseOnlineAPI: false,
+			EnableBackup: enableBackup,
+			AutoMount:    autoMount,
+			Letter:       strings.TrimSpace(req.Letter),
+			Profile:      profile,
+			RootDir:      normRootDir,
+			Addition:     addMap,
+		})
+		if sealErr != nil {
+			writeJSONError(w, http.StatusBadRequest, vault.Redact(sealErr.Error()))
+			return
+		}
+		writeJSON(w, http.StatusOK, DriveConnectSessionDTO{
+			ConnectID:     "direct-" + accID,
+			Kind:          "direct",
+			Driver:        drvName,
+			Method:        "s3_config",
+			State:         "confirmed",
+			Message:       msg,
+			RootDir:       normRootDir,
+			AccountID:     accID,
+			MountedLetter: mounted,
+		})
+
+	case "onedrive_token":
+		if drvName != onedrive.DriverName {
+			writeJSONError(w, http.StatusBadRequest, "onedrive_token 仅适用于 OneDrive")
+			return
+		}
+		if len(req.Addition) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "请填写 OneDrive Client ID、Client Secret 与 Refresh Token")
+			return
+		}
+		addMap := make(map[string]any)
+		for _, k := range []string{
+			"region",
+			"client_id",
+			"client_secret",
+			"refresh_token",
+			"redirect_uri",
+			"site_id",
+			"root_folder_path",
+		} {
+			if v, exists := req.Addition[k]; exists && v != nil {
+				addMap[k] = v
+			}
+		}
+		if v, exists := req.Addition["is_sharepoint"]; exists {
+			addMap["is_sharepoint"] = v
+		}
+		proxyVal := strings.TrimSpace(req.Proxy)
+		if req.UseProxy != nil && !*req.UseProxy {
+			proxyVal = ""
+		}
+		accID, mounted, msg, sealErr := s.sealAndMountAccount(ctx, sealAccountParams{
+			DriverName:   drvName,
+			Label:        req.Label,
+			ProxyURL:     proxyVal,
+			UseOnlineAPI: false,
+			EnableBackup: enableBackup,
+			AutoMount:    autoMount,
+			Letter:       strings.TrimSpace(req.Letter),
+			Profile:      profile,
+			RootDir:      normRootDir,
+			Addition:     addMap,
+		})
+		if sealErr != nil {
+			writeJSONError(w, http.StatusBadRequest, vault.Redact(sealErr.Error()))
+			return
+		}
+		writeJSON(w, http.StatusOK, DriveConnectSessionDTO{
+			ConnectID:     "direct-" + accID,
+			Kind:          "direct",
+			Driver:        drvName,
+			Method:        "onedrive_token",
 			State:         "confirmed",
 			Message:       msg,
 			RootDir:       normRootDir,
@@ -1531,7 +1712,7 @@ func (s *Server) applyAccountRootDirIfNeeded(ctx context.Context, accountID, roo
 		return
 	}
 	fieldName := "root_folder_id"
-	if acc.Driver == baidu.DriverName {
+	if acc.Driver == baidu.DriverName || acc.Driver == s3.DriverName || acc.Driver == onedrive.DriverName || acc.Driver == webdav.DriverName {
 		fieldName = "root_folder_path"
 	}
 	if cur, _ := addMap[fieldName].(string); cur == norm {

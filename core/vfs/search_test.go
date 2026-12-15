@@ -301,3 +301,88 @@ func TestCrossDriveSearchTimeoutDegradesGracefully(t *testing.T) {
 		t.Fatalf("expected /dav cache fallback, got %+v", sourcesByMount["/dav"])
 	}
 }
+
+func TestSearchFacetFiltersAndIncrementalDirUpsert(t *testing.T) {
+	ctx := context.Background()
+	st := openTestVFSStore(t)
+	v := New(Config{StagingDir: t.TempDir()})
+
+	inner := &mockSearchBaseDriver{
+		accountID: "acc-media",
+		name:      "OneDrive",
+		dirs: map[string][]driver.Entry{
+			"/": {
+				{Name: "movie_hd.mp4", Path: "/movie_hd.mp4", Size: 200 * 1024 * 1024, ModTime: time.Unix(1700002000, 0)},
+				{Name: "notes.md", Path: "/notes.md", Size: 1024, ModTime: time.Unix(1700003000, 0)},
+				{Name: "私密保险箱", Path: "/私密保险箱", IsDir: true, ModTime: time.Unix(1700001000, 0)},
+			},
+			"/私密保险箱": {
+				{Name: "secret.mp4", Path: "/私密保险箱/secret.mp4", Size: 300 * 1024 * 1024, ModTime: time.Unix(1700004000, 0)},
+			},
+		},
+	}
+	scopedCrypt, err := NewCryptDriver(inner, CryptOptions{
+		Passphrase:  "vault_test_key_123",
+		Salt:        []byte("0123456789abcdef"),
+		ScopePrefix: "/私密保险箱",
+		KDF:         CryptKDFParams{Time: 1, MemoryKiB: 8 * 1024, Threads: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Mount(store.Mount{ID: "m-med", AccountID: "acc-media", VFSPath: "/od", Profile: ProfileStream}, scopedCrypt); err != nil {
+		t.Fatal(err)
+	}
+
+	// 预先存在更深层子目录索引，验证 UpsertDirIndexIncremental 不会清除子目录索引且绝不写入密区。
+	if err := st.UpsertFileIndexEntries(ctx, []store.FileIndexEntry{
+		{AccountID: "acc-media", VFSPath: "/od/归档/deep_clip.mkv", Name: "deep_clip.mkv", Size: 600 * 1024 * 1024, MTime: 1700005000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rootEntries, err := v.List(ctx, "/od")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.UpsertDirIndexIncremental(ctx, st, "/od", rootEntries); err != nil {
+		t.Fatalf("UpsertDirIndexIncremental(/od) failed: %v", err)
+	}
+	// 尝试增量写入密区必须直接忽略（0 密文写入）
+	_ = v.UpsertDirIndexIncremental(ctx, st, "/od/私密保险箱", []driver.Entry{
+		{Name: "leaked_movie.mp4", Path: "/od/私密保险箱/leaked_movie.mp4", Size: 500 * 1024 * 1024, ModTime: time.Unix(1700009000, 0)},
+	})
+
+	// 1. 纯筛选（空关键词）按 video + MinSize >= 100MiB + SortBy=size
+	resp, err := v.Search(ctx, st, SearchRequest{
+		Scope:    SearchScopeAll,
+		Category: "video",
+		MinSize:  100 * 1024 * 1024,
+		SortBy:   "size",
+	})
+	if err != nil {
+		t.Fatalf("Search(filter-only) failed: %v", err)
+	}
+	if len(resp.Hits) != 2 || resp.Hits[0].Name != "deep_clip.mkv" || resp.Hits[1].Name != "movie_hd.mp4" {
+		t.Fatalf("unexpected filter-only hits (must include deep_clip & movie_hd, exclude vault): %+v", resp.Hits)
+	}
+
+	// 2. ModifiedAfter + doc 过滤
+	docResp, err := v.Search(ctx, st, SearchRequest{
+		Scope:         SearchScopeAll,
+		Category:      "doc",
+		ModifiedAfter: 1700002500,
+	})
+	if err != nil || len(docResp.Hits) != 1 || docResp.Hits[0].Name != "notes.md" {
+		t.Fatalf("unexpected doc+time hits: %+v err=%v", docResp.Hits, err)
+	}
+
+	// 3. ReindexWithOptions 受条目上限与每目录节流约束正常运行，并跳过密区目录
+	rx, err := v.ReindexWithOptions(ctx, st, "/od", ReindexOptions{MaxDepth: 2, MaxEntries: 10, PerDirDelay: time.Millisecond})
+	if err != nil || rx.IndexedCount != 2 || rx.SkippedVaults == 0 {
+		t.Fatalf("ReindexWithOptions(skip vault) 异常: %+v err=%v", rx, err)
+	}
+	rxCap, err := v.ReindexWithOptions(ctx, st, "/od", ReindexOptions{MaxDepth: 2, MaxEntries: 1, PerDirDelay: time.Millisecond})
+	if err != nil || rxCap.IndexedCount != 1 {
+		t.Fatalf("ReindexWithOptions(MaxEntries=1) 异常: %+v err=%v", rxCap, err)
+	}
+}

@@ -121,6 +121,72 @@ func TestFileIndexFTSTrigramAndShortFallback(t *testing.T) {
 	}
 }
 
+func TestFileIndexFacetFiltersAndIncrementalDirReplace(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStoreS704(t)
+
+	err := st.UpsertFileIndexEntries(ctx, []FileIndexEntry{
+		{AccountID: "acc-1", VFSPath: "/root/movie.mp4", Name: "movie.mp4", Size: 200 * 1024 * 1024, MTime: 1700002000},
+		{AccountID: "acc-1", VFSPath: "/root/clip.webm", Name: "clip.webm", Size: 5 * 1024 * 1024, MTime: 1700001000},
+		{AccountID: "acc-1", VFSPath: "/root/photo.png", Name: "photo.png", Size: 2 * 1024 * 1024, MTime: 1700003000},
+		{AccountID: "acc-1", VFSPath: "/root/sub", Name: "sub", Size: 0, MTime: 1700000500},
+		{AccountID: "acc-1", VFSPath: "/root/sub/nested_video.mkv", Name: "nested_video.mkv", Size: 500 * 1024 * 1024, MTime: 1700004000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 纯筛选（空关键词）按 video + 大小区间 + 体积降序查询
+	vidHits, err := st.SearchFileIndex(ctx, FileIndexQuery{
+		AccountID: "acc-1",
+		Category:  "video",
+		MinSize:   100 * 1024 * 1024,
+		SortBy:    "size",
+	})
+	if err != nil {
+		t.Fatalf("filter-only video search failed: %v", err)
+	}
+	if len(vidHits) != 2 || vidHits[0].Name != "nested_video.mkv" || vidHits[1].Name != "movie.mp4" {
+		t.Fatalf("unexpected video filter hits: %+v", vidHits)
+	}
+
+	// 2. ModifiedAfter 时间筛选
+	timeHits, err := st.SearchFileIndex(ctx, FileIndexQuery{
+		AccountID:     "acc-1",
+		ModifiedAfter: 1700002500,
+	})
+	if err != nil || len(timeHits) != 2 {
+		t.Fatalf("expected 2 entries with mtime >= 1700002500, got %+v err=%v", timeHits, err)
+	}
+
+	// 3. ReplaceFileIndexDirChildren 只更新 /root 直接子项，严禁破坏 /root/sub/nested_video.mkv
+	err = st.ReplaceFileIndexDirChildren(ctx, "acc-1", "/root", []FileIndexEntry{
+		{AccountID: "acc-1", VFSPath: "/root/fresh.mp4", Name: "fresh.mp4", Size: 1024, MTime: 1700005000},
+		{AccountID: "acc-1", VFSPath: "/root/sub", Name: "sub", Size: 0, MTime: 1700000500},
+	})
+	if err != nil {
+		t.Fatalf("ReplaceFileIndexDirChildren failed: %v", err)
+	}
+
+	nested, err := st.SearchFileIndex(ctx, FileIndexQuery{Keyword: "nested_video"})
+	if err != nil || len(nested) != 1 {
+		t.Fatalf("expected deeper /root/sub/nested_video.mkv preserved, got %+v err=%v", nested, err)
+	}
+	oldMovie, _ := st.SearchFileIndex(ctx, FileIndexQuery{Keyword: "movie"})
+	if len(oldMovie) != 0 {
+		t.Fatalf("expected stale direct child movie.mp4 replaced, got %+v", oldMovie)
+	}
+	freshHits, _ := st.SearchFileIndex(ctx, FileIndexQuery{Keyword: "fresh"})
+	if len(freshHits) != 1 {
+		t.Fatalf("expected new direct child fresh.mp4 present, got %+v", freshHits)
+	}
+
+	grouped, err := st.CountFileIndexGroupedByAccount(ctx)
+	if err != nil || grouped["acc-1"] != 3 {
+		t.Fatalf("expected CountFileIndexGroupedByAccount[acc-1]=3, got %+v err=%v", grouped, err)
+	}
+}
+
 func TestOpLogInsertListUpdate(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStoreS704(t)

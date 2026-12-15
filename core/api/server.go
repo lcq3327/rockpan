@@ -76,8 +76,10 @@ type Config struct {
 	ProxyDetectFn       func(ctx context.Context) auth.ProxyDetectResult
 	BaiduDeviceEndpoint string
 	BaiduTokenEndpoint  string
-	BaiduWebQREndpoints *baidu.WebQREndpoints
-	GoogleTokenEndpoint string
+	BaiduWebQREndpoints     *baidu.WebQREndpoints
+	GoogleTokenEndpoint     string
+	SearchIndexInitialDelay time.Duration
+	SearchIndexTickInterval time.Duration
 }
 
 // Server 提供受随机会话保护的本机 UI 桥接服务。
@@ -108,6 +110,12 @@ type Server struct {
 	localRootsCached    []LocalFSRoot
 	localRootsKey       string
 	localRootsAt        time.Time
+	searchIdxMu         sync.Mutex
+	searchIdxCancel     context.CancelFunc
+	searchIdxWG         sync.WaitGroup
+	searchIdxRunning    atomic.Bool
+	searchIdxLastRun    atomic.Int64
+	searchIdxLastErr    string
 	httpSrv             *http.Server
 	ln                  net.Listener
 }
@@ -180,6 +188,7 @@ func (s *Server) Start() error {
 		return err
 	}
 	s.ln = ln
+	s.startSearchIndexer()
 	go func() {
 		_ = s.httpSrv.Serve(ln)
 	}()
@@ -188,6 +197,7 @@ func (s *Server) Start() error {
 
 // Close 优雅停止服务。
 func (s *Server) Close(ctx context.Context) error {
+	s.stopSearchIndexer()
 	s.cancelAllDedupeScans()
 	if s.probeSched != nil {
 		s.probeSched.Stop()
@@ -505,6 +515,10 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleCrossDriveSearch(w, r)
 	case path == "/api/search/reindex" && r.Method == http.MethodPost:
 		s.handleSearchReindex(w, r)
+	case path == "/api/search/index-status" && r.Method == http.MethodGet:
+		s.handleGetSearchIndexStatus(w, r)
+	case path == "/api/search/index-config" && r.Method == http.MethodPost:
+		s.handleUpdateSearchIndexConfig(w, r)
 	case path == "/api/quick-access" && r.Method == http.MethodGet:
 		s.handleGetQuickAccess(w, r)
 	case path == "/api/quick-access/favorites" && r.Method == http.MethodPost:
@@ -543,6 +557,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/crypt/mounts/") && r.Method == http.MethodPost:
 		id := strings.TrimPrefix(path, "/api/crypt/mounts/")
 		s.handleConfigureMountCrypt(w, r, id)
+	case path == "/api/crypt/migrate" && r.Method == http.MethodPost:
+		s.handleCryptMigrate(w, r)
 	case path == "/api/share/settings" && r.Method == http.MethodGet:
 		s.handleGetShareSettings(w, r)
 	case path == "/api/share/settings" && r.Method == http.MethodPost:

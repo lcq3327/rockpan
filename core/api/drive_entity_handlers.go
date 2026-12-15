@@ -1285,6 +1285,11 @@ func (s *Server) handleListDriveFiles(w http.ResponseWriter, r *http.Request, dr
 
 	cryptEnv, _ := s.loadCryptMountEnvelope(ctx, binding.Mount.ID)
 	cryptEnabled := cryptEnv.Enabled
+	if lowerQ == "" && !isPathInCryptScope(cryptEnabled, scopePrefix, relDir) && s.cfg.Store != nil && s.cfg.VFS != nil && s.isAutoIndexEnabled(ctx) {
+		idxCtx, idxCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		_ = s.cfg.VFS.UpsertDirIndexIncremental(idxCtx, s.cfg.Store, fullVFSPath, entries)
+		idxCancel()
+	}
 
 	items := make([]DriveFileEntryDTO, 0, len(entries))
 	for _, ent := range entries {

@@ -587,6 +587,9 @@ function handleRelogin() {
               </div>
               <RpSwitch v-model="form.cryptEncryptNames" label="同时加密文件名" />
             </div>
+            <div v-if="drive.crypt?.enabled" class="rp-ds__crypt-tip" role="note">
+              <span>提示：在文件工作区勾选普通文件或密区文件，点击操作栏「迁入保险箱 / 解密导出」即可后台加密迁入或解密导出。</span>
+            </div>
           </template>
         </div>
 
@@ -895,6 +898,15 @@ function handleRelogin() {
   color: var(--color-red-text);
   font-size: var(--text-footnote);
   font-weight: 500;
+}
+
+.rp-ds__crypt-tip {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+  font-size: var(--text-caption);
+  line-height: 1.5;
 }
 
 @media (max-width: 600px) {

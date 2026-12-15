@@ -320,6 +320,54 @@ func (s *Server) handleCrossDriveSearch(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	rawCategory := strings.TrimSpace(q.Get("category"))
+	category, okCat := vfs.NormalizeSearchCategory(rawCategory)
+	if !okCat {
+		writeJSONError(w, http.StatusBadRequest, "category 仅支持 folder / video / audio / image / doc / archive / other")
+		return
+	}
+	rawSortBy := strings.TrimSpace(q.Get("sort_by"))
+	sortBy, okSort := vfs.NormalizeSearchSortBy(rawSortBy)
+	if !okSort {
+		writeJSONError(w, http.StatusBadRequest, "sort_by 仅支持 mtime / size / name")
+		return
+	}
+
+	parseNonNegInt64 := func(key string) (int64, bool) {
+		rawVal := strings.TrimSpace(q.Get(key))
+		if rawVal == "" {
+			return 0, true
+		}
+		v, pErr := strconv.ParseInt(rawVal, 10, 64)
+		if pErr != nil || v < 0 {
+			return 0, false
+		}
+		return v, true
+	}
+	minSize, okMin := parseNonNegInt64("min_size")
+	maxSize, okMax := parseNonNegInt64("max_size")
+	modAfter, okAfter := parseNonNegInt64("modified_after")
+	modBefore, okBefore := parseNonNegInt64("modified_before")
+	if !okMin || !okMax || !okAfter || !okBefore {
+		writeJSONError(w, http.StatusBadRequest, "体积与时间筛选参数必须为非负整数")
+		return
+	}
+	if maxSize > 0 && minSize > 0 && maxSize < minSize {
+		writeJSONError(w, http.StatusBadRequest, "max_size 不能小于 min_size")
+		return
+	}
+
+	hasFilters := category != "" || minSize > 0 || maxSize > 0 || modAfter > 0 || modBefore > 0
+	if keyword == "" && !hasFilters {
+		writeJSON(w, http.StatusOK, SearchResponseDTO{
+			Query:   "",
+			Scope:   scope,
+			Hits:    []SearchHitDTO{},
+			Sources: []SearchSourceStatusDTO{},
+		})
+		return
+	}
+
 	var extraSources []SearchSourceStatusDTO
 	if scope == vfs.SearchScopeAll {
 		extraSources = s.ensureAllConfiguredDrivesBoundForSearch(ctx, true)
@@ -369,10 +417,16 @@ func (s *Server) handleCrossDriveSearch(w http.ResponseWriter, r *http.Request) 
 	}
 
 	vfsResp, err := s.cfg.VFS.Search(ctx, s.cfg.Store, vfs.SearchRequest{
-		Query:       keyword,
-		Scope:       scope,
-		CurrentPath: currentVFSPath,
-		Limit:       limit,
+		Query:          keyword,
+		Scope:          scope,
+		CurrentPath:    currentVFSPath,
+		Category:       category,
+		MinSize:        minSize,
+		MaxSize:        maxSize,
+		ModifiedAfter:  modAfter,
+		ModifiedBefore: modBefore,
+		SortBy:         sortBy,
+		Limit:          limit,
 	})
 	if err != nil {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
@@ -551,6 +605,7 @@ func (s *Server) handleSearchReindex(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
+	s.recordReindexCompletion(ctx, targetVFS)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,

@@ -24,7 +24,10 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
+	"github.com/lcq3327/rockpan/core/driver/onedrive"
+	"github.com/lcq3327/rockpan/core/driver/pikpak"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
+	"github.com/lcq3327/rockpan/core/driver/s3"
 	"github.com/lcq3327/rockpan/core/driver/thunder"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
@@ -928,5 +931,131 @@ func TestGoogleDriveBrowserOAuthCallbackSuccessCancelAndOpenURL(t *testing.T) {
 	_ = json.Unmarshal(pollCancelRaw, &pollCancel)
 	if pollCancel.State != "error" || !strings.Contains(pollCancel.Message, "access_denied") {
 		t.Fatalf("取消授权后会话状态期望立即置为 error 且含 access_denied，实际=%+v", pollCancel)
+	}
+}
+
+func TestExtendedDriversConnectS3OneDriveAndPikPak(t *testing.T) {
+	s3.Register()
+	onedrive.Register()
+	pikpak.Register()
+
+	ctx := context.Background()
+	srv, st, v := newS803TestServer(t, nil)
+
+	// 1. 验证 Catalog 包含 7 个扩展盘及零 oplist 文案。
+	catResp, catRaw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/catalog", nil)
+	if catResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET catalog 失败: %d %s", catResp.StatusCode, string(catRaw))
+	}
+	var cat DriveConnectCatalogResponse
+	if err := json.Unmarshal(catRaw, &cat); err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.Extended) != 7 {
+		t.Fatalf("期望 7 个扩展网盘，实际=%d", len(cat.Extended))
+	}
+	if strings.Contains(strings.ToLower(string(catRaw)), "oplist") {
+		t.Fatalf("catalog 不应出现 oplist 字样: %s", string(catRaw))
+	}
+
+	// 2. S3 配置接入：拦截公网明文 HTTP / 元数据 SSRF，放行 HTTPS R2 配置并加密入库。
+	badS3, _ := callS803API(t, srv, http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     "S3",
+		"method":     "s3_config",
+		"auto_mount": false,
+		"addition": map[string]any{
+			"endpoint":          "http://169.254.169.254/latest",
+			"bucket":            "test-bkt",
+			"access_key_id":     "ak_test",
+			"secret_access_key": "sk_test_12345",
+		},
+	})
+	if badS3.StatusCode != http.StatusBadRequest {
+		t.Fatalf("期望拒绝 S3 元数据 SSRF 地址返回 400，实际=%d", badS3.StatusCode)
+	}
+
+	okS3, okS3Raw := callS803API(t, srv, http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     "S3",
+		"method":     "s3_config",
+		"label":      "Cloudflare R2 素材库",
+		"root_dir":   "/assets",
+		"auto_mount": false,
+		"addition": map[string]any{
+			"endpoint":            "https://123456.r2.cloudflarestorage.com/",
+			"bucket":              "media-bucket",
+			"region":              "auto",
+			"access_key_id":       "r2_ak_123",
+			"secret_access_key":   "r2_sk_secret_12345",
+			"list_object_version": "v2",
+		},
+	})
+	if okS3.StatusCode != http.StatusOK {
+		t.Fatalf("S3 R2 接入失败: %d %s", okS3.StatusCode, string(okS3Raw))
+	}
+	var s3Sess DriveConnectSessionDTO
+	_ = json.Unmarshal(okS3Raw, &s3Sess)
+	if s3Sess.State != "confirmed" || s3Sess.AccountID == "" {
+		t.Fatalf("S3 接入会话状态异常: %+v", s3Sess)
+	}
+	s3Cred, _ := st.GetCredential(ctx, s3Sess.AccountID)
+	s3Plain, _ := v.OpenCredential(s3Sess.AccountID, s3Cred.Cipher, s3Cred.Nonce)
+	var s3Map map[string]any
+	_ = json.Unmarshal(s3Plain, &s3Map)
+	if s3Map["root_folder_path"] != "/assets" || s3Map["enable_direct_upload"] != false {
+		t.Fatalf("S3 落库字段清洗异常: %+v", s3Map)
+	}
+
+	// 3. OneDrive D-010 拦截缺少 client_id/client_secret，通过自建凭据写入成功且强关 use_online_api。
+	badOD, _ := callS803API(t, srv, http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     "Onedrive",
+		"method":     "onedrive_token",
+		"auto_mount": false,
+		"addition": map[string]any{
+			"refresh_token": "od_rt_missing_app_id",
+		},
+	})
+	if badOD.StatusCode != http.StatusBadRequest {
+		t.Fatalf("缺少 OneDrive 自建 Client ID/Secret 应返回 400，实际=%d", badOD.StatusCode)
+	}
+
+	okOD, okODRaw := callS803API(t, srv, http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     "Onedrive",
+		"method":     "onedrive_token",
+		"label":      "Work OneDrive",
+		"root_dir":   "/WorkDocs",
+		"auto_mount": false,
+		"addition": map[string]any{
+			"region":        "cn",
+			"client_id":     "od_client_123",
+			"client_secret": "od_sec_456",
+			"refresh_token": "M.R3_BL2.valid_rt_value",
+		},
+	})
+	if okOD.StatusCode != http.StatusOK {
+		t.Fatalf("OneDrive 接入失败: %d %s", okOD.StatusCode, string(okODRaw))
+	}
+
+	// 4. PikPak 账号密码接入，强制关闭 skip_verification。
+	okPK, okPKRaw := callS803API(t, srv, http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     "PikPak",
+		"method":     "password",
+		"username":   "pk@example.com",
+		"password":   "pk_password_value",
+		"auto_mount": false,
+		"addition": map[string]any{
+			"platform": "web",
+		},
+	})
+	if okPK.StatusCode != http.StatusOK {
+		t.Fatalf("PikPak 接入失败: %d %s", okPK.StatusCode, string(okPKRaw))
+	}
+	var pkSess DriveConnectSessionDTO
+	_ = json.Unmarshal(okPKRaw, &pkSess)
+	pkCred, _ := st.GetCredential(ctx, pkSess.AccountID)
+	pkPlain, _ := v.OpenCredential(pkSess.AccountID, pkCred.Cipher, pkCred.Nonce)
+	var pkMap map[string]any
+	_ = json.Unmarshal(pkPlain, &pkMap)
+	if pkMap["skip_verification"] != false || pkMap["platform"] != "web" {
+		t.Fatalf("PikPak 落库凭据安全清洗异常: %+v", pkMap)
 	}
 }

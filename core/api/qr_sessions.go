@@ -21,8 +21,12 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
+	"github.com/lcq3327/rockpan/core/driver/onedrive"
+	"github.com/lcq3327/rockpan/core/driver/pikpak"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
+	"github.com/lcq3327/rockpan/core/driver/s3"
 	"github.com/lcq3327/rockpan/core/driver/thunder"
+	"github.com/lcq3327/rockpan/core/driver/webdav"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/errs"
@@ -1066,6 +1070,14 @@ func friendlyDriverTitle(drvName string) string {
 		return "阿里云盘"
 	case thunder.DriverName, thunder.ExpertDriverName:
 		return "迅雷云盘"
+	case s3.DriverName:
+		return "S3 对象存储"
+	case onedrive.DriverName:
+		return "OneDrive"
+	case pikpak.DriverName:
+		return "PikPak 云盘"
+	case webdav.DriverName:
+		return "WebDAV 存储"
 	default:
 		return drvName
 	}

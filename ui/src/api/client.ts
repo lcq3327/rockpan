@@ -1611,18 +1611,22 @@ export const api = {
       size
     }
   },
-  searchFiles(params: {
-    q: string
-    scope?: SearchScope
-    drive_id?: string
-    path?: string
-    limit?: number
-  }): Promise<SearchResponseDTO> {
+  searchFiles(params: SearchFilesParams): Promise<SearchResponseDTO> {
     const q = new URLSearchParams()
-    q.set('q', params.q)
+    if (params.q && params.q.trim()) q.set('q', params.q.trim())
     if (params.scope) q.set('scope', params.scope)
     if (params.drive_id) q.set('drive_id', params.drive_id)
     if (params.path) q.set('path', params.path)
+    if (params.category) q.set('category', params.category)
+    if (params.min_size && params.min_size > 0) q.set('min_size', String(params.min_size))
+    if (params.max_size && params.max_size > 0) q.set('max_size', String(params.max_size))
+    if (params.modified_after && params.modified_after > 0) {
+      q.set('modified_after', String(params.modified_after))
+    }
+    if (params.modified_before && params.modified_before > 0) {
+      q.set('modified_before', String(params.modified_before))
+    }
+    if (params.sort_by) q.set('sort_by', params.sort_by)
     if (params.limit && params.limit > 0) q.set('limit', String(params.limit))
     return requestJSON(`/api/search?${q.toString()}`)
   },
@@ -1634,6 +1638,26 @@ export const api = {
     return requestJSON('/api/search/reindex', {
       method: 'POST',
       body: JSON.stringify(body ?? {})
+    })
+  },
+  getSearchIndexStatus(): Promise<SearchIndexStatusDTO> {
+    return requestJSON('/api/search/index-status')
+  },
+  updateSearchIndexConfig(body: {
+    enabled?: boolean
+    interval_minutes?: number
+    max_depth?: number
+    max_entries_per_drive?: number
+  }): Promise<SearchIndexStatusDTO> {
+    return requestJSON('/api/search/index-config', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  migrateCryptVault(body: CryptMigrateRequest): Promise<CryptMigrateResponse> {
+    return requestJSON('/api/crypt/migrate', {
+      method: 'POST',
+      body: JSON.stringify(body)
     })
   },
   getQuickAccess(): Promise<QuickAccessResponse> {
@@ -1918,6 +1942,8 @@ export type DriveConnectMethodKey =
   | 'oauth_browser'
   | 'sms'
   | 'password'
+  | 's3_config'
+  | 'onedrive_token'
   | 'manual_token'
 
 export interface DriveConnectMethodOption {
@@ -2442,6 +2468,71 @@ export interface MigrationImportSummaryDTO {
   backups_restored: number
   prefs_restored: number
   vault_domains_sealed: string[]
+}
+
+export type SearchSortBy = 'mtime' | 'size' | 'name'
+
+export interface SearchFilesParams {
+  q?: string
+  scope?: SearchScope
+  drive_id?: string
+  path?: string
+  category?: string
+  min_size?: number
+  max_size?: number
+  modified_after?: number
+  modified_before?: number
+  sort_by?: SearchSortBy
+  limit?: number
+}
+
+export interface SearchAutoIndexConfigDTO {
+  enabled: boolean
+  interval_minutes: number
+  max_depth: number
+  max_entries_per_drive: number
+}
+
+export interface SearchIndexDriveStatusDTO {
+  drive_id: string
+  drive_name: string
+  indexed_count: number
+  last_indexed_at: number
+  encrypted_skip: boolean
+  status: string
+}
+
+export interface SearchIndexStatusDTO {
+  config: SearchAutoIndexConfigDTO
+  total_indexed: number
+  running: boolean
+  last_run_at: number
+  last_error?: string
+  drives: SearchIndexDriveStatusDTO[]
+}
+
+export interface CryptMigrateRequest {
+  source_drive_id: string
+  source_paths: string[]
+  target_drive_id?: string
+  target_dir?: string
+  direction: 'encrypt_in' | 'decrypt_out'
+  delete_source?: boolean
+  on_conflict?: 'rename' | 'skip' | 'overwrite'
+}
+
+export interface CryptMigrateResponse {
+  ok: boolean
+  direction: 'encrypt_in' | 'decrypt_out'
+  batch_id: string
+  mode: string
+  conflict_policy: string
+  source_drive_id: string
+  target_drive_id: string
+  target_dir: string
+  enqueued_count: number
+  created_dirs: number
+  skipped_count: number
 }
 
 export function formatByteSize(bytes?: number): string {

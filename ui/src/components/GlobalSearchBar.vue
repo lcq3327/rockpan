@@ -5,7 +5,9 @@ import {
   api,
   formatByteSize,
   type SearchHitDTO,
+  type SearchIndexStatusDTO,
   type SearchScope,
+  type SearchSortBy,
   type SearchSourceStatusDTO
 } from '../api/client'
 
@@ -34,12 +36,26 @@ const emit = defineEmits<{
 
 const scope = ref<SearchScope>('all')
 const queryText = ref(props.filterQuery)
+const filterCategory = ref('')
+const filterSizePreset = ref<'' | '10m' | '100m' | '1g'>('')
+const filterTimePreset = ref<'' | '7d' | '30d' | '365d'>('')
+const sortBy = ref<SearchSortBy>('mtime')
+const indexStatus = ref<SearchIndexStatusDTO | null>(null)
+const togglingIndex = ref(false)
 const searching = ref(false)
 const reindexing = ref(false)
 const errorText = ref('')
 const popoverOpen = ref(false)
 const hits = ref<SearchHitDTO[]>([])
 const sources = ref<SearchSourceStatusDTO[]>([])
+
+const hasActiveFilters = computed(
+  () =>
+    Boolean(filterCategory.value) ||
+    Boolean(filterSizePreset.value) ||
+    Boolean(filterTimePreset.value) ||
+    sortBy.value !== 'mtime'
+)
 
 const rootEl = ref<HTMLElement | null>(null)
 const inputEl = ref<HTMLInputElement | null>(null)
@@ -88,19 +104,77 @@ watch(scope, (nextScope) => {
     return
   }
   emit('update:filterQuery', '')
-  if (queryText.value.trim()) {
+  if (queryText.value.trim() || hasActiveFilters.value) {
     void executeRemoteSearch(true)
   } else {
     popoverOpen.value = true
+    void refreshIndexStatus()
   }
 })
 
 watch([() => props.activeDriveId, () => props.currentPath], () => {
   if (scope.value === 'dir') return
-  if (popoverOpen.value && queryText.value.trim()) {
+  if (popoverOpen.value && (queryText.value.trim() || hasActiveFilters.value)) {
     scheduleRemoteSearch()
   }
 })
+
+watch(popoverOpen, (open) => {
+  if (open) {
+    void refreshIndexStatus()
+  }
+})
+
+async function refreshIndexStatus() {
+  try {
+    indexStatus.value = await api.getSearchIndexStatus()
+  } catch {
+    // 静默忽略后台索引状态读取失败，不影响实时检索
+  }
+}
+
+async function handleToggleAutoIndex() {
+  if (togglingIndex.value) return
+  togglingIndex.value = true
+  const nextEnabled = !(indexStatus.value?.config?.enabled ?? true)
+  try {
+    indexStatus.value = await api.updateSearchIndexConfig({ enabled: nextEnabled })
+    emit(
+      'notify',
+      'info',
+      nextEnabled ? '已开启空闲增量索引（仅针对明文网盘目录）' : '已暂停后台空闲增量索引'
+    )
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '更新自动索引配置失败')
+  } finally {
+    togglingIndex.value = false
+  }
+}
+
+function resetFilters() {
+  filterCategory.value = ''
+  filterSizePreset.value = ''
+  filterTimePreset.value = ''
+  sortBy.value = 'mtime'
+  if (queryText.value.trim()) {
+    void executeRemoteSearch(true)
+  } else {
+    hits.value = []
+    sources.value = []
+    errorText.value = ''
+  }
+}
+
+function handleFilterChanged() {
+  if (isRemoteScope.value) {
+    if (queryText.value.trim() || hasActiveFilters.value) {
+      void executeRemoteSearch(true)
+    } else {
+      hits.value = []
+      sources.value = []
+    }
+  }
+}
 
 function sourceLabel(src: string): string {
   switch (src) {
@@ -143,7 +217,7 @@ function scheduleRemoteSearch() {
     debounceTimer = null
   }
   const q = queryText.value.trim()
-  if (!q) {
+  if (!q && !hasActiveFilters.value) {
     hits.value = []
     sources.value = []
     errorText.value = ''
@@ -154,10 +228,25 @@ function scheduleRemoteSearch() {
   }, 260)
 }
 
+function resolveFilterBounds(): { min_size?: number; modified_after?: number } {
+  let min_size: number | undefined
+  if (filterSizePreset.value === '10m') min_size = 10 * 1024 * 1024
+  else if (filterSizePreset.value === '100m') min_size = 100 * 1024 * 1024
+  else if (filterSizePreset.value === '1g') min_size = 1024 * 1024 * 1024
+
+  let modified_after: number | undefined
+  const nowSec = Math.floor(Date.now() / 1000)
+  if (filterTimePreset.value === '7d') modified_after = nowSec - 7 * 86400
+  else if (filterTimePreset.value === '30d') modified_after = nowSec - 30 * 86400
+  else if (filterTimePreset.value === '365d') modified_after = nowSec - 365 * 86400
+
+  return { min_size, modified_after }
+}
+
 async function executeRemoteSearch(openAfter = true) {
   if (!isRemoteScope.value) return
   const q = queryText.value.trim()
-  if (!q) {
+  if (!q && !hasActiveFilters.value) {
     hits.value = []
     sources.value = []
     errorText.value = ''
@@ -168,11 +257,16 @@ async function executeRemoteSearch(openAfter = true) {
   errorText.value = ''
   if (openAfter) popoverOpen.value = true
   try {
+    const bounds = resolveFilterBounds()
     const res = await api.searchFiles({
       q,
       scope: scope.value,
       drive_id: scope.value === 'drive' ? props.activeDriveId : undefined,
       path: scope.value === 'drive' ? props.currentPath : undefined,
+      category: filterCategory.value || undefined,
+      min_size: bounds.min_size,
+      modified_after: bounds.modified_after,
+      sort_by: sortBy.value,
       limit: 80
     })
     if (seq !== activeSeq) return
@@ -235,8 +329,11 @@ function handleHitClick(hit: SearchHitDTO) {
 }
 
 function handleFocus() {
-  if (isRemoteScope.value && (queryText.value.trim() || hits.value.length > 0)) {
+  if (isRemoteScope.value) {
     popoverOpen.value = true
+    if (queryText.value.trim() || hasActiveFilters.value) {
+      scheduleRemoteSearch()
+    }
   }
 }
 
@@ -322,14 +419,93 @@ onUnmounted(() => {
         <span class="rp-gsb__pop-title">
           {{ searching ? '正在并发检索网盘…' : `匹配 ${hits.length} 条结果` }}
         </span>
-        <button
-          type="button"
-          class="rp-btn rp-btn--ghost rp-gsb__reindex-btn"
-          :disabled="reindexing"
-          @click="handleReindex"
+        <div class="rp-gsb__head-actions">
+          <button
+            v-if="indexStatus"
+            type="button"
+            class="rp-btn rp-btn--ghost rp-gsb__reindex-btn"
+            :disabled="togglingIndex"
+            :title="`累计已索引 ${indexStatus.total_indexed} 项，点击切换后台空闲增量索引`"
+            @click="handleToggleAutoIndex"
+          >
+            <span>
+              {{
+                indexStatus.config?.enabled
+                  ? `自动索引:开 (${indexStatus.total_indexed})`
+                  : '自动索引:关'
+              }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="rp-btn rp-btn--ghost rp-gsb__reindex-btn"
+            :disabled="reindexing"
+            @click="handleReindex"
+          >
+            <Database :size="14" :stroke-width="1.6" />
+            <span>{{ reindexing ? '索引构建中…' : '更新本地索引' }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="rp-gsb__filters" role="group" aria-label="高级多维筛选与排序">
+        <select
+          v-model="filterCategory"
+          class="rp-select rp-gsb__filter-select"
+          aria-label="按类型筛选"
+          @change="handleFilterChanged"
         >
-          <Database :size="14" :stroke-width="1.6" />
-          <span>{{ reindexing ? '索引构建中…' : '更新本地索引' }}</span>
+          <option value="">全部类型</option>
+          <option value="video">视频</option>
+          <option value="image">图片</option>
+          <option value="doc">文档</option>
+          <option value="audio">音频</option>
+          <option value="archive">压缩包</option>
+          <option value="folder">文件夹</option>
+        </select>
+
+        <select
+          v-model="filterSizePreset"
+          class="rp-select rp-gsb__filter-select"
+          aria-label="按体积筛选"
+          @change="handleFilterChanged"
+        >
+          <option value="">任意大小</option>
+          <option value="10m">≥ 10 MiB</option>
+          <option value="100m">≥ 100 MiB</option>
+          <option value="1g">≥ 1 GiB</option>
+        </select>
+
+        <select
+          v-model="filterTimePreset"
+          class="rp-select rp-gsb__filter-select"
+          aria-label="按时间筛选"
+          @change="handleFilterChanged"
+        >
+          <option value="">不限时间</option>
+          <option value="7d">近 7 天</option>
+          <option value="30d">近 30 天</option>
+          <option value="365d">近一年</option>
+        </select>
+
+        <select
+          v-model="sortBy"
+          class="rp-select rp-gsb__filter-select"
+          aria-label="排序方式"
+          @change="handleFilterChanged"
+        >
+          <option value="mtime">最新修改</option>
+          <option value="size">体积优先</option>
+          <option value="name">名称排序</option>
+        </select>
+
+        <button
+          v-if="hasActiveFilters"
+          type="button"
+          class="rp-btn rp-btn--ghost rp-gsb__filter-reset"
+          @click="resetFilters"
+        >
+          重置
         </button>
       </div>
 
@@ -358,8 +534,8 @@ onUnmounted(() => {
         <span>{{ errorText }}</span>
       </div>
 
-      <div v-else-if="!queryText.trim()" class="rp-gsb__empty">
-        输入至少 1 个关键词以在{{ scope === 'all' ? '全部已配置网盘' : '当前网盘' }}中聚合检索；支持中文与任意子串匹配。
+      <div v-else-if="!queryText.trim() && !hasActiveFilters" class="rp-gsb__empty">
+        输入关键词或直接选择上方类型 / 体积 / 时间条件，在{{ scope === 'all' ? '全部已配置网盘' : '当前网盘' }}聚合筛选。
       </div>
 
       <div v-else-if="searching && hits.length === 0" class="rp-gsb__empty">
@@ -508,9 +684,37 @@ onUnmounted(() => {
 
 .rp-gsb__pop-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
+}
+
+.rp-gsb__head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.rp-gsb__filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.rp-gsb__filter-select {
+  width: auto;
+  min-width: 0;
+  min-height: 2rem;
+  font-size: var(--text-caption);
+  padding: 0 var(--space-2);
+}
+
+.rp-gsb__filter-reset {
+  min-height: 2rem;
+  padding: 0 var(--space-2);
+  font-size: var(--text-caption);
 }
 
 .rp-gsb__pop-title {

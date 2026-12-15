@@ -26,8 +26,12 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
+	"github.com/lcq3327/rockpan/core/driver/onedrive"
+	"github.com/lcq3327/rockpan/core/driver/pikpak"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
+	"github.com/lcq3327/rockpan/core/driver/s3"
 	"github.com/lcq3327/rockpan/core/driver/thunder"
+	"github.com/lcq3327/rockpan/core/driver/webdav"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/errs"
@@ -69,6 +73,10 @@ func registerAllAdapters() {
 	quarkuc.Register()
 	aliyundrive.Register()
 	thunder.Register()
+	webdav.Register()
+	s3.Register()
+	onedrive.Register()
+	pikpak.Register()
 	driver.MarkSlice1Initialized()
 }
 

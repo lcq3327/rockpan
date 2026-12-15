@@ -421,6 +421,87 @@ function buildApiMockPayload(pathname, opts = {}) {
   if (pathname === '/api/vfs/settings') {
     return { allow_delete: false }
   }
+  if (pathname === '/api/drives/connect/catalog') {
+    return {
+      primary: [
+        {
+          driver: 'BaiduNetdisk',
+          name: '百度网盘',
+          tier: 'primary',
+          tagline: '高速直链下载与官方分片上传',
+          primary_method: 'native_qr',
+          primary_label: '手机扫码直登',
+          primary_hint: '手机扫码绑定',
+          fallback_methods: [],
+          needs_proxy: false,
+          requires_online_opt_in: false,
+          supports_root_dir: true,
+          supports_backup_driver: false
+        }
+      ],
+      extended: [
+        {
+          driver: 'Quark',
+          name: '夸克网盘',
+          tier: 'extended',
+          tagline: '高清音视频流畅中继',
+          primary_method: 'native_qr',
+          primary_label: '手机扫码直登',
+          primary_hint: '扫码绑定',
+          fallback_methods: [],
+          needs_proxy: false,
+          requires_online_opt_in: false,
+          supports_root_dir: true,
+          supports_backup_driver: false
+        },
+        {
+          driver: 'Onedrive',
+          name: 'OneDrive',
+          tier: 'extended',
+          tagline: '支持 Microsoft OneDrive 国际版与世纪互联',
+          primary_method: 'onedrive_token',
+          primary_label: 'OAuth 凭据接入',
+          primary_hint: '填写自建应用凭据',
+          fallback_methods: [],
+          needs_proxy: true,
+          requires_online_opt_in: false,
+          supports_root_dir: true,
+          supports_backup_driver: false
+        },
+        {
+          driver: 'PikPak',
+          name: 'PikPak 云盘',
+          tier: 'extended',
+          tagline: '海外高速云存储，支持独立代理通道',
+          primary_method: 'password',
+          primary_label: '账号密码登录',
+          primary_hint: '输入账号密码登录',
+          fallback_methods: [],
+          needs_proxy: true,
+          requires_online_opt_in: false,
+          supports_root_dir: true,
+          supports_backup_driver: false
+        },
+        {
+          driver: 'S3',
+          name: 'S3 对象存储',
+          tier: 'extended',
+          tagline: '兼容 Cloudflare R2 / MinIO / 阿里云 OSS / AWS S3',
+          primary_method: 's3_config',
+          primary_label: '密钥配置接入',
+          primary_hint: '填写 Endpoint、Bucket 与密钥',
+          fallback_methods: [],
+          needs_proxy: false,
+          requires_online_opt_in: false,
+          supports_root_dir: true,
+          supports_backup_driver: false
+        }
+      ],
+      capabilities: { baidu: { mode: 'official' }, aliyun: { mode: 'official' } },
+      free_letters: ['S:', 'T:'],
+      developer_mode: false
+    }
+  }
   if (pathname === '/api/mobile/rom-guides') {
     return {
       matched: { vendor_key: 'xiaomi', display_name: '小米 / HyperOS', primary_intent: '', vendor_component: '', summary: '关闭神隐模式限制', steps: ['允许自启动', '省电策略选无限制'] },
@@ -635,6 +716,32 @@ async function attachMockApiRouter(page, opts = {}) {
     'base64'
   )
 
+  let mockAutoIndexEnabled = true
+  const mockSearchPool = [
+    {
+      drive_id: 'acc-baidu-1',
+      drive_name: '工作文档',
+      name: '示例宣传短片.mp4',
+      path: '/示例宣传短片.mp4',
+      size: 536870912,
+      mod_time: quickNow - 3600,
+      is_dir: false,
+      category: 'video',
+      source: 'index'
+    },
+    {
+      drive_id: 'acc-quark-1',
+      drive_name: '个人资料',
+      name: '备份说明.md',
+      path: '/备份说明.md',
+      size: 2048,
+      mod_time: quickNow - 600,
+      is_dir: false,
+      category: 'doc',
+      source: 'index'
+    }
+  ]
+
   await page.route('**/api/**', async (route) => {
     const u = new URL(route.request().url())
     const method = route.request().method()
@@ -750,6 +857,95 @@ async function attachMockApiRouter(page, opts = {}) {
           deleted: [],
           failed: [],
           scan: dedupeScanState
+        })
+      })
+      return
+    }
+    if (u.pathname === '/api/search/index-status') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({
+          config: { enabled: mockAutoIndexEnabled, interval_minutes: 30, max_depth: 4, max_entries_per_drive: 2500 },
+          total_indexed: 128,
+          running: false,
+          last_run_at: quickNow - 300,
+          drives: []
+        })
+      })
+      return
+    }
+    if (u.pathname === '/api/search/index-config' && method === 'POST') {
+      let body = {}
+      try {
+        body = JSON.parse(route.request().postData() || '{}')
+      } catch {
+        body = {}
+      }
+      if (typeof body.enabled === 'boolean') {
+        mockAutoIndexEnabled = body.enabled
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({
+          config: { enabled: mockAutoIndexEnabled, interval_minutes: 30, max_depth: 4, max_entries_per_drive: 2500 },
+          total_indexed: 128,
+          running: false,
+          last_run_at: quickNow - 300,
+          drives: []
+        })
+      })
+      return
+    }
+    if (u.pathname === '/api/search' && method === 'GET') {
+      const kw = (u.searchParams.get('q') || '').trim().toLowerCase()
+      const cat = (u.searchParams.get('category') || '').trim().toLowerCase()
+      const minSize = Number(u.searchParams.get('min_size') || 0)
+      const filteredHits = mockSearchPool.filter((h) => {
+        if (kw && !h.name.toLowerCase().includes(kw)) return false
+        if (cat && h.category !== cat) return false
+        if (minSize > 0 && h.size < minSize) return false
+        return true
+      })
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({
+          query: kw,
+          scope: u.searchParams.get('scope') || 'all',
+          hits: filteredHits,
+          sources: [
+            { drive_id: 'acc-baidu-1', drive_name: '工作文档', source: 'index', degraded: false, skipped: false },
+            { drive_id: 'acc-quark-1', drive_name: '个人资料', source: 'index', degraded: false, skipped: false }
+          ]
+        })
+      })
+      return
+    }
+    if (u.pathname === '/api/crypt/migrate' && method === 'POST') {
+      let body = {}
+      try {
+        body = JSON.parse(route.request().postData() || '{}')
+      } catch {
+        body = {}
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({
+          ok: true,
+          direction: body.direction || 'encrypt_in',
+          batch_id: 'cb-crypt-a11y',
+          mode: body.delete_source ? 'move' : 'copy',
+          conflict_policy: body.on_conflict || 'rename',
+          source_drive_id: body.source_drive_id || 'acc-quark-1',
+          target_drive_id: body.target_drive_id || 'acc-quark-1',
+          target_dir: body.target_dir || '/私密保险箱',
+          enqueued_count: Array.isArray(body.source_paths) ? body.source_paths.length : 1,
+          created_dirs: 0,
+          skipped_count: 0,
+          tasks: []
         })
       })
       return
@@ -1236,6 +1432,43 @@ async function main() {
       }
       await page.locator('button[aria-label="关闭快速预览"]').click()
       await page.locator('.rp-preview[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 })
+
+      // 1c-3. 全局搜索多维筛选与自动空闲增量索引开关无障碍审计
+      const searchInput = page.locator('input[aria-label="搜索文件关键词"]').first()
+      await searchInput.click()
+      await page.locator('.rp-gsb__popover').first().waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('select[aria-label="按类型筛选"]').first().selectOption('video')
+      await page.locator('.rp-gsb__hit', { hasText: '示例宣传短片.mp4' }).first().waitFor({ state: 'visible', timeout: 5000 })
+      const rSearchFilter = await runAxeAudit(page, axeContent, `${theme} / search-filters`)
+      if (rSearchFilter.blocking.length > 0) failures.push(rSearchFilter)
+      const resetFilterBtn = page.locator('.rp-gsb__filter-reset').first()
+      if ((await resetFilterBtn.count()) > 0) {
+        await resetFilterBtn.click()
+      }
+      await searchInput.press('Escape')
+      await page.locator('.rp-gsb__popover').waitFor({ state: 'hidden', timeout: 5000 })
+
+      // 1c-4. 私密保险箱一键加密迁入弹窗无障碍审计（选择非密区文件 -> 迁入保险箱 -> 提交并关闭）
+      await mdRow.click()
+      const cryptMigBtn = page.locator('button', { hasText: '迁入保险箱' }).first()
+      await cryptMigBtn.waitFor({ state: 'visible', timeout: 5000 })
+      await cryptMigBtn.click()
+      await page.locator('.rp-crypt-mig[role="dialog"]').waitFor({ state: 'visible', timeout: 5000 })
+      const rCryptMig = await runAxeAudit(page, axeContent, `${theme} / crypt-migrate-modal`)
+      if (rCryptMig.blocking.length > 0) failures.push(rCryptMig)
+      await page.locator('button.rp-crypt-mig__submit-btn').first().click()
+      await page.locator('.rp-crypt-mig[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 })
+
+      // 1c-5. 添加网盘向导：展开扩展存储列表并检验 S3 兼容对象存储表单无障碍规范
+      await page.locator('aside button[aria-label="添加网盘"]').first().click()
+      await page.locator('.add-drive__expand-btn').first().waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('.add-drive__expand-btn').first().click()
+      await page.locator('.add-drive__card', { hasText: 'S3 对象存储' }).first().click()
+      await page.locator('#add-s3-endpoint').waitFor({ state: 'visible', timeout: 5000 })
+      const rAddS3 = await runAxeAudit(page, axeContent, `${theme} / add-drive-s3`)
+      if (rAddS3.blocking.length > 0) failures.push(rAddS3)
+      await page.locator('button[aria-label="关闭弹窗面板"]').first().click()
+      await page.locator('#add-s3-endpoint').waitFor({ state: 'hidden', timeout: 5000 })
 
       // 1d. 左右双栏分屏工作区 + 聚焦切换 + 交换分栏 + 跨栏拖放异步入队验证
       await page.locator('button[aria-label^="开启双栏分屏"]').click()
