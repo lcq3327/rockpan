@@ -54,7 +54,7 @@ import RpSheet from '../components/RpSheet.vue'
 import RpSwitch from '../components/RpSwitch.vue'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
-type SettingsGroupKey =
+export type SettingsGroupKey =
   | 'general'
   | 'security'
   | 'network'
@@ -91,6 +91,8 @@ const props = defineProps<{
   desktopBridgeReady?: boolean
   minimizeToTray?: boolean
   developerMode?: boolean
+  initialGroup?: SettingsGroupKey
+  initialGroupTick?: number
   appVersion?: string
   appCommit?: string
 }>()
@@ -105,7 +107,16 @@ const emit = defineEmits<{
   runProbes: []
 }>()
 
-const activeGroup = ref<SettingsGroupKey>('general')
+const activeGroup = ref<SettingsGroupKey>(props.initialGroup ?? 'general')
+
+watch(
+  [() => props.initialGroup, () => props.initialGroupTick],
+  ([nextGroup]) => {
+    if (nextGroup) {
+      activeGroup.value = nextGroup
+    }
+  }
+)
 
 // 跨端局域网 WebDAV 与配对状态
 const lanCandidates = ref<string[]>([])

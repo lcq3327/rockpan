@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   Clock,
   Cloud,
+  Copy,
   ExternalLink,
   File as FileIcon,
   Folder,
@@ -50,6 +51,7 @@ const emit = defineEmits<{
   openDrive: [driveId: string]
   openAddDrive: []
   openDriveSettings: [driveId: string]
+  openDedupe: []
   openQuickAccess: [item: QuickAccessItemDTO]
   removeFavorite: [item: QuickAccessItemDTO]
   removeRecent: [item: QuickAccessItemDTO]
@@ -390,6 +392,16 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
               <List :size="15" :stroke-width="1.6" />
             </button>
           </div>
+
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary rp-btn--sm"
+            aria-label="重复清理：打开跨盘重复文件查重与空间清理"
+            @click="emit('openDedupe')"
+          >
+            <Copy :size="14" :stroke-width="1.7" />
+            <span>重复清理</span>
+          </button>
 
           <button
             type="button"

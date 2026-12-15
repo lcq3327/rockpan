@@ -1542,6 +1542,29 @@ export const api = {
       method: 'DELETE'
     })
   },
+  startDedupeScan(body?: DedupeScanRequest): Promise<DedupeScanDTO> {
+    return requestJSON('/api/dedupe/scans', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {})
+    })
+  },
+  getLatestDedupeScan(): Promise<DedupeScanDTO> {
+    return requestJSON('/api/dedupe/scans/latest')
+  },
+  getDedupeScan(id: string): Promise<DedupeScanDTO> {
+    return requestJSON(`/api/dedupe/scans/${encodeURIComponent(id)}`)
+  },
+  cancelDedupeScan(id: string): Promise<DedupeScanDTO> {
+    return requestJSON(`/api/dedupe/scans/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST'
+    })
+  },
+  cleanDuplicates(body: DedupeCleanRequest): Promise<DedupeCleanResponse> {
+    return requestJSON('/api/dedupe/clean', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
   listOpLogs(params?: {
     batch_id?: string
     status?: string
@@ -1978,6 +2001,120 @@ export interface QuickAccessItemDTO extends QuickAccessUpsertRequest {
 export interface QuickAccessResponse {
   favorites: QuickAccessItemDTO[]
   recents: QuickAccessItemDTO[]
+}
+
+export type DedupeMatchMode = 'smart' | 'hash_only' | 'name_size'
+
+export interface DedupeScanRequest {
+  drive_ids?: string[]
+  min_size_bytes?: number
+  include_empty?: boolean
+  match_mode?: DedupeMatchMode
+  include_encrypted?: boolean
+  max_depth?: number
+  max_files?: number
+}
+
+export interface DedupeDriveStatusDTO {
+  drive_id: string
+  drive_name: string
+  drive_title: string
+  status: 'pending' | 'scanning' | 'done' | 'skipped' | 'error' | string
+  scanned_dirs: number
+  scanned_files: number
+  scanned_bytes: number
+  reason?: string
+}
+
+export interface DedupeFileDTO {
+  drive_id: string
+  drive_name: string
+  drive_title: string
+  drive_letter?: string
+  mounted: boolean
+  path: string
+  name: string
+  size: number
+  mod_time: number
+  category: string
+  hash?: string
+  in_crypt_scope: boolean
+  can_delete: boolean
+  delete_disabled_reason?: string
+}
+
+export interface DedupeGroupDTO {
+  id: string
+  match_type: 'hash' | 'name_size' | string
+  confidence: 'exact' | 'likely' | string
+  signature: string
+  name: string
+  category: string
+  size: number
+  reclaimable_bytes: number
+  cross_drive: boolean
+  deletable_count: number
+  files: DedupeFileDTO[]
+}
+
+export interface DedupeScanDTO {
+  id: string
+  status: 'idle' | 'running' | 'completed' | 'cancelled' | 'failed' | string
+  match_mode: DedupeMatchMode | string
+  min_size_bytes: number
+  include_encrypted: boolean
+  started_at: number
+  finished_at: number
+  total_drives: number
+  scanned_drives: number
+  scanned_dirs: number
+  scanned_files: number
+  scanned_bytes: number
+  current_drive: string
+  current_path: string
+  truncated: boolean
+  group_count: number
+  exact_group_count: number
+  likely_group_count: number
+  duplicate_file_count: number
+  reclaimable_bytes: number
+  error?: string
+  drive_statuses: DedupeDriveStatusDTO[]
+  groups: DedupeGroupDTO[]
+}
+
+export interface DedupeCleanTarget {
+  drive_id: string
+  path: string
+}
+
+export interface DedupeCleanRequest {
+  scan_id?: string
+  items: DedupeCleanTarget[]
+  confirm_count: number
+  confirm_text: string
+  allow_delete_all_in_group?: boolean
+}
+
+export interface DedupeCleanItemResult {
+  drive_id: string
+  drive_name: string
+  path: string
+  size: number
+  ok: boolean
+  error?: string
+  code?: string
+}
+
+export interface DedupeCleanResponse {
+  ok: boolean
+  batch_id: string
+  deleted_count: number
+  failed_count: number
+  freed_bytes: number
+  deleted: DedupeCleanItemResult[]
+  failed: DedupeCleanItemResult[]
+  scan?: DedupeScanDTO
 }
 
 export interface OpLogItem {

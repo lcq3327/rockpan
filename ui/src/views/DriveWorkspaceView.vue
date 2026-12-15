@@ -79,6 +79,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   openAddDrive: [driver?: string]
   openDriveSettings: [driveId: string]
+  openDedupe: []
   openDrawer: []
   reload: []
   selectFile: [payload: { drive: DriveEntityDTO; entry: DriveFileEntryDTO } | null]
@@ -522,6 +523,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         @update-filter-query="(v) => tabs.updateTabFilter(leftTab.id, v)"
         @open-add-drive="emit('openAddDrive', $event)"
         @open-drive-settings="emit('openDriveSettings', $event)"
+        @open-dedupe="emit('openDedupe')"
         @open-drawer="emit('openDrawer')"
         @reload="emit('reload')"
         @select-file="emit('selectFile', $event)"
@@ -567,6 +569,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         @update-filter-query="(v) => rightTab && tabs.updateTabFilter(rightTab.id, v)"
         @open-add-drive="emit('openAddDrive', $event)"
         @open-drive-settings="emit('openDriveSettings', $event)"
+        @open-dedupe="emit('openDedupe')"
         @open-drawer="emit('openDrawer')"
         @reload="emit('reload')"
         @select-file="emit('selectFile', $event)"

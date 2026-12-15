@@ -98,6 +98,9 @@ type Server struct {
 	connectRootDirs     sync.Map
 	autoMountInProgress atomic.Bool
 	quickAccessMu       sync.Mutex
+	dedupeMu            sync.Mutex
+	dedupeScans         map[string]*dedupeScanJob
+	latestDedupeID      string
 	localRootsMu        sync.Mutex
 	localRootsCached    []LocalFSRoot
 	localRootsKey       string
@@ -182,6 +185,7 @@ func (s *Server) Start() error {
 
 // Close 优雅停止服务。
 func (s *Server) Close(ctx context.Context) error {
+	s.cancelAllDedupeScans()
 	if s.probeSched != nil {
 		s.probeSched.Stop()
 	}
@@ -508,6 +512,18 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleRecordQuickAccessRecent(w, r)
 	case path == "/api/quick-access/recents" && r.Method == http.MethodDelete:
 		s.handleDeleteQuickAccessRecent(w, r)
+	case path == "/api/dedupe/scans" && r.Method == http.MethodPost:
+		s.handleStartDedupeScan(w, r)
+	case path == "/api/dedupe/scans/latest" && r.Method == http.MethodGet:
+		s.handleGetLatestDedupeScan(w, r)
+	case strings.HasPrefix(path, "/api/dedupe/scans/") && strings.HasSuffix(path, "/cancel") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/dedupe/scans/"), "/cancel")
+		s.handleCancelDedupeScan(w, r, id)
+	case strings.HasPrefix(path, "/api/dedupe/scans/") && r.Method == http.MethodGet:
+		id := strings.TrimPrefix(path, "/api/dedupe/scans/")
+		s.handleGetDedupeScan(w, r, id)
+	case path == "/api/dedupe/clean" && r.Method == http.MethodPost:
+		s.handleDedupeClean(w, r)
 	case path == "/api/op-logs" && r.Method == http.MethodGet:
 		s.handleListOpLogs(w, r)
 	case strings.HasPrefix(path, "/api/op-logs/") && strings.HasSuffix(path, "/retry") && r.Method == http.MethodPost:

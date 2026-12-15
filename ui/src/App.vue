@@ -57,8 +57,9 @@ import RpSidebar, { type NavKey } from './components/RpSidebar.vue'
 import RpStatusPill, { type PillToastItem } from './components/RpStatusPill.vue'
 import RpTabBar from './components/RpTabBar.vue'
 import type { InternalDragPayload } from './components/RpVirtualFileList.vue'
+import DedupeCleanupView from './views/DedupeCleanupView.vue'
 import DriveWorkspaceView from './views/DriveWorkspaceView.vue'
-import SettingsView, { type ThemeMode } from './views/SettingsView.vue'
+import SettingsView, { type SettingsGroupKey, type ThemeMode } from './views/SettingsView.vue'
 import ShareView from './views/ShareView.vue'
 import TransfersBackupView from './views/TransfersBackupView.vue'
 
@@ -215,6 +216,9 @@ const workspaceTabs = useWorkspaceTabs({
 const workspaceLocation = workspaceTabs.focusedLocation
 const workspaceClipboard = ref<CloudClipboardState | null>(null)
 const quickAccess = useQuickAccess({ onNotify: showBanner })
+const vfsAllowDelete = ref(false)
+const settingsInitialGroup = ref<SettingsGroupKey>('general')
+const settingsInitialGroupTick = ref(0)
 
 const vaultProtected = computed(() => Boolean(vaultStatus.value?.has_master_password))
 const rawAppVersion = computed(
@@ -271,6 +275,8 @@ const currentLargeTitle = computed(() => {
       return '传输与备份'
     case 'share':
       return '分享解析'
+    case 'dedupe':
+      return '重复清理'
     default:
       return '系统设置与安全'
   }
@@ -360,7 +366,28 @@ function handleMainScroll(ev: Event) {
 }
 
 function selectNav(k: NavKey) {
+  if (k === 'settings') {
+    settingsInitialGroup.value = 'general'
+  } else if (k === 'dedupe' && !vaultLocked.value) {
+    void api
+      .getVFSSettings()
+      .then((res) => {
+        vfsAllowDelete.value = Boolean(res.allow_delete)
+      })
+      .catch(() => {})
+  }
   activeNav.value = k
+  insp.closeInspector()
+  if (mainEl.value) {
+    mainEl.value.scrollTop = 0
+  }
+  mainScrolled.value = false
+}
+
+function handleOpenSecuritySettings() {
+  settingsInitialGroup.value = 'security'
+  settingsInitialGroupTick.value += 1
+  activeNav.value = 'settings'
   insp.closeInspector()
   if (mainEl.value) {
     mainEl.value.scrollTop = 0
@@ -660,6 +687,7 @@ function clearUnlockedState() {
   workspaceClipboard.value = null
   driveTree.clearAll()
   quickAccess.clearLocal()
+  vfsAllowDelete.value = false
   insp.closeInspector()
 }
 
@@ -703,13 +731,14 @@ async function loadAll() {
   if (vaultLocked.value) return
   loading.value = true
   try {
-    const [drvRes, accRes, mntRes, shareRes, pfRes, devRes] = await Promise.all([
+    const [drvRes, accRes, mntRes, shareRes, pfRes, devRes, vfsSetRes] = await Promise.all([
       api.listDrives(),
       api.listAccounts(),
       api.listMounts(),
       api.getShareSettings().catch(() => ({ direct_link_opt_in: false, temp_mounts: [] })),
       api.getPreflight().catch(() => null),
-      api.getDeveloperMode().catch(() => ({ enabled: false }))
+      api.getDeveloperMode().catch(() => ({ enabled: false })),
+      api.getVFSSettings().catch(() => ({ allow_delete: false }))
     ])
 
     drives.value = drvRes.drives ?? []
@@ -722,6 +751,7 @@ async function loadAll() {
     tempMounts.value = shareRes.temp_mounts ?? []
     if (pfRes) preflight.value = pfRes
     developerMode.value = Boolean(devRes.enabled)
+    vfsAllowDelete.value = Boolean(vfsSetRes.allow_delete)
 
     workspaceTabs.reconcileDrives(drives.value)
 
@@ -1121,6 +1151,7 @@ onUnmounted(() => {
               :internal-drag="internalDragState"
               @open-add-drive="openAddDrive"
               @open-drive-settings="openDriveSettings"
+              @open-dedupe="selectNav('dedupe')"
               @open-drawer="drawerOpen = true"
               @reload="loadAll"
               @select-file="insp.handleSelectFile"
@@ -1156,6 +1187,15 @@ onUnmounted(() => {
               @reload="loadAll"
               @notify="showBanner"
             />
+            <DedupeCleanupView
+              v-else-if="activeNav === 'dedupe'"
+              :drives="drives"
+              :allow-delete="vfsAllowDelete"
+              @notify="showBanner"
+              @jump-to-file="handleSelectQuickAccess"
+              @open-security-settings="handleOpenSecuritySettings"
+              @cleaned="loadAll"
+            />
             <SettingsView
               v-else
               v-model:theme="theme"
@@ -1168,6 +1208,8 @@ onUnmounted(() => {
               :desktop-bridge-ready="desktopBridgeReady"
               :minimize-to-tray="minimizeToTray"
               :developer-mode="developerMode"
+              :initial-group="settingsInitialGroup"
+              :initial-group-tick="settingsInitialGroupTick"
               :app-version="displayVersion"
               :app-commit="displayCommit"
               @update:developer-mode="(v) => (developerMode = v)"

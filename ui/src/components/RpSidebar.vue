@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
+  Copy,
   File as FileIcon,
   Folder,
   HardDrive,
@@ -26,7 +27,7 @@ import { normalizeRelPath, type WorkspaceLocation } from '../composables/useWork
 import DriveTreeNode, { type TreeDropTargetPayload } from './DriveTreeNode.vue'
 import type { InternalDragPayload } from './RpVirtualFileList.vue'
 
-export type NavKey = 'drives' | 'transfers' | 'share' | 'settings'
+export type NavKey = 'drives' | 'transfers' | 'share' | 'dedupe' | 'settings'
 
 const props = withDefaults(
   defineProps<{
@@ -804,6 +805,17 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
         >
           <Share2 :size="16" :stroke-width="1.6" />
           <span v-if="drawerMode || !collapsed" class="rp-sidebar__item-text">分享解析</span>
+        </button>
+
+        <button
+          type="button"
+          class="rp-sidebar__item"
+          :class="{ 'rp-sidebar__item--active': active === 'dedupe' }"
+          title="重复清理"
+          @click="handleNavClick('dedupe')"
+        >
+          <Copy :size="16" :stroke-width="1.6" />
+          <span v-if="drawerMode || !collapsed" class="rp-sidebar__item-text">重复清理</span>
         </button>
       </nav>
     </div>

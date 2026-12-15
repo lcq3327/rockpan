@@ -462,6 +462,121 @@ async function main() {
         mounted: true
       }
     ]
+    let dedupeScanState = {
+      id: 'dedupe-a11y-1',
+      status: 'completed',
+      match_mode: 'smart',
+      min_size_bytes: 1048576,
+      include_encrypted: false,
+      started_at: quickNow - 30,
+      finished_at: quickNow - 18,
+      total_drives: 2,
+      scanned_drives: 2,
+      scanned_dirs: 18,
+      scanned_files: 128,
+      scanned_bytes: 536870912,
+      current_drive: '',
+      current_path: '',
+      truncated: false,
+      group_count: 2,
+      exact_group_count: 1,
+      likely_group_count: 1,
+      duplicate_file_count: 2,
+      reclaimable_bytes: 62914560,
+      drive_statuses: [
+        { drive_id: 'acc-baidu-1', drive_name: '工作文档', drive_title: '百度网盘', status: 'done', scanned_dirs: 10, scanned_files: 76, scanned_bytes: 335544320 },
+        { drive_id: 'acc-quark-1', drive_name: '个人资料', drive_title: '夸克网盘', status: 'done', scanned_dirs: 8, scanned_files: 52, scanned_bytes: 201326592 }
+      ],
+      groups: [
+        {
+          id: 'grp-exact-1',
+          match_type: 'hash',
+          confidence: 'exact',
+          signature: 'sha256:4f9a8c12e01b77c9082b44e8c9d01a3f229b6f00d31a',
+          name: '设计原稿.psd',
+          category: 'image',
+          size: 52428800,
+          reclaimable_bytes: 52428800,
+          cross_drive: true,
+          deletable_count: 2,
+          files: [
+            {
+              drive_id: 'acc-baidu-1',
+              drive_name: '工作文档',
+              drive_title: '百度网盘',
+              drive_letter: 'R:',
+              mounted: true,
+              path: '/项目归档/设计原稿.psd',
+              name: '设计原稿.psd',
+              size: 52428800,
+              mod_time: quickNow - 600,
+              category: 'image',
+              hash: 'sha256:4f9a8c12e01b77c9082b44e8c9d01a3f229b6f00d31a',
+              in_crypt_scope: false,
+              can_delete: true
+            },
+            {
+              drive_id: 'acc-quark-1',
+              drive_name: '个人资料',
+              drive_title: '夸克网盘',
+              drive_letter: '',
+              mounted: false,
+              path: '/备份/设计原稿.psd',
+              name: '设计原稿.psd',
+              size: 52428800,
+              mod_time: quickNow - 7200,
+              category: 'image',
+              hash: 'sha256:4f9a8c12e01b77c9082b44e8c9d01a3f229b6f00d31a',
+              in_crypt_scope: false,
+              can_delete: true
+            }
+          ]
+        },
+        {
+          id: 'grp-likely-1',
+          match_type: 'name_size',
+          confidence: 'likely',
+          signature: 'name_size:技术手册.pdf:10485760',
+          name: '技术手册.pdf',
+          category: 'doc',
+          size: 10485760,
+          reclaimable_bytes: 10485760,
+          cross_drive: true,
+          deletable_count: 1,
+          files: [
+            {
+              drive_id: 'acc-baidu-1',
+              drive_name: '工作文档',
+              drive_title: '百度网盘',
+              drive_letter: 'R:',
+              mounted: true,
+              path: '/技术手册.pdf',
+              name: '技术手册.pdf',
+              size: 10485760,
+              mod_time: quickNow - 1800,
+              category: 'doc',
+              in_crypt_scope: false,
+              can_delete: true
+            },
+            {
+              drive_id: 'shmnt-demo1',
+              drive_name: '公开技术合集',
+              drive_title: '夸克网盘',
+              drive_letter: '',
+              mounted: true,
+              path: '/技术手册.pdf',
+              name: '技术手册.pdf',
+              size: 10485760,
+              mod_time: quickNow - 3600,
+              category: 'doc',
+              in_crypt_scope: false,
+              can_delete: false,
+              delete_disabled_reason: '临时分享挂载仅支持只读浏览'
+            }
+          ]
+        }
+      ]
+    }
 
     await page.route('**/api/**', async (route) => {
       const u = new URL(route.request().url())
@@ -536,6 +651,49 @@ async function main() {
           status: 200,
           contentType: 'application/json; charset=utf-8',
           body: JSON.stringify({ ok: true, favorites: quickFavorites, recents: quickRecents })
+        })
+        return
+      }
+      if (u.pathname === '/api/dedupe/scans/latest' || (u.pathname.startsWith('/api/dedupe/scans/') && method === 'GET')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(dedupeScanState)
+        })
+        return
+      }
+      if (u.pathname === '/api/dedupe/scans' && method === 'POST') {
+        dedupeScanState = { ...dedupeScanState, id: 'dedupe-a11y-1', status: 'completed' }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(dedupeScanState)
+        })
+        return
+      }
+      if (u.pathname.startsWith('/api/dedupe/scans/') && u.pathname.endsWith('/cancel') && method === 'POST') {
+        dedupeScanState = { ...dedupeScanState, status: 'cancelled' }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(dedupeScanState)
+        })
+        return
+      }
+      if (u.pathname === '/api/dedupe/clean' && method === 'POST') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify({
+            ok: true,
+            batch_id: 'dedupe-a11y-clean',
+            deleted_count: 0,
+            failed_count: 0,
+            freed_bytes: 0,
+            deleted: [],
+            failed: [],
+            scan: dedupeScanState
+          })
         })
         return
       }
@@ -716,6 +874,11 @@ async function main() {
         await page.locator('.rp-tabs__close').first().click()
         await page.waitForTimeout(100)
       }
+      const dragToastBtn = page.locator('.rp-floating-toast .rp-pill')
+      if ((await dragToastBtn.count()) > 0) {
+        await dragToastBtn.first().click()
+        await page.waitForTimeout(60)
+      }
 
       // 2. 传输与备份（排队视图 + 自动增量同步与多盘冗余子页）
       await page.locator('aside .rp-sidebar__item[title="传输与备份"]').first().click()
@@ -735,6 +898,33 @@ async function main() {
       await page.waitForTimeout(150)
       const rShare = await runAxeAudit(page, axeContent, `${theme} / share`)
       if (rShare.blocking.length > 0) failures.push(rShare)
+
+      // 3b. 跨盘重复文件查重与空间清理（智能保留 + 二次确认弹层）
+      await page.locator('aside .rp-sidebar__item[title="重复清理"]').first().click()
+      await page.waitForTimeout(150)
+      const dedupeGroupsCount = await page.locator('.rp-dedupe__group').count()
+      if (dedupeGroupsCount < 2) {
+        throw new Error(`[${theme}] 重复清理页面应展示 2 个示例重复组，实际为 ${dedupeGroupsCount}`)
+      }
+      const rDedupe = await runAxeAudit(page, axeContent, `${theme} / dedupe`)
+      if (rDedupe.blocking.length > 0) failures.push(rDedupe)
+
+      await page.locator('.rp-dedupe__preset-group button', { hasText: '保留最新' }).first().click()
+      await page.waitForTimeout(100)
+      const cleanBtn = page.locator('.rp-dedupe__clean-btn').first()
+      if (await cleanBtn.isDisabled()) {
+        throw new Error(`[${theme}] 点击「保留最新」后清理按钮应启用`)
+      }
+      const cleanBtnText = await cleanBtn.innerText()
+      if (!cleanBtnText.includes('2 项')) {
+        throw new Error(`[${theme}] 点击「保留最新」后应选中 2 个待清理副本，实际按钮文案=${cleanBtnText}`)
+      }
+      await cleanBtn.click()
+      await page.waitForTimeout(120)
+      const rDedupeConfirm = await runAxeAudit(page, axeContent, `${theme} / dedupe-confirm`)
+      if (rDedupeConfirm.blocking.length > 0) failures.push(rDedupeConfirm)
+      await page.locator('button[aria-label="关闭弹窗面板"]').first().click()
+      await page.waitForTimeout(100)
 
       // 4. 分组统一设置页（遍历全部 6 大分组）
       await page.locator('aside .rp-sidebar__item[title="系统设置"]').first().click()

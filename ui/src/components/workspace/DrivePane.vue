@@ -89,6 +89,7 @@ const emit = defineEmits<{
   updateFilterQuery: [val: string]
   openAddDrive: [driver?: string]
   openDriveSettings: [driveId: string]
+  openDedupe: []
   openDrawer: []
   reload: []
   selectFile: [payload: { drive: DriveEntityDTO; entry: DriveFileEntryDTO } | null]
@@ -1502,6 +1503,7 @@ onUnmounted(() => window.removeEventListener('keydown', handlePaneKeydown))
       @open-drive="(id) => emit('navigate', { kind: 'drive', driveId: id, path: '/' })"
       @open-add-drive="emit('openAddDrive')"
       @open-drive-settings="(id) => emit('openDriveSettings', id)"
+      @open-dedupe="emit('openDedupe')"
       @open-quick-access="jumpToQuickAccess"
       @remove-favorite="(it) => quickAccess.removeFavorite(it.drive_id, it.path)"
       @remove-recent="(it) => quickAccess.removeRecent(it.drive_id, it.path)"
