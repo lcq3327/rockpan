@@ -202,14 +202,14 @@ onMounted(() => {
       title="客户端运行版本"
       :subtitle="
         appCommit && appCommit !== 'unknown'
-          ? `当前内核与界面版本 ${appVersion || 'v2.3.0'}（提交 ${appCommit}）`
-          : `当前内核与界面版本 ${appVersion || 'v2.3.0'}`
+          ? `当前内核与界面版本 ${appVersion || 'v2.3.1'}（提交 ${appCommit}）`
+          : `当前内核与界面版本 ${appVersion || 'v2.3.1'}`
       "
       status-dot="ok"
     >
       <template #trailing>
         <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
-          {{ appVersion || 'v2.3.0' }}
+          {{ appVersion || 'v2.3.1' }}
         </span>
       </template>
     </RpRow>
@@ -255,14 +255,14 @@ onMounted(() => {
       title="客户端运行版本"
       :subtitle="
         appCommit && appCommit !== 'unknown'
-          ? `当前内核与界面版本 ${appVersion || 'v2.3.0'}（提交 ${appCommit}）`
-          : `当前内核与界面版本 ${appVersion || 'v2.3.0'}`
+          ? `当前内核与界面版本 ${appVersion || 'v2.3.1'}（提交 ${appCommit}）`
+          : `当前内核与界面版本 ${appVersion || 'v2.3.1'}`
       "
       status-dot="ok"
     >
       <template #trailing>
         <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
-          {{ appVersion || 'v2.3.0' }}
+          {{ appVersion || 'v2.3.1' }}
         </span>
       </template>
     </RpRow>

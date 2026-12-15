@@ -222,7 +222,7 @@ onMounted(async () => {
 
           <RpInsetList title="关于与开源合规">
             <RpRow
-              :title="`RockPan 统一网盘挂载客户端 · ${appVersion || 'v2.3.0'} (Windows / Linux / Android)`"
+              :title="`RockPan 统一网盘挂载客户端 · ${appVersion || 'v2.3.1'} (Windows / Linux / Android)`"
               :subtitle="
                 appCommit && appCommit !== 'unknown'
                   ? `构建提交：${appCommit} · 许可证：GNU AGPL-3.0 · 底层驱动基于 OpenList v4.2.10 公开派生分支`
@@ -231,7 +231,7 @@ onMounted(async () => {
             >
               <template #trailing>
                 <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
-                  {{ appVersion || 'v2.3.0' }}
+                  {{ appVersion || 'v2.3.1' }}
                 </span>
               </template>
             </RpRow>

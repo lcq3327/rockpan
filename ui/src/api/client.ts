@@ -1,6 +1,6 @@
 // 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
 
-export const APP_RELEASE_VERSION = 'v2.3.0'
+export const APP_RELEASE_VERSION = 'v2.3.1'
 
 export interface PreflightItem {
   key: string
