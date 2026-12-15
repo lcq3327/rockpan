@@ -1,3 +1,5 @@
+//go:build windows
+
 // Package main 实现 S1-03 Windows 挂载探针：只读检测宿主机 WebClient 注册表与 WinFsp 环境，
 // 并实测 DAV Class 2（含 LOCK）两段式文档保存、>4GB 虚拟大文件 Range 读取、10,000 小文件列目录与视频拖动指标。
 package main

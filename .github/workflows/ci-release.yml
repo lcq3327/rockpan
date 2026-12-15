@@ -286,11 +286,13 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             VER="${GITHUB_REF_NAME}"
           fi
-          NDK_BIN="${ANDROID_SDK_ROOT}/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          NDK_BIN="${SDK_ROOT}/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
           go run ./tools/release --build-android-so --android-arch arm64 --android-cc "${NDK_BIN}/aarch64-linux-android26-clang" --version "${VER}"
           go run ./tools/release --build-android-so --android-arch arm --android-cc "${NDK_BIN}/armv7a-linux-androideabi26-clang" --version "${VER}"
           go run ./tools/release --build-android-so --android-arch amd64 --android-cc "${NDK_BIN}/x86_64-linux-android26-clang" --version "${VER}"
+          rm -f android/app/src/main/jniLibs/*/librockpan.h
 
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
@@ -308,12 +310,13 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             VER="${GITHUB_REF_NAME}"
           fi
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
           APK_OUT="RockPan-${VER}-android-universal.apk"
           if [ -n "${ANDROID_KEYSTORE_B64}" ]; then
             gradle -p android assembleRelease
             printf '%s' "${ANDROID_KEYSTORE_B64}" | base64 -d > /tmp/rockpan-release.jks
             trap 'rm -f /tmp/rockpan-release.jks' EXIT
-            BUILD_TOOLS="${ANDROID_SDK_ROOT}/build-tools/34.0.0"
+            BUILD_TOOLS="${SDK_ROOT}/build-tools/34.0.0"
             "${BUILD_TOOLS}/zipalign" -f -p 4 android/app/build/outputs/apk/release/app-release-unsigned.apk /tmp/rockpan-aligned.apk
             "${BUILD_TOOLS}/apksigner" sign \
               --ks /tmp/rockpan-release.jks \
@@ -335,12 +338,18 @@ jobs:
             --package-binary "${APK_OUT}" \
             --sbom-binary android/app/src/main/jniLibs/arm64-v8a/librockpan.so \
             --out-dir dist
-          rm -f "${APK_OUT}"
+          mkdir -p dist
+          mv "${APK_OUT}" "dist/${APK_OUT}"
 
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-android-universal
           path: dist/RockPan-*-android-universal.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-android-universal
+          path: dist/RockPan-*-android-universal.apk
 
   publish-release:
     name: Publish Verified AGPL-3.0 Release
