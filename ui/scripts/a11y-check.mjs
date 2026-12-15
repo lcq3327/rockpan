@@ -226,7 +226,8 @@ function buildApiMockPayload(pathname, opts = {}) {
         breadcrumbs: [{ label: '根目录', path: '/' }],
         entries: [
           { name: '云端归档资料', path: '/云端归档资料', size: 0, mod_time: nowSec, is_dir: true, category: 'dir', in_crypt_scope: false },
-          { name: '备份说明.md', path: '/备份说明.md', size: 2048, mod_time: nowSec - 600, is_dir: false, category: 'doc', in_crypt_scope: false }
+          { name: '备份说明.md', path: '/备份说明.md', size: 2048, mod_time: nowSec - 600, is_dir: false, category: 'doc', in_crypt_scope: false },
+          { name: '示例封面图.png', path: '/示例封面图.png', size: 16384, mod_time: nowSec - 900, is_dir: false, category: 'image', in_crypt_scope: false }
         ]
       }
     }
@@ -625,6 +626,15 @@ async function attachMockApiRouter(page, opts = {}) {
     ]
   }
 
+  let mockMarkdownText =
+    '# 备份说明\n\n> 安全沙箱 Markdown 预览\n\n- 支持标题、列表与代码块\n- 自动拦截危险协议：[安全外链](https://example.com) / [危险链接](javascript:alert(1))\n\n```sh\nrockpan --verify\n```\n'
+  let mockMarkdownModTime = quickNow - 600
+  const mockMediaProgress = new Map()
+  const mockThumbPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+    'base64'
+  )
+
   await page.route('**/api/**', async (route) => {
     const u = new URL(route.request().url())
     const method = route.request().method()
@@ -744,13 +754,121 @@ async function attachMockApiRouter(page, opts = {}) {
       })
       return
     }
+    if (u.pathname.startsWith('/api/drives/') && u.pathname.endsWith('/thumb')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'image/png',
+        body: mockThumbPng
+      })
+      return
+    }
+    if (u.pathname.startsWith('/api/drives/') && u.pathname.endsWith('/subtitles')) {
+      const segs = u.pathname.split('/').filter(Boolean)
+      const driveId = segs[2] || 'acc-baidu-1'
+      const reqPath = u.searchParams.get('path') || '/示例宣传短片.mp4'
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({
+          drive_id: driveId,
+          path: reqPath,
+          tracks: [
+            {
+              path: '/示例宣传短片.zh.srt',
+              name: '示例宣传短片.zh.srt',
+              label: '中文',
+              lang: 'zh',
+              format: 'srt'
+            }
+          ]
+        })
+      })
+      return
+    }
+    if (u.pathname.startsWith('/api/drives/') && u.pathname.endsWith('/subtitle')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/vtt; charset=utf-8',
+        body: 'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n你好 RockPan\n'
+      })
+      return
+    }
+    if (u.pathname === '/api/media/progress') {
+      if (method === 'POST') {
+        let body = {}
+        try {
+          body = JSON.parse(route.request().postData() || '{}')
+        } catch {
+          body = {}
+        }
+        const key = `${body.drive_id || ''}:${body.path || ''}`
+        const rec = {
+          drive_id: body.drive_id || '',
+          path: body.path || '',
+          position_sec: Number(body.position_sec || 0),
+          duration_sec: Number(body.duration_sec || 0),
+          updated_at: quickNow
+        }
+        if (rec.position_sec > 0) {
+          mockMediaProgress.set(key, rec)
+        } else {
+          mockMediaProgress.delete(key)
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(rec)
+        })
+        return
+      }
+      const did = u.searchParams.get('drive_id') || ''
+      const p = u.searchParams.get('path') || ''
+      const existing = mockMediaProgress.get(`${did}:${p}`) || {
+        drive_id: did,
+        path: p,
+        position_sec: 0,
+        duration_sec: 0,
+        updated_at: 0
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(existing)
+      })
+      return
+    }
+    if (u.pathname.startsWith('/api/drives/') && u.pathname.endsWith('/save-text') && method === 'POST') {
+      let body = {}
+      try {
+        body = JSON.parse(route.request().postData() || '{}')
+      } catch {
+        body = {}
+      }
+      mockMarkdownText = String(body.content ?? '')
+      mockMarkdownModTime += 1
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({
+          ok: true,
+          path: body.path || '/备份说明.md',
+          size: Buffer.byteLength(mockMarkdownText, 'utf8'),
+          mod_time: mockMarkdownModTime
+        })
+      })
+      return
+    }
     if (u.pathname.startsWith('/api/drives/') && u.pathname.endsWith('/preview')) {
       const reqPath = (u.searchParams.get('path') || '').toLowerCase()
       if (reqPath.endsWith('.md')) {
         await route.fulfill({
           status: 200,
+          headers: {
+            'X-RockPan-Mod-Time': String(mockMarkdownModTime),
+            'X-RockPan-Size': String(Buffer.byteLength(mockMarkdownText, 'utf8'))
+          },
           contentType: 'text/markdown; charset=utf-8',
-          body: '# 备份说明\n\n> 安全沙箱 Markdown 预览\n\n- 支持标题、列表与代码块\n- 自动拦截危险协议：[安全外链](https://example.com) / [危险链接](javascript:alert(1))\n\n```sh\nrockpan --verify\n```\n'
+          body: mockMarkdownText
         })
         return
       }
@@ -1079,7 +1197,16 @@ async function main() {
       const rMultiTab = await runAxeAudit(page, axeContent, `${theme} / drives-multitab`)
       if (rMultiTab.blocking.length > 0) failures.push(rMultiTab)
 
-      // 1c-2. 懒加载快速预览浮层：验证安全 Markdown 渲染与危险协议链接拦截
+      // 1c-1b. 大图标网格视图缩略图加载与无障碍审计
+      await page.locator('button[aria-label="大图标视图 (Ctrl+2)"]').first().click()
+      await page.locator('.rp-vfl__thumb-img').first().waitFor({ state: 'visible', timeout: 5000 })
+      await page.waitForTimeout(120)
+      const rGridThumbs = await runAxeAudit(page, axeContent, `${theme} / drives-grid-thumbs`)
+      if (rGridThumbs.blocking.length > 0) failures.push(rGridThumbs)
+      await page.locator('button[aria-label="列表视图 (Ctrl+1)"]').first().click()
+      await page.locator('.rp-vfl__row', { hasText: '备份说明.md' }).first().waitFor({ state: 'visible', timeout: 5000 })
+
+      // 1c-2. 懒加载快速预览浮层：验证安全 Markdown 渲染、危险协议链接拦截及在线编辑写回
       const mdRow = page.locator('.rp-vfl__row', { hasText: '备份说明.md' }).first()
       await mdRow.waitFor({ state: 'visible', timeout: 5000 })
       await mdRow.dblclick()
@@ -1091,6 +1218,22 @@ async function main() {
       }
       const rMdPreview = await runAxeAudit(page, axeContent, `${theme} / preview-markdown`)
       if (rMdPreview.blocking.length > 0) failures.push(rMdPreview)
+      await page.locator('.rp-preview button', { hasText: '编辑' }).first().click()
+      await page.locator('.rp-preview__editor').waitFor({ state: 'visible', timeout: 5000 })
+      const rMdEditor = await runAxeAudit(page, axeContent, `${theme} / preview-editor`)
+      if (rMdEditor.blocking.length > 0) failures.push(rMdEditor)
+      await page
+        .locator('.rp-preview__editor')
+        .fill(
+          `# 已在线编辑保存 (${theme})\n\n- 更新时间测试\n- 持续拦截危险链接：[危险链接](javascript:alert(1))\n`
+        )
+      await page.locator('button.rp-preview__save-btn').first().click()
+      await page.locator('.rp-preview__editor').waitFor({ state: 'hidden', timeout: 5000 })
+      await page.locator('.rp-md__h1').waitFor({ state: 'visible', timeout: 5000 })
+      const savedHeading = await page.locator('.rp-md__h1').first().innerText()
+      if (!savedHeading.includes(`已在线编辑保存 (${theme})`)) {
+        throw new Error(`[${theme}] 在线编辑保存后标题未更新，实际为: ${savedHeading}`)
+      }
       await page.locator('button[aria-label="关闭快速预览"]').click()
       await page.locator('.rp-preview[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 })
 

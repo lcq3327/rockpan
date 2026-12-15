@@ -5,7 +5,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
+  Columns2,
   Download,
+  Edit3,
   ExternalLink,
   Eye,
   FileText,
@@ -15,16 +17,20 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  Save,
+  Subtitles,
   WrapText,
   X,
   ZoomIn,
   ZoomOut
 } from 'lucide-vue-next'
 import {
+  APIError,
   api,
   formatByteSize,
   type DriveFileEntryDTO,
-  type DriveStreamURLResponse
+  type DriveStreamURLResponse,
+  type DriveSubtitleTrackDTO
 } from '../api/client'
 import { renderSafeMarkdown } from '../utils/safeMarkdown'
 
@@ -34,12 +40,14 @@ const props = defineProps<{
   entry: DriveFileEntryDTO | null
   hasPrev?: boolean
   hasNext?: boolean
+  readOnly?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'prev'): void
   (e: 'next'): void
+  (e: 'saved', payload: { path: string; size: number; mod_time: number }): void
   (e: 'download', entry: DriveFileEntryDTO): void
   (e: 'playExternal', entry: DriveFileEntryDTO): void
   (e: 'streamPlay', entry: DriveFileEntryDTO): void
@@ -48,26 +56,31 @@ const emit = defineEmits<{
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.avif'])
 const MARKDOWN_EXTS = new Set(['.md', '.markdown', '.mdx'])
-const TEXT_EXTS = new Set([
+const WRITABLE_TEXT_EXTS = new Set([
   '.txt',
   '.md',
   '.markdown',
-  '.mdx',
   '.json',
   '.yaml',
   '.yml',
-  '.xml',
+  '.toml',
   '.csv',
+  '.tsv',
   '.log',
   '.ini',
   '.conf',
-  '.toml',
-  '.env',
+  '.sql',
   '.sh',
   '.ps1',
   '.py',
   '.go',
-  '.ts',
+  '.ts'
+])
+const TEXT_EXTS = new Set([
+  ...WRITABLE_TEXT_EXTS,
+  '.mdx',
+  '.xml',
+  '.env',
   '.tsx',
   '.js',
   '.jsx',
@@ -76,7 +89,6 @@ const TEXT_EXTS = new Set([
   '.scss',
   '.html',
   '.htm',
-  '.sql',
   '.rs',
   '.java',
   '.kt',
@@ -94,19 +106,40 @@ const errMsg = ref('')
 const imageUrl = ref('')
 const pdfUrl = ref('')
 const textContent = ref('')
+const loadedModTime = ref<number | undefined>(undefined)
+const loadedSize = ref<number | undefined>(undefined)
 const wrapLines = ref(true)
 const mdRawMode = ref(false)
 const jsonRawMode = ref(false)
 const imageZoom = ref(1)
 const imageRotation = ref(0)
 
+// 在线编辑与并发冲突保护状态
+const editMode = ref(false)
+const editDraft = ref('')
+const editSplitPreview = ref(true)
+const savingText = ref(false)
+const saveConflict = ref<{ message: string; currentModTime?: number; currentSize?: number } | null>(null)
+const pendingDiscardAction = ref<'close' | 'prev' | 'next' | null>(null)
+
+// 音视频流、字幕轨与续播进度状态
 const streamInfo = ref<DriveStreamURLResponse | null>(null)
 const forceInlineMedia = ref(false)
 const mediaPlayError = ref('')
 const playbackRate = ref(1)
 const mediaElRef = ref<HTMLMediaElement | null>(null)
+const subTracks = ref<DriveSubtitleTrackDTO[]>([])
+const activeSubPath = ref('')
+const activeSubUrl = ref('')
+const activeSubLabel = ref('')
+const activeSubLang = ref('und')
+const savedResumeSec = ref(0)
+const resumedNotice = ref(false)
+const appliedResumeSec = ref(0)
 
 let loadSeq = 0
+let lastProgressSavedAt = 0
+let lastSavedProgressPos = -1
 
 const fileExt = computed(() => {
   const name = props.entry?.name || ''
@@ -133,9 +166,27 @@ const previewKind = computed<PreviewKind>(() => {
   return 'unsupported'
 })
 
+const canEditCurrent = computed(() => {
+  if (props.readOnly || loading.value || Boolean(errMsg.value)) return false
+  return WRITABLE_TEXT_EXTS.has(fileExt.value)
+})
+
+const isDirty = computed(() => editMode.value && editDraft.value !== textContent.value)
+
+const editStats = computed(() => {
+  const txt = editDraft.value
+  const lines = txt ? txt.split('\n').length : 0
+  return { lines, chars: txt.length }
+})
+
 const renderedMarkdown = computed(() => {
   if (previewKind.value !== 'markdown') return ''
   return renderSafeMarkdown(textContent.value)
+})
+
+const renderedDraftMarkdown = computed(() => {
+  if (previewKind.value !== 'markdown' || !editMode.value) return ''
+  return renderSafeMarkdown(editDraft.value)
 })
 
 const jsonFormatResult = computed(() => {
@@ -167,6 +218,22 @@ const mediaKindLabel = computed(() => {
   return 'video'
 })
 
+function formatTimeSec(sec: number): string {
+  const s = Math.max(0, Math.floor(sec))
+  const hh = Math.floor(s / 3600)
+  const mm = Math.floor((s % 3600) / 60)
+  const ss = s % 60
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return hh > 0 ? `${hh}:${pad(mm)}:${pad(ss)}` : `${pad(mm)}:${pad(ss)}`
+}
+
+function revokeSubtitleUrl() {
+  if (activeSubUrl.value) {
+    URL.revokeObjectURL(activeSubUrl.value)
+    activeSubUrl.value = ''
+  }
+}
+
 function revokeBlobUrls() {
   if (imageUrl.value) {
     URL.revokeObjectURL(imageUrl.value)
@@ -176,16 +243,33 @@ function revokeBlobUrls() {
     URL.revokeObjectURL(pdfUrl.value)
     pdfUrl.value = ''
   }
+  revokeSubtitleUrl()
 }
 
 function resetPerEntryState() {
   revokeBlobUrls()
   errMsg.value = ''
   textContent.value = ''
+  loadedModTime.value = undefined
+  loadedSize.value = undefined
+  editMode.value = false
+  editDraft.value = ''
+  savingText.value = false
+  saveConflict.value = null
+  pendingDiscardAction.value = null
   streamInfo.value = null
   forceInlineMedia.value = false
   mediaPlayError.value = ''
   playbackRate.value = 1
+  subTracks.value = []
+  activeSubPath.value = ''
+  activeSubLabel.value = ''
+  activeSubLang.value = 'und'
+  savedResumeSec.value = 0
+  resumedNotice.value = false
+  appliedResumeSec.value = 0
+  lastProgressSavedAt = 0
+  lastSavedProgressPos = -1
   imageZoom.value = 1
   imageRotation.value = 0
   mdRawMode.value = false
@@ -219,15 +303,213 @@ function setMediaPlaybackRate(rate: number) {
   }
 }
 
-function syncMediaPlaybackRate() {
-  if (mediaElRef.value) {
-    mediaElRef.value.playbackRate = playbackRate.value
+async function selectSubtitleTrack(subPath: string, seqSnap = loadSeq) {
+  revokeSubtitleUrl()
+  activeSubPath.value = subPath
+  if (!subPath || !props.driveId) {
+    activeSubLabel.value = ''
+    activeSubLang.value = 'und'
+    return
+  }
+  const track = subTracks.value.find((t) => t.path === subPath)
+  activeSubLabel.value = track?.label || track?.name || '外挂字幕'
+  activeSubLang.value = track?.lang || 'und'
+  try {
+    const vtt = await api.fetchDriveSubtitleVTT(props.driveId, subPath)
+    if (seqSnap !== loadSeq || activeSubPath.value !== subPath) return
+    const blob = new Blob([vtt], { type: 'text/vtt; charset=utf-8' })
+    activeSubUrl.value = URL.createObjectURL(blob)
+  } catch (err) {
+    if (seqSnap !== loadSeq) return
+    activeSubPath.value = ''
+    emit('notify', 'error', err instanceof Error ? err.message : '外挂字幕加载失败')
+  }
+}
+
+function handleMediaLoadedMetadata() {
+  const el = mediaElRef.value
+  if (!el) return
+  el.playbackRate = playbackRate.value
+  const resumeAt = savedResumeSec.value
+  const dur = Number.isFinite(el.duration) ? el.duration : 0
+  if (resumeAt >= 5 && (dur <= 0 || resumeAt < dur - 5)) {
+    el.currentTime = resumeAt
+    appliedResumeSec.value = resumeAt
+    resumedNotice.value = true
+  }
+}
+
+function handleMediaTimeUpdate() {
+  void flushMediaProgress(false)
+}
+
+function handleMediaEnded() {
+  const el = mediaElRef.value
+  if (!el || !props.driveId || !props.entry || !streamInfo.value) return
+  const dur = Number.isFinite(el.duration) ? el.duration : el.currentTime
+  resumedNotice.value = false
+  savedResumeSec.value = 0
+  lastProgressSavedAt = Date.now()
+  lastSavedProgressPos = dur
+  void api
+    .saveMediaProgress({
+      drive_id: props.driveId,
+      path: props.entry.path,
+      position_sec: dur,
+      duration_sec: dur
+    })
+    .catch(() => {})
+}
+
+function restartMediaFromZero() {
+  const el = mediaElRef.value
+  resumedNotice.value = false
+  savedResumeSec.value = 0
+  if (el) {
+    el.currentTime = 0
+  }
+  if (props.driveId && props.entry) {
+    const dur = el && Number.isFinite(el.duration) ? el.duration : 0
+    void api
+      .saveMediaProgress({
+        drive_id: props.driveId,
+        path: props.entry.path,
+        position_sec: 0,
+        duration_sec: dur
+      })
+      .catch(() => {})
+  }
+}
+
+async function flushMediaProgress(force: boolean) {
+  const el = mediaElRef.value
+  const drvId = props.driveId
+  const entPath = props.entry?.path
+  if (previewKind.value !== 'media' || !streamInfo.value || !el || !drvId || !entPath) {
+    return
+  }
+  const pos = el.currentTime
+  const dur = Number.isFinite(el.duration) ? el.duration : 0
+  if (!Number.isFinite(pos) || pos < 0) return
+
+  if (!force) {
+    const now = Date.now()
+    if (now - lastProgressSavedAt < 8000 || Math.abs(pos - lastSavedProgressPos) < 3) {
+      return
+    }
+  }
+  lastProgressSavedAt = Date.now()
+  lastSavedProgressPos = pos
+  try {
+    await api.saveMediaProgress({
+      drive_id: drvId,
+      path: entPath,
+      position_sec: pos,
+      duration_sec: dur
+    })
+  } catch {
+    // 非阻断记忆持久化
   }
 }
 
 function onMediaPlaybackError() {
   mediaPlayError.value =
     '当前内置播放器不支持此文件封装或编码，可点击下方「使用系统播放器播放」或「边下边播」继续观看。'
+}
+
+function enterEditMode() {
+  if (!canEditCurrent.value) return
+  editDraft.value = textContent.value
+  saveConflict.value = null
+  pendingDiscardAction.value = null
+  editMode.value = true
+}
+
+function requestCancelEdit() {
+  if (!editMode.value) return
+  if (!isDirty.value) {
+    editMode.value = false
+    saveConflict.value = null
+    return
+  }
+  pendingDiscardAction.value = 'close'
+}
+
+function formatJsonInEditor() {
+  try {
+    const parsed = JSON.parse(editDraft.value)
+    editDraft.value = JSON.stringify(parsed, null, 2)
+  } catch {
+    emit('notify', 'error', '当前 JSON 语法有误，无法自动格式化')
+  }
+}
+
+async function handleSaveText(force = false) {
+  if (!props.driveId || !props.entry || savingText.value) return
+  savingText.value = true
+  saveConflict.value = null
+  try {
+    const res = await api.saveDriveTextFile(props.driveId, {
+      path: props.entry.path,
+      content: editDraft.value,
+      expected_mod_time: loadedModTime.value,
+      expected_size: loadedSize.value,
+      force
+    })
+    textContent.value = editDraft.value
+    loadedModTime.value = res.mod_time
+    loadedSize.value = res.size
+    editMode.value = false
+    pendingDiscardAction.value = null
+    emit('saved', { path: props.entry.path, size: res.size, mod_time: res.mod_time })
+    emit('notify', 'success', `已保存「${props.entry.name}」`)
+  } catch (err) {
+    if (err instanceof APIError && (err.status === 409 || err.code === 'conflict')) {
+      saveConflict.value = {
+        message: err.message,
+        currentModTime:
+          typeof err.details?.current_mod_time === 'number' ? err.details.current_mod_time : undefined,
+        currentSize:
+          typeof err.details?.current_size === 'number' ? err.details.current_size : undefined
+      }
+      return
+    }
+    emit('notify', 'error', err instanceof Error ? err.message : '保存文件失败')
+  } finally {
+    savingText.value = false
+  }
+}
+
+function requestActionWithGuard(action: 'close' | 'prev' | 'next') {
+  if (isDirty.value) {
+    pendingDiscardAction.value = action
+    return
+  }
+  if (previewKind.value === 'media') {
+    void flushMediaProgress(true)
+  }
+  if (action === 'close') {
+    emit('close')
+  } else if (action === 'prev') {
+    emit('prev')
+  } else {
+    emit('next')
+  }
+}
+
+function confirmDiscardAndProceed() {
+  const act = pendingDiscardAction.value
+  editMode.value = false
+  editDraft.value = textContent.value
+  saveConflict.value = null
+  pendingDiscardAction.value = null
+  if (act === 'prev') {
+    emit('prev')
+  } else if (act === 'next') {
+    emit('next')
+  } else if (act === 'close') {
+    emit('close')
+  }
 }
 
 async function loadPreview() {
@@ -248,9 +530,22 @@ async function loadPreview() {
   if (kind === 'media') {
     loading.value = true
     try {
-      const info = await api.getDriveStreamURL(props.driveId, props.entry.path)
+      const [info, progressRes, subsRes] = await Promise.all([
+        api.getDriveStreamURL(props.driveId, props.entry.path),
+        api.getMediaProgress(props.driveId, props.entry.path).catch(() => null),
+        AUDIO_EXTS.has(fileExt.value) || props.entry.category === 'audio'
+          ? Promise.resolve({ ok: true, tracks: [] as DriveSubtitleTrackDTO[] })
+          : api.listDriveSubtitles(props.driveId, props.entry.path).catch(() => ({ ok: true, tracks: [] as DriveSubtitleTrackDTO[] }))
+      ])
       if (seq !== loadSeq) return
       streamInfo.value = info
+      if (progressRes && progressRes.position_sec >= 5) {
+        savedResumeSec.value = progressRes.position_sec
+      }
+      subTracks.value = subsRes.tracks || []
+      if (subTracks.value.length > 0) {
+        void selectSubtitleTrack(subTracks.value[0].path, seq)
+      }
     } catch (err) {
       if (seq !== loadSeq) return
       errMsg.value = err instanceof Error ? err.message : '获取媒体在线播放流地址失败'
@@ -266,6 +561,8 @@ async function loadPreview() {
   try {
     const res = await api.fetchDrivePreview(props.driveId, props.entry.path)
     if (seq !== loadSeq) return
+    loadedModTime.value = res.modTime ?? (props.entry.mod_time > 0 ? props.entry.mod_time : undefined)
+    loadedSize.value = res.size ?? props.entry.size
     if (res.kind === 'image' && res.blob) {
       imageUrl.value = URL.createObjectURL(res.blob)
     } else if (res.kind === 'pdf' && res.blob) {
@@ -299,14 +596,19 @@ watch(
 
 function handleKeydown(event: KeyboardEvent) {
   if (!props.open) return
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && editMode.value) {
+    event.preventDefault()
+    void handleSaveText(false)
+    return
+  }
   if (event.key === 'Escape') {
     event.preventDefault()
-    emit('close')
+    requestActionWithGuard('close')
     return
   }
   const activeTag = (document.activeElement?.tagName || '').toLowerCase()
   const insideControl = activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select'
-  if (insideControl) return
+  if (insideControl || editMode.value) return
 
   if (event.key === ' ' && previewKind.value === 'media' && mediaElRef.value) {
     if (activeTag === 'button' || activeTag === 'a') return
@@ -322,17 +624,17 @@ function handleKeydown(event: KeyboardEvent) {
   }
   if (event.key === 'ArrowLeft' && props.hasPrev) {
     event.preventDefault()
-    emit('prev')
+    requestActionWithGuard('prev')
   } else if (event.key === 'ArrowRight' && props.hasNext) {
     event.preventDefault()
-    emit('next')
+    requestActionWithGuard('next')
   }
 }
 
 function handleAndroidBack(event: Event) {
   if (!props.open) return
   event.preventDefault()
-  emit('close')
+  requestActionWithGuard('close')
 }
 
 onMounted(() => {
@@ -340,6 +642,9 @@ onMounted(() => {
   window.addEventListener('rockpan:back', handleAndroidBack)
 })
 onBeforeUnmount(() => {
+  if (props.open && previewKind.value === 'media') {
+    void flushMediaProgress(true)
+  }
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('rockpan:back', handleAndroidBack)
   loadSeq += 1
@@ -349,33 +654,33 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <div v-if="open && entry" class="rp-preview-backdrop" @click.self="emit('close')">
+    <div v-if="open && entry" class="rp-preview-backdrop" @click.self="requestActionWithGuard('close')">
       <section class="rp-preview" role="dialog" aria-modal="true" :aria-label="`快速预览 ${entry.name}`">
         <header class="rp-preview__header">
           <div class="rp-preview__title-wrap">
             <h3 class="rp-preview__title" :title="entry.name">{{ entry.name }}</h3>
             <span class="rp-preview__meta rp-tabular">
-              {{ formatByteSize(entry.size) }} · {{ entry.path }}
+              {{ formatByteSize(loadedSize ?? entry.size) }} · {{ entry.path }}
             </span>
           </div>
           <div class="rp-preview__controls">
             <button
               type="button"
               class="rp-preview__icon-btn"
-              :disabled="!hasPrev"
+              :disabled="!hasPrev || editMode"
               aria-label="上一项"
               title="上一项 (←)"
-              @click="emit('prev')"
+              @click="requestActionWithGuard('prev')"
             >
               <ChevronLeft :size="18" :stroke-width="1.7" />
             </button>
             <button
               type="button"
               class="rp-preview__icon-btn"
-              :disabled="!hasNext"
+              :disabled="!hasNext || editMode"
               aria-label="下一项"
               title="下一项 (→)"
-              @click="emit('next')"
+              @click="requestActionWithGuard('next')"
             >
               <ChevronRight :size="18" :stroke-width="1.7" />
             </button>
@@ -423,7 +728,7 @@ onBeforeUnmount(() => {
               </button>
             </template>
 
-            <div v-if="previewKind === 'markdown'" class="rp-preview__seg" role="group" aria-label="Markdown 预览模式切换">
+            <div v-if="previewKind === 'markdown' && !editMode" class="rp-preview__seg" role="group" aria-label="Markdown 预览模式切换">
               <button
                 type="button"
                 class="rp-preview__seg-btn"
@@ -446,7 +751,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <div v-if="previewKind === 'json'" class="rp-preview__seg" role="group" aria-label="JSON 视图切换">
+            <div v-if="previewKind === 'json' && !editMode" class="rp-preview__seg" role="group" aria-label="JSON 视图切换">
               <button
                 type="button"
                 class="rp-preview__seg-btn"
@@ -468,7 +773,7 @@ onBeforeUnmount(() => {
             </div>
 
             <button
-              v-if="previewKind === 'text' || previewKind === 'json' || (previewKind === 'markdown' && mdRawMode)"
+              v-if="!editMode && (previewKind === 'text' || previewKind === 'json' || (previewKind === 'markdown' && mdRawMode))"
               type="button"
               class="rp-preview__icon-btn"
               :aria-pressed="wrapLines"
@@ -478,6 +783,37 @@ onBeforeUnmount(() => {
             >
               <WrapText :size="16" :stroke-width="1.6" />
             </button>
+
+            <template v-if="canEditCurrent">
+              <button
+                v-if="!editMode"
+                type="button"
+                class="rp-btn rp-btn--secondary rp-btn--sm"
+                @click="enterEditMode"
+              >
+                <Edit3 :size="15" :stroke-width="1.6" />
+                <span>编辑</span>
+              </button>
+              <template v-else>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--primary rp-btn--sm rp-preview__save-btn"
+                  :disabled="savingText || !isDirty"
+                  @click="handleSaveText(false)"
+                >
+                  <Save :size="15" :stroke-width="1.6" />
+                  <span>{{ savingText ? '保存中…' : '保存' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                  :disabled="savingText"
+                  @click="requestCancelEdit"
+                >
+                  <span>退出编辑</span>
+                </button>
+              </template>
+            </template>
 
             <button
               type="button"
@@ -492,7 +828,7 @@ onBeforeUnmount(() => {
               class="rp-preview__icon-btn"
               aria-label="关闭快速预览"
               title="关闭 (Esc)"
-              @click="emit('close')"
+              @click="requestActionWithGuard('close')"
             >
               <X :size="18" :stroke-width="1.7" />
             </button>
@@ -526,6 +862,98 @@ onBeforeUnmount(() => {
             />
           </div>
 
+          <div v-else-if="editMode" class="rp-preview__edit-wrap">
+            <div class="rp-preview__edit-bar">
+              <div class="rp-preview__edit-meta">
+                <span class="rp-preview__edit-pill" :class="{ 'rp-preview__edit-pill--dirty': isDirty }">
+                  {{ isDirty ? '有未保存修改' : '已与云盘同步' }}
+                </span>
+                <span class="rp-preview__edit-stats rp-tabular">
+                  {{ editStats.lines }} 行 · {{ editStats.chars }} 字符
+                </span>
+              </div>
+              <div class="rp-preview__edit-tools">
+                <button
+                  v-if="previewKind === 'json'"
+                  type="button"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                  @click="formatJsonInEditor"
+                >
+                  <span>格式化 JSON</span>
+                </button>
+                <button
+                  v-if="previewKind === 'markdown'"
+                  type="button"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                  :aria-pressed="editSplitPreview"
+                  @click="editSplitPreview = !editSplitPreview"
+                >
+                  <Columns2 :size="14" :stroke-width="1.6" />
+                  <span>{{ editSplitPreview ? '仅编辑源码' : '双栏预览' }}</span>
+                </button>
+              </div>
+            </div>
+
+            <div v-if="pendingDiscardAction !== null" class="rp-preview__guard-bar" role="alert">
+              <span>当前文档尚有未保存修改，确定放弃修改并继续吗？</span>
+              <div class="rp-preview__cta-row">
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                  @click="pendingDiscardAction = null"
+                >
+                  继续编辑
+                </button>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                  @click="confirmDiscardAndProceed"
+                >
+                  放弃修改
+                </button>
+              </div>
+            </div>
+
+            <div v-if="saveConflict" class="rp-preview__guard-bar" role="alert">
+              <span>{{ saveConflict.message }}</span>
+              <div class="rp-preview__cta-row">
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                  @click="loadPreview()"
+                >
+                  加载云端最新
+                </button>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--primary rp-btn--sm rp-preview__save-btn"
+                  :disabled="savingText"
+                  @click="handleSaveText(true)"
+                >
+                  强制覆盖保存
+                </button>
+              </div>
+            </div>
+
+            <div
+              class="rp-preview__edit-grid"
+              :class="{ 'rp-preview__edit-grid--split': previewKind === 'markdown' && editSplitPreview }"
+            >
+              <textarea
+                v-model="editDraft"
+                class="rp-preview__editor"
+                spellcheck="false"
+                :aria-label="`编辑文本内容：${entry.name}`"
+              />
+              <div
+                v-if="previewKind === 'markdown' && editSplitPreview"
+                class="rp-preview__split-pane rp-md"
+                aria-label="Markdown 实时安全预览"
+                v-html="renderedDraftMarkdown"
+              />
+            </div>
+          </div>
+
           <div v-else-if="previewKind === 'markdown' && !mdRawMode && !errMsg" class="rp-preview__md-wrap">
             <article class="rp-preview__markdown rp-md" v-html="renderedMarkdown" />
           </div>
@@ -550,6 +978,18 @@ onBeforeUnmount(() => {
 
           <div v-else-if="previewKind === 'media' && streamInfo" class="rp-preview__media-wrap">
             <template v-if="streamInfo.inline_supported || forceInlineMedia">
+              <div v-if="resumedNotice" class="rp-preview__resume-bar" role="status">
+                <span class="rp-tabular">已从上次播放位置 {{ formatTimeSec(appliedResumeSec) }} 续播</span>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                  @click="restartMediaFromZero"
+                >
+                  <RotateCcw :size="14" :stroke-width="1.6" />
+                  <span>从头播放</span>
+                </button>
+              </div>
+
               <div v-if="mediaKindLabel === 'audio'" class="rp-preview__audio-card">
                 <div class="rp-preview__audio-head">
                   <Music :size="36" :stroke-width="1.5" class="rp-preview__hero-icon" />
@@ -567,7 +1007,10 @@ onBeforeUnmount(() => {
                   preload="metadata"
                   class="rp-preview__audio"
                   :aria-label="`内置音频播放器: ${entry.name}`"
-                  @loadedmetadata="syncMediaPlaybackRate"
+                  @loadedmetadata="handleMediaLoadedMetadata"
+                  @timeupdate="handleMediaTimeUpdate"
+                  @pause="flushMediaProgress(true)"
+                  @ended="handleMediaEnded"
                   @error="onMediaPlaybackError"
                 />
               </div>
@@ -581,9 +1024,22 @@ onBeforeUnmount(() => {
                   preload="metadata"
                   class="rp-preview__video"
                   :aria-label="`内置视频播放器: ${entry.name}`"
-                  @loadedmetadata="syncMediaPlaybackRate"
+                  @loadedmetadata="handleMediaLoadedMetadata"
+                  @timeupdate="handleMediaTimeUpdate"
+                  @pause="flushMediaProgress(true)"
+                  @ended="handleMediaEnded"
                   @error="onMediaPlaybackError"
-                />
+                >
+                  <track
+                    v-if="activeSubUrl"
+                    :key="activeSubPath"
+                    kind="subtitles"
+                    :src="activeSubUrl"
+                    :label="activeSubLabel || '外挂字幕'"
+                    :srclang="activeSubLang || 'zh'"
+                    default
+                  />
+                </video>
               </div>
 
               <div class="rp-preview__media-toolbar">
@@ -601,6 +1057,22 @@ onBeforeUnmount(() => {
                     {{ rate }}x
                   </button>
                 </div>
+
+                <div v-if="mediaKindLabel === 'video' && subTracks.length > 0" class="rp-preview__sub-group">
+                  <Subtitles :size="15" :stroke-width="1.6" />
+                  <select
+                    class="rp-select rp-preview__sub-select"
+                    aria-label="选择外挂字幕"
+                    :value="activeSubPath"
+                    @change="selectSubtitleTrack(($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="">关闭字幕</option>
+                    <option v-for="tr in subTracks" :key="tr.path" :value="tr.path">
+                      {{ tr.label }}
+                    </option>
+                  </select>
+                </div>
+
                 <div class="rp-preview__cta-row">
                   <button
                     type="button"
@@ -631,12 +1103,12 @@ onBeforeUnmount(() => {
               <Film :size="44" :stroke-width="1.4" class="rp-preview__hero-icon" />
               <h4 class="rp-preview__media-title">{{ entry.name }}</h4>
               <p class="rp-preview__hint">
-                当前封装格式（{{ fileExt || streamInfo.mime_type }}）无法在所有内置 WebView2 / 浏览器解码器下保证流畅播放，推荐使用本机播放器或尝试实验性内置播放。
+                当前封装格式（{{ fileExt || streamInfo.mime_type }}）无法在所有内置解码器下保证流畅播放，推荐使用本机播放器或尝试实验性内置播放。
               </p>
               <div class="rp-preview__cta-row">
                 <button
                   type="button"
-                  class="rp-btn rp-btn--primary"
+                  class="rp-btn rp-btn--primary rp-preview__save-btn"
                   @click="emit('playExternal', entry)"
                 >
                   <ExternalLink :size="16" :stroke-width="1.6" />
@@ -674,12 +1146,12 @@ onBeforeUnmount(() => {
             <FileText :size="40" :stroke-width="1.4" class="rp-preview__hero-icon" />
             <h4 class="rp-preview__media-title">{{ errMsg || '暂不支持在线预览此文件格式' }}</h4>
             <p class="rp-preview__hint">
-              安全策略限制（最大支持 25 MiB PDF / 1 MiB 文本与脚本过滤），可直接下载或交给外部程序打开。
+              安全策略限制（最大支持 25 MiB PDF / 512 KiB 文本与脚本过滤），可直接下载或交给外部程序打开。
             </p>
             <div class="rp-preview__cta-row">
               <button
                 type="button"
-                class="rp-btn rp-btn--primary"
+                class="rp-btn rp-btn--primary rp-preview__save-btn"
                 @click="emit('download', entry)"
               >
                 <Download :size="16" :stroke-width="1.6" />
@@ -768,6 +1240,11 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
+}
+
+.rp-preview__save-btn:hover:not(:disabled) {
+  background-color: var(--color-accent);
+  box-shadow: var(--shadow-card);
 }
 
 .rp-preview__icon-btn {
@@ -881,6 +1358,109 @@ onBeforeUnmount(() => {
   border: 1px solid var(--color-separator);
   border-radius: var(--radius-sm);
   background-color: var(--color-bg-base);
+}
+
+.rp-preview__edit-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-3);
+  gap: var(--space-2);
+  background-color: var(--color-bg-base);
+}
+
+.rp-preview__edit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.rp-preview__edit-meta,
+.rp-preview__edit-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.rp-preview__edit-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-separator);
+  color: var(--color-green-text);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.rp-preview__edit-pill--dirty {
+  border-color: var(--color-orange);
+  color: var(--color-orange-text);
+}
+
+.rp-preview__edit-stats {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-preview__guard-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-separator-strong);
+  border-left: 3px solid var(--color-orange);
+  color: var(--color-label-primary);
+  font-size: var(--text-footnote);
+}
+
+.rp-preview__edit-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+.rp-preview__edit-grid--split {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.rp-preview__editor {
+  width: 100%;
+  height: 100%;
+  min-height: 14rem;
+  resize: none;
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator-strong);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-footnote);
+  line-height: 1.6;
+}
+
+.rp-preview__editor:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -1px;
+}
+
+.rp-preview__split-pane {
+  overflow: auto;
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
 }
 
 .rp-preview__md-wrap,
@@ -1075,6 +1655,20 @@ onBeforeUnmount(() => {
   overflow: auto;
 }
 
+.rp-preview__resume-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg-tertiary);
+  border: 1px solid var(--color-separator);
+  border-left: 3px solid var(--color-accent);
+  color: var(--color-label-primary);
+  font-size: var(--text-footnote);
+}
+
 .rp-preview__video-stage {
   flex: 1 1 auto;
   min-height: 16rem;
@@ -1130,7 +1724,8 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
-.rp-preview__speed-group {
+.rp-preview__speed-group,
+.rp-preview__sub-group {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
@@ -1138,6 +1733,13 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-sm);
   background-color: var(--color-bg-tertiary);
   border: 1px solid var(--color-separator);
+  color: var(--color-label-primary);
+}
+
+.rp-preview__sub-select {
+  min-height: 1.75rem;
+  font-size: var(--text-caption);
+  padding: 0.125rem var(--space-2);
 }
 
 .rp-preview__speed-label {
@@ -1244,6 +1846,14 @@ onBeforeUnmount(() => {
 
   .rp-preview__body {
     padding-bottom: var(--safe-bottom);
+  }
+
+  .rp-preview__edit-grid--split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .rp-preview__split-pane {
+    max-height: 36vh;
   }
 
   .rp-preview__md-wrap,

@@ -587,6 +587,22 @@ function stepPreview(delta: number) {
   if (target) previewEntry.value = target
 }
 
+function handlePreviewTextSaved(payload: { path: string; size: number; mod_time: number }) {
+  const normSaved = normalizeRelPath(payload.path)
+  rawEntries.value = rawEntries.value.map((it) =>
+    normalizeRelPath(it.path) === normSaved
+      ? { ...it, size: payload.size, mod_time: payload.mod_time }
+      : it
+  )
+  if (previewEntry.value && normalizeRelPath(previewEntry.value.path) === normSaved) {
+    previewEntry.value = {
+      ...previewEntry.value,
+      size: payload.size,
+      mod_time: payload.mod_time
+    }
+  }
+}
+
 function openPropertiesForEntry(preferred?: DriveFileEntryDTO | null) {
   const drv = activeDrive.value
   if (!drv) return
@@ -1795,9 +1811,11 @@ onUnmounted(() => {
         :entry="previewEntry"
         :has-prev="previewIndex > 0"
         :has-next="previewIndex >= 0 && previewIndex < previewCandidates.length - 1"
+        :read-only="!canCreateFile"
         @close="previewOpen = false"
         @prev="stepPreview(-1)"
         @next="stepPreview(1)"
+        @saved="handlePreviewTextSaved"
         @download="(ent) => handleMenuAction('download', ent)"
         @play-external="(ent) => handleMenuAction('external_player', ent)"
         @stream-play="(ent) => handleMenuAction('stream_play', ent)"

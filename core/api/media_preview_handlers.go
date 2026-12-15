@@ -1,0 +1,1015 @@
+package api
+
+import (
+	"bytes"
+	"container/list"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
+	"io"
+	"math"
+	"net/http"
+	stdpath "path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/guard"
+	"github.com/lcq3327/rockpan/core/store"
+)
+
+const (
+	prefMediaResume = "media.resume.v1"
+
+	maxMediaResumeItems      = 200
+	subtitleMaxBytes         = 2 * 1024 * 1024
+	thumbMaxSourceBytes      = 20 * 1024 * 1024
+	thumbPassThroughMaxBytes = 2 * 1024 * 1024
+	thumbMaxPixels           = 64_000_000
+	thumbMaxDimension        = 16384
+	thumbCacheMaxEntries     = 160
+	thumbCacheMaxBytes       = 16 * 1024 * 1024
+)
+
+var (
+	srtCueTimeLineRE   = regexp.MustCompile(`^(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}(.*)$`)
+	srtCommaTimeRE     = regexp.MustCompile(`(\d{2}),(\d{3})`)
+	srtIndexLineRE     = regexp.MustCompile(`^\d+$`)
+	subtitleScriptRE   = regexp.MustCompile(`(?is)<\s*(script|style|iframe|svg|object|embed)\b[^>]*>.*?<\s*/\s*(script|style|iframe|svg|object|embed)\s*>`)
+	subtitleHTMLTagRE  = regexp.MustCompile(`<[^>\n]{1,256}>`)
+)
+
+// DriveSubtitleTrackDTO 描述同目录自动发现的外挂字幕轨元数据。
+type DriveSubtitleTrackDTO struct {
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	Ext   string `json:"ext"`
+	Label string `json:"label"`
+	Lang  string `json:"lang"`
+}
+
+// MediaResumeItem 描述单个视频/音频在 SQLite pref 中的断点续播记录。
+type MediaResumeItem struct {
+	DriveID     string  `json:"drive_id"`
+	Path        string  `json:"path"`
+	PositionSec float64 `json:"position_sec"`
+	DurationSec float64 `json:"duration_sec"`
+	UpdatedAt   int64   `json:"updated_at"`
+}
+
+type thumbCacheEntry struct {
+	key      string
+	mimeType string
+	data     []byte
+}
+
+type thumbLRUCache struct {
+	maxEntries int
+	maxBytes   int64
+	usedBytes  int64
+	ll         *list.List
+	items      map[string]*list.Element
+}
+
+func newThumbLRUCache(maxEntries int, maxBytes int64) *thumbLRUCache {
+	return &thumbLRUCache{
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+		ll:         list.New(),
+		items:      make(map[string]*list.Element, maxEntries),
+	}
+}
+
+func (c *thumbLRUCache) Get(key string) (mimeType string, data []byte, ok bool) {
+	if c == nil {
+		return "", nil, false
+	}
+	elem, exists := c.items[key]
+	if !exists {
+		return "", nil, false
+	}
+	c.ll.MoveToFront(elem)
+	ent := elem.Value.(*thumbCacheEntry)
+	return ent.mimeType, ent.data, true
+}
+
+func (c *thumbLRUCache) Put(key, mimeType string, data []byte) {
+	if c == nil || len(data) == 0 || int64(len(data)) > c.maxBytes {
+		return
+	}
+	if elem, exists := c.items[key]; exists {
+		c.ll.MoveToFront(elem)
+		old := elem.Value.(*thumbCacheEntry)
+		c.usedBytes -= int64(len(old.data))
+		old.mimeType = mimeType
+		old.data = data
+		c.usedBytes += int64(len(data))
+		c.evictOverflow()
+		return
+	}
+	entry := &thumbCacheEntry{key: key, mimeType: mimeType, data: data}
+	elem := c.ll.PushFront(entry)
+	c.items[key] = elem
+	c.usedBytes += int64(len(data))
+	c.evictOverflow()
+}
+
+func (c *thumbLRUCache) evictOverflow() {
+	for c.ll.Len() > c.maxEntries || c.usedBytes > c.maxBytes {
+		tail := c.ll.Back()
+		if tail == nil {
+			break
+		}
+		c.ll.Remove(tail)
+		ent := tail.Value.(*thumbCacheEntry)
+		delete(c.items, ent.key)
+		c.usedBytes -= int64(len(ent.data))
+	}
+}
+
+func (s *Server) getOrInitThumbCache() *thumbLRUCache {
+	if s.thumbCache == nil {
+		s.thumbCache = newThumbLRUCache(thumbCacheMaxEntries, thumbCacheMaxBytes)
+	}
+	return s.thumbCache
+}
+
+func validateDriveFileQueryPath(rawPath, emptyMsg string) (string, int, string) {
+	trimmed := strings.TrimSpace(rawPath)
+	if hasDotDotSegment(trimmed) {
+		return "", http.StatusBadRequest, "禁止访问包含 .. 越界片段的路径"
+	}
+	relPath := normalizeBrowserVFSPath(trimmed)
+	if relPath == "/" {
+		return "", http.StatusBadRequest, emptyMsg
+	}
+	return relPath, 0, ""
+}
+
+func isSubtitleTrackMatch(videoStem, candFilename string) (ext string, ok bool) {
+	ext = strings.ToLower(stdpath.Ext(strings.TrimSpace(candFilename)))
+	if ext != ".srt" && ext != ".vtt" {
+		return "", false
+	}
+	candStem := strings.TrimSuffix(candFilename, stdpath.Ext(candFilename))
+	vLower := strings.ToLower(strings.TrimSpace(videoStem))
+	cLower := strings.ToLower(strings.TrimSpace(candStem))
+	if vLower == "" || cLower == "" {
+		return "", false
+	}
+	if cLower == vLower {
+		return ext, true
+	}
+	if !strings.HasPrefix(cLower, vLower) {
+		return "", false
+	}
+	next := cLower[len(vLower)]
+	return ext, next == '.' || next == '_' || next == '-'
+}
+
+func inferSubtitleMeta(videoStem, candFilename, ext string) (label string, lang string) {
+	candStem := strings.TrimSuffix(candFilename, stdpath.Ext(candFilename))
+	suffix := ""
+	if len(candStem) > len(videoStem) {
+		suffix = strings.TrimLeft(candStem[len(videoStem):], "._- ")
+	}
+	low := strings.ToLower(suffix)
+	switch {
+	case strings.Contains(low, "chs") || strings.Contains(low, "zh-cn") || strings.Contains(low, "sc") || low == "zh" || strings.Contains(low, "中文") || strings.Contains(low, "简"):
+		return fmt.Sprintf("简体中文 (%s)", ext), "zh"
+	case strings.Contains(low, "cht") || strings.Contains(low, "zh-tw") || strings.Contains(low, "tc") || strings.Contains(low, "繁"):
+		return fmt.Sprintf("繁体中文 (%s)", ext), "zh-Hant"
+	case low == "en" || strings.Contains(low, "eng") || strings.Contains(low, "english"):
+		return fmt.Sprintf("English (%s)", ext), "en"
+	case low == "ja" || low == "jp" || strings.Contains(low, "jpn"):
+		return fmt.Sprintf("日本語 (%s)", ext), "ja"
+	case low == "ko" || strings.Contains(low, "kor"):
+		return fmt.Sprintf("한국어 (%s)", ext), "ko"
+	case suffix != "":
+		return fmt.Sprintf("%s (%s)", suffix, ext), "und"
+	default:
+		return fmt.Sprintf("默认外挂字幕 (%s)", ext), "und"
+	}
+}
+
+func sanitizeSubtitleText(line string) string {
+	cleaned := subtitleScriptRE.ReplaceAllString(line, "")
+	cleaned = subtitleHTMLTagRE.ReplaceAllString(cleaned, "")
+	cleaned = strings.ReplaceAll(cleaned, "<", "&lt;")
+	cleaned = strings.ReplaceAll(cleaned, ">", "&gt;")
+	return cleaned
+}
+
+// convertSubtitleToWebVTT 将 SRT/VTT 原文转为合法安全的 WebVTT（统一换行、剥离危险 HTML/脚本并将逗号毫秒转为点号）。
+func convertSubtitleToWebVTT(raw []byte, isVTT bool) string {
+	// 去除 UTF-8 BOM 与 NUL 字节。
+	s := strings.TrimPrefix(string(raw), "\xEF\xBB\xBF")
+	s = strings.ReplaceAll(s, "\x00", "")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = subtitleScriptRE.ReplaceAllString(s, "")
+
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines)+4)
+	out = append(out, "WEBVTT", "")
+
+	startIdx := 0
+	if isVTT {
+		for idx, ln := range lines {
+			if strings.TrimSpace(ln) != "" {
+				if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(ln)), "WEBVTT") {
+					startIdx = idx + 1
+				}
+				break
+			}
+		}
+	}
+
+	atCueStart := true
+	for i := startIdx; i < len(lines); i++ {
+		rawLine := lines[i]
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			if len(out) > 0 && out[len(out)-1] != "" {
+				out = append(out, "")
+			}
+			atCueStart = true
+			continue
+		}
+
+		// 在 SRT/VTT cue 起始行检测并丢弃纯数字序号行（当下一行为时间轴时）。
+		if atCueStart && srtIndexLineRE.MatchString(trimmed) && i+1 < len(lines) && srtCueTimeLineRE.MatchString(strings.TrimSpace(lines[i+1])) {
+			continue
+		}
+
+		if srtCueTimeLineRE.MatchString(trimmed) {
+			cueLine := srtCommaTimeRE.ReplaceAllString(trimmed, "$1.$2")
+			out = append(out, cueLine)
+			atCueStart = false
+			continue
+		}
+
+		safeText := sanitizeSubtitleText(rawLine)
+		if strings.TrimSpace(safeText) == "" {
+			continue
+		}
+		out = append(out, safeText)
+		atCueStart = false
+	}
+
+	return strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
+}
+
+func (s *Server) handleListDriveSubtitles(w http.ResponseWriter, r *http.Request, driveID string) {
+	if s.cfg.VFS == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统未初始化")
+		return
+	}
+	relPath, errCode, errMsg := validateDriveFileQueryPath(r.URL.Query().Get("path"), "请指定视频文件路径")
+	if errMsg != "" {
+		writeJSONError(w, errCode, errMsg)
+		return
+	}
+
+	metaCtx, cancel := context.WithTimeout(r.Context(), vfsBrowserListTimeout)
+	defer cancel()
+
+	binding, _, _, err := s.ensureDriveVFSBinding(metaCtx, driveID)
+	if err != nil {
+		writeAPIStatusError(w, err)
+		return
+	}
+
+	parentRel := stdpath.Dir(relPath)
+	parentVFS := joinDriveVFSPath(binding.Mount.VFSPath, parentRel)
+	entries, err := s.cfg.VFS.List(metaCtx, parentVFS)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+
+	videoBase := stdpath.Base(relPath)
+	videoStem := strings.TrimSuffix(videoBase, stdpath.Ext(videoBase))
+	tracks := make([]DriveSubtitleTrackDTO, 0, 4)
+
+	for _, ent := range entries {
+		if ent.IsDir {
+			continue
+		}
+		ext, matched := isSubtitleTrackMatch(videoStem, ent.Name)
+		if !matched {
+			continue
+		}
+		label, lang := inferSubtitleMeta(videoStem, ent.Name, ext)
+		subRel := stdpath.Join(parentRel, ent.Name)
+		if !strings.HasPrefix(subRel, "/") {
+			subRel = "/" + subRel
+		}
+		tracks = append(tracks, DriveSubtitleTrackDTO{
+			Name:  ent.Name,
+			Path:  subRel,
+			Ext:   ext,
+			Label: label,
+			Lang:  lang,
+		})
+	}
+
+	sort.Slice(tracks, func(i, j int) bool {
+		if tracks[i].Ext != tracks[j].Ext {
+			return tracks[i].Ext == ".vtt"
+		}
+		return strings.ToLower(tracks[i].Name) < strings.ToLower(tracks[j].Name)
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"tracks": tracks,
+	})
+}
+
+func (s *Server) handleServeDriveSubtitle(w http.ResponseWriter, r *http.Request, driveID string) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("Cache-Control", "private, no-store")
+
+	if s.cfg.VFS == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统未初始化")
+		return
+	}
+	relPath, errCode, errMsg := validateDriveFileQueryPath(r.URL.Query().Get("path"), "请指定字幕文件路径")
+	if errMsg != "" {
+		writeJSONError(w, errCode, errMsg)
+		return
+	}
+
+	ext := strings.ToLower(stdpath.Ext(relPath))
+	if ext != ".srt" && ext != ".vtt" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "仅支持加载 .srt 或 .vtt 外挂字幕")
+		return
+	}
+
+	metaCtx, metaCancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
+	defer metaCancel()
+
+	binding, _, _, err := s.ensureDriveVFSBinding(metaCtx, driveID)
+	if err != nil {
+		writeAPIStatusError(w, err)
+		return
+	}
+	fullVFSPath := joinDriveVFSPath(binding.Mount.VFSPath, relPath)
+
+	ent, err := s.cfg.VFS.Stat(metaCtx, fullVFSPath)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if ent.IsDir {
+		writeJSONError(w, http.StatusBadRequest, "字幕路径不能是文件夹")
+		return
+	}
+	if ent.Size > subtitleMaxBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "字幕文件超过 2 MiB 安全上限")
+		return
+	}
+
+	lk, _, err := s.cfg.VFS.ResolveLink(metaCtx, fullVFSPath, make(http.Header))
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if lk.ContentLength > subtitleMaxBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "字幕文件超过 2 MiB 安全上限")
+		return
+	}
+	if lk.OpenRange == nil {
+		writeJSONError(w, http.StatusNotImplemented, "当前网盘驱动不支持读取外挂字幕")
+		return
+	}
+
+	streamCtx, streamCancel := context.WithCancel(r.Context())
+	defer streamCancel()
+
+	rc, err := lk.OpenRange(streamCtx, 0, subtitleMaxBytes+1)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	idleRC := guard.NewIdleTimeoutReadCloser(rc, streamCancel, "drive_subtitle", 30*time.Second)
+	defer idleRC.Close()
+
+	raw, rdErr := io.ReadAll(io.LimitReader(idleRC, subtitleMaxBytes+1))
+	if rdErr != nil {
+		writeJSONError(w, errs.HTTPStatus(rdErr), rdErr.Error())
+		return
+	}
+	if int64(len(raw)) > subtitleMaxBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "字幕文件超过 2 MiB 安全上限")
+		return
+	}
+
+	vttBody := convertSubtitleToWebVTT(raw, ext == ".vtt")
+	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, vttBody)
+}
+
+func (s *Server) loadMediaResumeListLocked(ctx context.Context) ([]MediaResumeItem, error) {
+	if s.cfg.Store == nil {
+		return nil, nil
+	}
+	raw, err := s.cfg.Store.GetPref(ctx, prefMediaResume)
+	if err != nil {
+		if errors.Is(err, errs.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var items []MediaResumeItem
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+		return nil, nil
+	}
+	return items, nil
+}
+
+func (s *Server) saveMediaResumeListLocked(ctx context.Context, items []MediaResumeItem) error {
+	if s.cfg.Store == nil {
+		return nil
+	}
+	if len(items) > maxMediaResumeItems {
+		items = items[:maxMediaResumeItems]
+	}
+	data, err := json.Marshal(items)
+	if err != nil {
+		return err
+	}
+	return s.cfg.Store.SetPref(ctx, prefMediaResume, string(data))
+}
+
+func mediaResumeKey(driveID, relPath string) string {
+	return strings.TrimSpace(driveID) + ":" + normalizeBrowserVFSPath(relPath)
+}
+
+func (s *Server) handleGetMediaProgress(w http.ResponseWriter, r *http.Request) {
+	driveID := strings.TrimSpace(r.URL.Query().Get("drive_id"))
+	if driveID == "" {
+		writeJSONError(w, http.StatusBadRequest, "drive_id 不能为空")
+		return
+	}
+	relPath, errCode, errMsg := validateDriveFileQueryPath(r.URL.Query().Get("path"), "path 不能为空且不能为根目录")
+	if errMsg != "" {
+		writeJSONError(w, errCode, errMsg)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	targetKey := mediaResumeKey(driveID, relPath)
+	s.mediaProgressMu.Lock()
+	items, err := s.loadMediaResumeListLocked(ctx)
+	s.mediaProgressMu.Unlock()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	for _, it := range items {
+		if mediaResumeKey(it.DriveID, it.Path) == targetKey {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":           true,
+				"drive_id":     driveID,
+				"path":         relPath,
+				"position_sec": it.PositionSec,
+				"duration_sec": it.DurationSec,
+				"updated_at":   it.UpdatedAt,
+			})
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"drive_id":     driveID,
+		"path":         relPath,
+		"position_sec": 0,
+		"duration_sec": 0,
+		"updated_at":   0,
+	})
+}
+
+func (s *Server) handleSaveMediaProgress(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DriveID     string  `json:"drive_id"`
+		Path        string  `json:"path"`
+		PositionSec float64 `json:"position_sec"`
+		DurationSec float64 `json:"duration_sec"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "播放进度参数格式非法")
+		return
+	}
+	driveID := strings.TrimSpace(req.DriveID)
+	if driveID == "" {
+		writeJSONError(w, http.StatusBadRequest, "drive_id 不能为空")
+		return
+	}
+	relPath, errCode, errMsg := validateDriveFileQueryPath(req.Path, "path 不能为空且不能为根目录")
+	if errMsg != "" {
+		writeJSONError(w, errCode, errMsg)
+		return
+	}
+	if math.IsNaN(req.PositionSec) || math.IsInf(req.PositionSec, 0) || req.PositionSec < 0 {
+		writeJSONError(w, http.StatusBadRequest, "position_sec 必须为非负有限数值")
+		return
+	}
+	if math.IsNaN(req.DurationSec) || math.IsInf(req.DurationSec, 0) || req.DurationSec < 0 {
+		writeJSONError(w, http.StatusBadRequest, "duration_sec 必须为非负有限数值")
+		return
+	}
+
+	shouldClear := req.PositionSec < 3 ||
+		(req.DurationSec > 30 && req.PositionSec >= req.DurationSec-5) ||
+		(req.DurationSec > 0 && req.PositionSec/req.DurationSec >= 0.97)
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	targetKey := mediaResumeKey(driveID, relPath)
+	nowSec := time.Now().Unix()
+
+	s.mediaProgressMu.Lock()
+	defer s.mediaProgressMu.Unlock()
+
+	existing, err := s.loadMediaResumeListLocked(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	next := make([]MediaResumeItem, 0, len(existing)+1)
+	if !shouldClear {
+		next = append(next, MediaResumeItem{
+			DriveID:     driveID,
+			Path:        relPath,
+			PositionSec: math.Round(req.PositionSec*10) / 10,
+			DurationSec: math.Round(req.DurationSec*10) / 10,
+			UpdatedAt:   nowSec,
+		})
+	}
+	for _, it := range existing {
+		if mediaResumeKey(it.DriveID, it.Path) == targetKey {
+			continue
+		}
+		next = append(next, it)
+	}
+	sort.SliceStable(next, func(i, j int) bool {
+		return next[i].UpdatedAt > next[j].UpdatedAt
+	})
+	if len(next) > maxMediaResumeItems {
+		next = next[:maxMediaResumeItems]
+	}
+
+	if err := s.saveMediaResumeListLocked(ctx, next); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if shouldClear {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"cleared":      true,
+			"drive_id":     driveID,
+			"path":         relPath,
+			"position_sec": 0,
+			"duration_sec": req.DurationSec,
+			"updated_at":   nowSec,
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"cleared":      false,
+		"drive_id":     driveID,
+		"path":         relPath,
+		"position_sec": next[0].PositionSec,
+		"duration_sec": next[0].DurationSec,
+		"updated_at":   nowSec,
+	})
+}
+
+func (s *Server) handleSaveDriveTextFile(w http.ResponseWriter, r *http.Request, driveID string) {
+	start := time.Now()
+	if s.cfg.VFS == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统未初始化")
+		return
+	}
+
+	var req struct {
+		Path            string `json:"path"`
+		Content         string `json:"content"`
+		ExpectedModTime int64  `json:"expected_mod_time"`
+		ExpectedSize    *int64 `json:"expected_size"`
+		Force           bool   `json:"force"`
+	}
+	const maxReqBody = previewMaxTextBytes + 128*1024
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxReqBody+1))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "读取请求内容失败")
+		return
+	}
+	if int64(len(rawBody)) > maxReqBody {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("请求体超过在线编辑上限 (%d KiB)", previewMaxTextBytes/1024))
+		return
+	}
+	if err := json.Unmarshal(rawBody, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "保存参数 JSON 格式非法")
+		return
+	}
+
+	relPath, errCode, errMsg := validateDriveFileQueryPath(req.Path, "请指定具体的文件路径进行保存")
+	if errMsg != "" {
+		writeJSONError(w, errCode, errMsg)
+		return
+	}
+
+	spec, allowed := classifyPreviewFile(stdpath.Base(relPath))
+	if !allowed || spec.kind != "text" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "该文件格式不支持在线文本保存（仅支持安全纯文本/Markdown/JSON/配置与代码文件）")
+		return
+	}
+	if int64(len(req.Content)) > previewMaxTextBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("文本大小超出在线编辑上限 (%d KiB)", previewMaxTextBytes/1024))
+		return
+	}
+	if strings.ContainsRune(req.Content, '\x00') || !utf8.ValidString(req.Content) {
+		writeJSONError(w, http.StatusBadRequest, "文件内容包含非法 NUL 字节或非 UTF-8 编码")
+		return
+	}
+
+	metaCtx, cancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
+	defer cancel()
+
+	binding, _, _, err := s.ensureDriveVFSBinding(metaCtx, driveID)
+	if err != nil {
+		writeAPIStatusError(w, err)
+		return
+	}
+	if status, code, msg := s.checkVFSBindingPermission(metaCtx, binding, "create_file"); status != 0 {
+		writeJSONErrorWithCode(w, status, code, msg)
+		return
+	}
+
+	fullVFSPath := joinDriveVFSPath(binding.Mount.VFSPath, relPath)
+	curEnt, statErr := s.cfg.VFS.Stat(metaCtx, fullVFSPath)
+	if statErr == nil {
+		if curEnt.IsDir {
+			writeJSONError(w, http.StatusBadRequest, "目标路径是文件夹，无法保存为文本文件")
+			return
+		}
+		if !req.Force {
+			modChanged := req.ExpectedModTime > 0 && !curEnt.ModTime.IsZero() && curEnt.ModTime.Unix() != req.ExpectedModTime
+			sizeChanged := req.ExpectedSize != nil && curEnt.Size != *req.ExpectedSize
+			if modChanged || sizeChanged {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error":            "远端文件已发生变更，为避免覆盖其他终端修改请先确认冲突",
+					"code":             "conflict",
+					"current_mod_time": curEnt.ModTime.Unix(),
+					"current_size":     curEnt.Size,
+				})
+				return
+			}
+		}
+	} else if !errors.Is(statErr, errs.ErrNotFound) {
+		writeJSONError(w, errs.HTTPStatus(statErr), statErr.Error())
+		return
+	}
+
+	// 同账号同云盘复用并发保护，避免同时提交多个覆写损坏文件。
+	releaseSlot, slotErr := s.acquireDriveUploadSlot(r.Context(), binding.Mount.AccountID)
+	if slotErr != nil {
+		writeJSONError(w, http.StatusRequestTimeout, "请求已取消")
+		return
+	}
+	defer releaseSlot()
+
+	now := time.Now()
+	putCtx, putCancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer putCancel()
+
+	contentSize := int64(len(req.Content))
+	err = s.cfg.VFS.PutStream(putCtx, fullVFSPath, strings.NewReader(req.Content), contentSize, now, true)
+	s.RecordAuditEvent(binding.Mount.AccountID, "drives", "drive_save_text", relPath, time.Since(start), err, "")
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+
+	outSize := contentSize
+	outModTime := now.Unix()
+	if updatedEnt, err := s.cfg.VFS.Stat(metaCtx, fullVFSPath); err == nil && !updatedEnt.IsDir {
+		outSize = updatedEnt.Size
+		if !updatedEnt.ModTime.IsZero() {
+			outModTime = updatedEnt.ModTime.Unix()
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"path":     relPath,
+		"size":     outSize,
+		"mod_time": outModTime,
+	})
+}
+
+func parseThumbnailWidth(raw string) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 256
+	}
+	v, err := strconv.Atoi(trimmed)
+	if err != nil {
+		return 256
+	}
+	if v < 96 {
+		return 96
+	}
+	if v > 512 {
+		return 512
+	}
+	return v
+}
+
+func resizeImageAspectFit(src image.Image, maxDim int) *image.RGBA {
+	sb := src.Bounds()
+	srcW := sb.Dx()
+	srcH := sb.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return image.NewRGBA(image.Rect(0, 0, 1, 1))
+	}
+
+	dstW, dstH := srcW, srcH
+	if srcW >= srcH && srcW > maxDim {
+		dstW = maxDim
+		dstH = max(1, (srcH*maxDim+srcW/2)/srcW)
+	} else if srcH > srcW && srcH > maxDim {
+		dstH = maxDim
+		dstW = max(1, (srcW*maxDim+srcH/2)/srcH)
+	}
+
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	// 先铺不透明浅灰底，保证带 Alpha 透明通道的 PNG 转为 JPEG 后观感干净一致。
+	draw.Draw(dst, dst.Bounds(), image.NewUniform(color.RGBA{R: 248, G: 250, B: 252, A: 255}), image.Point{}, draw.Src)
+
+	if dstW == srcW && dstH == srcH {
+		draw.Draw(dst, dst.Bounds(), src, sb.Min, draw.Over)
+		return dst
+	}
+
+	xScale := float64(srcW) / float64(dstW)
+	yScale := float64(srcH) / float64(dstH)
+
+	for dy := 0; dy < dstH; dy++ {
+		syF := (float64(dy)+0.5)*yScale - 0.5
+		if syF < 0 {
+			syF = 0
+		}
+		y0 := int(math.Floor(syF))
+		y1 := y0 + 1
+		if y0 >= srcH-1 {
+			y0 = srcH - 1
+			y1 = srcH - 1
+		}
+		wy := syF - float64(y0)
+
+		for dx := 0; dx < dstW; dx++ {
+			sxF := (float64(dx)+0.5)*xScale - 0.5
+			if sxF < 0 {
+				sxF = 0
+			}
+			x0 := int(math.Floor(sxF))
+			x1 := x0 + 1
+			if x0 >= srcW-1 {
+				x0 = srcW - 1
+				x1 = srcW - 1
+			}
+			wx := sxF - float64(x0)
+
+			c00 := compositeOverWhite(src.At(sb.Min.X+x0, sb.Min.Y+y0))
+			c10 := compositeOverWhite(src.At(sb.Min.X+x1, sb.Min.Y+y0))
+			c01 := compositeOverWhite(src.At(sb.Min.X+x0, sb.Min.Y+y1))
+			c11 := compositeOverWhite(src.At(sb.Min.X+x1, sb.Min.Y+y1))
+
+			r := bilinearChan(c00.R, c10.R, c01.R, c11.R, wx, wy)
+			g := bilinearChan(c00.G, c10.G, c01.G, c11.G, wx, wy)
+			b := bilinearChan(c00.B, c10.B, c01.B, c11.B, wx, wy)
+			dst.SetRGBA(dx, dy, color.RGBA{R: r, G: g, B: b, A: 255})
+		}
+	}
+	return dst
+}
+
+func compositeOverWhite(c color.Color) color.RGBA {
+	n := color.NRGBAModel.Convert(c).(color.NRGBA)
+	if n.A == 255 {
+		return color.RGBA{R: n.R, G: n.G, B: n.B, A: 255}
+	}
+	alpha := uint32(n.A)
+	inv := 255 - alpha
+	r := uint8((uint32(n.R)*alpha + 248*inv + 127) / 255)
+	g := uint8((uint32(n.G)*alpha + 250*inv + 127) / 255)
+	b := uint8((uint32(n.B)*alpha + 252*inv + 127) / 255)
+	return color.RGBA{R: r, G: g, B: b, A: 255}
+}
+
+func bilinearChan(v00, v10, v01, v11 uint8, wx, wy float64) uint8 {
+	top := float64(v00)*(1-wx) + float64(v10)*wx
+	bot := float64(v01)*(1-wx) + float64(v11)*wx
+	val := top*(1-wy) + bot*wy
+	if val < 0 {
+		return 0
+	}
+	if val > 255 {
+		return 255
+	}
+	return uint8(math.Round(val))
+}
+
+func encodeJPEGThumbnail(raw []byte, targetW int) ([]byte, string, int, string) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, "", http.StatusUnsupportedMediaType, "无法识别的图片格式，已跳过缩略图生成"
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > thumbMaxDimension || cfg.Height > thumbMaxDimension || int64(cfg.Width)*int64(cfg.Height) > thumbMaxPixels {
+		return nil, "", http.StatusRequestEntityTooLarge, "图片分辨率超出缩略图安全解码上限"
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, "", http.StatusUnsupportedMediaType, "图片解码失败，已跳过缩略图生成"
+	}
+	resized := resizeImageAspectFit(img, targetW)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, resized, &jpeg.Options{Quality: 82}); err != nil {
+		return nil, "", http.StatusInternalServerError, "编码缩略图失败"
+	}
+	return buf.Bytes(), "image/jpeg", 0, ""
+}
+
+func (s *Server) handleDriveThumbnail(w http.ResponseWriter, r *http.Request, driveID string) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+
+	if s.cfg.VFS == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统未初始化")
+		return
+	}
+	relPath, errCode, errMsg := validateDriveFileQueryPath(r.URL.Query().Get("path"), "请指定图片文件路径")
+	if errMsg != "" {
+		writeJSONError(w, errCode, errMsg)
+		return
+	}
+
+	base := stdpath.Base(relPath)
+	spec, allowed := classifyPreviewFile(base)
+	if !allowed || spec.kind != "image" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "该文件格式不支持缩略图生成")
+		return
+	}
+	targetW := parseThumbnailWidth(r.URL.Query().Get("w"))
+
+	metaCtx, metaCancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
+	defer metaCancel()
+
+	binding, _, _, err := s.ensureDriveVFSBinding(metaCtx, driveID)
+	if err != nil {
+		writeAPIStatusError(w, err)
+		return
+	}
+	fullVFSPath := joinDriveVFSPath(binding.Mount.VFSPath, relPath)
+
+	ent, err := s.cfg.VFS.Stat(metaCtx, fullVFSPath)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if ent.IsDir {
+		writeJSONError(w, http.StatusBadRequest, "不能为文件夹生成缩略图")
+		return
+	}
+	if ent.Size == 0 {
+		writeJSONError(w, http.StatusNotFound, "空图片文件无缩略图")
+		return
+	}
+	if ent.Size > thumbMaxSourceBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "原图超过 20 MiB 缩略图处理上限")
+		return
+	}
+
+	cacheKey := fmt.Sprintf("%s|%s|%d|%d|%d", driveID, relPath, ent.ModTime.Unix(), ent.Size, targetW)
+	s.thumbCacheMu.Lock()
+	cachedMime, cachedBytes, hit := s.getOrInitThumbCache().Get(cacheKey)
+	s.thumbCacheMu.Unlock()
+	if hit {
+		w.Header().Set("Content-Type", cachedMime)
+		w.Header().Set("X-RockPan-Thumb-Cache", "HIT")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(cachedBytes)
+		return
+	}
+
+	lk, _, err := s.cfg.VFS.ResolveLink(metaCtx, fullVFSPath, make(http.Header))
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if lk.ContentLength > thumbMaxSourceBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "原图超过 20 MiB 缩略图处理上限")
+		return
+	}
+	if lk.OpenRange == nil {
+		writeJSONError(w, http.StatusNotImplemented, "当前驱动不支持读取图片缩略图")
+		return
+	}
+
+	streamCtx, streamCancel := context.WithCancel(r.Context())
+	defer streamCancel()
+
+	rc, err := lk.OpenRange(streamCtx, 0, thumbMaxSourceBytes+1)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	idleRC := guard.NewIdleTimeoutReadCloser(rc, streamCancel, "drive_thumb", 30*time.Second)
+	defer idleRC.Close()
+
+	raw, rdErr := io.ReadAll(io.LimitReader(idleRC, thumbMaxSourceBytes+1))
+	if rdErr != nil {
+		writeJSONError(w, errs.HTTPStatus(rdErr), rdErr.Error())
+		return
+	}
+	if int64(len(raw)) > thumbMaxSourceBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "原图超过 20 MiB 缩略图处理上限")
+		return
+	}
+	if len(raw) == 0 {
+		writeJSONError(w, http.StatusNotFound, "空图片文件无缩略图")
+		return
+	}
+	sniff := raw[:min(512, len(raw))]
+	if looksLikeScriptableMarkup(sniff) {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "安全拦截：文件内容为可疑脚本或 SVG 标记")
+		return
+	}
+
+	ext := strings.ToLower(stdpath.Ext(base))
+	var (
+		outBytes []byte
+		outMime  string
+	)
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif":
+		var encCode int
+		var encErr string
+		outBytes, outMime, encCode, encErr = encodeJPEGThumbnail(raw, targetW)
+		if encCode != 0 {
+			writeJSONError(w, encCode, encErr)
+			return
+		}
+	default:
+		if int64(len(raw)) > thumbPassThroughMaxBytes {
+			writeJSONError(w, http.StatusUnsupportedMediaType, "该拓展格式大图暂不直传缩略图")
+			return
+		}
+		outBytes = raw
+		outMime = spec.mimeType
+	}
+
+	s.thumbCacheMu.Lock()
+	s.getOrInitThumbCache().Put(cacheKey, outMime, outBytes)
+	s.thumbCacheMu.Unlock()
+
+	w.Header().Set("Content-Type", outMime)
+	w.Header().Set("X-RockPan-Thumb-Cache", "MISS")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(outBytes)
+}
+
+var _ = driver.Entry{}
+var _ = store.Account{}

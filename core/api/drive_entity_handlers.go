@@ -11,6 +11,7 @@ import (
 	"net/url"
 	stdpath "path"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -184,6 +185,26 @@ func (s *Server) routeDrivesAPI(w http.ResponseWriter, r *http.Request) {
 	case "stream-url":
 		if r.Method == http.MethodGet {
 			s.handleDriveStreamURL(w, r, driveID)
+			return
+		}
+	case "subtitles":
+		if r.Method == http.MethodGet {
+			s.handleListDriveSubtitles(w, r, driveID)
+			return
+		}
+	case "subtitle":
+		if r.Method == http.MethodGet {
+			s.handleServeDriveSubtitle(w, r, driveID)
+			return
+		}
+	case "save-text":
+		if r.Method == http.MethodPost {
+			s.handleSaveDriveTextFile(w, r, driveID)
+			return
+		}
+	case "thumb":
+		if r.Method == http.MethodGet {
+			s.handleDriveThumbnail(w, r, driveID)
 			return
 		}
 	case "stat":
@@ -1672,6 +1693,11 @@ func (s *Server) handlePreviewDriveFile(w http.ResponseWriter, r *http.Request, 
 		writeJSONError(w, http.StatusNotImplemented, "该文件链接不支持流式预览读取")
 		return
 	}
+
+	if !ent.ModTime.IsZero() {
+		w.Header().Set("X-RockPan-Mod-Time", strconv.FormatInt(ent.ModTime.Unix(), 10))
+	}
+	w.Header().Set("X-RockPan-Size", strconv.FormatInt(ent.Size, 10))
 
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Type", spec.mimeType)

@@ -98,6 +98,9 @@ type Server struct {
 	connectRootDirs     sync.Map
 	autoMountInProgress atomic.Bool
 	quickAccessMu       sync.Mutex
+	mediaProgressMu     sync.Mutex
+	thumbCacheMu        sync.Mutex
+	thumbCache          *thumbLRUCache
 	dedupeMu            sync.Mutex
 	dedupeScans         map[string]*dedupeScanJob
 	latestDedupeID      string
@@ -512,6 +515,10 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleRecordQuickAccessRecent(w, r)
 	case path == "/api/quick-access/recents" && r.Method == http.MethodDelete:
 		s.handleDeleteQuickAccessRecent(w, r)
+	case path == "/api/media/progress" && r.Method == http.MethodGet:
+		s.handleGetMediaProgress(w, r)
+	case path == "/api/media/progress" && r.Method == http.MethodPost:
+		s.handleSaveMediaProgress(w, r)
 	case path == "/api/dedupe/scans" && r.Method == http.MethodPost:
 		s.handleStartDedupeScan(w, r)
 	case path == "/api/dedupe/scans/latest" && r.Method == http.MethodGet:

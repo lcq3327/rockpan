@@ -14,6 +14,12 @@ import {
   RefreshCw
 } from 'lucide-vue-next'
 import { formatByteSize, formatTimestampSec, type DriveFileEntryDTO } from '../api/client'
+import {
+  getCachedThumbURL,
+  isThumbCandidate,
+  requestThumbURL,
+  thumbCacheKey
+} from '../utils/thumbCache'
 
 const ROCKPAN_DRAG_MIME = 'application/x-rockpan-entries'
 
@@ -176,7 +182,7 @@ const allSelected = computed(
 const someSelected = computed(() => props.entries.some((e) => selectedSet.value.has(e.path)))
 
 const listRowHeight = computed(() => (props.isCoarsePointer ? 52 : 44))
-const gridRowHeight = 144
+const gridRowHeight = 156
 const gridMinColWidth = 148
 const overscanRows = 4
 const bottomBlankHeight = 72
@@ -716,6 +722,48 @@ function handleKeydown(ev: KeyboardEvent) {
 
 defineExpose({ scrollToTop })
 
+let mountedActive = true
+const thumbUrlMap = ref<Record<string, string>>({})
+
+function thumbUrlFor(entry: DriveFileEntryDTO): string {
+  const drvId = props.driveId || ''
+  if (!drvId || props.viewMode !== 'grid' || !isThumbCandidate(entry)) {
+    return ''
+  }
+  const key = thumbCacheKey(drvId, entry)
+  return thumbUrlMap.value[key] || getCachedThumbURL(drvId, entry)
+}
+
+function scheduleVisibleThumbnails() {
+  const drvId = props.driveId || ''
+  if (!drvId || props.viewMode !== 'grid') return
+  for (const row of visibleRows.value) {
+    for (const item of row.items) {
+      if (!isThumbCandidate(item)) continue
+      const key = thumbCacheKey(drvId, item)
+      const hit = thumbUrlMap.value[key] || getCachedThumbURL(drvId, item)
+      if (hit) {
+        if (!thumbUrlMap.value[key]) {
+          thumbUrlMap.value = { ...thumbUrlMap.value, [key]: hit }
+        }
+        continue
+      }
+      void requestThumbURL(drvId, item, 256).then((url) => {
+        if (!mountedActive || !url) return
+        if (thumbUrlMap.value[key] !== url) {
+          thumbUrlMap.value = { ...thumbUrlMap.value, [key]: url }
+        }
+      })
+    }
+  }
+}
+
+watch(
+  [() => props.viewMode, () => props.driveId, visibleRows],
+  () => scheduleVisibleThumbnails(),
+  { immediate: true }
+)
+
 onMounted(() => {
   updateViewportMetrics()
   if (typeof ResizeObserver !== 'undefined' && viewportEl.value) {
@@ -725,6 +773,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  mountedActive = false
   cancelLongPress()
   stopMarqueeListeners()
   if (skeletonTimer !== null) window.clearTimeout(skeletonTimer)
@@ -1031,8 +1080,16 @@ onUnmounted(() => {
                     <MoreVertical :size="15" :stroke-width="1.6" />
                   </button>
                   <div class="rp-vfl__card-icon">
+                    <div v-if="thumbUrlFor(item)" class="rp-vfl__thumb-frame">
+                      <img
+                        :src="thumbUrlFor(item)"
+                        alt=""
+                        class="rp-vfl__thumb-img"
+                        decoding="async"
+                      />
+                    </div>
                     <Folder
-                      v-if="item.is_dir"
+                      v-else-if="item.is_dir"
                       :size="34"
                       :stroke-width="1.4"
                       class="rp-vfl__glyph rp-vfl__glyph--folder"
@@ -1466,6 +1523,25 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+
+.rp-vfl__thumb-frame {
+  width: 4.5rem;
+  height: 4.25rem;
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rp-vfl__thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
 .rp-vfl__card-lock {

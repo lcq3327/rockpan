@@ -1577,13 +1577,19 @@ export const api = {
         payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : undefined
       throw new APIError(msg, resp.status, code, details)
     }
+    const rawMod = Number(resp.headers.get('X-RockPan-Mod-Time') || '')
+    const rawSize = Number(resp.headers.get('X-RockPan-Size') || '')
+    const modTime = Number.isFinite(rawMod) && rawMod > 0 ? rawMod : undefined
+    const size = Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : undefined
     const contentType = (resp.headers.get('Content-Type') || '').toLowerCase()
     if (contentType.startsWith('image/')) {
       const blob = await resp.blob()
       return {
         kind: 'image',
         contentType,
-        blob
+        blob,
+        modTime,
+        size
       }
     }
     if (contentType === 'application/pdf' || contentType.startsWith('application/pdf;')) {
@@ -1591,14 +1597,18 @@ export const api = {
       return {
         kind: 'pdf',
         contentType,
-        blob
+        blob,
+        modTime,
+        size
       }
     }
     const text = await resp.text()
     return {
       kind: 'text',
       contentType: contentType || 'text/plain; charset=utf-8',
-      text
+      text,
+      modTime,
+      size
     }
   },
   searchFiles(params: {
@@ -1775,6 +1785,92 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload ?? {})
     })
+  },
+
+  async listDriveSubtitles(
+    driveId: string,
+    path: string
+  ): Promise<{ ok: boolean; tracks: DriveSubtitleTrackDTO[] }> {
+    const q = new URLSearchParams({ path })
+    return requestJSON(`/api/drives/${encodeURIComponent(driveId)}/subtitles?${q.toString()}`)
+  },
+
+  async fetchDriveSubtitleVTT(driveId: string, path: string): Promise<string> {
+    const q = new URLSearchParams({ path })
+    const resp = await fetch(
+      `/api/drives/${encodeURIComponent(driveId)}/subtitle?${q.toString()}`,
+      {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: {
+          'X-RockPan-Client': 'webview'
+        }
+      }
+    )
+    if (!resp.ok) {
+      const payload = await resp.json().catch(() => ({}))
+      const msg =
+        typeof payload?.error === 'string' ? payload.error : `字幕加载失败 (${resp.status})`
+      throw new APIError(msg, resp.status)
+    }
+    return await resp.text()
+  },
+
+  async getMediaProgress(driveId: string, path: string): Promise<MediaProgressDTO> {
+    const q = new URLSearchParams({ drive_id: driveId, path })
+    return requestJSON<MediaProgressDTO>(`/api/media/progress?${q.toString()}`)
+  },
+
+  async saveMediaProgress(body: {
+    drive_id: string
+    path: string
+    position_sec: number
+    duration_sec: number
+  }): Promise<MediaProgressDTO> {
+    return requestJSON<MediaProgressDTO>('/api/media/progress', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+
+  async saveDriveTextFile(
+    driveId: string,
+    body: {
+      path: string
+      content: string
+      expected_mod_time?: number
+      expected_size?: number
+      force?: boolean
+    }
+  ): Promise<SaveDriveTextResponse> {
+    return requestJSON<SaveDriveTextResponse>(
+      `/api/drives/${encodeURIComponent(driveId)}/save-text`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body)
+      }
+    )
+  },
+
+  async fetchDriveThumbnailBlob(
+    driveId: string,
+    path: string,
+    width = 256,
+    signal?: AbortSignal
+  ): Promise<Blob> {
+    const q = new URLSearchParams({ path, w: String(width) })
+    const resp = await fetch(`/api/drives/${encodeURIComponent(driveId)}/thumb?${q.toString()}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      signal,
+      headers: {
+        'X-RockPan-Client': 'webview'
+      }
+    })
+    if (!resp.ok) {
+      throw new APIError(`缩略图加载失败 (${resp.status})`, resp.status)
+    }
+    return await resp.blob()
   }
 }
 
@@ -2074,6 +2170,33 @@ export interface DrivePreviewResult {
   contentType: string
   blob?: Blob
   text?: string
+  modTime?: number
+  size?: number
+}
+
+export interface DriveSubtitleTrackDTO {
+  name: string
+  path: string
+  ext: string
+  label: string
+  lang: string
+}
+
+export interface MediaProgressDTO {
+  ok: boolean
+  cleared?: boolean
+  drive_id: string
+  path: string
+  position_sec: number
+  duration_sec: number
+  updated_at: number
+}
+
+export interface SaveDriveTextResponse {
+  ok: boolean
+  path: string
+  size: number
+  mod_time: number
 }
 
 export interface DriveStreamURLResponse {
