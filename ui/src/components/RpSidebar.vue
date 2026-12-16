@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   ArrowUpDown,
   ChevronDown,
   ChevronRight,
   Cloud,
   Copy,
+  Database,
   File as FileIcon,
   Folder,
   HardDrive,
@@ -21,11 +22,15 @@ import {
   X
 } from 'lucide-vue-next'
 import type { DriveEntityDTO, QuickAccessItemDTO, XferEngineSummary } from '../api/client'
+import { p5Api, type UnionPoolDTO } from '../api/p5'
 import { driveNodeKey, type DriveTreeController } from '../composables/useDriveTree'
 import { ROCKPAN_DRAG_MIME } from '../composables/useFileOperations'
 import { normalizeRelPath, type WorkspaceLocation } from '../composables/useWorkspaceNavigation'
 import DriveTreeNode, { type TreeDropTargetPayload } from './DriveTreeNode.vue'
+import RpSheet from './RpSheet.vue'
 import type { InternalDragPayload } from './RpVirtualFileList.vue'
+
+const StoragePoolsView = defineAsyncComponent(() => import('../views/StoragePoolsView.vue'))
 
 export type NavKey = 'drives' | 'transfers' | 'share' | 'dedupe' | 'settings'
 
@@ -366,7 +371,42 @@ function handleDriveDrop(drv: DriveEntityDTO, ev: DragEvent) {
   })
 }
 
-onMounted(() => window.addEventListener('keydown', handleWindowKeydown))
+const unionPools = ref<UnionPoolDTO[]>([])
+const storagePoolsOpen = ref(false)
+const selectedPoolIdForSheet = ref('')
+
+const enabledUnionPools = computed(() => unionPools.value.filter((p) => p.enabled))
+
+async function loadUnionPools() {
+  try {
+    const res = await p5Api.listUnionPools()
+    unionPools.value = Array.isArray(res?.pools) ? res.pools : []
+  } catch {
+    // 离线 mock、保险箱未解锁或接口暂不可用时静默忽略
+  }
+}
+
+function openStoragePoolsSheet(poolId = '') {
+  selectedPoolIdForSheet.value = poolId
+  storagePoolsOpen.value = true
+  if (props.drawerMode) {
+    emit('closeDrawer')
+  }
+}
+
+watch(
+  () => props.drives.length,
+  (nextLen, prevLen) => {
+    if (nextLen > 0 && prevLen === 0) {
+      void loadUnionPools()
+    }
+  }
+)
+
+onMounted(() => {
+  window.addEventListener('keydown', handleWindowKeydown)
+  void loadUnionPools()
+})
 onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 </script>
 
@@ -644,6 +684,26 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
             </ul>
           </li>
 
+          <template v-if="(drawerMode || !collapsed) && enabledUnionPools.length > 0">
+            <li class="rp-sidebar__sub-label">多盘合并池</li>
+            <li v-for="pool in enabledUnionPools" :key="pool.id" class="rp-sidebar__tree-item">
+              <div class="rp-sidebar__pool-row">
+                <button
+                  type="button"
+                  class="rp-sidebar__pool-btn"
+                  :title="`${pool.name} (${pool.members.length} 盘 · ${pool.write_policy})`"
+                  @click="openStoragePoolsSheet(pool.id)"
+                >
+                  <span class="rp-sidebar__pool-badge" aria-hidden="true">
+                    <Database :size="12" :stroke-width="1.8" />
+                  </span>
+                  <span class="rp-sidebar__drive-name">{{ pool.name }}</span>
+                  <span class="rp-sidebar__letter rp-tabular">{{ pool.members.length }}盘</span>
+                </button>
+              </div>
+            </li>
+          </template>
+
           <template v-if="tempShareDrives.length > 0">
             <li v-if="drawerMode || !collapsed" class="rp-sidebar__sub-label">临时分享</li>
             <li v-for="ts in tempShareDrives" :key="ts.id" class="rp-sidebar__tree-item">
@@ -769,6 +829,17 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
           <Plus :size="15" :stroke-width="1.8" />
           <span v-if="drawerMode || !collapsed">添加网盘</span>
         </button>
+
+        <button
+          type="button"
+          class="rp-sidebar__add-btn rp-sidebar__pools-btn"
+          title="合并池与配额"
+          :aria-label="!drawerMode && collapsed ? '合并池与配额' : undefined"
+          @click="openStoragePoolsSheet('')"
+        >
+          <Database :size="15" :stroke-width="1.8" />
+          <span v-if="drawerMode || !collapsed">合并池与配额</span>
+        </button>
       </nav>
 
       <div
@@ -860,6 +931,21 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
       </button>
     </footer>
   </aside>
+
+  <Teleport to="body">
+    <RpSheet
+      v-if="storagePoolsOpen"
+      :open="storagePoolsOpen"
+      title="多盘合并池与配额总览"
+      @close="storagePoolsOpen = false"
+    >
+      <StoragePoolsView
+        :drives="drives"
+        :initial-pool-id="selectedPoolIdForSheet"
+        @pools-changed="loadUnionPools"
+      />
+    </RpSheet>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -1434,6 +1520,61 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 .rp-sidebar__add-btn:hover {
   background-color: var(--color-accent-tint);
   border-color: var(--color-accent);
+}
+
+.rp-sidebar__pools-btn {
+  margin-top: var(--space-1);
+  border-style: solid;
+  border-color: var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-label-primary);
+}
+
+.rp-sidebar__pools-btn:hover {
+  background-color: var(--color-bg-hover);
+  border-color: var(--color-separator-strong);
+}
+
+.rp-sidebar__pool-row {
+  display: flex;
+  align-items: center;
+  padding: 0 0.125rem;
+  border-radius: var(--radius-xs);
+  transition: background-color var(--dur-fast) var(--ease-press);
+}
+
+.rp-sidebar__pool-row:hover {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-sidebar__pool-btn {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.125rem;
+  display: flex;
+  align-items: center;
+  gap: 0.4375rem;
+  padding: 0 var(--space-1);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-primary);
+  font-size: var(--text-subheadline);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-sidebar__pool-badge {
+  width: 1.25rem;
+  height: 1.25rem;
+  border-radius: var(--radius-xs);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 .rp-sidebar__item {
