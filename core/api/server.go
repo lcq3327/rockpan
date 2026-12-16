@@ -621,6 +621,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/drives/connect/") && strings.HasSuffix(path, "/verify") && r.Method == http.MethodPost:
 		cid := strings.TrimSuffix(strings.TrimPrefix(path, "/api/drives/connect/"), "/verify")
 		s.handleDriveConnectVerify(w, r, cid)
+	case s.routeP5API(w, r):
+		return
 	case path == "/api/drives" || strings.HasPrefix(path, "/api/drives/"):
 		s.routeDrivesAPI(w, r)
 	default:

@@ -37,11 +37,11 @@ P5-00 ─────┼──▶ P5-04（连播 + PiP + EXIF + 时间轴 2.5d�
 
 ## 2. 三波零冲突 `git worktree` 白名单矩阵
 
-为杜绝多 Agent 并行冲突，`P5-00` 必须先行合入 `main`，提前在共享文件（`007_p5_collab_auto.sql`、`core/driver/types.go`、`core/store/p5_types.go`、`core/api/server.go`、`core/api/p5_stubs.go`、`ui/src/api/client.ts`、`ui/src/api/p5.ts`、`ui/src/App.vue`）完成迁移、接口、路由注册与可插拔前端槽位拆分：
+为杜绝多 Agent 并行冲突，`P5-00` 必须先行合入 `main`，提前在共享文件（`007_p5_collab_auto.sql`、`core/driver/types.go`、`core/store/p5_types.go`、`core/api/server.go`、`core/api/p5_router.go`、各卡独立 `501` 路由桩、`ui/src/api/p5.ts`、`ui/src/App.vue`）完成迁移、接口、路由注册与可插拔前端槽位拆分：
 
 | 波次 / 卡号 | 工期 | Go 后端独占白名单 | 前端 UI / 脚本独占白名单 | 隔离注意 |
 |---|---|---|---|---|
-| **Wave 0: P5-00** | 1.0d | `DECISIONS.md`（lock）、`core/store/migrations/007_p5_collab_auto.sql`、`core/store/p5_types.go`、`core/driver/types.go`、`core/api/{server,p5_stubs}.go` | `ui/src/api/{client,p5}.ts`、`ui/src/App.vue`（预埋 `CommandPalette` / `AudioMiniBar` / 侧栏扩展挂点） | 合入 `main` 后再创建 Wave 1～3 worktree |
+| **Wave 0: P5-00** | 1.0d | `DECISIONS.md`（lock）、`core/store/migrations/007_p5_collab_auto.sql`、`core/store/p5_types.go`、`core/driver/types.go`、`core/api/{server,p5_router,p5_router_test}.go` + 11 个独占 `501` 桩 | `ui/src/api/p5.ts`、`ui/src/App.vue`、`ui/src/components/{CommandPaletteModal,AudioMiniBar}.vue`（懒加载预埋） | 合入 `main` 后再创建 Wave 1～3 worktree |
 | **Wave 1: P5-01** | 2.5d | `core/vfs/archive{,_test}.go`、`core/api/archive_handlers{,_test}.go` | `ui/src/components/FilePreviewModal.vue`（Archive Tab 扩展）、`ui/src/components/ArchiveExtractSheet.vue` | 不修改 `server.go`、`client.ts`、`media_preview_handlers.go` |
 | **Wave 1: P5-02** | 2.5d | `core/vfs/{batch_rename,folder_diff,batch_rename_test,folder_diff_test}.go`、`core/api/{batch_rename_handlers,folder_diff_handlers,p5_rename_diff_test}.go` | `ui/src/components/BatchRenameModal.vue`、`ui/src/components/FolderDiffModal.vue` | 复用 `vfs_browser_handlers.go` 导出辅助，不私改之 |
 | **Wave 1: P5-03** | 2.0d | `core/store/storage_analytics{,_test}.go`、`core/api/storage_analytics_handlers{,_test}.go` | `ui/src/views/DedupeCleanupView.vue`、`ui/src/components/CommandPaletteModal.vue` | 独立新文件避免触碰 `dedupe_handlers.go`；严格 D-020 与删除门控 |

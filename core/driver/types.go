@@ -75,6 +75,43 @@ type Copier interface {
 	Copy(ctx context.Context, srcPath, dstDirPath string) error
 }
 
+// TrashEntry 描述云盘原生回收站中的单个已删除条目（P5-07 轨道 B 适配用）。
+type TrashEntry struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	OrigPath  string    `json:"orig_path"`
+	Size      int64     `json:"size"`
+	IsDir     bool      `json:"is_dir"`
+	DeletedAt time.Time `json:"deleted_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// TrashBin 为支持云端原生回收站查询、恢复与彻底清理的可选驱动接口。
+type TrashBin interface {
+	ListTrash(ctx context.Context) ([]TrashEntry, error)
+	RestoreTrash(ctx context.Context, trashID string) error
+	PurgeTrash(ctx context.Context, trashID string) error
+}
+
+// OfflineJob 描述云盘原生离线下载任务的远端状态快照（P5-08 统一离线中心适配用）。
+type OfflineJob struct {
+	RemoteID    string    `json:"remote_id"`
+	Name        string    `json:"name"`
+	SourceURL   string    `json:"source_url"`
+	Status      string    `json:"status"`
+	ProgressPct int       `json:"progress_pct"`
+	TotalBytes  int64     `json:"total_bytes"`
+	ErrMsg      string    `json:"err_msg"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// OfflineDownloader 为支持原生云端离线下载的可选驱动接口（如 PikPak；未实现时由上层诚实回退本地中继）。
+type OfflineDownloader interface {
+	SubmitOfflineTask(ctx context.Context, parentDir, rawURL, name string) (OfflineJob, error)
+	ListOfflineTasks(ctx context.Context, cursor string) ([]OfflineJob, error)
+	CancelOfflineTask(ctx context.Context, remoteTaskID string) error
+}
+
 // RouteUpdater 允许自定义原生驱动在运行时热更新账号代理路由，无需重建驱动实例。
 type RouteUpdater interface {
 	UpdateAccountRoute(route AccountRoute)

@@ -217,7 +217,7 @@
 
 ### D-022 P5 阶段（V2.5）文件整理与生产力、影音相册体验与自动化多盘协同架构契约
 - 日期：2026-12-16
-- 状态：proposed（待确认 `007_p5_collab_auto.sql` 增量迁移与三波并行范围后在 `P5-00` 锁定）
+- 状态：locked（已于 P5-00 锁定 007 增量迁移与跨层契约）
 - 决定：
   1. **零新增第三方依赖 & 严守 `third_party/openlist/` 只读边界**：P5 全部 12 项新能力（`P5-00`～`P5-08`）继续不改动 `go.mod`/`go.sum`、`ui/package.json` 与 `third_party/openlist/`：
      - **云端压缩包**：基于 Go 标准库 `archive/zip`、`archive/tar`、`compress/gzip` + 自研受控 Range `io.ReaderAt`（优先复用 `FSDriver.ResolveLink().OpenRange`）实现 ZIP 中央目录精确偏移拉取与单文件按需流式解压，严禁在浏览阶段下载整包。

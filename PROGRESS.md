@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：V2.4（P3 + P4-M1～M3）全部功能与验证收官，准备升级 `v2.4.0` 并触发全平台 Release
-- 已完成卡片与里程碑：55 张切片卡（M0-01～S8-05）+ V2.3（`v2.3.0`～`v2.3.1` 模块化重构与私有云端 APK 流水线）+ P3 + P4-M1 + P4-M2 + P4-M3
-- 待开发卡片：0
+- 阶段：P5（V2.5 文件整理生产力、影音相册与自动化多盘协同）契约冻结完成（`P5-00` ✅），准备开启 Wave 1 并行（`P5-01`～`P5-03`）
+- 已完成卡片与里程碑：55 张切片卡（M0-01～S8-05）+ V2.3/P3/P4-M1～M3（已发布 `v2.4.0`）+ `P5-00`
+- 待开发卡片：8（`P5-01`～`P5-08`）
 - 进行中：无
 - 阻塞：无
 
@@ -142,3 +142,8 @@
 - 已完成：新增纯标准库 AWS SigV4 定制驱动 `core/driver/s3`（全走 `PolicyTransport` + SSRF 防护）、零改上游 `core/driver/{onedrive,pikpak}`（锁死 `use_online_api=false` / `skip_verification=false`）并接入全平台入口与 `AddDriveSheet.vue`；扩展 `file_index.go` / `vfs/search.go` / `search_indexer.go` 与 `GlobalSearchBar.vue` 支持类型/体积/时间/排序、空 `q` 筛选及空闲 D-020 隔离增量索引；新增 `crypt_migrate_handlers.go` 与 `CryptMigrateModal.vue` 实现保险箱批量加密迁入与解密导出
 - 未完成：无
 - 坑：① Blank-import 上游 `drivers/s3` 会引入 `OpenList/v4/server/common` 破坏 `-mod=readonly`，采用纯标准库 SigV4 + `AdapterSpec.InstantiateCustom` 既维持零新增依赖又确保 100% 受控于 `PolicyTransport`；② `Crypt` 批量移动模式必须在后端复用 `EnqueueCloudBatch` 前置强校 `DeleteGateFailSafe`（未解锁返 `403 delete_gate_disabled`）、根目录保护及迁移后 `PurgeEncryptedIndex`
+
+## P5-00 P5（V2.5）契约冻结、007 增量迁移与三波并行路由桩 ✅ 2026-12-16
+- 已完成：锁定 `D-022`；新增 `007_p5_collab_auto.sql`（`union_pool`/`auto_rule`/`auto_rule_run`/`trash_item`/`offline_task` 及外键索引）与 `core/store/p5_types.go`；在 `core/driver/types.go` 冻结可选 `TrashBin` 与 `OfflineDownloader`；落地 `core/api/p5_router.go` + 11 份独占 `501` 路由桩（接入 `server.go` 且继承 `423 Locked`）及 `ui/src/api/p5.ts`、`App.vue` `Ctrl+K` 挂点与懒加载占位组件
+- 未完成：Wave 1～4 实现卡（`P5-01`～`P5-08`）待按 `docs/p5-plan.md` 并行/串行推进
+- 坑：`routeP5API` 必须在 `server.go` 接于 `/api/drives/connect/` 之后、`/api/drives/` 之前并排除 `connect` 段，且错用 HTTP Method（如 `POST /api/drives/{id}/exif`）直接在 `routeP5API` 返回 `405`，避免回落到 `routeDrivesAPI` 误报 `404`

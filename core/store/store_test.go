@@ -588,3 +588,78 @@ func TestMigrationV6CloudBackupJob(t *testing.T) {
 		t.Fatalf("ListBackupJobs 未包含更新后的 cloud 规则")
 	}
 }
+
+func TestMigrationV7P5CollabAuto(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v7.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 验证连续重复 Migrate 3 次幂等且 schema_version 包含版本 7
+	for i := 0; i < 3; i++ {
+		if mErr := st.Migrate(ctx); mErr != nil {
+			t.Fatalf("重复 Migrate #%d 失败: %v", i+1, mErr)
+		}
+	}
+	var verCount int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_version WHERE version = 7;`).Scan(&verCount); qErr != nil || verCount != 1 {
+		t.Fatalf("schema_version 缺少版本 7: count=%d err=%v", verCount, qErr)
+	}
+
+	// 2. 插入基础账号并向 5 张 P5 新表写入合法记录
+	acc := Account{ID: "acc-v7", Driver: "PikPak", Label: "测试账号", PrimaryDriver: "PikPak"}
+	if sErr := st.SaveAccountWithCredential(ctx, acc, Credential{
+		AccountID: acc.ID,
+		Cipher:    []byte{1, 2, 3},
+		Nonce:     []byte("123456789012"),
+	}); sErr != nil {
+		t.Fatalf("SaveAccountWithCredential 失败: %v", sErr)
+	}
+
+	now := int64(1797000000)
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO union_pool (id, name, members_json, write_policy, read_policy, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+		"pool-1", "影视聚合池", `[{"account_id":"acc-v7","root_path":"/","priority":1,"read_only":false}]`, UnionWriteMostFree, UnionReadAllMerge, now, now); err != nil {
+		t.Fatalf("插入 union_pool 失败: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO auto_rule (id, name, source_kind, source_account_id, source_dir, target_account_id, target_dir, action, created_at, updated_at) VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?)`,
+		"rule-1", "自动加密收件箱", AutoRuleSourceLocal, `D:\Inbox`, acc.ID, "/私密保险箱", AutoRuleActionEncryptIn, now, now); err != nil {
+		t.Fatalf("插入 auto_rule 失败: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO auto_rule_run (id, rule_id, started_at, finished_at, matched_count, queued_count, skipped_count, status, summary_msg) VALUES (?, ?, ?, ?, 2, 2, 0, ?, ?)`,
+		"run-1", "rule-1", now, now+5, AutoRuleRunOK, "ok"); err != nil {
+		t.Fatalf("插入 auto_rule_run 失败: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO trash_item (id, account_id, track, is_encrypted, display_name, orig_vfs_path, trash_vfs_path, sealed_meta_b64, size_bytes, is_dir, deleted_at, expires_at) VALUES (?, ?, ?, 1, '', '', '', ?, 1024, 0, ?, ?)`,
+		"trash-1", acc.ID, TrashTrackVFSSoft, "c2VhbGVk", now, now+86400*30); err != nil {
+		t.Fatalf("插入 trash_item 失败: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO offline_task (id, account_id, mode, source_url, target_vfs_dir, task_name, status, progress_pct, total_bytes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 10, 4096, ?, ?)`,
+		"off-1", acc.ID, OfflineModeNativeCloud, "magnet:?xt=urn:btih:demo", "/downloads", "demo.iso", OfflineStatusRunning, now, now); err != nil {
+		t.Fatalf("插入 offline_task 失败: %v", err)
+	}
+
+	// 3. 验证 CHECK 约束拦截非法枚举值
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO union_pool (id, name, members_json, write_policy, created_at, updated_at) VALUES ('bad', 'bad', '[]', 'invalid_mode', ?, ?)`, now, now); err == nil {
+		t.Fatalf("期望 union_pool CHECK 拦截非法 write_policy，但实际写入成功")
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO offline_task (id, account_id, mode, source_url, target_vfs_dir, created_at, updated_at) VALUES ('bad-off', ?, 'fake_mode', 'http://x', '/', ?, ?)`, acc.ID, now, now); err == nil {
+		t.Fatalf("期望 offline_task CHECK 拦截非法 mode，但实际写入成功")
+	}
+
+	// 4. 验证删除账号时外键 ON DELETE CASCADE 自动级联清理子表
+	if err := st.DeleteAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("DeleteAccount 失败: %v", err)
+	}
+	for _, table := range []string{"auto_rule", "auto_rule_run", "trash_item", "offline_task"} {
+		var cnt int
+		if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&cnt); err != nil {
+			t.Fatalf("查询 %s 失败: %v", table, err)
+		}
+		if cnt != 0 {
+			t.Fatalf("期望账号删除后 %s 级联清空，实际残留 %d 条", table, cnt)
+		}
+	}
+}

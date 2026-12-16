@@ -43,7 +43,10 @@ import { useInspector } from './composables/useInspector'
 import { useQuickAccess } from './composables/useQuickAccess'
 import { type WorkspaceLocation } from './composables/useWorkspaceNavigation'
 import { useWorkspaceTabs } from './composables/useWorkspaceTabs'
+import { type AudioQueueItem } from './api/p5'
 const AddDriveSheet = defineAsyncComponent(() => import('./components/AddDriveSheet.vue'))
+const AudioMiniBar = defineAsyncComponent(() => import('./components/AudioMiniBar.vue'))
+const CommandPaletteModal = defineAsyncComponent(() => import('./components/CommandPaletteModal.vue'))
 const DriveSettingsSheet = defineAsyncComponent(() => import('./components/DriveSettingsSheet.vue'))
 import type { TreeDropTargetPayload } from './components/DriveTreeNode.vue'
 import RpBanner from './components/RpBanner.vue'
@@ -111,6 +114,10 @@ const addDriveInitialDriver = ref('')
 const driveSettingsOpen = ref(false)
 const settingsDriveId = ref('')
 const developerMode = ref(false)
+const commandPaletteOpen = ref(false)
+const audioMiniQueue = ref<AudioQueueItem[]>([])
+const audioMiniIndex = ref(0)
+const audioMiniPlaying = ref(false)
 
 const banner = reactive<{
   tone: 'info' | 'success' | 'warn' | 'error'
@@ -848,6 +855,10 @@ function handleAndroidBack(): boolean {
     driveSettingsOpen.value = false
     return true
   }
+  if (commandPaletteOpen.value) {
+    commandPaletteOpen.value = false
+    return true
+  }
   if (activeNav.value !== 'drives') {
     selectNav('drives')
     return true
@@ -864,12 +875,21 @@ function handleAndroidBack(): boolean {
   return false
 }
 
+function handleGlobalKeydown(ev: KeyboardEvent) {
+  if (vaultLocked.value) return
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 'k') {
+    ev.preventDefault()
+    commandPaletteOpen.value = !commandPaletteOpen.value
+  }
+}
+
 onMounted(() => {
   window.__rockpanHandleBack = handleAndroidBack
   coarseMql = window.matchMedia('(pointer: coarse)')
   coarseMql.addEventListener?.('change', handleViewportUpdate)
   window.addEventListener('resize', handleViewportUpdate)
   window.addEventListener('paste', handleGlobalPaste)
+  window.addEventListener('keydown', handleGlobalKeydown)
   window.addEventListener('rockpan:desktop-state', handleDesktopStateEvent)
 
   if (window.RockPanDesktop) {
@@ -901,6 +921,7 @@ onUnmounted(() => {
   coarseMql?.removeEventListener?.('change', handleViewportUpdate)
   window.removeEventListener('resize', handleViewportUpdate)
   window.removeEventListener('paste', handleGlobalPaste)
+  window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('rockpan:desktop-state', handleDesktopStateEvent)
   if (telemetryTimer !== null) {
     window.clearInterval(telemetryTimer)
@@ -1686,6 +1707,30 @@ onUnmounted(() => {
       @deleted="loadAll"
       @relogin="(drv) => openAddDrive(drv.driver)"
       @notify="showBanner"
+    />
+
+    <CommandPaletteModal
+      v-if="commandPaletteOpen"
+      :open="commandPaletteOpen"
+      :drives="drives"
+      :favorites="quickAccess.favorites.value"
+      @close="commandPaletteOpen = false"
+      @select-drive="handleSelectDrive"
+      @select-nav="selectNav"
+      @open-quick-access="handleSelectQuickAccess"
+      @notify="showBanner"
+    />
+
+    <AudioMiniBar
+      v-if="audioMiniQueue.length > 0"
+      :queue="audioMiniQueue"
+      :current-index="audioMiniIndex"
+      :playing="audioMiniPlaying"
+      @toggle-play="audioMiniPlaying = !audioMiniPlaying"
+      @next="audioMiniIndex = Math.min(audioMiniQueue.length - 1, audioMiniIndex + 1)"
+      @prev="audioMiniIndex = Math.max(0, audioMiniIndex - 1)"
+      @select="(idx) => (audioMiniIndex = idx)"
+      @close="audioMiniQueue = []"
     />
 
     <RpSheet
