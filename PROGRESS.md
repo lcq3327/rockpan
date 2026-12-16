@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：P5（V2.5 文件整理生产力、影音相册与自动化多盘协同）契约冻结完成（`P5-00` ✅），准备开启 Wave 1 并行（`P5-01`～`P5-03`）
-- 已完成卡片与里程碑：55 张切片卡（M0-01～S8-05）+ V2.3/P3/P4-M1～M3（已发布 `v2.4.0`）+ `P5-00`
-- 待开发卡片：8（`P5-01`～`P5-08`）
+- 阶段：P5（V2.5 文件整理生产力、影音相册与自动化多盘协同）全部完工并修复 `PROPFIND` 性能发布 `v2.5.1`；P6 方向待确认
+- 已完成卡片与里程碑：55 张切片卡（M0-01～S8-05）+ V2.3/P3/P4-M1～M3（`v2.4.0`）+ P5 全量 9 张卡（`P5-00`～`P5-08`）+ 发版流程优化
+- 待开发卡片：0（待确认 P6 方向或开启切片 9）
 - 进行中：无
 - 阻塞：无
 
@@ -183,3 +183,7 @@
 ## 发版流程优化（Windows 纯 GUI 包 + 本地版本更新自动触发 GitHub 发版） ✅ 2026-12-16
 - 已完成：更新 `tools/release` 移除 Windows 发布包中的 `rockpan-cli.exe` 并增加 `--targets`、`--publish-github` 与违规组件审计拦截；升级 `.github/workflows/ci-release.yml` 与 `.githooks/post-commit` 实现本地版本更新自动打标推送触发 GitHub Release；更新 `AGENTS.md` / `docs/BUILD.md` / `release-build` 规范，本地重打并审计 `v2.5.0` 三端包（待完成 GitHub 凭据登录后执行 `--publish-github --version v2.5.0`）
 - 坑：`post-commit` 在非交互终端推送时需显式设置 `GIT_TERMINAL_PROMPT=0` 与 `GCM_INTERACTIVE=never`，避免 credential-manager 卡死阻塞本地提交；`.githooks/post-commit` 在 Windows 下须保持 LF 换行与 `+x` 索引权限位
+
+## v2.5.1 根治 WebDAV PROPFIND 跨 TTL 回落 Stat 与目录缓存 O(N^2) 退化 ✅ 2026-12-17
+- 已完成：升级 `core/gw/davfs.go` 在 `propfindSnapshot` 建立 `childrenByPath` 使 `Stat`/`OpenFile` O(1) 复用单次 `List` 快照；将 `core/vfs/cache.go` `dirCache.lookupChild` 改为基于 `byName` 的零切片拷贝 O(1) 查询，并全端升级 `v2.5.1`（Android `versionCode=251`）
+- 坑：全目录 `PROPFIND Depth:1` 下 `x/net/webdav` 会按子条目逐个 `Stat`；旧实现每次 `lookupChild` 拷贝整份 2500 元素切片并线性扫描构成 O(N^2) 且在越过 `obsidian` 档 `15s` TTL 时会穿透触发底层 `driver.Stat`

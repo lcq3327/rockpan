@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/driver/fakedriver"
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/store"
@@ -233,5 +234,36 @@ func TestFiveScenarioProfilesAndHotSwitchWithoutRemount(t *testing.T) {
 	// 非法档位必须被拒绝且不破坏原挂载绑定。
 	if _, badErr := v.UpdateMountProfile("/notes", "unknown-mode", ""); badErr == nil {
 		t.Fatalf("非法 profile 期望返回错误")
+	}
+}
+
+func TestDirCacheLookupChildO1AndExpiry(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	c := newDirCache(func() time.Time { return now })
+
+	c.set("/vault", "/", []driver.Entry{
+		{ID: "first-dup", Name: "dup.md", Size: 11},
+		{ID: "second-dup", Name: "dup.md", Size: 22},
+		{ID: "b", Name: "note.md", Size: 99},
+	}, 15*time.Second)
+
+	dup, ok := c.lookupChild("/vault", "/", "dup.md")
+	if !ok || dup.ID != "first-dup" || dup.Size != 11 {
+		t.Fatalf("同名条目应保留首项语义，实际: %+v ok=%v", dup, ok)
+	}
+	hit, ok := c.lookupChild("/vault", "/", "note.md")
+	if !ok || hit.ID != "b" || hit.Size != 99 {
+		t.Fatalf("期望 O(1) 命中 note.md，实际: %+v ok=%v", hit, ok)
+	}
+	if _, ok := c.lookupChild("/vault", "/", "missing.md"); ok {
+		t.Fatalf("不存在条目不应命中")
+	}
+
+	now = now.Add(15 * time.Second)
+	if _, ok := c.lookupChild("/vault", "/", "note.md"); ok {
+		t.Fatalf("到达 TTL 边界后应过期失效并返回 false")
+	}
+	if _, ok := c.get("/vault", "/"); ok {
+		t.Fatalf("过期驱逐后 dirCache.get 也应返回 false")
 	}
 }

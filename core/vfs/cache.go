@@ -15,6 +15,7 @@ func ProfileTTL(profile string) time.Duration {
 
 type dirCacheEntry struct {
 	entries   []driver.Entry
+	byName    map[string]driver.Entry
 	expiresAt time.Time
 }
 
@@ -62,16 +63,30 @@ func (c *dirCache) get(mountPrefix, cleanRelDir string) ([]driver.Entry, bool) {
 }
 
 func (c *dirCache) lookupChild(mountPrefix, cleanParentDir, cloudChildName string) (driver.Entry, bool) {
-	entries, ok := c.get(mountPrefix, cleanParentDir)
+	k := cacheKey(mountPrefix, cleanParentDir)
+	now := c.nowFn()
+
+	c.mu.RLock()
+	item, ok := c.items[k]
 	if !ok {
+		c.mu.RUnlock()
 		return driver.Entry{}, false
 	}
-	for _, e := range entries {
-		if e.Name == cloudChildName {
-			return e, true
+	if !now.Before(item.expiresAt) {
+		c.mu.RUnlock()
+		c.mu.Lock()
+		if cur, still := c.items[k]; still && !now.Before(cur.expiresAt) {
+			delete(c.items, k)
 		}
+		c.mu.Unlock()
+		return driver.Entry{}, false
 	}
-	return driver.Entry{}, false
+	ent, found := item.byName[cloudChildName]
+	c.mu.RUnlock()
+	if !found {
+		return driver.Entry{}, false
+	}
+	return ent, true
 }
 
 func (c *dirCache) set(mountPrefix, cleanRelDir string, entries []driver.Entry, ttl time.Duration) {
@@ -80,10 +95,17 @@ func (c *dirCache) set(mountPrefix, cleanRelDir string, entries []driver.Entry, 
 	}
 	cp := make([]driver.Entry, len(entries))
 	copy(cp, entries)
+	byName := make(map[string]driver.Entry, len(cp))
+	for _, e := range cp {
+		if _, exists := byName[e.Name]; !exists {
+			byName[e.Name] = e
+		}
+	}
 
 	c.mu.Lock()
 	c.items[cacheKey(mountPrefix, cleanRelDir)] = dirCacheEntry{
 		entries:   cp,
+		byName:    byName,
 		expiresAt: c.nowFn().Add(ttl),
 	}
 	c.mu.Unlock()

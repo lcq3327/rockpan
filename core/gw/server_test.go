@@ -920,3 +920,83 @@ func TestObsidianRetainsDAVClass2LockUnlockAndProppatch501(t *testing.T) {
 		t.Fatalf("PROPPATCH 期望 501，实际=%d", ppResp.StatusCode)
 	}
 }
+
+func TestPropfindDepth1DoesNotCallChildStatEvenWithZeroTTL(t *testing.T) {
+	ctx := context.Background()
+	v := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+
+	const totalFiles = 2500
+	now := time.Now().Truncate(time.Second)
+	entries := make([]driver.Entry, totalFiles)
+	for i := 0; i < totalFiles; i++ {
+		name := fmt.Sprintf("note_%04d.md", i)
+		entries[i] = driver.Entry{
+			ID:      fmt.Sprintf("zero-ttl-%d", i),
+			Path:    "/" + name,
+			Name:    name,
+			Size:    64,
+			ModTime: now,
+			IsDir:   false,
+		}
+	}
+
+	vaultDrv := &bulkObsidianVaultDriver{
+		FakeDriver: fakedriver.New("acc-zero-ttl", "Quark", nil),
+		entries:    entries,
+	}
+
+	// ProfileTransfer 的 DirCacheTTL == 0（完全禁用目录缓存），
+	// 验证单次 PROPFIND Depth:1 在无缓存或中途 TTL 失效时仍复用单次 List 快照，绝不触发子文件 Stat。
+	if err := v.Mount(store.Mount{
+		ID:        "m-zero-ttl",
+		AccountID: "acc-zero-ttl",
+		VFSPath:   "/zero-ttl",
+		Profile:   vfs.ProfileTransfer,
+	}, vaultDrv); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		VFS:        v,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	user, key := srv.Credentials()
+	cli := &http.Client{Timeout: 25 * time.Second}
+
+	req, _ := http.NewRequest("PROPFIND", srv.BaseURL()+"/zero-ttl/", nil)
+	req.SetBasicAuth(user, key)
+	req.Header.Set("Depth", "1")
+	resp, err := cli.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xmlBytes, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if resp.StatusCode != http.StatusMultiStatus {
+		t.Fatalf("零 TTL PROPFIND 期望 207，实际=%d", resp.StatusCode)
+	}
+	if vaultDrv.listCount.Load() != 1 {
+		t.Fatalf("零 TTL PROPFIND Depth:1 必须仅触发 1 次底层 List，实际=%d", vaultDrv.listCount.Load())
+	}
+	if vaultDrv.statCount.Load() != 0 || vaultDrv.linkCount.Load() != 0 {
+		t.Fatalf("零 TTL PROPFIND 不应触发子文件 Stat(%d) 或 ResolveLink(%d)", vaultDrv.statCount.Load(), vaultDrv.linkCount.Load())
+	}
+	xmlStr := string(xmlBytes)
+	for _, must := range []string{"note_0000.md", "note_2499.md"} {
+		if !strings.Contains(xmlStr, must) {
+			t.Fatalf("PROPFIND 响应缺少条目 %q", must)
+		}
+	}
+}

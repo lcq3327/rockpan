@@ -60,18 +60,33 @@ func isSourceCodePath(name string) bool {
 type propfindSnapshotKey struct{}
 
 type propfindSnapshot struct {
-	cleanPath  string
-	info       davFileInfo
-	hasEntries bool
-	entries    []driver.Entry
+	cleanPath      string
+	info           davFileInfo
+	hasEntries     bool
+	entries        []driver.Entry
+	childrenByPath map[string]davFileInfo
 }
 
 func withPropfindSnapshot(ctx context.Context, cleanPath string, info davFileInfo, entries []driver.Entry, hasEntries bool) context.Context {
+	var childrenByPath map[string]davFileInfo
+	if hasEntries && len(entries) > 0 {
+		childrenByPath = make(map[string]davFileInfo, len(entries))
+		for _, ch := range entries {
+			if ch.Name == "" || strings.Contains(ch.Name, "/") {
+				continue
+			}
+			childPath := normalizeReqPath(stdpath.Join(cleanPath, ch.Name))
+			if _, exists := childrenByPath[childPath]; !exists {
+				childrenByPath[childPath] = newDAVFileInfo(ch)
+			}
+		}
+	}
 	return context.WithValue(ctx, propfindSnapshotKey{}, propfindSnapshot{
-		cleanPath:  cleanPath,
-		info:       info,
-		hasEntries: hasEntries,
-		entries:    entries,
+		cleanPath:      cleanPath,
+		info:           info,
+		hasEntries:     hasEntries,
+		entries:        entries,
+		childrenByPath: childrenByPath,
 	})
 }
 
@@ -81,6 +96,15 @@ func getPropfindSnapshot(ctx context.Context, cleanPath string) (propfindSnapsho
 		return propfindSnapshot{}, false
 	}
 	return snap, true
+}
+
+func getPropfindChildInfo(ctx context.Context, cleanPath string) (davFileInfo, bool) {
+	snap, ok := ctx.Value(propfindSnapshotKey{}).(propfindSnapshot)
+	if !ok || !snap.hasEntries || len(snap.childrenByPath) == 0 {
+		return davFileInfo{}, false
+	}
+	fi, ok := snap.childrenByPath[cleanPath]
+	return fi, ok
 }
 
 type flightCall[T any] struct {
@@ -264,6 +288,9 @@ func (d *davFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	if d.exposeSourceCode && isSourceCodePath(clean) {
 		return d.sourceFileInfo(), nil
 	}
+	if childInfo, ok := getPropfindChildInfo(ctx, clean); ok {
+		return childInfo, nil
+	}
 	ent, err := d.vfs.Stat(ctx, clean)
 	if err != nil {
 		return nil, toOSErr(err)
@@ -305,34 +332,27 @@ func (d *davFS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMo
 
 	clean := normalizeReqPath(name)
 	if snap, ok := getPropfindSnapshot(ctx, clean); ok {
-		if snap.info.isDir {
-			entries := snap.entries
-			if !snap.hasEntries {
-				var err error
-				entries, err = d.listDirCoalesced(ctx, clean)
-				if err != nil {
-					return nil, toOSErr(err)
-				}
-			}
-			return &davDirFile{info: snap.info, children: d.buildDirChildren(clean, entries)}, nil
-		}
-		return &davLazyReadFile{
-			ctx:  ctx,
-			vfs:  d.vfs,
-			path: clean,
-			info: snap.info,
-		}, nil
+		return d.openWithInfo(ctx, clean, snap.info, snap.entries, snap.hasEntries)
+	}
+	if childInfo, ok := getPropfindChildInfo(ctx, clean); ok {
+		return d.openWithInfo(ctx, clean, childInfo, nil, false)
 	}
 
 	ent, err := d.vfs.Stat(ctx, clean)
 	if err != nil {
 		return nil, toOSErr(err)
 	}
-	info := newDAVFileInfo(ent)
-	if ent.IsDir {
-		entries, err := d.listDirCoalesced(ctx, clean)
-		if err != nil {
-			return nil, toOSErr(err)
+	return d.openWithInfo(ctx, clean, newDAVFileInfo(ent), nil, false)
+}
+
+func (d *davFS) openWithInfo(ctx context.Context, clean string, info davFileInfo, entries []driver.Entry, hasEntries bool) (webdav.File, error) {
+	if info.isDir {
+		if !hasEntries {
+			var err error
+			entries, err = d.listDirCoalesced(ctx, clean)
+			if err != nil {
+				return nil, toOSErr(err)
+			}
 		}
 		return &davDirFile{info: info, children: d.buildDirChildren(clean, entries)}, nil
 	}

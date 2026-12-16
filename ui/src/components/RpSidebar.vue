@@ -60,7 +60,7 @@ const props = withDefaults(
     internalDrag: null,
     favorites: () => [],
     vaultProtected: false,
-    appVersion: 'v2.5.0',
+    appVersion: 'v2.5.1',
     appCommit: ''
   }
 )
