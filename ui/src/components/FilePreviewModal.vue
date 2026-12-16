@@ -32,7 +32,20 @@ import {
   type DriveStreamURLResponse,
   type DriveSubtitleTrackDTO
 } from '../api/client'
+import { p5Api, type ArchiveEntryDTO, type ArchiveListResponse } from '../api/p5'
 import { renderSafeMarkdown } from '../utils/safeMarkdown'
+import ArchiveExtractSheet from './ArchiveExtractSheet.vue'
+import {
+  Archive as RpArxIcon,
+  ArrowLeft as RpArxBackIcon,
+  CheckSquare as RpArxCheckedIcon,
+  Eye as RpArxEyeIcon,
+  FileText as RpArxFileIcon,
+  Folder as RpArxFolderIcon,
+  FolderOutput as RpArxExtractIcon,
+  Search as RpArxSearchIcon,
+  Square as RpArxUncheckedIcon
+} from 'lucide-vue-next'
 
 const props = defineProps<{
   open: boolean
@@ -148,11 +161,49 @@ const fileExt = computed(() => {
   return name.slice(idx).toLowerCase()
 })
 
-type PreviewKind = 'image' | 'pdf' | 'markdown' | 'json' | 'text' | 'media' | 'unsupported'
+type PreviewKind = 'image' | 'pdf' | 'markdown' | 'json' | 'text' | 'media' | 'archive' | 'unsupported'
+
+const ARCHIVE_PREVIEWABLE_EXTS = new Set([
+  '.txt',
+  '.md',
+  '.markdown',
+  '.json',
+  '.log',
+  '.yaml',
+  '.yml',
+  '.xml',
+  '.csv',
+  '.ini',
+  '.conf',
+  '.toml',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+  '.pdf'
+])
+
+function isArchiveFileName(name: string): boolean {
+  const lower = name.trim().toLowerCase()
+  return (
+    lower.endsWith('.zip') ||
+    lower.endsWith('.tar') ||
+    lower.endsWith('.tar.gz') ||
+    lower.endsWith('.tgz')
+  )
+}
+
+function memberExtension(path: string): string {
+  const idx = path.lastIndexOf('.')
+  return idx >= 0 ? path.slice(idx).toLowerCase() : ''
+}
 
 const previewKind = computed<PreviewKind>(() => {
   const ent = props.entry
   if (!ent) return 'unsupported'
+  if (isArchiveFileName(ent.name || ent.path)) return 'archive'
   const ext = fileExt.value
   if (ext === '.pdf') return 'pdf'
   if (MARKDOWN_EXTS.has(ext)) return 'markdown'
@@ -165,6 +216,183 @@ const previewKind = computed<PreviewKind>(() => {
   if (ent.category === 'image' && ext !== '.svg') return 'image'
   return 'unsupported'
 })
+
+const archiveFormat = ref<ArchiveListResponse['format'] | ''>('')
+const archiveTruncated = ref(false)
+const archiveEntries = ref<ArchiveEntryDTO[]>([])
+const archiveFilter = ref('')
+const archiveSelected = ref<Set<string>>(new Set())
+const extractSheetOpen = ref(false)
+const extractSheetEntries = ref<string[]>([])
+const extractNotice = ref('')
+
+const archivePreviewEntry = ref<ArchiveEntryDTO | null>(null)
+const archivePreviewLoading = ref(false)
+const archivePreviewError = ref('')
+const archivePreviewKind = ref<'image' | 'pdf' | 'markdown' | 'text' | ''>('')
+const archivePreviewText = ref('')
+const archivePreviewBlobUrl = ref('')
+
+const filteredArchiveEntries = computed(() => {
+  const q = archiveFilter.value.trim().toLowerCase()
+  if (!q) return archiveEntries.value
+  return archiveEntries.value.filter(
+    (item) => item.path.toLowerCase().includes(q) || item.name.toLowerCase().includes(q)
+  )
+})
+
+const archiveStats = computed(() => {
+  let fileCount = 0
+  let totalSize = 0
+  let totalCompressed = 0
+  for (const item of archiveEntries.value) {
+    if (item.is_dir) continue
+    fileCount += 1
+    totalSize += Math.max(0, item.size)
+    totalCompressed += Math.max(0, item.compressed_size)
+  }
+  const ratioPct =
+    totalSize > 0 ? Math.min(100, Math.max(0, Math.round((totalCompressed / totalSize) * 100))) : 100
+  return { fileCount, totalSize, totalCompressed, ratioPct }
+})
+
+const archiveSelectedList = computed(() => Array.from(archiveSelected.value))
+
+const renderedArchiveMemberMarkdown = computed(() =>
+  archivePreviewKind.value === 'markdown' ? renderSafeMarkdown(archivePreviewText.value) : ''
+)
+
+function canPreviewArchiveMember(item: ArchiveEntryDTO): boolean {
+  if (item.is_dir) return false
+  return ARCHIVE_PREVIEWABLE_EXTS.has(memberExtension(item.name || item.path))
+}
+
+function archiveMemberRatioText(item: ArchiveEntryDTO): string {
+  if (item.is_dir) return '目录'
+  if (item.size <= 0) return formatByteSize(0)
+  const pct = Math.min(100, Math.max(0, Math.round((item.compressed_size / item.size) * 100)))
+  return `原 ${formatByteSize(item.size)} · 压 ${formatByteSize(item.compressed_size)} (${pct}%)`
+}
+
+function toggleArchiveSelection(path: string) {
+  const next = new Set(archiveSelected.value)
+  if (next.has(path)) {
+    next.delete(path)
+  } else {
+    next.add(path)
+  }
+  archiveSelected.value = next
+}
+
+function selectAllFilteredArchive() {
+  const next = new Set(archiveSelected.value)
+  for (const item of filteredArchiveEntries.value) {
+    next.add(item.path)
+  }
+  archiveSelected.value = next
+}
+
+function clearArchiveSelection() {
+  archiveSelected.value = new Set()
+}
+
+function openExtractFor(entries: string[]) {
+  if (entries.length === 0) return
+  extractNotice.value = ''
+  extractSheetEntries.value = entries
+  extractSheetOpen.value = true
+}
+
+function revokeArchiveMemberUrl() {
+  if (archivePreviewBlobUrl.value) {
+    URL.revokeObjectURL(archivePreviewBlobUrl.value)
+    archivePreviewBlobUrl.value = ''
+  }
+}
+
+function closeArchiveMemberPreview() {
+  revokeArchiveMemberUrl()
+  archivePreviewEntry.value = null
+  archivePreviewLoading.value = false
+  archivePreviewError.value = ''
+  archivePreviewKind.value = ''
+  archivePreviewText.value = ''
+}
+
+async function openArchiveMemberPreview(item: ArchiveEntryDTO) {
+  if (!props.entry || !props.driveId || !canPreviewArchiveMember(item)) return
+  const seq = loadSeq
+  revokeArchiveMemberUrl()
+  archivePreviewEntry.value = item
+  archivePreviewLoading.value = true
+  archivePreviewError.value = ''
+  archivePreviewKind.value = ''
+  archivePreviewText.value = ''
+  try {
+    const q = new URLSearchParams({
+      path: props.entry.path,
+      entry: item.path
+    })
+    const resp = await fetch(
+      `/api/drives/${encodeURIComponent(props.driveId)}/archive/preview?${q.toString()}`,
+      {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: {
+          'X-RockPan-Client': 'webview'
+        }
+      }
+    )
+    if (seq !== loadSeq || archivePreviewEntry.value?.path !== item.path) return
+    if (!resp.ok) {
+      const payload = await resp.json().catch(() => ({}))
+      const msg = typeof payload?.error === 'string' ? payload.error : `预览压缩包文件失败 (${resp.status})`
+      throw new Error(msg)
+    }
+    const contentType = (resp.headers.get('Content-Type') || '').toLowerCase()
+    if (contentType.startsWith('image/')) {
+      const blob = await resp.blob()
+      if (seq !== loadSeq || archivePreviewEntry.value?.path !== item.path) return
+      archivePreviewBlobUrl.value = URL.createObjectURL(blob)
+      archivePreviewKind.value = 'image'
+      return
+    }
+    if (contentType === 'application/pdf' || contentType.startsWith('application/pdf;')) {
+      const blob = await resp.blob()
+      if (seq !== loadSeq || archivePreviewEntry.value?.path !== item.path) return
+      archivePreviewBlobUrl.value = URL.createObjectURL(blob)
+      archivePreviewKind.value = 'pdf'
+      return
+    }
+    const txt = await resp.text()
+    if (seq !== loadSeq || archivePreviewEntry.value?.path !== item.path) return
+    const ext = memberExtension(item.name || item.path)
+    archivePreviewText.value = txt
+    archivePreviewKind.value = ext === '.md' || ext === '.markdown' ? 'markdown' : 'text'
+  } catch (err) {
+    if (seq !== loadSeq || archivePreviewEntry.value?.path !== item.path) return
+    archivePreviewError.value = err instanceof Error ? err.message : '预览压缩包成员文件失败'
+  } finally {
+    if (seq === loadSeq && archivePreviewEntry.value?.path === item.path) {
+      archivePreviewLoading.value = false
+    }
+  }
+}
+
+function handleArchiveExtracted(payload: {
+  extracted: number
+  skipped: number
+  targetKind: 'cloud' | 'local'
+  targetDir: string
+}) {
+  const destLabel = payload.targetKind === 'cloud' ? `网盘目录 ${payload.targetDir}` : `本地目录 ${payload.targetDir}`
+  if (payload.skipped > 0) {
+    extractNotice.value = `按需解压完成：已提取 ${payload.extracted} 个文件，跳过 ${payload.skipped} 个同名文件（目标：${destLabel}）。`
+  } else {
+    extractNotice.value = `按需解压完成：已成功提取 ${payload.extracted} 个文件至${destLabel}。`
+  }
+  clearArchiveSelection()
+}
 
 const canEditCurrent = computed(() => {
   if (props.readOnly || loading.value || Boolean(errMsg.value)) return false
@@ -244,11 +472,21 @@ function revokeBlobUrls() {
     pdfUrl.value = ''
   }
   revokeSubtitleUrl()
+  revokeArchiveMemberUrl()
 }
 
 function resetPerEntryState() {
   revokeBlobUrls()
   errMsg.value = ''
+  archiveFormat.value = ''
+  archiveTruncated.value = false
+  archiveEntries.value = []
+  archiveFilter.value = ''
+  archiveSelected.value = new Set()
+  extractSheetOpen.value = false
+  extractSheetEntries.value = []
+  extractNotice.value = ''
+  closeArchiveMemberPreview()
   textContent.value = ''
   loadedModTime.value = undefined
   loadedSize.value = undefined
@@ -527,6 +765,25 @@ async function loadPreview() {
     return
   }
 
+  if (kind === 'archive') {
+    loading.value = true
+    try {
+      const res = await p5Api.listArchiveEntries(props.driveId, props.entry.path)
+      if (seq !== loadSeq) return
+      archiveFormat.value = res.format
+      archiveTruncated.value = Boolean(res.truncated)
+      archiveEntries.value = Array.isArray(res.entries) ? res.entries : []
+    } catch (err) {
+      if (seq !== loadSeq) return
+      errMsg.value = err instanceof Error ? err.message : '读取压缩包目录失败，源网盘可能不支持分片读取'
+    } finally {
+      if (seq === loadSeq) {
+        loading.value = false
+      }
+    }
+    return
+  }
+
   if (kind === 'media') {
     loading.value = true
     try {
@@ -596,6 +853,7 @@ watch(
 
 function handleKeydown(event: KeyboardEvent) {
   if (!props.open) return
+  if (extractSheetOpen.value) return
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && editMode.value) {
     event.preventDefault()
     void handleSaveText(false)
@@ -603,6 +861,10 @@ function handleKeydown(event: KeyboardEvent) {
   }
   if (event.key === 'Escape') {
     event.preventDefault()
+    if (archivePreviewEntry.value) {
+      closeArchiveMemberPreview()
+      return
+    }
     requestActionWithGuard('close')
     return
   }
@@ -633,7 +895,12 @@ function handleKeydown(event: KeyboardEvent) {
 
 function handleAndroidBack(event: Event) {
   if (!props.open) return
+  if (extractSheetOpen.value) return
   event.preventDefault()
+  if (archivePreviewEntry.value) {
+    closeArchiveMemberPreview()
+    return
+  }
   requestActionWithGuard('close')
 }
 
@@ -1142,6 +1409,181 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <div v-else-if="previewKind === 'archive' && !errMsg" class="rp-preview__archive">
+            <template v-if="archivePreviewEntry">
+              <div class="rp-preview__arx-member-bar">
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--subtle rp-btn--sm"
+                  @click="closeArchiveMemberPreview"
+                >
+                  <RpArxBackIcon :size="14" :stroke-width="1.7" />
+                  <span>返回压缩包目录</span>
+                </button>
+                <span class="rp-preview__arx-member-path" :title="archivePreviewEntry.path">
+                  {{ archivePreviewEntry.path }}
+                </span>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--primary rp-btn--sm"
+                  @click="openExtractFor([archivePreviewEntry.path])"
+                >
+                  <RpArxExtractIcon :size="14" :stroke-width="1.7" />
+                  <span>解压此文件</span>
+                </button>
+              </div>
+
+              <div v-if="archivePreviewLoading" class="rp-preview__center">
+                <Loader2 :size="28" class="rp-preview__spinner" />
+                <p class="rp-preview__hint">正在按需分片解压并读取成员内容...</p>
+              </div>
+              <div v-else-if="archivePreviewError" class="rp-preview__center">
+                <AlertTriangle :size="36" :stroke-width="1.5" class="rp-preview__hero-icon" />
+                <p class="rp-preview__hint">{{ archivePreviewError }}</p>
+              </div>
+              <div
+                v-else-if="archivePreviewKind === 'image' && archivePreviewBlobUrl"
+                class="rp-preview__image-wrap"
+              >
+                <img
+                  :src="archivePreviewBlobUrl"
+                  :alt="archivePreviewEntry.name"
+                  class="rp-preview__img"
+                />
+              </div>
+              <div
+                v-else-if="archivePreviewKind === 'pdf' && archivePreviewBlobUrl"
+                class="rp-preview__pdf-wrap"
+              >
+                <iframe
+                  :src="archivePreviewBlobUrl"
+                  sandbox=""
+                  class="rp-preview__pdf"
+                  :title="`压缩包内 PDF 预览: ${archivePreviewEntry.name}`"
+                />
+              </div>
+              <div v-else-if="archivePreviewKind === 'markdown'" class="rp-preview__md-wrap">
+                <article class="rp-preview__markdown rp-md" v-html="renderedArchiveMemberMarkdown" />
+              </div>
+              <div v-else class="rp-preview__text-wrap">
+                <pre class="rp-preview__pre rp-preview__pre--wrap"><code>{{ archivePreviewText }}</code></pre>
+              </div>
+            </template>
+
+            <template v-else>
+              <div class="rp-preview__arx-toolbar">
+                <div class="rp-preview__arx-summary">
+                  <span class="rp-badge rp-badge--neutral">
+                    {{ (archiveFormat || 'archive').toUpperCase() }} 免整包浏览
+                  </span>
+                  <span class="rp-preview__arx-stat rp-tabular">
+                    {{ archiveStats.fileCount }} 个文件 · 原大小 {{ formatByteSize(archiveStats.totalSize) }} · 压缩占比 {{ archiveStats.ratioPct }}%
+                  </span>
+                  <span v-if="archiveTruncated" class="rp-badge rp-badge--warn">
+                    归档条目超出 50,000 上限或浏览超时，仅展示前段目录
+                  </span>
+                </div>
+
+                <div class="rp-preview__arx-controls">
+                  <div class="rp-preview__arx-search">
+                    <RpArxSearchIcon :size="14" :stroke-width="1.7" />
+                    <input
+                      v-model="archiveFilter"
+                      type="text"
+                      class="rp-preview__arx-input"
+                      placeholder="按文件名或内部路径过滤..."
+                      aria-label="筛选压缩包内文件路径"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--subtle rp-btn--sm"
+                    :disabled="filteredArchiveEntries.length === 0"
+                    @click="selectAllFilteredArchive"
+                  >
+                    全选当前
+                  </button>
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--ghost rp-btn--sm"
+                    :disabled="archiveSelectedList.length === 0"
+                    @click="clearArchiveSelection"
+                  >
+                    清空 ({{ archiveSelectedList.length }})
+                  </button>
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--primary rp-btn--sm"
+                    :disabled="archiveSelectedList.length === 0"
+                    @click="openExtractFor(archiveSelectedList)"
+                  >
+                    <RpArxExtractIcon :size="14" :stroke-width="1.7" />
+                    <span>按需解压已选 ({{ archiveSelectedList.length }})</span>
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="extractNotice" class="rp-preview__arx-notice" role="status">
+                <span>{{ extractNotice }}</span>
+              </div>
+
+              <div v-if="filteredArchiveEntries.length === 0" class="rp-preview__center">
+                <RpArxIcon :size="36" :stroke-width="1.4" class="rp-preview__hero-icon" />
+                <p class="rp-preview__hint">
+                  {{ archiveEntries.length === 0 ? '该压缩包暂无常规条目。' : '未匹配到符合条件的成员路径。' }}
+                </p>
+              </div>
+              <div v-else class="rp-preview__arx-list">
+                <div
+                  v-for="item in filteredArchiveEntries"
+                  :key="item.path"
+                  class="rp-preview__arx-row"
+                  :class="{ 'is-selected': archiveSelected.has(item.path) }"
+                >
+                  <button
+                    type="button"
+                    class="rp-preview__arx-check"
+                    :aria-pressed="archiveSelected.has(item.path)"
+                    :aria-label="`选择条目 ${item.path}`"
+                    @click="toggleArchiveSelection(item.path)"
+                  >
+                    <RpArxCheckedIcon v-if="archiveSelected.has(item.path)" :size="16" :stroke-width="1.8" />
+                    <RpArxUncheckedIcon v-else :size="16" :stroke-width="1.6" />
+                  </button>
+                  <div class="rp-preview__arx-icon">
+                    <RpArxFolderIcon v-if="item.is_dir" :size="16" :stroke-width="1.7" />
+                    <RpArxFileIcon v-else :size="16" :stroke-width="1.7" />
+                  </div>
+                  <div class="rp-preview__arx-main">
+                    <span class="rp-preview__arx-path" :title="item.path">{{ item.path }}</span>
+                    <span class="rp-preview__arx-meta rp-tabular">
+                      {{ archiveMemberRatioText(item) }}
+                    </span>
+                  </div>
+                  <div class="rp-preview__arx-actions">
+                    <button
+                      v-if="canPreviewArchiveMember(item)"
+                      type="button"
+                      class="rp-btn rp-btn--secondary rp-btn--sm"
+                      @click="openArchiveMemberPreview(item)"
+                    >
+                      <RpArxEyeIcon :size="13" :stroke-width="1.7" />
+                      <span>预览</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="rp-btn rp-btn--subtle rp-btn--sm"
+                      @click="openExtractFor([item.path])"
+                    >
+                      <RpArxExtractIcon :size="13" :stroke-width="1.7" />
+                      <span>解压</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </template>
+          </div>
+
           <div v-else class="rp-preview__center">
             <FileText :size="40" :stroke-width="1.4" class="rp-preview__hero-icon" />
             <h4 class="rp-preview__media-title">{{ errMsg || '暂不支持在线预览此文件格式' }}</h4>
@@ -1171,6 +1613,17 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </div>
+
+    <ArchiveExtractSheet
+      v-if="entry"
+      :open="extractSheetOpen"
+      :drive-id="driveId"
+      :archive-path="entry.path"
+      :archive-name="entry.name"
+      :selected-entries="extractSheetEntries"
+      @close="extractSheetOpen = false"
+      @extracted="handleArchiveExtracted"
+    />
   </Teleport>
 </template>
 
@@ -1861,5 +2314,175 @@ onBeforeUnmount(() => {
   .rp-preview__media-wrap {
     padding: var(--space-3);
   }
+}
+
+.rp-preview__archive {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--color-bg-base);
+}
+
+.rp-preview__arx-toolbar,
+.rp-preview__arx-member-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-preview__arx-member-bar {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.rp-preview__arx-member-path {
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-footnote);
+  color: var(--color-label-primary);
+}
+
+.rp-preview__arx-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.rp-preview__arx-stat {
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+}
+
+.rp-preview__arx-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.rp-preview__arx-search {
+  flex: 1 1 14rem;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 2rem;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-label-secondary);
+}
+
+.rp-preview__arx-search:focus-within {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 2px var(--color-accent-tint);
+}
+
+.rp-preview__arx-input {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--color-label-primary);
+  font-size: var(--text-footnote);
+  outline: none;
+}
+
+.rp-preview__arx-notice {
+  margin: var(--space-2) var(--space-4) 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-green-tint);
+  color: var(--color-green-text);
+  font-size: var(--text-footnote);
+}
+
+.rp-preview__arx-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-4) var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.rp-preview__arx-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+}
+
+.rp-preview__arx-row.is-selected {
+  border-color: var(--color-accent);
+  background-color: var(--color-bg-active);
+}
+
+.rp-preview__arx-check {
+  width: 2rem;
+  height: 2rem;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.rp-preview__arx-check:hover {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-preview__arx-icon {
+  color: var(--color-label-secondary);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.rp-preview__arx-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.rp-preview__arx-path {
+  font-family: var(--font-mono);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--color-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-preview__arx-meta {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-preview__arx-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
 }
 </style>

@@ -147,3 +147,7 @@
 - 已完成：锁定 `D-022`；新增 `007_p5_collab_auto.sql`（`union_pool`/`auto_rule`/`auto_rule_run`/`trash_item`/`offline_task` 及外键索引）与 `core/store/p5_types.go`；在 `core/driver/types.go` 冻结可选 `TrashBin` 与 `OfflineDownloader`；落地 `core/api/p5_router.go` + 11 份独占 `501` 路由桩（接入 `server.go` 且继承 `423 Locked`）及 `ui/src/api/p5.ts`、`App.vue` `Ctrl+K` 挂点与懒加载占位组件
 - 未完成：Wave 1～4 实现卡（`P5-01`～`P5-08`）待按 `docs/p5-plan.md` 并行/串行推进
 - 坑：`routeP5API` 必须在 `server.go` 接于 `/api/drives/connect/` 之后、`/api/drives/` 之前并排除 `connect` 段，且错用 HTTP Method（如 `POST /api/drives/{id}/exif`）直接在 `routeP5API` 返回 `405`，避免回落到 `routeDrivesAPI` 误报 `404`
+
+## P5-01 云端压缩包（ZIP/TAR）Range 免整包浏览与按需单文件解压 ✅ 2026-12-16
+- 已完成：落地 `core/vfs/archive.go`（`64 KiB×128` Range 页缓存与 Zip Slip/Bomb 熔断）、`core/api/archive_handlers.go`（`archive/ls`/`archive/preview`/`archive/extract` 云端+本地安全解压与 `op_log`）及 `FilePreviewModal.vue` + `ArchiveExtractSheet.vue`（目录过滤/勾选、成员在线沙箱预览与按需提取）
+- 坑：`resolveVFSConflict` 在 `on_conflict=ask` 时返回 `errs.ErrConflict` 而非 `errs.ErrAlreadyExists`；`PolicyTransport` 测试用 `Set-Location 'D:\AI_Work\Antigravity\Fangpan'` 并按单次请求计测 `<1%` Range 流量避免跨次无缓存累加误报
