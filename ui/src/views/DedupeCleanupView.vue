@@ -2,10 +2,14 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   Check,
+  Clock,
   Copy,
+  Database,
   File as FileIcon,
+  Folder,
   FolderOpen,
   HardDrive,
+  Lock,
   Play,
   RefreshCw,
   ShieldAlert,
@@ -27,12 +31,42 @@ import {
   type DriveEntityDTO,
   type QuickAccessItemDTO
 } from '../api/client'
+import { p5Api, type StorageAnalyticsResponse } from '../api/p5'
 import RpSegmented, { type SegmentedOption } from '../components/RpSegmented.vue'
 import RpSheet from '../components/RpSheet.vue'
 import RpSwitch from '../components/RpSwitch.vue'
 
+type GovernanceTab = 'dedupe' | 'analytics' | 'empty_dirs'
 type GroupFilterKey = 'all' | 'exact' | 'likely' | 'cross_drive'
 type SmartKeepPreset = 'keep_newest' | 'keep_oldest' | 'keep_shortest_path'
+
+interface StorageCategoryItem {
+  category: 'video' | 'image' | 'doc' | 'archive' | 'audio' | 'other' | string
+  total_bytes: number
+  file_count: number
+}
+
+interface StorageDirItem {
+  account_id: string
+  vfs_path: string
+  total_bytes: number
+  file_count: number
+}
+
+interface ExtendedStorageAnalyticsResponse extends StorageAnalyticsResponse {
+  by_category?: StorageCategoryItem[]
+  top_dirs?: StorageDirItem[]
+  cold_days?: number
+  encrypted_isolated?: boolean
+}
+
+interface CleanEmptyDirsResult {
+  ok: boolean
+  batch_id?: string
+  deleted: number
+  skipped?: number
+  errors?: string[]
+}
 
 const props = defineProps<{
   drives: DriveEntityDTO[]
@@ -46,10 +80,49 @@ const emit = defineEmits<{
   cleaned: []
 }>()
 
+const activeTab = ref<GovernanceTab>('dedupe')
+
+// 空间分布与空目录清理状态（按需懒加载，保证默认查重视图零额外请求）
+const analytics = ref<ExtendedStorageAnalyticsResponse | null>(null)
+const analyticsLoaded = ref(false)
+const analyticsLoading = ref(false)
+const analyticsError = ref('')
+const coldDays = ref<90 | 180 | 365>(180)
+const topFileFilter = ref('')
+const coldFileFilter = ref('')
+
+const selectedEmptyMap = ref<Record<string, boolean>>({})
+const emptyConfirmSheetOpen = ref(false)
+const cleaningEmptyBusy = ref(false)
+const lastEmptyCleanReport = ref<CleanEmptyDirsResult | null>(null)
+
+const coldDaysPresets: Array<{ days: 90 | 180 | 365; label: string }> = [
+  { days: 90, label: '超过 90 天' },
+  { days: 180, label: '超过 180 天（默认）' },
+  { days: 365, label: '超过 365 天' }
+]
+
 const scan = ref<DedupeScanDTO | null>(null)
 const loadingLatest = ref(false)
 const startingScan = ref(false)
 const cancellingScan = ref(false)
+
+const governanceTabOptions = computed<SegmentedOption[]>(() => [
+  {
+    value: 'dedupe',
+    label: '重复文件',
+    count: scan.value?.group_count ? scan.value.group_count : undefined
+  },
+  {
+    value: 'analytics',
+    label: '空间分布与冷数据'
+  },
+  {
+    value: 'empty_dirs',
+    label: '空目录清理',
+    count: analytics.value?.empty_dirs?.length ? analytics.value.empty_dirs.length : undefined
+  }
+])
 
 // 扫描配置参数
 const selectedDriveIds = ref<string[]>([])
@@ -101,6 +174,12 @@ watch(
   },
   { immediate: true }
 )
+
+watch(activeTab, (tab) => {
+  if ((tab === 'analytics' || tab === 'empty_dirs') && !analyticsLoaded.value && !analyticsLoading.value) {
+    void loadStorageAnalytics(false)
+  }
+})
 
 const isRunning = computed(() => scan.value?.status === 'running')
 
@@ -547,6 +626,278 @@ function shortSignature(sig: string): string {
   return `${sig.slice(0, 18)}…${sig.slice(-6)}`
 }
 
+// ---------- 空间分布分析 & 冷文件 & 空目录治理 ----------
+function pruneEmptyDirSelection(nextAnalytics: ExtendedStorageAnalyticsResponse | null) {
+  const valid = new Set((nextAnalytics?.empty_dirs ?? []).map((d) => d.vfs_path))
+  const next: Record<string, boolean> = {}
+  for (const k of Object.keys(selectedEmptyMap.value)) {
+    if (selectedEmptyMap.value[k] && valid.has(k)) {
+      next[k] = true
+    }
+  }
+  selectedEmptyMap.value = next
+}
+
+async function loadStorageAnalytics(forceNotifyError = true) {
+  if (analyticsLoading.value) return
+  analyticsLoading.value = true
+  analyticsError.value = ''
+  try {
+    const res = (await p5Api.getStorageAnalytics(coldDays.value)) as ExtendedStorageAnalyticsResponse
+    analytics.value = {
+      ...res,
+      by_account: res.by_account ?? [],
+      by_category: res.by_category ?? [],
+      top_dirs: res.top_dirs ?? [],
+      top_files: res.top_files ?? [],
+      cold_files: res.cold_files ?? [],
+      empty_dirs: res.empty_dirs ?? [],
+      cold_days: res.cold_days ?? coldDays.value,
+      encrypted_isolated: res.encrypted_isolated !== false
+    }
+    analyticsLoaded.value = true
+    pruneEmptyDirSelection(analytics.value)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '读取全盘空间分析失败'
+    analyticsError.value = msg
+    if (forceNotifyError) {
+      emit('notify', 'error', msg)
+    }
+  } finally {
+    analyticsLoading.value = false
+  }
+}
+
+function handleColdDaysChange(days: 90 | 180 | 365) {
+  if (coldDays.value === days && analyticsLoaded.value) return
+  coldDays.value = days
+  void loadStorageAnalytics(true)
+}
+
+const accountLabelMap = computed(() => {
+  const m = new Map<string, string>()
+  for (const d of props.drives) {
+    m.set(d.id, d.name || d.driver_title || d.driver)
+  }
+  for (const acc of analytics.value?.by_account ?? []) {
+    if (acc.label) {
+      m.set(acc.account_id, acc.label)
+    }
+  }
+  return m
+})
+
+function resolveAccountLabel(accountId: string): string {
+  return accountLabelMap.value.get(accountId) || accountId || '云盘'
+}
+
+function stripMountPrefix(vfsPath: string): string {
+  const clean = (vfsPath || '').replace(/\/+$/, '')
+  if (!clean || clean === '/') return '/'
+  const parts = clean.split('/').filter(Boolean)
+  if (parts.length <= 1) return '/'
+  return '/' + parts.slice(1).join('/')
+}
+
+function vfsLeafName(vfsPath: string): string {
+  const clean = (vfsPath || '').replace(/\/+$/, '')
+  const idx = clean.lastIndexOf('/')
+  if (idx < 0 || idx === clean.length - 1) return clean || '/'
+  return clean.slice(idx + 1)
+}
+
+function jumpToAnalyticsEntry(
+  accountId: string,
+  vfsPath: string,
+  name: string,
+  isDir: boolean,
+  size = 0,
+  mtime = 0
+) {
+  const drv = props.drives.find((d) => d.id === accountId)
+  emit('jumpToFile', {
+    drive_id: accountId,
+    path: stripMountPrefix(vfsPath),
+    name: name || vfsLeafName(vfsPath),
+    is_dir: isDir,
+    size,
+    timestamp: mtime,
+    drive_name: drv?.name || resolveAccountLabel(accountId),
+    drive_title: drv?.driver_title || '',
+    drive_letter: drv?.letter || '',
+    mounted: Boolean(drv?.mounted)
+  })
+}
+
+const categoryItems = computed<StorageCategoryItem[]>(() => analytics.value?.by_category ?? [])
+
+function categoryLabel(cat: string): string {
+  switch (cat) {
+    case 'video':
+      return '视频'
+    case 'image':
+      return '图片'
+    case 'doc':
+      return '文档'
+    case 'archive':
+      return '压缩包'
+    case 'audio':
+      return '音频'
+    default:
+      return '其他'
+  }
+}
+
+function categoryBarClass(cat: string): string {
+  switch (cat) {
+    case 'video':
+      return 'rp-gov-bar__fill--video'
+    case 'image':
+      return 'rp-gov-bar__fill--image'
+    case 'doc':
+      return 'rp-gov-bar__fill--doc'
+    case 'archive':
+      return 'rp-gov-bar__fill--archive'
+    case 'audio':
+      return 'rp-gov-bar__fill--audio'
+    default:
+      return 'rp-gov-bar__fill--other'
+  }
+}
+
+function barPercentWidth(part: number, total: number): string {
+  if (!total || total <= 0 || !part || part <= 0) return '0%'
+  const pct = (part / total) * 100
+  return `${Math.min(100, Math.max(2, pct)).toFixed(1)}%`
+}
+
+function sharePercentText(part: number, total: number): string {
+  if (!total || total <= 0 || !part || part <= 0) return '0.0%'
+  return `${((part / total) * 100).toFixed(1)}%`
+}
+
+const topDirItems = computed(() => analytics.value?.top_dirs ?? [])
+const maxTopDirBytes = computed(() =>
+  topDirItems.value.reduce((mx, d) => Math.max(mx, d.total_bytes), 0)
+)
+
+const topFileItems = computed(() => analytics.value?.top_files ?? [])
+const filteredTopFiles = computed(() => {
+  const q = topFileFilter.value.trim().toLowerCase()
+  if (!q) return topFileItems.value
+  return topFileItems.value.filter(
+    (f) =>
+      f.name.toLowerCase().includes(q) ||
+      f.vfs_path.toLowerCase().includes(q) ||
+      resolveAccountLabel(f.account_id).toLowerCase().includes(q)
+  )
+})
+const topFilesTotalBytes = computed(() =>
+  topFileItems.value.reduce((acc, f) => acc + Math.max(0, f.size), 0)
+)
+
+const coldFileItems = computed(() => analytics.value?.cold_files ?? [])
+const filteredColdFiles = computed(() => {
+  const q = coldFileFilter.value.trim().toLowerCase()
+  if (!q) return coldFileItems.value
+  return coldFileItems.value.filter(
+    (f) =>
+      f.name.toLowerCase().includes(q) ||
+      f.vfs_path.toLowerCase().includes(q) ||
+      resolveAccountLabel(f.account_id).toLowerCase().includes(q)
+  )
+})
+const coldFilesTotalBytes = computed(() =>
+  coldFileItems.value.reduce((acc, f) => acc + Math.max(0, f.size), 0)
+)
+
+function formatColdAge(mtime: number): string {
+  if (!mtime || mtime <= 0) return '--'
+  const diffDays = Math.max(1, Math.floor((Date.now() / 1000 - mtime) / 86400))
+  return `${diffDays} 天未改`
+}
+
+const emptyDirItems = computed(() => analytics.value?.empty_dirs ?? [])
+const selectedEmptyPaths = computed(() =>
+  emptyDirItems.value.map((d) => d.vfs_path).filter((p) => Boolean(selectedEmptyMap.value[p]))
+)
+const selectedEmptyCount = computed(() => selectedEmptyPaths.value.length)
+const allEmptySelected = computed(
+  () => emptyDirItems.value.length > 0 && selectedEmptyCount.value === emptyDirItems.value.length
+)
+
+function isEmptyDirSelected(vfsPath: string): boolean {
+  return Boolean(selectedEmptyMap.value[vfsPath])
+}
+
+function toggleEmptyDirSelect(vfsPath: string) {
+  const next = { ...selectedEmptyMap.value }
+  if (next[vfsPath]) {
+    delete next[vfsPath]
+  } else {
+    next[vfsPath] = true
+  }
+  selectedEmptyMap.value = next
+}
+
+function toggleSelectAllEmptyDirs() {
+  if (allEmptySelected.value) {
+    selectedEmptyMap.value = {}
+    return
+  }
+  const next: Record<string, boolean> = {}
+  for (const d of emptyDirItems.value) {
+    next[d.vfs_path] = true
+  }
+  selectedEmptyMap.value = next
+}
+
+function openEmptyCleanConfirm() {
+  if (!props.allowDelete || selectedEmptyCount.value === 0) return
+  emptyConfirmSheetOpen.value = true
+}
+
+async function handleEmptyCleanSubmit() {
+  if (cleaningEmptyBusy.value || !props.allowDelete || selectedEmptyCount.value === 0) return
+  cleaningEmptyBusy.value = true
+  try {
+    const res = (await p5Api.cleanEmptyDirs(selectedEmptyPaths.value)) as CleanEmptyDirsResult
+    lastEmptyCleanReport.value = {
+      ok: Boolean(res.ok),
+      batch_id: res.batch_id,
+      deleted: res.deleted ?? 0,
+      skipped: res.skipped ?? 0,
+      errors: res.errors ?? []
+    }
+    emptyConfirmSheetOpen.value = false
+    selectedEmptyMap.value = {}
+
+    const errCount = lastEmptyCleanReport.value.errors?.length ?? 0
+    const skippedCount = lastEmptyCleanReport.value.skipped ?? 0
+    if (errCount > 0) {
+      emit(
+        'notify',
+        'warn',
+        `空目录清理完成：已删 ${lastEmptyCleanReport.value.deleted} 个，跳过 ${skippedCount} 个，${errCount} 项失败`
+      )
+    } else if (skippedCount > 0) {
+      emit(
+        'notify',
+        'success',
+        `已清理 ${lastEmptyCleanReport.value.deleted} 个空目录（另安全跳过 ${skippedCount} 个非空或已变更目录）`
+      )
+    } else {
+      emit('notify', 'success', `已安全清理 ${lastEmptyCleanReport.value.deleted} 个空目录`)
+    }
+    await loadStorageAnalytics(false)
+    emit('cleaned')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '空目录清理失败')
+  } finally {
+    cleaningEmptyBusy.value = false
+  }
+}
+
 onMounted(() => {
   void fetchLatestScan()
 })
@@ -560,38 +911,63 @@ onUnmounted(() => {
   <div class="rp-view rp-dedupe">
     <header class="rp-view__header rp-dedupe__header">
       <div>
-        <h1 class="rp-view__title">跨盘重复文件查重与空间清理</h1>
+        <h1 class="rp-view__title">空间治理中心</h1>
         <p class="rp-view__subtitle">
-          零下载扫描多个网盘的云端摘要与文件大小元数据，精准定位跨盘/同盘冗余副本并在安全护栏下清理释放空间
+          跨盘重复文件查重、全盘空间分布洞察、长期冷数据雷达与门控安全空目录清理
         </p>
       </div>
       <div class="rp-dedupe__header-actions">
-        <button
-          v-if="!isRunning"
-          type="button"
-          class="rp-btn rp-btn--primary"
-          :disabled="startingScan || drives.length === 0"
-          @click="handleStartScan"
-        >
-          <Play :size="15" :stroke-width="1.8" />
-          <span>{{ startingScan ? '正在启动…' : scan?.status === 'completed' ? '重新扫描' : '开始查重扫描' }}</span>
-        </button>
+        <template v-if="activeTab === 'dedupe'">
+          <button
+            v-if="!isRunning"
+            type="button"
+            class="rp-btn rp-btn--primary"
+            :disabled="startingScan || drives.length === 0"
+            @click="handleStartScan"
+          >
+            <Play :size="15" :stroke-width="1.8" />
+            <span>{{ startingScan ? '正在启动…' : scan?.status === 'completed' ? '重新扫描' : '开始查重扫描' }}</span>
+          </button>
+          <button
+            v-else
+            type="button"
+            class="rp-btn rp-btn--danger"
+            :disabled="cancellingScan"
+            @click="handleCancelScan"
+          >
+            <X :size="15" :stroke-width="1.8" />
+            <span>{{ cancellingScan ? '正在停止…' : '停止扫描' }}</span>
+          </button>
+        </template>
         <button
           v-else
           type="button"
-          class="rp-btn rp-btn--danger"
-          :disabled="cancellingScan"
-          @click="handleCancelScan"
+          class="rp-btn rp-btn--secondary"
+          :disabled="analyticsLoading"
+          @click="loadStorageAnalytics(true)"
         >
-          <X :size="15" :stroke-width="1.8" />
-          <span>{{ cancellingScan ? '正在停止…' : '停止扫描' }}</span>
+          <RefreshCw
+            :size="15"
+            :stroke-width="1.8"
+            :class="{ 'rp-dedupe__spin': analyticsLoading }"
+          />
+          <span>{{ analyticsLoading ? '正在分析…' : '刷新空间分析' }}</span>
         </button>
       </div>
     </header>
 
+    <div class="rp-gov__tabs">
+      <RpSegmented
+        :model-value="activeTab"
+        :options="governanceTabOptions"
+        aria-label="空间治理功能切换"
+        @update:model-value="(v) => (activeTab = v as GovernanceTab)"
+      />
+    </div>
+
     <!-- 删除保护全局开关提醒 -->
     <section
-      v-if="!allowDelete"
+      v-if="!allowDelete && (activeTab === 'dedupe' || activeTab === 'empty_dirs')"
       class="rp-dedupe__gate-banner"
       role="status"
       aria-label="云端防误删保护提示"
@@ -599,9 +975,9 @@ onUnmounted(() => {
       <div class="rp-dedupe__gate-body">
         <ShieldAlert :size="18" :stroke-width="1.7" class="rp-dedupe__gate-icon" />
         <div>
-          <p class="rp-dedupe__gate-title">云端删除保护开关当前已关闭（仅可查重与预选副本）</p>
+          <p class="rp-dedupe__gate-title">云端删除保护开关当前已关闭（仅可查重、分析与预选）</p>
           <p class="rp-dedupe__gate-desc">
-            您仍可自由扫描全盘重复文件并预选待清理项；正式执行删除前请先前往「设置 → 安全与保险箱」开启云端删除保护开关。
+            您仍可自由扫描重复文件或预选待清理空目录；正式执行删除前请先前往「设置 → 安全与保险箱」开启云端删除保护开关。
           </p>
         </div>
       </div>
@@ -615,420 +991,850 @@ onUnmounted(() => {
       </button>
     </section>
 
-    <!-- 上次清理战报 -->
-    <section
-      v-if="lastCleanReport"
-      class="rp-dedupe__clean-banner"
-      aria-label="最近一次清理结果"
-    >
-      <div class="rp-dedupe__gate-body">
-        <ShieldCheck :size="18" :stroke-width="1.7" class="rp-dedupe__ok-icon" />
-        <div>
-          <p class="rp-dedupe__gate-title">
-            清理完成：已移除 {{ lastCleanReport.deleted_count }} 个冗余副本，释放
-            <span class="rp-tabular">{{ formatByteSize(lastCleanReport.freed_bytes) }}</span>
-            <template v-if="lastCleanReport.failed_count > 0">
-              （{{ lastCleanReport.failed_count }} 项失败）
-            </template>
-          </p>
-          <p class="rp-dedupe__gate-desc">
-            批次号 <span class="rp-mono">{{ lastCleanReport.batch_id }}</span> 已写入系统操作审计日志。
-          </p>
-        </div>
-      </div>
-      <button
-        type="button"
-        class="rp-dedupe__dismiss-btn"
-        aria-label="关闭清理结果提示"
-        @click="lastCleanReport = null"
+    <!-- ==================== 分段 1：重复文件查重（默认激活） ==================== -->
+    <template v-if="activeTab === 'dedupe'">
+      <!-- 上次清理战报 -->
+      <section
+        v-if="lastCleanReport"
+        class="rp-dedupe__clean-banner"
+        aria-label="最近一次清理结果"
       >
-        <X :size="15" :stroke-width="1.7" />
-      </button>
-    </section>
-
-    <!-- 扫描范围与匹配规则配置卡 -->
-    <section class="rp-dedupe__card" aria-labelledby="dedupe-config-heading">
-      <div class="rp-dedupe__card-head">
-        <h2 id="dedupe-config-heading" class="rp-dedupe__section-title">扫描范围与匹配策略</h2>
-        <button
-          type="button"
-          class="rp-dedupe__text-btn"
-          :disabled="isRunning || drives.length === 0"
-          @click="selectAllRegularDrives"
-        >
-          全选常规网盘
-        </button>
-      </div>
-
-      <div class="rp-dedupe__drive-pills" role="group" aria-label="选择参与查重的网盘">
-        <button
-          v-for="drv in drives"
-          :key="drv.id"
-          type="button"
-          class="rp-dedupe__drive-pill"
-          :class="{ 'rp-dedupe__drive-pill--active': selectedDriveIds.includes(drv.id) }"
-          :aria-pressed="selectedDriveIds.includes(drv.id)"
-          :disabled="isRunning"
-          @click="toggleDriveSelection(drv.id)"
-        >
-          <HardDrive :size="13" :stroke-width="1.7" />
-          <span>{{ drv.name || drv.driver_title }}</span>
-          <span v-if="drv.letter && drv.mounted" class="rp-dedupe__pill-tag rp-tabular">
-            {{ drv.letter }}
-          </span>
-          <span v-else-if="drv.is_temp_share" class="rp-dedupe__pill-tag">只读分享</span>
-        </button>
-        <span v-if="drives.length === 0" class="rp-dedupe__hint">尚未添加任何网盘</span>
-      </div>
-
-      <div class="rp-dedupe__config-grid">
-        <div class="rp-dedupe__field">
-          <span class="rp-dedupe__field-label">判重方式</span>
-          <RpSegmented
-            :model-value="matchMode"
-            :options="matchModeOptions"
-            aria-label="查重匹配策略"
-            :disabled="isRunning"
-            @update:model-value="(v) => (matchMode = v as DedupeMatchMode)"
-          />
-        </div>
-
-        <div class="rp-dedupe__field">
-          <span class="rp-dedupe__field-label">最小文件体积门槛</span>
-          <div class="rp-dedupe__size-pills" role="group" aria-label="最小文件体积筛选">
-            <button
-              v-for="preset in sizePresets"
-              :key="preset.bytes"
-              type="button"
-              class="rp-dedupe__size-pill"
-              :class="{ 'rp-dedupe__size-pill--active': minSizeBytes === preset.bytes }"
-              :aria-pressed="minSizeBytes === preset.bytes"
-              :disabled="isRunning"
-              @click="minSizeBytes = preset.bytes"
-            >
-              {{ preset.label }}
-            </button>
-          </div>
-        </div>
-
-        <div class="rp-dedupe__field rp-dedupe__field--switch">
+        <div class="rp-dedupe__gate-body">
+          <ShieldCheck :size="18" :stroke-width="1.7" class="rp-dedupe__ok-icon" />
           <div>
-            <span class="rp-dedupe__field-label">扫描已解锁的加密保险箱目录</span>
-            <p class="rp-dedupe__field-help">默认关闭，仅当保险箱已解锁且主动勾选时纳入学录</p>
+            <p class="rp-dedupe__gate-title">
+              清理完成：已移除 {{ lastCleanReport.deleted_count }} 个冗余副本，释放
+              <span class="rp-tabular">{{ formatByteSize(lastCleanReport.freed_bytes) }}</span>
+              <template v-if="lastCleanReport.failed_count > 0">
+                （{{ lastCleanReport.failed_count }} 项失败）
+              </template>
+            </p>
+            <p class="rp-dedupe__gate-desc">
+              批次号 <span class="rp-mono">{{ lastCleanReport.batch_id }}</span> 已写入系统操作审计日志。
+            </p>
           </div>
-          <RpSwitch
-            v-model="includeEncrypted"
-            :disabled="isRunning"
-            label="扫描已解锁的加密保险箱目录"
-          />
         </div>
-      </div>
-    </section>
-
-    <!-- 实时扫描进度卡 -->
-    <section
-      v-if="scan && (isRunning || scan.status === 'cancelled' || scan.status === 'failed')"
-      class="rp-dedupe__card rp-dedupe__progress-card"
-      aria-labelledby="dedupe-progress-heading"
-    >
-      <div class="rp-dedupe__card-head">
-        <h2 id="dedupe-progress-heading" class="rp-dedupe__section-title">
-          <RefreshCw
-            v-if="isRunning"
-            :size="15"
-            :stroke-width="1.8"
-            class="rp-dedupe__spin"
-          />
-          <span>扫描状态：{{ scanStatusLabel }}</span>
-        </h2>
-        <span class="rp-dedupe__hint rp-tabular">
-          已完成 {{ scan.scanned_drives }} / {{ scan.total_drives }} 个网盘 ·
-          {{ scan.scanned_dirs }} 目录 · {{ scan.scanned_files }} 文件（{{ formatByteSize(scan.scanned_bytes) }}）
-        </span>
-      </div>
-
-      <div class="rp-dedupe__progress-track" aria-hidden="true">
-        <div class="rp-dedupe__progress-fill" :style="{ width: `${scanProgressPercent}%` }" />
-      </div>
-
-      <p v-if="scan.current_drive" class="rp-dedupe__current-path">
-        正在枚举：{{ scan.current_drive }} · <span class="rp-mono">{{ scan.current_path || '/' }}</span>
-      </p>
-
-      <div v-if="scan.drive_statuses.length > 0" class="rp-dedupe__drive-status-list">
-        <div
-          v-for="ds in scan.drive_statuses"
-          :key="ds.drive_id"
-          class="rp-dedupe__drive-status-chip"
+        <button
+          type="button"
+          class="rp-dedupe__dismiss-btn"
+          aria-label="关闭清理结果提示"
+          @click="lastCleanReport = null"
         >
-          <span class="rp-dedupe__drive-status-name">{{ ds.drive_name }}</span>
-          <span class="rp-dedupe__drive-status-meta rp-tabular">{{ driveStatusText(ds) }}</span>
-        </div>
-      </div>
-    </section>
+          <X :size="15" :stroke-width="1.7" />
+        </button>
+      </section>
 
-    <!-- 汇总 KPI 指标卡 -->
-    <section class="rp-dedupe__kpi-grid" aria-label="重复文件空间统计">
-      <article class="rp-dedupe__kpi">
-        <span class="rp-dedupe__kpi-label">预计可释放空间</span>
-        <strong class="rp-dedupe__kpi-value rp-tabular">
-          {{ formatByteSize(scan?.reclaimable_bytes ?? 0) }}
-        </strong>
-        <span class="rp-dedupe__kpi-sub">每组至少保留 1 个副本</span>
-      </article>
-      <article class="rp-dedupe__kpi">
-        <span class="rp-dedupe__kpi-label">重复文件组</span>
-        <strong class="rp-dedupe__kpi-value rp-tabular">{{ scan?.group_count ?? 0 }}</strong>
-        <span class="rp-dedupe__kpi-sub rp-tabular">
-          摘要一致 {{ scan?.exact_group_count ?? 0 }} · 同名同大小 {{ scan?.likely_group_count ?? 0 }}
-        </span>
-      </article>
-      <article class="rp-dedupe__kpi">
-        <span class="rp-dedupe__kpi-label">冗余副本数</span>
-        <strong class="rp-dedupe__kpi-value rp-tabular">{{ scan?.duplicate_file_count ?? 0 }}</strong>
-        <span class="rp-dedupe__kpi-sub rp-tabular">
-          总计扫描 {{ scan?.scanned_files ?? 0 }} 文件
-        </span>
-      </article>
-      <article class="rp-dedupe__kpi">
-        <span class="rp-dedupe__kpi-label">已勾选待清理</span>
-        <strong class="rp-dedupe__kpi-value rp-dedupe__kpi-value--danger rp-tabular">
-          {{ formatByteSize(selectedBytes) }}
-        </strong>
-        <span class="rp-dedupe__kpi-sub rp-tabular">已选中 {{ selectedCount }} 个副本</span>
-      </article>
-    </section>
-
-    <!-- 重复文件分组与智能选留工具条 -->
-    <section class="rp-dedupe__card rp-dedupe__results" aria-labelledby="dedupe-results-heading">
-      <div class="rp-dedupe__toolbar">
-        <div class="rp-dedupe__toolbar-left">
-          <h2 id="dedupe-results-heading" class="rp-dedupe__section-title">重复文件清理清单</h2>
-          <div class="rp-dedupe__filter-pills" role="group" aria-label="按匹配可信度筛选重复组">
-            <button
-              type="button"
-              class="rp-dedupe__filter-pill"
-              :class="{ 'rp-dedupe__filter-pill--active': groupFilter === 'all' }"
-              :aria-pressed="groupFilter === 'all'"
-              @click="groupFilter = 'all'"
-            >
-              全部 ({{ allGroups.length }})
-            </button>
-            <button
-              type="button"
-              class="rp-dedupe__filter-pill"
-              :class="{ 'rp-dedupe__filter-pill--active': groupFilter === 'exact' }"
-              :aria-pressed="groupFilter === 'exact'"
-              @click="groupFilter = 'exact'"
-            >
-              摘要完全一致 ({{ scan?.exact_group_count ?? 0 }})
-            </button>
-            <button
-              type="button"
-              class="rp-dedupe__filter-pill"
-              :class="{ 'rp-dedupe__filter-pill--active': groupFilter === 'likely' }"
-              :aria-pressed="groupFilter === 'likely'"
-              @click="groupFilter = 'likely'"
-            >
-              同名同大小 ({{ scan?.likely_group_count ?? 0 }})
-            </button>
-            <button
-              type="button"
-              class="rp-dedupe__filter-pill"
-              :class="{ 'rp-dedupe__filter-pill--active': groupFilter === 'cross_drive' }"
-              :aria-pressed="groupFilter === 'cross_drive'"
-              @click="groupFilter = 'cross_drive'"
-            >
-              跨网盘重复 ({{ crossDriveGroupCount }})
-            </button>
-          </div>
-        </div>
-
-        <div class="rp-dedupe__toolbar-right">
-          <div class="rp-dedupe__preset-group" role="group" aria-label="智能保留规则">
-            <button
-              type="button"
-              class="rp-btn rp-btn--secondary rp-btn--sm"
-              :disabled="visibleGroups.length === 0 || isRunning"
-              @click="applySmartSelect('keep_newest')"
-            >
-              保留最新
-            </button>
-            <button
-              type="button"
-              class="rp-btn rp-btn--secondary rp-btn--sm"
-              :disabled="visibleGroups.length === 0 || isRunning"
-              @click="applySmartSelect('keep_oldest')"
-            >
-              保留最早
-            </button>
-            <button
-              type="button"
-              class="rp-btn rp-btn--secondary rp-btn--sm"
-              :disabled="visibleGroups.length === 0 || isRunning"
-              @click="applySmartSelect('keep_shortest_path')"
-            >
-              保留最浅路径
-            </button>
-            <select
-              v-if="drives.length >= 2"
-              class="rp-dedupe__drive-select"
-              aria-label="优先保留指定网盘副本"
-              :value="preferredKeepDriveId"
-              :disabled="visibleGroups.length === 0 || isRunning"
-              @change="handlePreferredDriveChange"
-            >
-              <option value="">优先保留某网盘…</option>
-              <option v-for="d in drives" :key="d.id" :value="d.id">
-                优先保留「{{ d.name || d.driver_title }}」
-              </option>
-            </select>
-            <button
-              v-if="selectedCount > 0"
-              type="button"
-              class="rp-btn rp-btn--ghost rp-btn--sm"
-              @click="clearSelection"
-            >
-              清空勾选
-            </button>
-          </div>
-
+      <!-- 扫描范围与匹配规则配置卡 -->
+      <section class="rp-dedupe__card" aria-labelledby="dedupe-config-heading">
+        <div class="rp-dedupe__card-head">
+          <h2 id="dedupe-config-heading" class="rp-dedupe__section-title">扫描范围与匹配策略</h2>
           <button
             type="button"
-            class="rp-btn rp-btn--danger rp-dedupe__clean-btn"
-            :disabled="selectedCount === 0 || hasAllCopiesSelectedGroup || isRunning"
-            @click="openCleanConfirm"
+            class="rp-dedupe__text-btn"
+            :disabled="isRunning || drives.length === 0"
+            @click="selectAllRegularDrives"
           >
-            <Trash2 :size="15" :stroke-width="1.7" />
-            <span class="rp-tabular">
-              清理已选副本 ({{ selectedCount }} 项 · {{ formatByteSize(selectedBytes) }})
-            </span>
+            全选常规网盘
           </button>
         </div>
-      </div>
 
-      <p v-if="scan?.truncated" class="rp-dedupe__truncate-note" role="note">
-        已达到单次扫描上限（目录深度或文件数保护），仅展示已收集范围内的重复组。
-      </p>
-
-      <!-- 空态提示 -->
-      <div v-if="loadingLatest && !scan" class="rp-dedupe__empty">
-        <RefreshCw :size="24" :stroke-width="1.6" class="rp-dedupe__spin" />
-        <p>正在加载最近一次查重结果…</p>
-      </div>
-      <div v-else-if="allGroups.length === 0" class="rp-dedupe__empty">
-        <Copy :size="28" :stroke-width="1.5" />
-        <p v-if="!scan || scan.status === 'idle'">
-          点击上方「开始查重扫描」检查所有选定网盘的云端摘要与同名同大小文件
-        </p>
-        <p v-else-if="isRunning">正在逐目录扫描各网盘元数据，完成后将自动汇总重复组…</p>
-        <p v-else>未发现符合当前体积与匹配规则的重复文件</p>
-      </div>
-      <div v-else-if="visibleGroups.length === 0" class="rp-dedupe__empty">
-        <Copy :size="26" :stroke-width="1.5" />
-        <p>当前筛选分类下暂无重复文件组，请切换「全部」查看</p>
-      </div>
-
-      <!-- 重复文件组列表 -->
-      <div v-else class="rp-dedupe__groups">
-        <article
-          v-for="grp in visibleGroups"
-          :key="grp.id"
-          class="rp-dedupe__group"
-        >
-          <header class="rp-dedupe__group-head">
-            <div class="rp-dedupe__group-title-wrap">
-              <FileIcon :size="16" :stroke-width="1.6" class="rp-dedupe__file-icon" />
-              <h3 class="rp-dedupe__group-name">{{ grp.name }}</h3>
-              <span
-                class="rp-dedupe__badge"
-                :class="grp.confidence === 'exact' ? 'rp-dedupe__badge--exact' : 'rp-dedupe__badge--likely'"
-              >
-                {{ grp.confidence === 'exact' ? '摘要完全一致' : '同名同大小' }}
-              </span>
-              <span v-if="grp.cross_drive" class="rp-dedupe__badge rp-dedupe__badge--cross">
-                跨网盘
-              </span>
-            </div>
-
-            <div class="rp-dedupe__group-meta rp-tabular">
-              <span>单文件 {{ formatByteSize(grp.size) }}</span>
-              <span>{{ grp.files.length }} 份副本</span>
-              <span class="rp-dedupe__reclaim">可释放 {{ formatByteSize(grp.reclaimable_bytes) }}</span>
-              <span v-if="grp.signature" class="rp-dedupe__sig rp-mono">{{ shortSignature(grp.signature) }}</span>
-            </div>
-          </header>
-
-          <p
-            v-if="isGroupAllSelected(grp)"
-            class="rp-dedupe__group-warn"
-            role="alert"
+        <div class="rp-dedupe__drive-pills" role="group" aria-label="选择参与查重的网盘">
+          <button
+            v-for="drv in drives"
+            :key="drv.id"
+            type="button"
+            class="rp-dedupe__drive-pill"
+            :class="{ 'rp-dedupe__drive-pill--active': selectedDriveIds.includes(drv.id) }"
+            :aria-pressed="selectedDriveIds.includes(drv.id)"
+            :disabled="isRunning"
+            @click="toggleDriveSelection(drv.id)"
           >
-            警告：当前已勾选该文件组的全部 {{ grp.files.length }} 个副本，请至少取消勾选 1 个副本以保留数据。
-          </p>
+            <HardDrive :size="13" :stroke-width="1.7" />
+            <span>{{ drv.name || drv.driver_title }}</span>
+            <span v-if="drv.letter && drv.mounted" class="rp-dedupe__pill-tag rp-tabular">
+              {{ drv.letter }}
+            </span>
+            <span v-else-if="drv.is_temp_share" class="rp-dedupe__pill-tag">只读分享</span>
+          </button>
+          <span v-if="drives.length === 0" class="rp-dedupe__hint">尚未添加任何网盘</span>
+        </div>
 
-          <ul class="rp-dedupe__file-list">
-            <li
-              v-for="file in grp.files"
-              :key="fileKey(file.drive_id, file.path)"
-              class="rp-dedupe__file-row"
-              :class="{ 'rp-dedupe__file-row--selected': isFileSelected(file) }"
+        <div class="rp-dedupe__config-grid">
+          <div class="rp-dedupe__field">
+            <span class="rp-dedupe__field-label">判重方式</span>
+            <RpSegmented
+              :model-value="matchMode"
+              :options="matchModeOptions"
+              aria-label="查重匹配策略"
+              :disabled="isRunning"
+              @update:model-value="(v) => (matchMode = v as DedupeMatchMode)"
+            />
+          </div>
+
+          <div class="rp-dedupe__field">
+            <span class="rp-dedupe__field-label">最小文件体积门槛</span>
+            <div class="rp-dedupe__size-pills" role="group" aria-label="最小文件体积筛选">
+              <button
+                v-for="preset in sizePresets"
+                :key="preset.bytes"
+                type="button"
+                class="rp-dedupe__size-pill"
+                :class="{ 'rp-dedupe__size-pill--active': minSizeBytes === preset.bytes }"
+                :aria-pressed="minSizeBytes === preset.bytes"
+                :disabled="isRunning"
+                @click="minSizeBytes = preset.bytes"
+              >
+                {{ preset.label }}
+              </button>
+            </div>
+          </div>
+
+          <div class="rp-dedupe__field rp-dedupe__field--switch">
+            <div>
+              <span class="rp-dedupe__field-label">扫描已解锁的加密保险箱目录</span>
+              <p class="rp-dedupe__field-help">默认关闭，仅当保险箱已解锁且主动勾选时纳入学录</p>
+            </div>
+            <RpSwitch
+              v-model="includeEncrypted"
+              :disabled="isRunning"
+              label="扫描已解锁的加密保险箱目录"
+            />
+          </div>
+        </div>
+      </section>
+
+      <!-- 实时扫描进度卡 -->
+      <section
+        v-if="scan && (isRunning || scan.status === 'cancelled' || scan.status === 'failed')"
+        class="rp-dedupe__card rp-dedupe__progress-card"
+        aria-labelledby="dedupe-progress-heading"
+      >
+        <div class="rp-dedupe__card-head">
+          <h2 id="dedupe-progress-heading" class="rp-dedupe__section-title">
+            <RefreshCw
+              v-if="isRunning"
+              :size="15"
+              :stroke-width="1.8"
+              class="rp-dedupe__spin"
+            />
+            <span>扫描状态：{{ scanStatusLabel }}</span>
+          </h2>
+          <span class="rp-dedupe__hint rp-tabular">
+            已完成 {{ scan.scanned_drives }} / {{ scan.total_drives }} 个网盘 ·
+            {{ scan.scanned_dirs }} 目录 · {{ scan.scanned_files }} 文件（{{ formatByteSize(scan.scanned_bytes) }}）
+          </span>
+        </div>
+
+        <div class="rp-dedupe__progress-track" aria-hidden="true">
+          <div class="rp-dedupe__progress-fill" :style="{ width: `${scanProgressPercent}%` }" />
+        </div>
+
+        <p v-if="scan.current_drive" class="rp-dedupe__current-path">
+          正在枚举：{{ scan.current_drive }} · <span class="rp-mono">{{ scan.current_path || '/' }}</span>
+        </p>
+
+        <div v-if="scan.drive_statuses.length > 0" class="rp-dedupe__drive-status-list">
+          <div
+            v-for="ds in scan.drive_statuses"
+            :key="ds.drive_id"
+            class="rp-dedupe__drive-status-chip"
+          >
+            <span class="rp-dedupe__drive-status-name">{{ ds.drive_name }}</span>
+            <span class="rp-dedupe__drive-status-meta rp-tabular">{{ driveStatusText(ds) }}</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 汇总 KPI 指标卡 -->
+      <section class="rp-dedupe__kpi-grid" aria-label="重复文件空间统计">
+        <article class="rp-dedupe__kpi">
+          <span class="rp-dedupe__kpi-label">预计可释放空间</span>
+          <strong class="rp-dedupe__kpi-value rp-tabular">
+            {{ formatByteSize(scan?.reclaimable_bytes ?? 0) }}
+          </strong>
+          <span class="rp-dedupe__kpi-sub">每组至少保留 1 个副本</span>
+        </article>
+        <article class="rp-dedupe__kpi">
+          <span class="rp-dedupe__kpi-label">重复文件组</span>
+          <strong class="rp-dedupe__kpi-value rp-tabular">{{ scan?.group_count ?? 0 }}</strong>
+          <span class="rp-dedupe__kpi-sub rp-tabular">
+            摘要一致 {{ scan?.exact_group_count ?? 0 }} · 同名同大小 {{ scan?.likely_group_count ?? 0 }}
+          </span>
+        </article>
+        <article class="rp-dedupe__kpi">
+          <span class="rp-dedupe__kpi-label">冗余副本数</span>
+          <strong class="rp-dedupe__kpi-value rp-tabular">{{ scan?.duplicate_file_count ?? 0 }}</strong>
+          <span class="rp-dedupe__kpi-sub rp-tabular">
+            总计扫描 {{ scan?.scanned_files ?? 0 }} 文件
+          </span>
+        </article>
+        <article class="rp-dedupe__kpi">
+          <span class="rp-dedupe__kpi-label">已勾选待清理</span>
+          <strong class="rp-dedupe__kpi-value rp-dedupe__kpi-value--danger rp-tabular">
+            {{ formatByteSize(selectedBytes) }}
+          </strong>
+          <span class="rp-dedupe__kpi-sub rp-tabular">已选中 {{ selectedCount }} 个副本</span>
+        </article>
+      </section>
+
+      <!-- 重复文件分组与智能选留工具条 -->
+      <section class="rp-dedupe__card rp-dedupe__results" aria-labelledby="dedupe-results-heading">
+        <div class="rp-dedupe__toolbar">
+          <div class="rp-dedupe__toolbar-left">
+            <h2 id="dedupe-results-heading" class="rp-dedupe__section-title">重复文件清理清单</h2>
+            <div class="rp-dedupe__filter-pills" role="group" aria-label="按匹配可信度筛选重复组">
+              <button
+                type="button"
+                class="rp-dedupe__filter-pill"
+                :class="{ 'rp-dedupe__filter-pill--active': groupFilter === 'all' }"
+                :aria-pressed="groupFilter === 'all'"
+                @click="groupFilter = 'all'"
+              >
+                全部 ({{ allGroups.length }})
+              </button>
+              <button
+                type="button"
+                class="rp-dedupe__filter-pill"
+                :class="{ 'rp-dedupe__filter-pill--active': groupFilter === 'exact' }"
+                :aria-pressed="groupFilter === 'exact'"
+                @click="groupFilter = 'exact'"
+              >
+                摘要完全一致 ({{ scan?.exact_group_count ?? 0 }})
+              </button>
+              <button
+                type="button"
+                class="rp-dedupe__filter-pill"
+                :class="{ 'rp-dedupe__filter-pill--active': groupFilter === 'likely' }"
+                :aria-pressed="groupFilter === 'likely'"
+                @click="groupFilter = 'likely'"
+              >
+                同名同大小 ({{ scan?.likely_group_count ?? 0 }})
+              </button>
+              <button
+                type="button"
+                class="rp-dedupe__filter-pill"
+                :class="{ 'rp-dedupe__filter-pill--active': groupFilter === 'cross_drive' }"
+                :aria-pressed="groupFilter === 'cross_drive'"
+                @click="groupFilter = 'cross_drive'"
+              >
+                跨网盘重复 ({{ crossDriveGroupCount }})
+              </button>
+            </div>
+          </div>
+
+          <div class="rp-dedupe__toolbar-right">
+            <div class="rp-dedupe__preset-group" role="group" aria-label="智能保留规则">
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary rp-btn--sm"
+                :disabled="visibleGroups.length === 0 || isRunning"
+                @click="applySmartSelect('keep_newest')"
+              >
+                保留最新
+              </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary rp-btn--sm"
+                :disabled="visibleGroups.length === 0 || isRunning"
+                @click="applySmartSelect('keep_oldest')"
+              >
+                保留最早
+              </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary rp-btn--sm"
+                :disabled="visibleGroups.length === 0 || isRunning"
+                @click="applySmartSelect('keep_shortest_path')"
+              >
+                保留最浅路径
+              </button>
+              <select
+                v-if="drives.length >= 2"
+                class="rp-dedupe__drive-select"
+                aria-label="优先保留指定网盘副本"
+                :value="preferredKeepDriveId"
+                :disabled="visibleGroups.length === 0 || isRunning"
+                @change="handlePreferredDriveChange"
+              >
+                <option value="">优先保留某网盘…</option>
+                <option v-for="d in drives" :key="d.id" :value="d.id">
+                  优先保留「{{ d.name || d.driver_title }}」
+                </option>
+              </select>
+              <button
+                v-if="selectedCount > 0"
+                type="button"
+                class="rp-btn rp-btn--ghost rp-btn--sm"
+                @click="clearSelection"
+              >
+                清空勾选
+              </button>
+            </div>
+
+            <button
+              type="button"
+              class="rp-btn rp-btn--danger rp-dedupe__clean-btn"
+              :disabled="selectedCount === 0 || hasAllCopiesSelectedGroup || isRunning"
+              @click="openCleanConfirm"
             >
-              <label class="rp-dedupe__check-label">
-                <input
-                  type="checkbox"
-                  class="rp-dedupe__checkbox"
-                  :checked="isFileSelected(file)"
-                  :disabled="!file.can_delete || isRunning"
-                  :aria-label="`选择清理 ${file.drive_name} 中的 ${file.path}`"
-                  @change="toggleFileSelect(file)"
-                />
-                <span
-                  class="rp-dedupe__state-pill"
-                  :class="
-                    !file.can_delete
-                      ? 'rp-dedupe__state-pill--ro'
-                      : isFileSelected(file)
-                        ? 'rp-dedupe__state-pill--del'
-                        : 'rp-dedupe__state-pill--keep'
-                  "
-                >
-                  {{ !file.can_delete ? '只读保留' : isFileSelected(file) ? '待清理' : '保留' }}
-                </span>
-              </label>
-
-              <span class="rp-dedupe__drive-tag">
-                {{ file.drive_name }}
-                <template v-if="file.drive_letter && file.mounted"> {{ file.drive_letter }}</template>
+              <Trash2 :size="15" :stroke-width="1.7" />
+              <span class="rp-tabular">
+                清理已选副本 ({{ selectedCount }} 项 · {{ formatByteSize(selectedBytes) }})
               </span>
+            </button>
+          </div>
+        </div>
 
-              <div class="rp-dedupe__file-path-col">
-                <span class="rp-dedupe__file-path rp-mono" :title="file.path">{{ file.path }}</span>
-                <span v-if="!file.can_delete && file.delete_disabled_reason" class="rp-dedupe__ro-reason">
-                  {{ file.delete_disabled_reason }}
+        <p v-if="scan?.truncated" class="rp-dedupe__truncate-note" role="note">
+          已达到单次扫描上限（目录深度或文件数保护），仅展示已收集范围内的重复组。
+        </p>
+
+        <!-- 空态提示 -->
+        <div v-if="loadingLatest && !scan" class="rp-dedupe__empty">
+          <RefreshCw :size="24" :stroke-width="1.6" class="rp-dedupe__spin" />
+          <p>正在加载最近一次查重结果…</p>
+        </div>
+        <div v-else-if="allGroups.length === 0" class="rp-dedupe__empty">
+          <Copy :size="28" :stroke-width="1.5" />
+          <p v-if="!scan || scan.status === 'idle'">
+            点击上方「开始查重扫描」检查所有选定网盘的云端摘要与同名同大小文件
+          </p>
+          <p v-else-if="isRunning">正在逐目录扫描各网盘元数据，完成后将自动汇总重复组…</p>
+          <p v-else>未发现符合当前体积与匹配规则的重复文件</p>
+        </div>
+        <div v-else-if="visibleGroups.length === 0" class="rp-dedupe__empty">
+          <Copy :size="26" :stroke-width="1.5" />
+          <p>当前筛选分类下暂无重复文件组，请切换「全部」查看</p>
+        </div>
+
+        <!-- 重复文件组列表 -->
+        <div v-else class="rp-dedupe__groups">
+          <article
+            v-for="grp in visibleGroups"
+            :key="grp.id"
+            class="rp-dedupe__group"
+          >
+            <header class="rp-dedupe__group-head">
+              <div class="rp-dedupe__group-title-wrap">
+                <FileIcon :size="16" :stroke-width="1.6" class="rp-dedupe__file-icon" />
+                <h3 class="rp-dedupe__group-name">{{ grp.name }}</h3>
+                <span
+                  class="rp-dedupe__badge"
+                  :class="grp.confidence === 'exact' ? 'rp-dedupe__badge--exact' : 'rp-dedupe__badge--likely'"
+                >
+                  {{ grp.confidence === 'exact' ? '摘要完全一致' : '同名同大小' }}
+                </span>
+                <span v-if="grp.cross_drive" class="rp-dedupe__badge rp-dedupe__badge--cross">
+                  跨网盘
                 </span>
               </div>
 
-              <span class="rp-dedupe__file-time rp-tabular">
-                {{ formatTimestampSec(file.mod_time) }}
-              </span>
+              <div class="rp-dedupe__group-meta rp-tabular">
+                <span>单文件 {{ formatByteSize(grp.size) }}</span>
+                <span>{{ grp.files.length }} 份副本</span>
+                <span class="rp-dedupe__reclaim">可释放 {{ formatByteSize(grp.reclaimable_bytes) }}</span>
+                <span v-if="grp.signature" class="rp-dedupe__sig rp-mono">{{ shortSignature(grp.signature) }}</span>
+              </div>
+            </header>
 
+            <p
+              v-if="isGroupAllSelected(grp)"
+              class="rp-dedupe__group-warn"
+              role="alert"
+            >
+              警告：当前已勾选该文件组的全部 {{ grp.files.length }} 个副本，请至少取消勾选 1 个副本以保留数据。
+            </p>
+
+            <ul class="rp-dedupe__file-list">
+              <li
+                v-for="file in grp.files"
+                :key="fileKey(file.drive_id, file.path)"
+                class="rp-dedupe__file-row"
+                :class="{ 'rp-dedupe__file-row--selected': isFileSelected(file) }"
+              >
+                <label class="rp-dedupe__check-label">
+                  <input
+                    type="checkbox"
+                    class="rp-dedupe__checkbox"
+                    :checked="isFileSelected(file)"
+                    :disabled="!file.can_delete || isRunning"
+                    :aria-label="`选择清理 ${file.drive_name} 中的 ${file.path}`"
+                    @change="toggleFileSelect(file)"
+                  />
+                  <span
+                    class="rp-dedupe__state-pill"
+                    :class="
+                      !file.can_delete
+                        ? 'rp-dedupe__state-pill--ro'
+                        : isFileSelected(file)
+                          ? 'rp-dedupe__state-pill--del'
+                          : 'rp-dedupe__state-pill--keep'
+                    "
+                  >
+                    {{ !file.can_delete ? '只读保留' : isFileSelected(file) ? '待清理' : '保留' }}
+                  </span>
+                </label>
+
+                <span class="rp-dedupe__drive-tag">
+                  {{ file.drive_name }}
+                  <template v-if="file.drive_letter && file.mounted"> {{ file.drive_letter }}</template>
+                </span>
+
+                <div class="rp-dedupe__file-path-col">
+                  <span class="rp-dedupe__file-path rp-mono" :title="file.path">{{ file.path }}</span>
+                  <span v-if="!file.can_delete && file.delete_disabled_reason" class="rp-dedupe__ro-reason">
+                    {{ file.delete_disabled_reason }}
+                  </span>
+                </div>
+
+                <span class="rp-dedupe__file-time rp-tabular">
+                  {{ formatTimestampSec(file.mod_time) }}
+                </span>
+
+                <button
+                  type="button"
+                  class="rp-dedupe__jump-btn"
+                  :aria-label="`定位目录：${file.drive_name} ${file.path}`"
+                  @click="handleJumpFile(file)"
+                >
+                  <FolderOpen :size="13" :stroke-width="1.7" />
+                  <span>定位目录</span>
+                </button>
+              </li>
+            </ul>
+          </article>
+        </div>
+      </section>
+    </template>
+
+    <!-- ==================== 分段 2：空间分布与冷数据雷达 ==================== -->
+    <template v-else-if="activeTab === 'analytics'">
+      <section class="rp-gov__isolation-banner" role="note" aria-label="私密保险箱隔离保护说明">
+        <Lock :size="17" :stroke-width="1.7" class="rp-gov__isolation-icon" />
+        <div class="rp-dedupe__gate-body">
+          <div>
+            <p class="rp-dedupe__gate-title">
+              私密保险箱隔离保护已生效（D-020 ·
+              {{ analytics?.encrypted_isolated !== false ? '0 条加密数据混入' : '隔离中' }}）
+            </p>
+            <p class="rp-dedupe__gate-desc">
+              整盘加密网盘与局部私密保险箱子目录已从明文索引与空间统计中彻底隔离，仅针对明文路径生成空间分布与冷数据清单。
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <div v-if="analyticsLoading && !analytics" class="rp-dedupe__card rp-dedupe__empty">
+        <RefreshCw :size="24" :stroke-width="1.6" class="rp-dedupe__spin" />
+        <p>正在聚合全盘索引空间统计与冷文件清单…</p>
+      </div>
+
+      <div v-else-if="analyticsError && !analytics" class="rp-dedupe__card rp-dedupe__empty" role="alert">
+        <ShieldAlert :size="26" :stroke-width="1.6" />
+        <p>{{ analyticsError }}</p>
+        <button type="button" class="rp-btn rp-btn--secondary rp-btn--sm" @click="loadStorageAnalytics(true)">
+          重试加载
+        </button>
+      </div>
+
+      <template v-else-if="analytics">
+        <section class="rp-dedupe__kpi-grid" aria-label="全盘空间分析总览">
+          <article class="rp-dedupe__kpi">
+            <span class="rp-dedupe__kpi-label">已索引明文总占用</span>
+            <strong class="rp-dedupe__kpi-value rp-tabular">
+              {{ formatByteSize(analytics.total_indexed_bytes) }}
+            </strong>
+            <span class="rp-dedupe__kpi-sub rp-tabular">
+              覆盖 {{ analytics.by_account.length }} 个明文网盘
+            </span>
+          </article>
+          <article class="rp-dedupe__kpi">
+            <span class="rp-dedupe__kpi-label">热门占用目录</span>
+            <strong class="rp-dedupe__kpi-value rp-tabular">{{ topDirItems.length }}</strong>
+            <span class="rp-dedupe__kpi-sub">按递归体积排行（Top 30）</span>
+          </article>
+          <article class="rp-dedupe__kpi">
+            <span class="rp-dedupe__kpi-label">大文件榜单</span>
+            <strong class="rp-dedupe__kpi-value rp-tabular">{{ topFileItems.length }}</strong>
+            <span class="rp-dedupe__kpi-sub rp-tabular">
+              合计 {{ formatByteSize(topFilesTotalBytes) }}
+            </span>
+          </article>
+          <article class="rp-dedupe__kpi">
+            <span class="rp-dedupe__kpi-label">冷数据（>{{ analytics.cold_days ?? coldDays }} 天）</span>
+            <strong class="rp-dedupe__kpi-value rp-tabular">{{ coldFileItems.length }}</strong>
+            <span class="rp-dedupe__kpi-sub rp-tabular">
+              可归档/清理 {{ formatByteSize(coldFilesTotalBytes) }}
+            </span>
+          </article>
+        </section>
+
+        <!-- 纯 Tokens 条形图表：网盘分布 & 文件分类 -->
+        <div class="rp-gov__charts-grid">
+          <section class="rp-dedupe__card" aria-labelledby="gov-account-dist-heading">
+            <div class="rp-dedupe__card-head">
+              <h2 id="gov-account-dist-heading" class="rp-dedupe__section-title">
+                <Database :size="16" :stroke-width="1.7" />
+                <span>各网盘占用分布</span>
+              </h2>
+              <span class="rp-dedupe__hint rp-tabular">{{ analytics.by_account.length }} 个盘</span>
+            </div>
+
+            <div v-if="analytics.by_account.length === 0" class="rp-gov__empty-mini">
+              暂无已索引的明文网盘数据（浏览网盘目录或触发搜索重建索引后自动汇总）
+            </div>
+            <ul v-else class="rp-gov-bars">
+              <li v-for="acc in analytics.by_account" :key="acc.account_id" class="rp-gov-bar-item">
+                <div class="rp-gov-bar-item__head">
+                  <span class="rp-gov-bar-item__name">{{ acc.label || resolveAccountLabel(acc.account_id) }}</span>
+                  <span class="rp-gov-bar-item__meta rp-tabular">
+                    {{ acc.file_count }} 文件 · {{ formatByteSize(acc.total_bytes) }}
+                    ({{ sharePercentText(acc.total_bytes, analytics.total_indexed_bytes) }})
+                  </span>
+                </div>
+                <div class="rp-gov-bar__track" aria-hidden="true">
+                  <div
+                    class="rp-gov-bar__fill rp-gov-bar__fill--account"
+                    :style="{ width: barPercentWidth(acc.total_bytes, analytics.total_indexed_bytes) }"
+                  />
+                </div>
+              </li>
+            </ul>
+          </section>
+
+          <section class="rp-dedupe__card" aria-labelledby="gov-category-dist-heading">
+            <div class="rp-dedupe__card-head">
+              <h2 id="gov-category-dist-heading" class="rp-dedupe__section-title">
+                <HardDrive :size="16" :stroke-width="1.7" />
+                <span>文件类型占比</span>
+              </h2>
+              <span class="rp-dedupe__hint">视频 / 图片 / 文档 / 压缩包 / 音频 / 其他</span>
+            </div>
+
+            <div v-if="analytics.total_indexed_bytes === 0" class="rp-gov__empty-mini">
+              暂无已索引文件体积统计
+            </div>
+            <ul v-else class="rp-gov-bars">
+              <li v-for="cat in categoryItems" :key="cat.category" class="rp-gov-bar-item">
+                <div class="rp-gov-bar-item__head">
+                  <span class="rp-gov-bar-item__name">{{ categoryLabel(cat.category) }}</span>
+                  <span class="rp-gov-bar-item__meta rp-tabular">
+                    {{ cat.file_count }} 项 · {{ formatByteSize(cat.total_bytes) }}
+                    ({{ sharePercentText(cat.total_bytes, analytics.total_indexed_bytes) }})
+                  </span>
+                </div>
+                <div class="rp-gov-bar__track" aria-hidden="true">
+                  <div
+                    class="rp-gov-bar__fill"
+                    :class="categoryBarClass(cat.category)"
+                    :style="{ width: barPercentWidth(cat.total_bytes, analytics.total_indexed_bytes) }"
+                  />
+                </div>
+              </li>
+            </ul>
+          </section>
+        </div>
+
+        <!-- Top 30 目录体积排行 -->
+        <section class="rp-dedupe__card" aria-labelledby="gov-top-dirs-heading">
+          <div class="rp-dedupe__card-head">
+            <h2 id="gov-top-dirs-heading" class="rp-dedupe__section-title">
+              <Folder :size="16" :stroke-width="1.7" />
+              <span>目录体积排行（Top 30）</span>
+            </h2>
+            <span class="rp-dedupe__hint">不含挂载根与加密保险箱作用域</span>
+          </div>
+
+          <div v-if="topDirItems.length === 0" class="rp-gov__empty-mini">
+            当前暂无子目录体积排行数据
+          </div>
+          <ul v-else class="rp-gov__list rp-gov__list--scroll">
+            <li
+              v-for="dir in topDirItems"
+              :key="`${dir.account_id}::${dir.vfs_path}`"
+              class="rp-gov__row"
+            >
+              <span class="rp-dedupe__drive-tag">{{ resolveAccountLabel(dir.account_id) }}</span>
+              <div class="rp-gov__row-main">
+                <span class="rp-dedupe__file-path rp-mono" :title="dir.vfs_path">
+                  {{ stripMountPrefix(dir.vfs_path) }}
+                </span>
+                <div class="rp-gov-bar__track rp-gov-bar__track--slim" aria-hidden="true">
+                  <div
+                    class="rp-gov-bar__fill rp-gov-bar__fill--account"
+                    :style="{ width: barPercentWidth(dir.total_bytes, maxTopDirBytes) }"
+                  />
+                </div>
+              </div>
+              <span class="rp-gov__row-size rp-tabular">
+                {{ formatByteSize(dir.total_bytes) }} · {{ dir.file_count }} 项
+              </span>
               <button
                 type="button"
                 class="rp-dedupe__jump-btn"
-                :aria-label="`定位目录：${file.drive_name} ${file.path}`"
-                @click="handleJumpFile(file)"
+                :aria-label="`定位目录：${resolveAccountLabel(dir.account_id)} ${stripMountPrefix(dir.vfs_path)}`"
+                @click="jumpToAnalyticsEntry(dir.account_id, dir.vfs_path, vfsLeafName(dir.vfs_path), true, dir.total_bytes, 0)"
               >
                 <FolderOpen :size="13" :stroke-width="1.7" />
                 <span>定位目录</span>
               </button>
             </li>
           </ul>
-        </article>
-      </div>
-    </section>
+        </section>
 
-    <!-- 不可逆清理强二次确认抽屉 -->
+        <!-- Top 200 大文件榜单 -->
+        <section class="rp-dedupe__card" aria-labelledby="gov-top-files-heading">
+          <div class="rp-dedupe__card-head">
+            <h2 id="gov-top-files-heading" class="rp-dedupe__section-title">
+              <FileIcon :size="16" :stroke-width="1.7" />
+              <span>大文件排行榜（Top 200）</span>
+            </h2>
+            <div class="rp-gov__inline-filter">
+              <input
+                v-model="topFileFilter"
+                type="search"
+                class="rp-input rp-gov__filter-input"
+                placeholder="筛选大文件名或路径…"
+                aria-label="筛选大文件列表"
+              />
+            </div>
+          </div>
+
+          <div v-if="filteredTopFiles.length === 0" class="rp-gov__empty-mini">
+            {{ topFileItems.length === 0 ? '暂无已索引的大文件记录' : '没有匹配当前筛选词的大文件' }}
+          </div>
+          <ul v-else class="rp-gov__list rp-gov__list--scroll">
+            <li
+              v-for="item in filteredTopFiles"
+              :key="`${item.account_id}::${item.vfs_path}`"
+              class="rp-gov__row"
+            >
+              <span class="rp-dedupe__drive-tag">{{ resolveAccountLabel(item.account_id) }}</span>
+              <div class="rp-gov__row-main">
+                <span class="rp-gov__row-name">{{ item.name }}</span>
+                <span class="rp-dedupe__file-path rp-mono" :title="item.vfs_path">
+                  {{ stripMountPrefix(item.vfs_path) }}
+                </span>
+              </div>
+              <span class="rp-gov__row-size rp-tabular">{{ formatByteSize(item.size) }}</span>
+              <span class="rp-dedupe__file-time rp-tabular">{{ formatTimestampSec(item.mtime) }}</span>
+              <button
+                type="button"
+                class="rp-dedupe__jump-btn"
+                :aria-label="`定位大文件：${item.name}`"
+                @click="jumpToAnalyticsEntry(item.account_id, item.vfs_path, item.name, false, item.size, item.mtime)"
+              >
+                <FolderOpen :size="13" :stroke-width="1.7" />
+                <span>定位目录</span>
+              </button>
+            </li>
+          </ul>
+        </section>
+
+        <!-- 长期未修改冷文件雷达 -->
+        <section class="rp-dedupe__card" aria-labelledby="gov-cold-files-heading">
+          <div class="rp-dedupe__card-head">
+            <div>
+              <h2 id="gov-cold-files-heading" class="rp-dedupe__section-title">
+                <Clock :size="16" :stroke-width="1.7" />
+                <span>长期未修改冷文件雷达</span>
+              </h2>
+              <p class="rp-dedupe__field-help">
+                按最后修改时间筛选久未访问的冷数据（当前共 {{ coldFileItems.length }} 项 · {{ formatByteSize(coldFilesTotalBytes) }}）
+              </p>
+            </div>
+            <div class="rp-gov__cold-controls">
+              <div class="rp-dedupe__size-pills" role="group" aria-label="冷文件天数阈值">
+                <button
+                  v-for="preset in coldDaysPresets"
+                  :key="preset.days"
+                  type="button"
+                  class="rp-dedupe__size-pill"
+                  :class="{ 'rp-dedupe__size-pill--active': coldDays === preset.days }"
+                  :aria-pressed="coldDays === preset.days"
+                  :disabled="analyticsLoading"
+                  @click="handleColdDaysChange(preset.days)"
+                >
+                  {{ preset.label }}
+                </button>
+              </div>
+              <input
+                v-model="coldFileFilter"
+                type="search"
+                class="rp-input rp-gov__filter-input"
+                placeholder="筛选冷文件名…"
+                aria-label="筛选冷文件列表"
+              />
+            </div>
+          </div>
+
+          <div v-if="filteredColdFiles.length === 0" class="rp-gov__empty-mini">
+            {{ coldFileItems.length === 0 ? `未发现超过 ${coldDays} 天未修改的冷文件` : '没有匹配当前筛选词的冷文件' }}
+          </div>
+          <ul v-else class="rp-gov__list rp-gov__list--scroll">
+            <li
+              v-for="item in filteredColdFiles"
+              :key="`${item.account_id}::${item.vfs_path}`"
+              class="rp-gov__row"
+            >
+              <span class="rp-dedupe__drive-tag">{{ resolveAccountLabel(item.account_id) }}</span>
+              <div class="rp-gov__row-main">
+                <span class="rp-gov__row-name">{{ item.name }}</span>
+                <span class="rp-dedupe__file-path rp-mono" :title="item.vfs_path">
+                  {{ stripMountPrefix(item.vfs_path) }}
+                </span>
+              </div>
+              <span class="rp-gov__row-size rp-tabular">{{ formatByteSize(item.size) }}</span>
+              <span class="rp-dedupe__badge rp-dedupe__badge--likely rp-tabular">
+                {{ formatColdAge(item.mtime) }}
+              </span>
+              <button
+                type="button"
+                class="rp-dedupe__jump-btn"
+                :aria-label="`定位冷文件：${item.name}`"
+                @click="jumpToAnalyticsEntry(item.account_id, item.vfs_path, item.name, false, item.size, item.mtime)"
+              >
+                <FolderOpen :size="13" :stroke-width="1.7" />
+                <span>定位目录</span>
+              </button>
+            </li>
+          </ul>
+        </section>
+      </template>
+    </template>
+
+    <!-- ==================== 分段 3：安全门控空目录清理 ==================== -->
+    <template v-else>
+      <section
+        v-if="lastEmptyCleanReport"
+        class="rp-dedupe__clean-banner"
+        aria-label="最近一次空目录清理结果"
+      >
+        <div class="rp-dedupe__gate-body">
+          <ShieldCheck :size="18" :stroke-width="1.7" class="rp-dedupe__ok-icon" />
+          <div>
+            <p class="rp-dedupe__gate-title">
+              空目录清理完成：已移除 <span class="rp-tabular">{{ lastEmptyCleanReport.deleted }}</span> 个空目录
+              <template v-if="(lastEmptyCleanReport.skipped ?? 0) > 0">
+                ，安全跳过 <span class="rp-tabular">{{ lastEmptyCleanReport.skipped }}</span> 个非空或已变更目录
+              </template>
+              <template v-if="(lastEmptyCleanReport.errors?.length ?? 0) > 0">
+                （{{ lastEmptyCleanReport.errors?.length }} 项异常）
+              </template>
+            </p>
+            <p v-if="lastEmptyCleanReport.batch_id" class="rp-dedupe__gate-desc">
+              批次号 <span class="rp-mono">{{ lastEmptyCleanReport.batch_id }}</span> 已写入系统操作审计日志。
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="rp-dedupe__dismiss-btn"
+          aria-label="关闭空目录清理结果提示"
+          @click="lastEmptyCleanReport = null"
+        >
+          <X :size="15" :stroke-width="1.7" />
+        </button>
+      </section>
+
+      <section class="rp-dedupe__card" aria-labelledby="gov-empty-dirs-heading">
+        <div class="rp-dedupe__toolbar">
+          <div class="rp-dedupe__toolbar-left">
+            <h2 id="gov-empty-dirs-heading" class="rp-dedupe__section-title">
+              候选空目录清理清单 ({{ emptyDirItems.length }})
+            </h2>
+            <p class="rp-dedupe__field-help">
+              已自动剔除网盘挂载根、加密保险箱目录与 <span class="rp-mono">.rockpan_trash</span> 保留目录；删除前将实时拉取云端目录复核确为空后执行。
+            </p>
+          </div>
+
+          <div class="rp-dedupe__toolbar-right">
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary rp-btn--sm"
+              :disabled="emptyDirItems.length === 0 || cleaningEmptyBusy"
+              @click="toggleSelectAllEmptyDirs"
+            >
+              {{ allEmptySelected ? '取消全选' : '全选空目录' }}
+            </button>
+            <button
+              type="button"
+              class="rp-btn rp-btn--danger"
+              :disabled="!allowDelete || selectedEmptyCount === 0 || cleaningEmptyBusy"
+              @click="openEmptyCleanConfirm"
+            >
+              <Trash2 :size="15" :stroke-width="1.7" />
+              <span class="rp-tabular">安全清理已选 ({{ selectedEmptyCount }})</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="analyticsLoading && !analytics" class="rp-dedupe__empty">
+          <RefreshCw :size="24" :stroke-width="1.6" class="rp-dedupe__spin" />
+          <p>正在检索无子项的候选空目录…</p>
+        </div>
+        <div v-else-if="analyticsError && !analytics" class="rp-dedupe__empty" role="alert">
+          <ShieldAlert :size="26" :stroke-width="1.6" />
+          <p>{{ analyticsError }}</p>
+          <button type="button" class="rp-btn rp-btn--secondary rp-btn--sm" @click="loadStorageAnalytics(true)">
+            重试加载
+          </button>
+        </div>
+        <div v-else-if="emptyDirItems.length === 0" class="rp-dedupe__empty">
+          <Folder :size="28" :stroke-width="1.5" />
+          <p>当前索引中未发现符合条件的候选空目录</p>
+        </div>
+        <ul v-else class="rp-dedupe__file-list">
+          <li
+            v-for="dir in emptyDirItems"
+            :key="`${dir.account_id}::${dir.vfs_path}`"
+            class="rp-dedupe__file-row"
+            :class="{ 'rp-dedupe__file-row--selected': isEmptyDirSelected(dir.vfs_path) }"
+          >
+            <label class="rp-dedupe__check-label">
+              <input
+                type="checkbox"
+                class="rp-dedupe__checkbox"
+                :checked="isEmptyDirSelected(dir.vfs_path)"
+                :disabled="cleaningEmptyBusy"
+                :aria-label="`选择空目录 ${resolveAccountLabel(dir.account_id)} ${stripMountPrefix(dir.vfs_path)}`"
+                @change="toggleEmptyDirSelect(dir.vfs_path)"
+              />
+              <span
+                class="rp-dedupe__state-pill"
+                :class="
+                  isEmptyDirSelected(dir.vfs_path)
+                    ? 'rp-dedupe__state-pill--del'
+                    : 'rp-dedupe__state-pill--keep'
+                "
+              >
+                {{ isEmptyDirSelected(dir.vfs_path) ? '待清理' : '保留' }}
+              </span>
+            </label>
+
+            <span class="rp-dedupe__drive-tag">{{ resolveAccountLabel(dir.account_id) }}</span>
+
+            <div class="rp-dedupe__file-path-col">
+              <span class="rp-dedupe__file-path rp-mono" :title="dir.vfs_path">
+                {{ stripMountPrefix(dir.vfs_path) }}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              class="rp-dedupe__jump-btn"
+              :aria-label="`定位空目录：${resolveAccountLabel(dir.account_id)} ${stripMountPrefix(dir.vfs_path)}`"
+              @click="jumpToAnalyticsEntry(dir.account_id, dir.vfs_path, vfsLeafName(dir.vfs_path), true, 0, 0)"
+            >
+              <FolderOpen :size="13" :stroke-width="1.7" />
+              <span>定位目录</span>
+            </button>
+          </li>
+        </ul>
+      </section>
+    </template>
+
+    <!-- 不可逆清理强二次确认抽屉（重复文件） -->
     <RpSheet
       :open="confirmSheetOpen"
       title="确认永久清理重复文件副本"
@@ -1109,6 +1915,79 @@ onUnmounted(() => {
         </button>
       </template>
     </RpSheet>
+
+    <!-- 空目录清理确认抽屉 -->
+    <RpSheet
+      :open="emptyConfirmSheetOpen"
+      title="确认安全清理已选空目录"
+      @close="emptyConfirmSheetOpen = false"
+    >
+      <div class="rp-dedupe__confirm-body">
+        <div class="rp-dedupe__confirm-summary">
+          <div class="rp-dedupe__confirm-stat">
+            <span class="rp-dedupe__confirm-k">待核验并清理目录</span>
+            <strong class="rp-dedupe__confirm-v rp-tabular">{{ selectedEmptyCount }} 个目录</strong>
+          </div>
+          <div class="rp-dedupe__confirm-stat">
+            <span class="rp-dedupe__confirm-k">实时防误删机制</span>
+            <strong class="rp-dedupe__confirm-v">非空自动跳过</strong>
+          </div>
+        </div>
+
+        <ul class="rp-dedupe__breakdown">
+          <li
+            v-for="p in selectedEmptyPaths.slice(0, 8)"
+            :key="p"
+            class="rp-dedupe__breakdown-row"
+          >
+            <span class="rp-mono rp-gov__confirm-path">{{ stripMountPrefix(p) }}</span>
+          </li>
+          <li v-if="selectedEmptyPaths.length > 8" class="rp-dedupe__breakdown-row">
+            <span class="rp-dedupe__hint">其余 {{ selectedEmptyPaths.length - 8 }} 个目录已省略展示…</span>
+          </li>
+        </ul>
+
+        <p class="rp-dedupe__confirm-warn" role="note">
+          安全说明：系统将从最深层子目录开始逐一实时拉取云端目录内容，若发现任何文件或子目录将立即跳过；删除操作全程记录审计日志。
+        </p>
+
+        <div v-if="!allowDelete" class="rp-dedupe__confirm-locked" role="alert">
+          <p>当前未开启云端删除保护开关，清理操作已锁定。</p>
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary rp-btn--sm"
+            @click="
+              () => {
+                emptyConfirmSheetOpen = false
+                emit('openSecuritySettings')
+              }
+            "
+          >
+            前往安全设置开启
+          </button>
+        </div>
+      </div>
+
+      <template #footer>
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost"
+          :disabled="cleaningEmptyBusy"
+          @click="emptyConfirmSheetOpen = false"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--danger"
+          :disabled="cleaningEmptyBusy || !allowDelete || selectedEmptyCount === 0"
+          @click="handleEmptyCleanSubmit"
+        >
+          <Check :size="15" :stroke-width="1.8" />
+          <span>{{ cleaningEmptyBusy ? '正在核验并清理…' : '确认清理空目录' }}</span>
+        </button>
+      </template>
+    </RpSheet>
   </div>
 </template>
 
@@ -1127,14 +2006,34 @@ onUnmounted(() => {
   gap: var(--space-3);
 }
 
+.rp-view__title {
+  margin: 0;
+  font-size: var(--text-title-1);
+  font-weight: 700;
+  color: var(--color-label-primary);
+}
+
+.rp-view__subtitle {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-subheadline);
+  color: var(--color-label-secondary);
+}
+
 .rp-dedupe__header-actions {
   display: flex;
   align-items: center;
   gap: var(--space-2);
 }
 
+.rp-gov__tabs {
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+}
+
 .rp-dedupe__gate-banner,
-.rp-dedupe__clean-banner {
+.rp-dedupe__clean-banner,
+.rp-gov__isolation-banner {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1156,6 +2055,12 @@ onUnmounted(() => {
   background-color: var(--color-green-tint);
 }
 
+.rp-gov__isolation-banner {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent-tint);
+  justify-content: flex-start;
+}
+
 .rp-dedupe__gate-body {
   display: flex;
   align-items: flex-start;
@@ -1172,6 +2077,12 @@ onUnmounted(() => {
 
 .rp-dedupe__ok-icon {
   color: var(--color-green-text);
+  flex-shrink: 0;
+  margin-top: 0.125rem;
+}
+
+.rp-gov__isolation-icon {
+  color: var(--color-accent-text);
   flex-shrink: 0;
   margin-top: 0.125rem;
 }
@@ -1216,6 +2127,7 @@ onUnmounted(() => {
   border: 1px solid var(--color-separator);
   background-color: var(--color-bg-tertiary);
   box-shadow: var(--shadow-card);
+  min-width: 0;
 }
 
 .rp-dedupe__card-head {
@@ -1313,6 +2225,7 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+  min-width: 0;
 }
 
 .rp-dedupe__field--switch {
@@ -1387,7 +2300,7 @@ onUnmounted(() => {
 
 .rp-dedupe__kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
   gap: var(--space-3);
 }
 
@@ -1400,6 +2313,7 @@ onUnmounted(() => {
   border: 1px solid var(--color-separator);
   background-color: var(--color-bg-tertiary);
   box-shadow: var(--shadow-card);
+  min-width: 0;
 }
 
 .rp-dedupe__kpi-label {
@@ -1435,6 +2349,8 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
 }
 
 .rp-dedupe__toolbar-right {
@@ -1580,7 +2496,8 @@ onUnmounted(() => {
   font-weight: 600;
 }
 
-.rp-dedupe__file-list {
+.rp-dedupe__file-list,
+.rp-gov__list {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -1589,7 +2506,14 @@ onUnmounted(() => {
   gap: var(--space-1);
 }
 
-.rp-dedupe__file-row {
+.rp-gov__list--scroll {
+  max-height: 24rem;
+  overflow-y: auto;
+  padding-right: var(--space-1);
+}
+
+.rp-dedupe__file-row,
+.rp-gov__row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1598,6 +2522,10 @@ onUnmounted(() => {
   border-radius: var(--radius-sm);
   border: 1px solid var(--color-separator);
   background-color: var(--color-bg-tertiary);
+}
+
+.rp-gov__row {
+  background-color: var(--color-bg-secondary);
 }
 
 .rp-dedupe__file-row--selected {
@@ -1658,18 +2586,33 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-.rp-dedupe__file-path-col {
+.rp-dedupe__file-path-col,
+.rp-gov__row-main {
   flex: 1;
-  min-width: 12rem;
+  min-width: 10rem;
   display: flex;
   flex-direction: column;
   gap: 0.125rem;
+}
+
+.rp-gov__row-name {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--color-label-primary);
+  word-break: break-all;
 }
 
 .rp-dedupe__file-path {
   font-size: var(--text-footnote);
   color: var(--color-label-primary);
   word-break: break-all;
+}
+
+.rp-gov__row-size {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--color-label-primary);
+  white-space: nowrap;
 }
 
 .rp-dedupe__ro-reason {
@@ -1687,7 +2630,7 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  min-height: 1.875rem;
+  min-height: 2rem;
   padding: 0 var(--space-2);
   border-radius: var(--radius-xs);
   border: 1px solid var(--color-separator-strong);
@@ -1702,6 +2645,117 @@ onUnmounted(() => {
   background-color: var(--color-bg-hover);
   border-color: var(--color-accent);
   color: var(--color-accent-text);
+}
+
+.rp-gov__charts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4);
+}
+
+.rp-gov__empty-mini {
+  padding: var(--space-4) var(--space-2);
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+  text-align: center;
+}
+
+.rp-gov-bars {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.rp-gov-bar-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.rp-gov-bar-item__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rp-gov-bar-item__name {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-gov-bar-item__meta {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-gov-bar__track {
+  width: 100%;
+  height: 0.5rem;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-bg-subtle);
+  overflow: hidden;
+}
+
+.rp-gov-bar__track--slim {
+  height: 0.3125rem;
+  margin-top: 0.25rem;
+}
+
+.rp-gov-bar__fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  transition: width var(--dur-normal) var(--ease-press);
+}
+
+.rp-gov-bar__fill--account,
+.rp-gov-bar__fill--video {
+  background-color: var(--color-accent);
+}
+
+.rp-gov-bar__fill--image {
+  background-color: var(--color-green);
+}
+
+.rp-gov-bar__fill--doc {
+  background-color: var(--color-orange);
+}
+
+.rp-gov-bar__fill--archive {
+  background-color: var(--color-red);
+}
+
+.rp-gov-bar__fill--audio {
+  background-color: var(--color-accent-hover);
+}
+
+.rp-gov-bar__fill--other {
+  background-color: var(--color-gray);
+}
+
+.rp-gov__inline-filter,
+.rp-gov__cold-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-gov__filter-input {
+  width: 14rem;
+  min-height: 2rem;
+  font-size: var(--text-footnote);
+}
+
+.rp-gov__confirm-path {
+  font-size: var(--text-footnote);
+  word-break: break-all;
 }
 
 .rp-dedupe__confirm-body {
@@ -1821,5 +2875,21 @@ onUnmounted(() => {
 
 .rp-mono {
   font-family: var(--font-mono);
+}
+
+@media (max-width: 767px) {
+  .rp-gov__charts-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .rp-dedupe__kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rp-gov__filter-input {
+    width: 100%;
+  }
+  .rp-dedupe__file-path-col,
+  .rp-gov__row-main {
+    min-width: 100%;
+  }
 }
 </style>

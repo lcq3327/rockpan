@@ -151,3 +151,11 @@
 ## P5-01 云端压缩包（ZIP/TAR）Range 免整包浏览与按需单文件解压 ✅ 2026-12-16
 - 已完成：落地 `core/vfs/archive.go`（`64 KiB×128` Range 页缓存与 Zip Slip/Bomb 熔断）、`core/api/archive_handlers.go`（`archive/ls`/`archive/preview`/`archive/extract` 云端+本地安全解压与 `op_log`）及 `FilePreviewModal.vue` + `ArchiveExtractSheet.vue`（目录过滤/勾选、成员在线沙箱预览与按需提取）
 - 坑：`resolveVFSConflict` 在 `on_conflict=ask` 时返回 `errs.ErrConflict` 而非 `errs.ErrAlreadyExists`；`PolicyTransport` 测试用 `Set-Location 'D:\AI_Work\Antigravity\Fangpan'` 并按单次请求计测 `<1%` Range 流量避免跨次无缓存累加误报
+
+## P5-02 批量重命名规则引擎与云端/本地目录差异对比 ✅ 2026-12-16
+- 已完成：落地 `core/vfs/{batch_rename,folder_diff}.go`（6 类重命名规则、拓扑+临时中转名破环、Hash/时间容差 `±2s` 差异树）与 `core/api/{batch_rename,folder_diff}_handlers.go`（预览/执行/`op_log` 回滚、受保护目录 `403` 拦截及只增补齐）及 `BatchRenameModal.vue` / `FolderDiffModal.vue`
+- 坑：`core/xfer.Engine` 上传下载入队入口为 `Enqueue`/`EnqueueWithOptions` 与 `EnqueueCloudBatch(Move:false)`，无 `CreateBatch`；已受禁编辑 `ui/src/api/p5.ts` 限制，正向同步通过 `client.ts` `requestJSON` 发起
+
+## P5-03 空间治理中心与全局 Ctrl+K 命令面板 ✅ 2026-12-16
+- 已完成：落地 `core/store/storage_analytics.go`（`file_index_fts` 聚合目录/大文件/冷文件/候选空目录）与 `core/api/storage_analytics_handlers.go`（D-020 加密隔离与 `DeleteGateFailSafe` + 实时空目录核验），升级 `DedupeCleanupView.vue` 并替换 `CommandPaletteModal.vue`（`combobox` 键盘导航与最近 5 条记忆）
+- 坑：升级 `DedupeCleanupView.vue` 默认保持查重分段与既有选择器完整不变以兼容 `a11y-check.mjs`；`CommandPaletteModal.vue` 改用 `tokens.css` 合法语义变量（原占位 `--color-text-secondary` 不存在）

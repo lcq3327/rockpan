@@ -15,12 +15,6 @@ func TestP5ContractRoutesReturn501AndPreserveExistingRoutes(t *testing.T) {
 		path   string
 		card   string
 	}{
-		{http.MethodPost, "/api/drives/d1/batch-rename/preview", "P5-02"},
-		{http.MethodPost, "/api/drives/d1/batch-rename/execute", "P5-02"},
-		{http.MethodPost, "/api/drives/d1/batch-rename/rollback", "P5-02"},
-		{http.MethodPost, "/api/vfs/diff", "P5-02"},
-		{http.MethodGet, "/api/storage/analytics", "P5-03"},
-		{http.MethodPost, "/api/storage/clean-empty-dirs", "P5-03"},
 		{http.MethodGet, "/api/media/prefs", "P5-04"},
 		{http.MethodPut, "/api/media/prefs", "P5-04"},
 		{http.MethodGet, "/api/drives/d1/exif?path=/a.jpg", "P5-04"},
