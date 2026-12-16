@@ -1,0 +1,87 @@
+# RockPan 无头 NAS / Docker 生产部署模板
+# 使用方式：
+#   1. 设置至少 12 位的环境变量 ROCKPAN_ADMIN_PASSWORD，并按需修改 ROCKPAN_ALLOWED_HOSTS
+#   2. 启动核心：docker compose -f deploy/docker-compose.yml up -d
+#   3. 可选同时拉起 Caddy 自动 HTTPS 反向代理：
+#      docker compose -f deploy/docker-compose.yml --profile caddy up -d
+
+services:
+  rockpan-core:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: rockpan-core:latest
+    container_name: rockpan-core
+    restart: unless-stopped
+    command:
+      - "--data-dir"
+      - "/data"
+      - "--gw-addr"
+      - "127.0.0.1:8730"
+      - "--api-addr"
+      - "127.0.0.1:8731"
+      - "--web-console"
+      - "--api-bind-private"
+      - "--cleanup-stale"
+    # 仅向宿主机回环暴露管理/反代入口；容器内部经 --api-bind-private 绑定 RFC1918 私网网卡，严禁裸露公网或通配绑定
+    ports:
+      - "127.0.0.1:8731:8731"
+    environment:
+      TZ: Asia/Shanghai
+      ROCKPAN_DATA_DIR: /data
+      ROCKPAN_ADMIN_PASSWORD: ${ROCKPAN_ADMIN_PASSWORD:?请通过环境变量设置至少 12 位 Web 控制台管理员口令}
+      ROCKPAN_ALLOWED_HOSTS: ${ROCKPAN_ALLOWED_HOSTS:-nas.example.com}
+      ROCKPAN_TRUSTED_PROXIES: ${ROCKPAN_TRUSTED_PROXIES:-127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
+      # 可选：启用 Vault 双因子主密码（无头自动解封）
+      # ROCKPAN_MASTER_PASSWORD: ""
+      # 可选：如需开启局域网 WebDAV，可追加 --allow-lan 并配置 >=12 位凭据
+      # ROCKPAN_WEBDAV_USER: rockpan
+      # ROCKPAN_WEBDAV_KEY: ""
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/usr/local/bin/rockpan-core",
+          "--smoke-test",
+          "--gw-addr",
+          "127.0.0.1:0",
+          "--api-addr",
+          "127.0.0.1:0",
+          "--data-dir",
+          "/tmp/rp-health"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - rockpan_net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: rockpan-caddy
+    profiles:
+      - caddy
+    restart: unless-stopped
+    depends_on:
+      rockpan-core:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile.example:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - rockpan_net
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  rockpan_net:
+    driver: bridge

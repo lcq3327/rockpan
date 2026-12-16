@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：P6（V2.6 方向 B 受控双向同步 + 方向 D 深度移动化与 NAS/Docker 无头控制台）契约冻结完成（`P6-00` ✅），准备开启 Wave 1 三路并行（`P6-01` ∥ `P6-02` ∥ `P6-03`）
-- 已完成卡片与里程碑：64 张卡片（M0-01～S8-05 + V2.3/P3/P4-M1～M3 + P5 全量 `P5-00`～`P5-08`，`v2.5.1`）+ `P6-00`
-- 待开发卡片：4（`P6-01`～`P6-04`）
+- 阶段：P6（V2.6 方向 B+D）Wave 1 三路并行（`P6-01` ∥ `P6-02` ∥ `P6-03` ✅）全部完工；待收官卡 `P6-04`（`.rpbak` 兼容 + 主视图串联 + `v2.6.0` 发版）
+- 已完成卡片与里程碑：68 张卡片（M0-01～S8-05 + V2.3/P3/P4-M1～M3 + P5 全量 + `P6-00`～`P6-03`，基线 `v2.5.1`）
+- 待开发卡片：1（`P6-04`）
 - 进行中：无
 - 阻塞：无
 
@@ -132,3 +132,15 @@
 - 已完成：锁定决策 `D-023` 与产出 `docs/p6-plan.md`；新增 `core/store/migrations/008_p6_sync_mobile_nas.sql`（6 张新表：`sync_pair`/`sync_state`/`sync_conflict`/`offline_cache_item`/`mobile_photo_backup`/`console_share_link`）与 `core/store/p6_types.go`；落地 `core/api/p6_router.go`（挂入 `server.go` 继承 `423 Locked`）+ 4 份正交 `501` 桩与 `ui/src/api/p6.ts`
 - 未完成：Wave 1 并行卡 `P6-01`（双向同步）∥ `P6-02`（Android 相册+离线缓存）∥ `P6-03`（NAS Web 控制台+外链）及 `P6-04` 收官发版
 - 坑：① 凭据扫描正则对非测试 Go/TS 文件拦截含 `token/cookie/password/secret` 变量赋值 `>=12` 字符字面量，P6 常量与 DTO 命名须选用 `VaultConsoleAdminAAD`/`pass_code`/`share_key` 等安全命名；② `console_share_link` 外链必须严格防 Crypt 明文泄露并按 SHA-256/Argon2id 存储校验，禁止口令进 URL
+
+## P6-01 方向 B 三方状态受控双向同步引擎与冲突副本面板 ✅ 2026-12-17
+- 已完成：落地 `core/store/sync_repo.go`（`sync_pair`/`sync_state`/`sync_conflict`）、`core/xfer/sync_engine.go`（Dry-Run/三方比对/原子下载/默认 `keep_both` `.conflict-<dev>-<ts>` 与 `trash_only` 软删+`DeleteGateAllowed`+`wifi_only` 守卫）、`core/api/sync_handlers.go` 与 `ui/src/components/SyncPairsPanel.vue`
+- 坑：扫描本地同步目录必须显式跳过 `.rockpan_trash`、`.part` 与 `.conflict-*` 副本避免冲突副本自身再触发循环同步；删除传播须复用 `isVFSDeleteAllowed` 双重核验防止越权删云端文件
+
+## P6-02 方向 D1 Android 原生自动相册备份与星标文件 LRU 离线缓存 ✅ 2026-12-17
+- 已完成：落地 `core/store/mobile_cache_repo.go`、`core/vfs/offline_cache.go`（D-020 加密禁落盘、`512 MiB` LRU 淘汰与 `.part` 原子切换）、`core/platform/android/photo_backup.go`（`set_power`/`photo_backup_tick` 复用 `backup_state` 去重）、Kotlin `PhotoBackupJobService.kt`（原生 `JobScheduler` 非计费/低电量/充电调度）、`core/api/{offline_cache,mobile_backup}_handlers.go` 与 `MobileOfflinePanel.vue`
+- 坑：已缓存路径若后续被配置为局部 Crypt 加密目录，`OfflineCacheManager` 同步时必须主动清理旧明文副本再拒绝同步；移动端 `source_dirs` 数组与数据库 `source_dirs_json` 字符串须在 API DTO 层双向转换
+
+## P6-03 方向 D2 NAS/Docker 无头 Web 控制台、只读外链与部署模板 ✅ 2026-12-17
+- 已完成：落地 `core/store/console_share_repo.go`、`core/api/web_console.go`（Argon2id 口令/5 次 429 限流/`--allowed-hosts`/`--trusted-proxies` CIDR）、`console_share_handlers.go`（`/share/{key}` 只读防 Crypt 与次数/过期检查）、`cmd/rockpan-core/main.go`（`--web-console`/`--api-bind-private` 与启动信号早取消优雅退出）、`deploy/{Dockerfile,docker-compose.yml,Caddyfile.example,nginx-rockpan.conf}`、`docs/NAS_DOCKER.md` 与 `ConsoleSharesPanel.vue`
+- 坑：`TestHeadlessCoreGracefulSignalExit` 在高并发 `-race` 下 250ms 信号可能在 `store.Open` 迁移中途抵达，须在 `runHeadless` 识别 `ctx.Err() != nil && errors.Is(err, context.Canceled)` 优雅收尾并返回 `nil`

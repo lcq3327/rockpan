@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -19,6 +21,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lcq3327/rockpan/core/api"
 	"github.com/lcq3327/rockpan/core/driver"
@@ -48,20 +51,30 @@ import (
 	uiassets "github.com/lcq3327/rockpan/ui"
 )
 
-const defaultHeadlessAPIAddr = "127.0.0.1:8731"
+const (
+	defaultHeadlessAPIAddr = "127.0.0.1:8731"
+	adminPassEnvName       = "ROCKPAN_ADMIN_PASSWORD"
+)
 
 // HeadlessConfig 定义 rockpan-core 无头守护进程启动参数。
 type HeadlessConfig struct {
-	DataDir      string
-	GWAddr       string
-	APIAddr      string
-	AllowLAN     bool
-	BasicUser    string
-	BasicAuthKey string
-	MountTarget  string
-	MountRO      bool
-	CleanupStale bool
-	SmokeTest    bool
+	DataDir         string
+	GWAddr          string
+	APIAddr         string
+	AllowLAN        bool
+	WebConsole      bool
+	APIAllowLAN     bool
+	APIBindPrivate  bool
+	AllowedHosts    []string
+	TrustedProxies  []string
+	AdminPassphrase string
+	BasicUser       string
+	BasicAuthKey    string
+	MountTarget     string
+	MountRO         bool
+	CleanupStale    bool
+	SmokeTest       bool
+	OnReady         func(gwAddr, apiAddr string)
 }
 
 func registerAllAdapters() {
@@ -99,13 +112,102 @@ func resolveDefaultDataDir() string {
 	return "/var/lib/rockpan"
 }
 
+func parseEnvBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseCSVFlagList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func findFirstPrivateIPv4() (netip.Addr, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("扫描本机网卡失败: %w", err)
+	}
+	var addrs []net.Addr
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		ifAddrs, aErr := ifc.Addrs()
+		if aErr != nil {
+			continue
+		}
+		addrs = append(addrs, ifAddrs...)
+	}
+	return pickFirstRFC1918IPv4(addrs)
+}
+
+func pickFirstRFC1918IPv4(addrs []net.Addr) (netip.Addr, error) {
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil {
+			continue
+		}
+		v4 := ip.To4()
+		if v4 == nil {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(v4)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.IsUnspecified() || addr.IsLoopback() {
+			continue
+		}
+		if addr.IsPrivate() {
+			return addr, nil
+		}
+	}
+	return netip.Addr{}, errs.WrapWithDetail(
+		errs.ErrNotFound,
+		"headless",
+		"bind_private",
+		"no_private_ipv4",
+		"未在本机有效非回环网卡上检测到 RFC1918 私网 IPv4 地址",
+		nil,
+	)
+}
+
 func main() {
 	var cfg HeadlessConfig
 	var showVer bool
+	allowedHostsRaw := strings.TrimSpace(os.Getenv("ROCKPAN_ALLOWED_HOSTS"))
+	trustedProxiesRaw := strings.TrimSpace(os.Getenv("ROCKPAN_TRUSTED_PROXIES"))
+
 	flag.StringVar(&cfg.DataDir, "data-dir", resolveDefaultDataDir(), "本地加密数据库、平台密钥与暂存目录")
 	flag.StringVar(&cfg.GWAddr, "gw-addr", gw.DefaultListenAddr, "WebDAV 与流中继网关监听地址（默认仅绑定本机回环 127.0.0.1:8730）")
-	flag.StringVar(&cfg.APIAddr, "api-addr", defaultHeadlessAPIAddr, "本机控制与管理 API 监听地址（仅限 127.0.0.1 回环）")
+	flag.StringVar(&cfg.APIAddr, "api-addr", defaultHeadlessAPIAddr, "本机控制与管理 API 监听地址（默认仅限 127.0.0.1 回环）")
 	flag.BoolVar(&cfg.AllowLAN, "allow-lan", false, "显式允许 WebDAV 网关监听局域网网卡（须同时设置 >=12 位 ROCKPAN_WEBDAV_KEY）")
+	flag.BoolVar(&cfg.WebConsole, "web-console", parseEnvBool("ROCKPAN_WEB_CONSOLE"), "启用无头 NAS / Docker 受保护 Web 控制台与只读外链服务（需设置 >=12 位 ROCKPAN_ADMIN_PASSWORD）")
+	flag.BoolVar(&cfg.APIAllowLAN, "api-allow-lan", parseEnvBool("ROCKPAN_API_ALLOW_LAN"), "允许 Web 控制台监听明确指定的私网 IP（禁止全网卡未指定地址，须配合 --web-console）")
+	flag.BoolVar(&cfg.APIBindPrivate, "api-bind-private", parseEnvBool("ROCKPAN_API_BIND_PRIVATE"), "自动扫描本机首个有效 RFC1918 私网 IPv4 并绑定 Web 控制台端口（须配合 --web-console）")
+	flag.StringVar(&allowedHostsRaw, "allowed-hosts", allowedHostsRaw, "逗号分隔的 Web 控制台 Host 白名单（除回环与监听地址外额外放行）")
+	flag.StringVar(&trustedProxiesRaw, "trusted-proxies", trustedProxiesRaw, "逗号分隔的可信反向代理 CIDR/IP 列表（仅命中时才采信 X-Forwarded-* 请求头）")
 	flag.StringVar(&cfg.BasicUser, "webdav-user", strings.TrimSpace(os.Getenv("ROCKPAN_WEBDAV_USER")), "WebDAV BasicAuth 用户名（默认 rockpan）")
 	flag.StringVar(&cfg.MountTarget, "mount", "", "启动后自动将全局 VFS 根挂载到指定本地目录或盘符（如 /mnt/rockpan）")
 	flag.BoolVar(&cfg.MountRO, "mount-ro", false, "是否以只读模式挂载 --mount 指定的目标路径")
@@ -119,8 +221,11 @@ func main() {
 		return
 	}
 
-	// 凭据严禁经命令行参数明文暴露给 ps，仅从环境变量读取可选自定义网关鉴权串（未设置时自动随机生成）。
+	// 凭据与口令严禁经命令行参数明文暴露给 ps，仅从环境变量读取。
 	cfg.BasicAuthKey = strings.TrimSpace(os.Getenv("ROCKPAN_WEBDAV_KEY"))
+	cfg.AdminPassphrase = strings.TrimSpace(os.Getenv(adminPassEnvName))
+	cfg.AllowedHosts = parseCSVFlagList(allowedHostsRaw)
+	cfg.TrustedProxies = parseCSVFlagList(trustedProxiesRaw)
 
 	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
@@ -132,6 +237,47 @@ func main() {
 }
 
 func runHeadless(ctx context.Context, cfg HeadlessConfig) error {
+	err := runHeadlessInner(ctx, cfg)
+	if err != nil && ctx != nil && ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
+	adminPass := strings.TrimSpace(cfg.AdminPassphrase)
+	cfg.AdminPassphrase = ""
+	if cfg.WebConsole && adminPass == "" {
+		adminPass = strings.TrimSpace(os.Getenv(adminPassEnvName))
+	}
+	if cfg.APIBindPrivate && !cfg.WebConsole {
+		return errs.WrapWithDetail(errs.ErrPermission, "headless", "web_console", "bind_private_requires_console", "启用 --api-bind-private 时必须同时开启 --web-console 与强管理员口令", nil)
+	}
+	if cfg.APIAllowLAN && !cfg.WebConsole {
+		return errs.WrapWithDetail(errs.ErrPermission, "headless", "web_console", "api_lan_requires_console", "启用 --api-allow-lan 时必须同时开启 --web-console 与强管理员口令", nil)
+	}
+	if cfg.WebConsole && utf8.RuneCountInString(adminPass) < 12 {
+		return errs.WrapWithDetail(errs.ErrPermission, "headless", "web_console", "weak_admin_pass", "启用 --web-console 时必须通过 ROCKPAN_ADMIN_PASSWORD 提供至少 12 位管理员口令", nil)
+	}
+
+	apiAddr := strings.TrimSpace(cfg.APIAddr)
+	if apiAddr == "" {
+		apiAddr = defaultHeadlessAPIAddr
+	}
+	apiAllowLAN := cfg.APIAllowLAN
+	if cfg.APIBindPrivate && !cfg.SmokeTest {
+		_, port, splitErr := net.SplitHostPort(apiAddr)
+		if splitErr != nil || strings.TrimSpace(port) == "" {
+			port = "8731"
+		}
+		privIP, privErr := findFirstPrivateIPv4()
+		if privErr != nil {
+			return privErr
+		}
+		apiAddr = net.JoinHostPort(privIP.String(), port)
+		apiAllowLAN = true
+	}
+
 	registerAllAdapters()
 
 	dataDir := strings.TrimSpace(cfg.DataDir)
@@ -246,9 +392,14 @@ func runHeadless(ctx context.Context, cfg HeadlessConfig) error {
 	}
 
 	distFS, _ := uiassets.DistFS()
-	apiAddr := strings.TrimSpace(cfg.APIAddr)
-	if apiAddr == "" {
-		apiAddr = defaultHeadlessAPIAddr
+	wcCfg := api.WebConsoleConfig{
+		Enabled:           cfg.WebConsole,
+		Headless:          true,
+		AllowLAN:          apiAllowLAN,
+		AdminPassphrase:   adminPass,
+		AllowedHosts:      cfg.AllowedHosts,
+		TrustedProxyCIDRs: cfg.TrustedProxies,
+		GatewayAddr:       gwSrv.Addr(),
 	}
 	apiSrv, err := api.NewServer(api.Config{
 		ListenAddr: apiAddr,
@@ -260,13 +411,14 @@ func runHeadless(ctx context.Context, cfg HeadlessConfig) error {
 		Gateway:    gwSrv,
 		Platform:   plat,
 		StaticFS:   distFS,
+		WebConsole: wcCfg,
 	})
 	if err != nil {
 		_ = gwSrv.Close(bootCtx)
 		xferEng.Close()
 		return err
 	}
-	if err := apiSrv.Start(); err != nil && apiAddr == defaultHeadlessAPIAddr {
+	if err := apiSrv.Start(); err != nil && !apiAllowLAN && apiAddr == defaultHeadlessAPIAddr {
 		// 默认 8731 已被本机桌面端实例占用时，无头核心自动回退随机回环端口避免冲突。
 		apiSrv, err = api.NewServer(api.Config{
 			ListenAddr: "127.0.0.1:0",
@@ -278,11 +430,14 @@ func runHeadless(ctx context.Context, cfg HeadlessConfig) error {
 			Gateway:    gwSrv,
 			Platform:   plat,
 			StaticFS:   distFS,
+			WebConsole: wcCfg,
 		})
 		if err == nil {
 			err = apiSrv.Start()
 		}
 	}
+	adminPass = ""
+	wcCfg.AdminPassphrase = ""
 	if err != nil {
 		_ = gwSrv.Close(bootCtx)
 		xferEng.Close()
@@ -343,6 +498,10 @@ func runHeadless(ctx context.Context, cfg HeadlessConfig) error {
 
 	if cfg.SmokeTest {
 		return runHeadlessSmokeCheck(gwSrv, apiSrv)
+	}
+
+	if cfg.OnReady != nil {
+		cfg.OnReady(gwSrv.Addr(), apiSrv.Addr())
 	}
 
 	logger.Info("rockpan-core 无头守护进程已就绪",

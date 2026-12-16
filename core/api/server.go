@@ -80,13 +80,15 @@ type Config struct {
 	GoogleTokenEndpoint     string
 	SearchIndexInitialDelay time.Duration
 	SearchIndexTickInterval time.Duration
+	WebConsole              WebConsoleConfig
 }
 
 // Server 提供受随机会话保护的本机 UI 桥接服务。
 type Server struct {
-	cfg           Config
-	launchCode    string
-	authKey       string
+	cfg        Config
+	launchCode string
+	authKey    string
+	webConsole *webConsoleState
 	partStreamKey []byte
 	diagLogs      *diagLogRing
 	vaultOpMu     sync.Mutex
@@ -142,9 +144,19 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if ip := net.ParseIP(host); (ip == nil || !ip.IsLoopback()) && strings.ToLower(host) != "localhost" {
-		return nil, errs.WrapWithDetail(errs.ErrPermission, "api", "init", "loopback_only", "UI 桥接服务仅允许绑定 127.0.0.1 回环地址", nil)
+	if cfg.WebConsole.Enabled && cfg.WebConsole.AllowLAN {
+		normAddr, _, lanErr := gw.ValidateLANListenAddr(addr)
+		if lanErr != nil {
+			return nil, lanErr
+		}
+		addr = normAddr
+	} else {
+		if ip := net.ParseIP(host); (ip == nil || !ip.IsLoopback()) && strings.ToLower(host) != "localhost" {
+			return nil, errs.WrapWithDetail(errs.ErrPermission, "api", "init", "loopback_only", "UI 桥接服务仅允许绑定 127.0.0.1 回环地址", nil)
+		}
 	}
+	wcCfg := cfg.WebConsole
+	cfg.WebConsole.AdminPassphrase = ""
 	cfg.ListenAddr = addr
 	if cfg.OpenURLFn == nil {
 		cfg.OpenURLFn = defaultOpenBrowser
@@ -174,11 +186,46 @@ func NewServer(cfg Config) (*Server, error) {
 		diagLogs:      newDiagLogRing(diagLogRingCapacity),
 		probeSched:    cfg.ProbeScheduler,
 	}
+	wc, wcErr := newWebConsoleState(
+		wcCfg,
+		cfg.Store,
+		cfg.VFS,
+		s.isVaultLocked,
+		s.isPathCryptConfiguredInStore,
+		s.Addr,
+	)
+	if wcErr != nil {
+		return nil, wcErr
+	}
+	s.webConsole = wc
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 	return s, nil
+}
+
+func (s *Server) webConsoleEnabled() bool {
+	return s != nil && s.webConsole != nil && s.webConsole.enabled
+}
+
+func (s *Server) isPathCryptConfiguredInStore(ctx context.Context, vfsPath string) bool {
+	if s.cfg.VFS == nil || s.cfg.Store == nil {
+		return false
+	}
+	binding, cloudPath, err := s.cfg.VFS.Resolve(vfsPath)
+	if err != nil || binding.Mount.ID == "" {
+		return false
+	}
+	env, ok := s.loadCryptMountEnvelope(ctx, binding.Mount.ID)
+	if !ok || !env.Enabled {
+		return false
+	}
+	scope, scErr := vfs.NormalizeCryptScopePrefix(env.ScopePrefix)
+	if scErr != nil || scope == "" {
+		return true
+	}
+	return cloudPath == scope || strings.HasPrefix(cloudPath, scope+"/")
 }
 
 // Start 启动本机回环监听。
@@ -232,7 +279,12 @@ func (s *Server) AuthKey() string {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackHostPort(r.Host) {
+	if s.webConsoleEnabled() {
+		if !s.webConsole.isAllowedRequestHost(r) {
+			http.Error(w, "Forbidden Host", http.StatusForbidden)
+			return
+		}
+	} else if !isLoopbackHostPort(r.Host) {
 		http.Error(w, "Forbidden Host", http.StatusForbidden)
 		return
 	}
@@ -272,6 +324,24 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 1d. 无头 Web 控制台匿名登录、登出与公开只读外链路由（仅在显式开启 WebConsole 时暴露）。
+	if s.webConsoleEnabled() {
+		switch {
+		case r.URL.Path == "/console/login":
+			s.webConsole.handleLoginPage(w, r)
+			return
+		case r.URL.Path == "/api/console/login":
+			s.webConsole.handleLoginPOST(w, r)
+			return
+		case r.URL.Path == "/api/console/logout":
+			s.webConsole.handleLogoutPOST(w, r)
+			return
+		case strings.HasPrefix(r.URL.Path, "/share/"):
+			s.webConsole.handleShareRoute(w, r)
+			return
+		}
+	}
+
 	// 2. 受保护的 /api/* JSON 接口。
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		if !s.checkAPIAuth(r) {
@@ -282,8 +352,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. 静态前端资源同样要求已通过本进程 __launch 种下同源会话，阻断外部网页 iframe/探测。
-	if !s.hasValidSession(r) {
+	// 3. 静态前端资源要求已通过 __launch 或 Web 控制台登录会话验证，未登录在无头控制台模式跳转至 /console/login。
+	hasUIAuth := s.hasValidSession(r) || (s.webConsoleEnabled() && s.webConsole.hasValidSession(r))
+	if !hasUIAuth {
+		if s.webConsoleEnabled() {
+			http.Redirect(w, r, "/console/login", http.StatusFound)
+			return
+		}
 		http.Error(w, "Unauthorized UI Session", http.StatusUnauthorized)
 		return
 	}
@@ -312,20 +387,34 @@ func (s *Server) hasValidSession(r *http.Request) bool {
 }
 
 func (s *Server) checkAPIAuth(r *http.Request) bool {
-	if !s.hasValidSession(r) {
-		return false
-	}
-	if r.Header.Get("X-RockPan-Client") != "webview" {
-		return false
-	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			if origin != s.BaseURL() {
-				return false
+	if s.hasValidSession(r) && r.Header.Get("X-RockPan-Client") == "webview" {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				if s.webConsoleEnabled() {
+					return s.webConsole.isAllowedOrigin(r, origin)
+				}
+				if origin != s.BaseURL() {
+					return false
+				}
 			}
 		}
+		return true
 	}
-	return true
+	if s.webConsoleEnabled() && s.webConsole.hasValidSession(r) {
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if !s.webConsole.isAllowedOrigin(r, origin) {
+				return false
+			}
+		} else if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+				if !s.webConsole.isAllowedOrigin(r, ref) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {

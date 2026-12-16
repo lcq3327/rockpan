@@ -1,0 +1,23 @@
+# RockPan NAS 无头控制台 Caddy v2 反向代理模板
+# 请将 nas.example.com 替换为你的实际域名，并确保与 ROCKPAN_ALLOWED_HOSTS 一致。
+# 若宿主机直接运行 Caddy（非 Compose 同网络），请将上游改为 127.0.0.1:8731。
+
+nas.example.com {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "same-origin"
+		-Server
+	}
+
+	# 流式只读外链下载与大文件传输关闭响应缓冲
+	reverse_proxy rockpan-core:8731 {
+		flush_interval -1
+		transport http {
+			read_timeout 3600s
+			write_timeout 3600s
+		}
+	}
+}

@@ -8,54 +8,57 @@ import (
 	"github.com/lcq3327/rockpan/core/vfs"
 )
 
-func TestP6RouterContractStubsAuthLockAndExistingRoutes(t *testing.T) {
+func TestP6RouterContractImplementedAuthLockAndExistingRoutes(t *testing.T) {
 	srv, _, v := newS803TestServer(t, func(cfg *Config) {
 		cfg.VFS = vfs.New(vfs.Config{StagingDir: t.TempDir()})
 	})
 
-	// 1. 验证全部 P6 冻结路由均返回 501 not_implemented 与所属任务卡号
-	cases := []struct {
-		method   string
-		path     string
-		wantCard string
+	// 1. 验证原 P6 冻结路由均已摘除 501 桩并按真实实现分发（P6-01～P6-03 全部就位）
+	listEndpoints := []struct {
+		path    string
+		wantKey string
 	}{
-		{http.MethodGet, "/api/sync-pairs", "P6-01"},
-		{http.MethodPost, "/api/sync-pairs", "P6-01"},
-		{http.MethodPatch, "/api/sync-pairs/sp-1", "P6-01"},
-		{http.MethodDelete, "/api/sync-pairs/sp-1", "P6-01"},
-		{http.MethodPost, "/api/sync-pairs/sp-1/dry-run", "P6-01"},
-		{http.MethodPost, "/api/sync-pairs/sp-1/run", "P6-01"},
-		{http.MethodGet, "/api/sync-pairs/sp-1/conflicts", "P6-01"},
-		{http.MethodPost, "/api/sync-pairs/sp-1/conflicts/c-1/resolve", "P6-01"},
-		{http.MethodGet, "/api/offline-cache", "P6-02"},
-		{http.MethodPost, "/api/offline-cache/pin", "P6-02"},
-		{http.MethodPost, "/api/offline-cache/sync", "P6-02"},
-		{http.MethodDelete, "/api/offline-cache/oc-1", "P6-02"},
-		{http.MethodGet, "/api/offline-cache/oc-1/file", "P6-02"},
-		{http.MethodGet, "/api/mobile/photo-backup", "P6-02"},
-		{http.MethodPut, "/api/mobile/photo-backup", "P6-02"},
-		{http.MethodPost, "/api/mobile/photo-backup/run", "P6-02"},
-		{http.MethodGet, "/api/console/status", "P6-03"},
-		{http.MethodGet, "/api/console/shares", "P6-03"},
-		{http.MethodPost, "/api/console/shares", "P6-03"},
-		{http.MethodDelete, "/api/console/shares/csl-1", "P6-03"},
+		{"/api/sync-pairs", "pairs"},
+		{"/api/offline-cache", "items"},
+		{"/api/mobile/photo-backup", "config"},
+		{"/api/console/status", "api_addr"},
+		{"/api/console/shares", "shares"},
+	}
+	for _, ep := range listEndpoints {
+		resp, raw := callS803API(t, srv, http.MethodGet, ep.path, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s 期望 200，实际=%d body=%s", ep.path, resp.StatusCode, string(raw))
+		}
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatalf("GET %s JSON 解析失败: %v", ep.path, err)
+		}
+		if _, ok := body[ep.wantKey]; !ok {
+			t.Fatalf("GET %s 缺少预期字段 %q: %s", ep.path, ep.wantKey, string(raw))
+		}
 	}
 
-	for _, tc := range cases {
-		var body any
-		if tc.method == http.MethodPost || tc.method == http.MethodPatch || tc.method == http.MethodPut {
-			body = map[string]any{}
+	validationEndpoints := []struct {
+		method string
+		path   string
+		body   any
+		want   int
+	}{
+		{http.MethodPost, "/api/sync-pairs", map[string]any{}, http.StatusBadRequest},
+		{http.MethodPost, "/api/sync-pairs/sp-missing/dry-run", nil, http.StatusNotFound},
+		{http.MethodGet, "/api/sync-pairs/sp-missing/conflicts", nil, http.StatusNotFound},
+		{http.MethodPost, "/api/offline-cache/pin", map[string]any{}, http.StatusBadRequest},
+		{http.MethodDelete, "/api/offline-cache/oc-missing", nil, http.StatusNotFound},
+		{http.MethodPost, "/api/console/shares", map[string]any{}, http.StatusBadRequest},
+		{http.MethodDelete, "/api/console/shares/csl-missing", nil, http.StatusNotFound},
+	}
+	for _, tc := range validationEndpoints {
+		resp, raw := callS803API(t, srv, tc.method, tc.path, tc.body)
+		if resp.StatusCode == http.StatusNotImplemented {
+			t.Fatalf("%s %s 仍残留 501 桩: %s", tc.method, tc.path, string(raw))
 		}
-		resp, raw := callS803API(t, srv, tc.method, tc.path, body)
-		if resp.StatusCode != http.StatusNotImplemented {
-			t.Fatalf("%s %s 期望 501，实际=%d body=%s", tc.method, tc.path, resp.StatusCode, string(raw))
-		}
-		var payload map[string]any
-		if err := json.Unmarshal(raw, &payload); err != nil {
-			t.Fatalf("%s %s JSON 解析失败: %v", tc.method, tc.path, err)
-		}
-		if payload["code"] != "not_implemented" || payload["card"] != tc.wantCard {
-			t.Fatalf("%s %s 契约字段异常: %v", tc.method, tc.path, payload)
+		if resp.StatusCode != tc.want {
+			t.Fatalf("%s %s 期望 %d，实际=%d body=%s", tc.method, tc.path, tc.want, resp.StatusCode, string(raw))
 		}
 	}
 
@@ -66,6 +69,8 @@ func TestP6RouterContractStubsAuthLockAndExistingRoutes(t *testing.T) {
 		want   int
 	}{
 		{http.MethodDelete, "/api/sync-pairs", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/api/offline-cache", http.StatusMethodNotAllowed},
+		{http.MethodDelete, "/api/mobile/photo-backup", http.StatusMethodNotAllowed},
 		{http.MethodPost, "/api/console/status", http.StatusMethodNotAllowed},
 		{http.MethodGet, "/api/sync-pairs/sp-1/unknown", http.StatusNotFound},
 		{http.MethodGet, "/api/console/shares/csl-1/extra", http.StatusNotFound},
