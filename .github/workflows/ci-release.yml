@@ -15,11 +15,54 @@ jobs:
   verify-gate:
     name: Seven-Gate Verify & Race Tests
     runs-on: ubuntu-24.04
+    outputs:
+      release_version: ${{ steps.resolve_version.outputs.release_version }}
+      release_tag: ${{ steps.resolve_version.outputs.release_tag }}
+      should_publish: ${{ steps.resolve_version.outputs.should_publish }}
     steps:
       - name: Checkout main repository without public submodule fork
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Resolve release version & auto-publish trigger
+        id: resolve_version
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_VER="$(grep -E "APP_RELEASE_VERSION[[:space:]]*=" ui/src/api/client.ts | head -n1 | sed -E "s/.*['\"]([^'\"]+)['\"].*/\1/")"
+          ANDROID_VER="$(grep -E 'versionName[[:space:]]*=' android/app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ -z "${APP_VER}" ] || [ -z "${ANDROID_VER}" ]; then
+            echo "Failed to resolve APP_RELEASE_VERSION (${APP_VER}) or Android versionName (${ANDROID_VER})" >&2
+            exit 1
+          fi
+          if [ "${APP_VER}" != "v${ANDROID_VER}" ]; then
+            echo "Version mismatch: ui APP_RELEASE_VERSION=${APP_VER} vs android versionName=v${ANDROID_VER}" >&2
+            exit 1
+          fi
+
+          RELEASE_VER="${APP_VER}-ci"
+          RELEASE_TAG=""
+          SHOULD_PUBLISH="false"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            RELEASE_VER="${GITHUB_REF_NAME}"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            SHOULD_PUBLISH="true"
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            if git ls-remote --exit-code --tags origin "refs/tags/${APP_VER}" >/dev/null 2>&1; then
+              echo "Tag ${APP_VER} already exists on origin; keeping CI pre-build version ${RELEASE_VER}"
+            else
+              echo "New release version ${APP_VER} detected on main without existing tag; scheduling GitHub Release"
+              RELEASE_VER="${APP_VER}"
+              RELEASE_TAG="${APP_VER}"
+              SHOULD_PUBLISH="true"
+            fi
+          fi
+
+          echo "release_version=${RELEASE_VER}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "${GITHUB_OUTPUT}"
 
       - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch
         shell: bash
@@ -142,9 +185,8 @@ jobs:
         run: |
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v2.5.0-ci" }
-          go run ./tools/release --sync-patch-summary --build-local-bundles --version $ver --out-dir dist
-          Remove-Item dist/*linux* -Force -ErrorAction SilentlyContinue
+          $ver = "${{ needs.verify-gate.outputs.release_version }}"
+          go run ./tools/release --sync-patch-summary --build-local-bundles --targets windows --version $ver --out-dir dist
 
       - uses: actions/upload-artifact@v4
         with:
@@ -207,12 +249,8 @@ jobs:
         run: |
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
-          VER="v2.5.0-ci"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
-            VER="${GITHUB_REF_NAME}"
-          fi
-          go run ./tools/release --sync-patch-summary --build-local-bundles --version "${VER}" --out-dir dist
-          find dist -maxdepth 1 -name 'RockPan-*-linux-*.zip' ! -name "*linux-${{ matrix.arch }}-*" -delete
+          VER="${{ needs.verify-gate.outputs.release_version }}"
+          go run ./tools/release --sync-patch-summary --build-local-bundles --targets "linux-${{ matrix.arch }}" --version "${VER}" --out-dir dist
 
       - uses: actions/upload-artifact@v4
         with:
@@ -294,10 +332,7 @@ jobs:
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
 
-          VER="v2.5.0-ci"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
-            VER="${GITHUB_REF_NAME}"
-          fi
+          VER="${{ needs.verify-gate.outputs.release_version }}"
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
           NDK_BIN="${SDK_ROOT}/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
@@ -318,10 +353,7 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          VER="v2.5.0-ci"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
-            VER="${GITHUB_REF_NAME}"
-          fi
+          VER="${{ needs.verify-gate.outputs.release_version }}"
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
           APK_OUT="RockPan-${VER}-android-universal.apk"
           if [ -n "${ANDROID_KEYSTORE_B64}" ]; then
@@ -367,8 +399,11 @@ jobs:
 
   publish-release:
     name: Publish Verified AGPL-3.0 Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows-desktop, build-linux-headless, build-android-apk]
+    if: needs.verify-gate.outputs.should_publish == 'true'
+    needs: [verify-gate, build-windows-desktop, build-linux-headless, build-android-apk]
+    concurrency:
+      group: release-${{ needs.verify-gate.outputs.release_tag || github.run_id }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -415,6 +450,9 @@ jobs:
       - name: Create GitHub Release with patch summary
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.verify-gate.outputs.release_tag }}
+          name: RockPan ${{ needs.verify-gate.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
           body_path: patches/SUMMARY.md
           files: |
             release-bundles/*.zip

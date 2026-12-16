@@ -102,6 +102,10 @@ docs: 补充 M2 卡片清单
 **风险**：暂无
 ```
 
+**发版约定（长期生效）**
+- **Windows 发布包纯 GUI**：`RockPan-<ver>-windows-amd64.zip` 仅打包桌面端 `RockPan.exe` 与 7 项 AGPL-3.0 合规文档，严禁包含无头或命令行组件（`rockpan-cli.exe` / `rockpan-core.exe`）；Linux 无头包保留 `rockpan-core` + `rockpan-cli`。
+- **本地版本更新自动触发 GitHub 发版**：每次在 `main` 升级 `APP_RELEASE_VERSION` 与 Android `versionName`/`versionCode` 并提交后，必须通过 `.githooks/post-commit`（`git config --local core.hooksPath .githooks`）或执行 `go run ./tools/release --publish-github --version vX.Y.Z` 原子推送 `main` 与 `vX.Y.Z` 标签至 `origin`，由 `.github/workflows/ci-release.yml` 自动构建三端产物并发布 GitHub Release（严禁仅停留在本地标签）。
+
 ## 6. 每次开工的固定动作
 
 1. **读 `HANDOFF.md`**（若存在且非空骨架）。它是上一个会话（可能是另一个账号/模型）留下的半截活，按其中"下一步"第 1 条开始；与 `git log` 冲突时以 git 实际状态为准

@@ -8,8 +8,83 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
+
+var (
+	sharedMiniOnce sync.Once
+	sharedMiniDir  string
+	sharedMiniBin  string
+	sharedMiniErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if sharedMiniDir != "" {
+		_ = os.RemoveAll(sharedMiniDir)
+	}
+	os.Exit(code)
+}
+
+func sharedMiniBinaryPath(t *testing.T) string {
+	t.Helper()
+	sharedMiniOnce.Do(func() {
+		sharedMiniDir, sharedMiniErr = os.MkdirTemp("", "rockpan-release-minibin-*")
+		if sharedMiniErr != nil {
+			return
+		}
+		srcDir := filepath.Join(sharedMiniDir, "src")
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
+			sharedMiniErr = err
+			return
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module github.com/lcq3327/rockpan\n\ngo 1.26.4\n"), 0o644); err != nil {
+			sharedMiniErr = err
+			return
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+			sharedMiniErr = err
+			return
+		}
+		binName := "rockpan-core"
+		if runtime.GOOS == "windows" {
+			binName = "RockPan.exe"
+		}
+		sharedMiniBin = filepath.Join(sharedMiniDir, binName)
+		if out, err := runCmd(srcDir, nil, resolveGoBinary(), "build", "-o", sharedMiniBin, "."); err != nil {
+			sharedMiniErr = &miniBuildError{err: err, out: out}
+		}
+	})
+	if sharedMiniErr != nil {
+		t.Fatalf("编译测试用微型二进制失败: %v", sharedMiniErr)
+	}
+	return sharedMiniBin
+}
+
+type miniBuildError struct {
+	err error
+	out string
+}
+
+func (e *miniBuildError) Error() string {
+	return e.err.Error() + "\n" + e.out
+}
+
+func createFakeComplianceRepo(t *testing.T, root string) string {
+	t.Helper()
+	fakeRepo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(filepath.Join(fakeRepo, "patches"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 准备最小合规仓库文档。
+	_ = os.WriteFile(filepath.Join(fakeRepo, "LICENSE"), []byte("GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(fakeRepo, "NOTICE"), []byte("RockPan\nLocked Commit Hash: "+upstreamBaseCommit+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(fakeRepo, "THIRD-PARTY-NOTICES.md"), []byte("# Third-Party Notices\n- modernc.org/sqlite (BSD-3-Clause)\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(fakeRepo, "patches", "openlist-rockpan.patch"), []byte("diff --git a/internal/op/storage.go b/internal/op/storage.go\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(fakeRepo, "patches", "SUMMARY.md"), []byte("# Patch Summary\n"), 0o644)
+	return fakeRepo
+}
 
 func TestParseAndGuardUpstreamDiffEnforcesDriverImmutability(t *testing.T) {
 	validDiff := strings.Join([]string{
@@ -33,33 +108,9 @@ func TestParseAndGuardUpstreamDiffEnforcesDriverImmutability(t *testing.T) {
 
 func TestAGPLCompliantBundleBuildAndTamperDetection(t *testing.T) {
 	tmp := t.TempDir()
-	fakeRepo := filepath.Join(tmp, "repo")
-	if err := os.MkdirAll(filepath.Join(fakeRepo, "patches"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// 准备最小合规仓库文档。
-	_ = os.WriteFile(filepath.Join(fakeRepo, "LICENSE"), []byte("GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(fakeRepo, "NOTICE"), []byte("RockPan\nLocked Commit Hash: "+upstreamBaseCommit+"\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(fakeRepo, "THIRD-PARTY-NOTICES.md"), []byte("# Third-Party Notices\n- modernc.org/sqlite (BSD-3-Clause)\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(fakeRepo, "patches", "openlist-rockpan.patch"), []byte("diff --git a/internal/op/storage.go b/internal/op/storage.go\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(fakeRepo, "patches", "SUMMARY.md"), []byte("# Patch Summary\n"), 0o644)
-
-	// 编译一个真实微型 Go 可执行产物，供 ExtractBinarySBOM 读取真实 Go BuildInfo。
-	miniSrcDir := filepath.Join(tmp, "minibin")
-	_ = os.MkdirAll(miniSrcDir, 0o755)
-	_ = os.WriteFile(filepath.Join(miniSrcDir, "go.mod"), []byte("module github.com/lcq3327/rockpan\n\ngo 1.26.4\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(miniSrcDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644)
-
-	binName := "rockpan-core"
-	if runtime.GOOS == "windows" {
-		binName = "RockPan.exe"
-	}
-	binPath := filepath.Join(tmp, binName)
-	goBin := resolveGoBinary()
-	if out, err := runCmd(miniSrcDir, nil, goBin, "build", "-o", binPath, "."); err != nil {
-		t.Fatalf("编译测试用微型二进制失败: %v\n%s", err, out)
-	}
+	fakeRepo := createFakeComplianceRepo(t, tmp)
+	binPath := sharedMiniBinaryPath(t)
+	binName := filepath.Base(binPath)
 
 	goodZip := filepath.Join(tmp, "out", "RockPan-v0.3.0-test.zip")
 	err := BuildCompliantBundle(BundleSpec{
@@ -130,4 +181,119 @@ func cloneZipMutated(t *testing.T, srcZip, dstZip, targetEntry string, flipByte 
 	}
 	_ = zw.Close()
 	_ = outF.Close()
+}
+
+func TestWindowsBundleExcludesHeadlessAndCLI(t *testing.T) {
+	winReadme := buildReadmeTxt("v2.5.0", "windows-amd64", []string{"RockPan.exe"})
+	if !strings.Contains(winReadme, "RockPan.exe") {
+		t.Fatalf("Windows README 必须包含 RockPan.exe 说明，实际:\n%s", winReadme)
+	}
+	if strings.Contains(winReadme, "rockpan-cli") || strings.Contains(winReadme, "rockpan-core") {
+		t.Fatalf("Windows README 不应包含命令行或无头说明，实际:\n%s", winReadme)
+	}
+
+	linuxReadme := buildReadmeTxt("v2.5.0", "linux-amd64-headless", []string{"rockpan-cli", "rockpan-core"})
+	if !strings.Contains(linuxReadme, "rockpan-core") || !strings.Contains(linuxReadme, "rockpan-cli") {
+		t.Fatalf("Linux 无头 README 应同时包含 rockpan-core 与 rockpan-cli 说明，实际:\n%s", linuxReadme)
+	}
+
+	tmp := t.TempDir()
+	fakeRepo := createFakeComplianceRepo(t, tmp)
+	binPath := sharedMiniBinaryPath(t)
+
+	winOnlyZip := filepath.Join(tmp, "out", "RockPan-v2.5.0-windows-amd64.zip")
+	if err := BuildCompliantBundle(BundleSpec{
+		RepoRoot:     fakeRepo,
+		PlatformSlug: "windows-amd64",
+		Version:      "v2.5.0",
+		GitCommit:    "abc123456789",
+		BuildTimeUTC: "2026-12-16T00:00:00Z",
+		Binaries:     map[string]string{"RockPan.exe": binPath},
+		SBOMSource:   binPath,
+		OutZipPath:   winOnlyZip,
+	}); err != nil {
+		t.Fatalf("BuildCompliantBundle(Windows GUI) 失败: %v", err)
+	}
+	if err := VerifyCompliantBundleZip(winOnlyZip); err != nil {
+		t.Fatalf("仅含 RockPan.exe 的 Windows 合规包应通过校验，实际报错: %v", err)
+	}
+
+	for _, forbidden := range []string{"rockpan-cli.exe", "rockpan-core.exe"} {
+		badWinZip := filepath.Join(tmp, "out-bad-"+forbidden, "RockPan-v2.5.0-windows-amd64.zip")
+		if err := BuildCompliantBundle(BundleSpec{
+			RepoRoot:     fakeRepo,
+			PlatformSlug: "windows-amd64",
+			Version:      "v2.5.0",
+			GitCommit:    "abc123456789",
+			BuildTimeUTC: "2026-12-16T00:00:00Z",
+			Binaries: map[string]string{
+				"RockPan.exe": binPath,
+				forbidden:     binPath,
+			},
+			SBOMSource: binPath,
+			OutZipPath: badWinZip,
+		}); err != nil {
+			t.Fatalf("构造违规包失败: %v", err)
+		}
+		if err := VerifyCompliantBundleZip(badWinZip); err == nil {
+			t.Fatalf("Windows 包混入 %s 时必须被 VerifyCompliantBundleZip 拦截", forbidden)
+		}
+	}
+}
+
+func TestParseBundleTargets(t *testing.T) {
+	win, arches, err := parseBundleTargets("all", "windows")
+	if err != nil || !win || len(arches) != 2 || arches[0] != "amd64" || arches[1] != "arm64" {
+		t.Fatalf("all@windows 解析异常: win=%v arches=%v err=%v", win, arches, err)
+	}
+
+	win, arches, err = parseBundleTargets("windows", "windows")
+	if err != nil || !win || len(arches) != 0 {
+		t.Fatalf("windows@windows 解析异常: win=%v arches=%v err=%v", win, arches, err)
+	}
+	if _, _, err := parseBundleTargets("windows", "linux"); err == nil {
+		t.Fatalf("在 Linux 上请求 windows 目标必须报错")
+	}
+
+	win, arches, err = parseBundleTargets("linux-arm64", "windows")
+	if err != nil || win || len(arches) != 1 || arches[0] != "arm64" {
+		t.Fatalf("linux-arm64 解析异常: win=%v arches=%v err=%v", win, arches, err)
+	}
+
+	win, arches, err = parseBundleTargets("windows, linux-amd64", "windows")
+	if err != nil || !win || len(arches) != 1 || arches[0] != "amd64" {
+		t.Fatalf("windows,linux-amd64 解析异常: win=%v arches=%v err=%v", win, arches, err)
+	}
+
+	for _, bad := range []string{"unknown-target", "windows,", ","} {
+		if _, _, err := parseBundleTargets(bad, "windows"); err == nil {
+			t.Fatalf("非法目标 %q 应返回错误", bad)
+		}
+	}
+}
+
+func TestValidateSemverTagAndRepoVersion(t *testing.T) {
+	for _, good := range []string{"v2.5.0", "v2.5.1-rc.1"} {
+		if err := ValidateSemverTag(good); err != nil {
+			t.Fatalf("合法版本 %s 不应报错: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"v2.5.0-ci", "2.5.0", "dev", ""} {
+		if err := ValidateSemverTag(bad); err == nil {
+			t.Fatalf("非法或 CI 版本 %q 应被拦截", bad)
+		}
+	}
+
+	fakeRepo := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(fakeRepo, "ui", "src", "api"), 0o755)
+	_ = os.MkdirAll(filepath.Join(fakeRepo, "android", "app"), 0o755)
+	_ = os.WriteFile(filepath.Join(fakeRepo, "ui", "src", "api", "client.ts"), []byte("export const APP_RELEASE_VERSION = 'v2.5.0'\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(fakeRepo, "android", "app", "build.gradle.kts"), []byte("android {\n  defaultConfig {\n    versionCode = 250\n    versionName = \"2.5.0\"\n  }\n}\n"), 0o644)
+
+	if err := ValidateRepoReleaseVersion(fakeRepo, "v2.5.0"); err != nil {
+		t.Fatalf("一致的版本号应通过校验: %v", err)
+	}
+	if err := ValidateRepoReleaseVersion(fakeRepo, "v2.5.1"); err == nil {
+		t.Fatalf("UI/Android 版本不一致时必须报错拦截")
+	}
 }

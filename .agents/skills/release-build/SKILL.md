@@ -26,6 +26,7 @@ go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$VERSION" `
 - `-H windowsgui` 去掉控制台黑窗，**必须加**
 - `-s -w` 去符号，体积可减 30%
 - 产物验证：双击能起、托盘有图标、关闭后进程退出干净（`Get-Process rockpan` 为空）
+- Windows 正式分发包（`RockPan-<ver>-windows-amd64.zip`）**仅打包 `RockPan.exe` 与 7 项 AGPL-3.0 合规文档**，不包含 `rockpan-cli.exe` 等命令行工具（Linux 无头包保留 `rockpan-core` + `rockpan-cli`）
 
 ## 二、Linux
 
@@ -106,17 +107,34 @@ sha256sum * > SHA256SUMS.txt
 ## 五、发布前检查清单
 
 ```
-[ ] go build ./... && go vet ./... && go test ./... 全绿
+[ ] go build ./... && go vet ./... && go run ./tools/verify 全绿
 [ ] git status 干净，没有未提交改动（-dirty 版本号不允许发布）
 [ ] third_party/ 无改动（git diff --stat third_party/ 为空）
-[ ] LICENSE / NOTICE / SOURCE.txt / SHA256SUMS.txt / sbom 五项齐全
+[ ] LICENSE / NOTICE / SOURCE.txt / SHA256SUMS.txt / sbom.json / README.txt / THIRD-PARTY-NOTICES.md 七项齐全
+[ ] Windows 发布包仅含 RockPan.exe，不含 rockpan-cli.exe / rockpan-core.exe
+[ ] 本地版本更新已配置 .githooks/post-commit 或通过 --publish-github 推送至 origin 触发 GitHub Release
 [ ] 二进制在干净机器上能起（至少在一台没装过开发环境的机器上试一次）
 [ ] 卸载/删除后无残留（注册表项、配置目录、挂载点）
 ```
 
 ## 六、不要做的事
 
+- 不要在 Windows 发布包中打入 `rockpan-cli.exe` / `rockpan-core.exe` 等无头命令行二进制
 - 不要用 `-buildvcs=false` 隐藏版本信息（会破坏 SBOM 可追溯性）
 - 不要为了减小体积去掉 `NOTICE`（许可义务）
 - 不要在 `-dirty` 状态下发版
 - 不要把 `dist/` 提交进 git
+- 不要只打本地 `v*` tag 而不推送至 `origin` 触发 GitHub Release
+
+## 七、一键打包与触发 GitHub 发版
+
+```powershell
+# 1. 构建全平台合规发布包（Windows 仅含 RockPan.exe；Linux 保留 rockpan-core + rockpan-cli）
+go run ./tools/release --sync-patch-summary --build-local-bundles --version v2.5.0 --out-dir dist
+
+# 2. 启用本地版本更新自动触发 GitHub Release（首次克隆执行一次）
+git config --local core.hooksPath .githooks
+
+# 3. 手动推送 main 与标签触发 GitHub Actions Release（.github/workflows/ci-release.yml）
+go run ./tools/release --publish-github --version v2.5.0
+```

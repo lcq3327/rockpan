@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -89,16 +90,21 @@ func main() {
 		outDirFlag     = flag.String("out-dir", "dist", "合规发布包输出目录")
 		syncPatchFlag      = flag.Bool("sync-patch-summary", false, "从 third_party/openlist 生成/更新 patches/SUMMARY.md")
 		buildLocalFlag     = flag.Bool("build-local-bundles", false, "在本机编译并打包 Windows 桌面端与 Linux amd64/arm64 无头端全套合规包")
+		targetsFlag        = flag.String("targets", "all", "配合 --build-local-bundles 指定构建目标（all 或逗号分隔：windows,linux-amd64,linux-arm64）")
 		buildAndroidSOFlag = flag.Bool("build-android-so", false, "编译 Android c-shared 动态库 librockpan.so 并注入版本与私有 OAuth 变量")
 		androidArchFlag    = flag.String("android-arch", "arm64", "Android 目标架构：arm64 | arm | amd64")
 		androidCCFlag      = flag.String("android-cc", "", "Android NDK clang 路径（缺省读取环境变量 CC）")
 		androidOutFlag     = flag.String("android-out", "", "Android librockpan.so 输出路径（默认 android/app/src/main/jniLibs/<abi>/librockpan.so）")
 		oauthEnvFlag       = flag.String("oauth-env", "", "私有 OAuth 注入配置文件路径（默认尝试读取工作区 .env.release，不存在则跳过）")
 		pkgBinFlag         = flag.String("package-binary", "", "将已编译好的单个产物打包为合规 .zip（配合 --platform 与可选 --sbom-binary）")
-		pkgExtraFlag   = flag.String("extra-binary", "", "可选附加二进制路径（如 rockpan-cli）")
-		platformFlag   = flag.String("platform", "", "目标平台标识（如 windows-amd64 / linux-amd64-headless / android-universal）")
-		sbomBinFlag    = flag.String("sbom-binary", "", "当主产物为 APK 时，指定用于提取 Go BuildInfo 的 librockpan.so 路径")
-		verifyZipFlag  = flag.String("verify-zip", "", "对指定 .zip 发布包执行独立 AGPL-3.0 合规完备性与 SHA256 审计")
+		pkgExtraFlag       = flag.String("extra-binary", "", "可选附加二进制路径（如 Linux 端 rockpan-cli）")
+		platformFlag       = flag.String("platform", "", "目标平台标识（如 windows-amd64 / linux-amd64-headless / android-universal）")
+		sbomBinFlag        = flag.String("sbom-binary", "", "当主产物为 APK 时，指定用于提取 Go BuildInfo 的 librockpan.so 路径")
+		verifyZipFlag      = flag.String("verify-zip", "", "对指定 .zip 发布包执行独立 AGPL-3.0 合规完备性与 SHA256 审计")
+		publishGHFlag      = flag.Bool("publish-github", false, "校验版本并推送分支与版本标签至远端以触发 GitHub Release")
+		remoteFlag         = flag.String("remote", "origin", "配合 --publish-github 使用的 Git 远端名")
+		branchFlag         = flag.String("branch", "main", "配合 --publish-github 推送的目标分支名")
+		forceTagFlag       = flag.Bool("force-tag", false, "允许移动尚未推送到远端的本地已有版本标签至当前 HEAD")
 	)
 	flag.Parse()
 
@@ -115,8 +121,8 @@ func main() {
 		return
 	}
 
-	if !*syncPatchFlag && !*buildLocalFlag && !*buildAndroidSOFlag && *pkgBinFlag == "" {
-		fatalf("请至少指定一项操作：--sync-patch-summary、--build-local-bundles、--build-android-so、--package-binary 或 --verify-zip")
+	if !*syncPatchFlag && !*buildLocalFlag && !*buildAndroidSOFlag && *pkgBinFlag == "" && !*publishGHFlag {
+		fatalf("请至少指定一项操作：--sync-patch-summary、--build-local-bundles、--build-android-so、--package-binary、--verify-zip 或 --publish-github")
 	}
 
 	var oauthCfg OAuthBuildConfig
@@ -191,7 +197,7 @@ func main() {
 	}
 
 	if *buildLocalFlag {
-		zips, err := buildStandardLocalBundles(absRoot, outDir, *versionFlag, commit, builtUTC, oauthCfg)
+		zips, err := buildStandardLocalBundles(absRoot, outDir, *versionFlag, commit, builtUTC, *targetsFlag, oauthCfg)
 		if err != nil {
 			fatalf("构建本地多平台合规包失败: %v", err)
 		}
@@ -219,6 +225,12 @@ func main() {
 			fmt.Printf("| `%s` | %.2f MiB | ✅ 7 项义务文件与 SHA256 全部通过 |\n", filepath.Base(zp), mib)
 		}
 		fmt.Printf("顶层校验清单: %s\n", sumFile)
+	}
+
+	if *publishGHFlag {
+		if err := PublishGitHubRelease(absRoot, *versionFlag, *remoteFlag, *branchFlag, *forceTagFlag); err != nil {
+			fatalf("触发 GitHub Release 失败: %v", err)
+		}
 	}
 }
 
@@ -409,7 +421,53 @@ func redactBuildSecrets(text string, oauth OAuthBuildConfig) string {
 	return res
 }
 
-func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC string, oauth OAuthBuildConfig) ([]string, error) {
+func parseBundleTargets(raw, hostGOOS string) (buildWindows bool, linuxArches []string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "all") {
+		return hostGOOS == "windows", []string{"amd64", "arm64"}, nil
+	}
+
+	var wantAMD64, wantARM64 bool
+	for _, tokenPart := range strings.Split(trimmed, ",") {
+		part := strings.ToLower(strings.TrimSpace(tokenPart))
+		if part == "" {
+			return false, nil, fmt.Errorf("构建目标参数 %q 包含空项", raw)
+		}
+		switch part {
+		case "windows", "windows-amd64":
+			if hostGOOS != "windows" {
+				return false, nil, fmt.Errorf("目标 %q 需要在 Windows 宿主机下编译 WebView2 CGO（当前宿主机：%s）", part, hostGOOS)
+			}
+			buildWindows = true
+		case "linux", "linux-all":
+			wantAMD64 = true
+			wantARM64 = true
+		case "linux-amd64", "linux-amd64-headless":
+			wantAMD64 = true
+		case "linux-arm64", "linux-arm64-headless":
+			wantARM64 = true
+		default:
+			return false, nil, fmt.Errorf("未知的构建目标 %q（可选：all、windows、linux、linux-amd64、linux-arm64）", part)
+		}
+	}
+	if wantAMD64 {
+		linuxArches = append(linuxArches, "amd64")
+	}
+	if wantARM64 {
+		linuxArches = append(linuxArches, "arm64")
+	}
+	if !buildWindows && len(linuxArches) == 0 {
+		return false, nil, errors.New("构建目标不能为空")
+	}
+	return buildWindows, linuxArches, nil
+}
+
+func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC, targetsRaw string, oauth OAuthBuildConfig) ([]string, error) {
+	buildWindows, linuxArches, err := parseBundleTargets(targetsRaw, runtime.GOOS)
+	if err != nil {
+		return nil, err
+	}
+
 	goBin := resolveGoBinary()
 	tmpBuild, err := os.MkdirTemp("", "rockpan-release-stage-*")
 	if err != nil {
@@ -421,15 +479,11 @@ func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC string, o
 
 	var builtZips []string
 
-	// 1. 当前宿主机为 Windows 时构建桌面端单文件 WebView2 包（含 RockPan.exe + rockpan-cli.exe）。
-	if runtime.GOOS == "windows" {
+	// 1. 构建 Windows 桌面端单文件 WebView2 包（仅含桌面 GUI RockPan.exe，不附带无头命令行组件）。
+	if buildWindows {
 		winExe := filepath.Join(tmpBuild, "RockPan.exe")
-		winCLI := filepath.Join(tmpBuild, "rockpan-cli.exe")
 		if out, err := runCmd(repoRoot, []string{"CGO_ENABLED=1"}, goBin, "build", "-trimpath", "-ldflags", "-H=windowsgui "+baseLD, "-o", winExe, "./cmd/rockpan"); err != nil {
 			return nil, fmt.Errorf("编译 Windows RockPan.exe 失败: %v\n%s", err, redactBuildSecrets(out, oauth))
-		}
-		if out, err := runCmd(repoRoot, []string{"CGO_ENABLED=0"}, goBin, "build", "-trimpath", "-ldflags", baseLD, "-o", winCLI, "./cmd/rockpan-cli"); err != nil {
-			return nil, fmt.Errorf("编译 Windows rockpan-cli.exe 失败: %v\n%s", err, redactBuildSecrets(out, oauth))
 		}
 
 		// 发布前执行无窗口全栈冒烟验证（@release 铁律）。
@@ -446,8 +500,7 @@ func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC string, o
 			GitCommit:    commit,
 			BuildTimeUTC: builtUTC,
 			Binaries: map[string]string{
-				"RockPan.exe":     winExe,
-				"rockpan-cli.exe": winCLI,
+				"RockPan.exe": winExe,
 			},
 			SBOMSource: winExe,
 			OutZipPath: winZip,
@@ -462,7 +515,7 @@ func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC string, o
 	}
 
 	// 2. 构建 Linux amd64 与 arm64 纯静态无头核心发布包（NAS / Docker / systemd 通用）。
-	for _, arch := range []string{"amd64", "arm64"} {
+	for _, arch := range linuxArches {
 		coreBin := filepath.Join(tmpBuild, "rockpan-core-linux-"+arch)
 		cliBin := filepath.Join(tmpBuild, "rockpan-cli-linux-"+arch)
 		env := []string{"CGO_ENABLED=0", "GOOS=linux", "GOARCH=" + arch}
@@ -903,9 +956,13 @@ func VerifyCompliantBundleZip(zipPath string) error {
 	}
 
 	binaryCount := 0
+	isWinBundle := isWindowsBundleZip(zipPath)
 	for name, content := range entries {
 		if name == "SHA256SUMS.txt" {
 			continue
+		}
+		if isWinBundle && isForbiddenWindowsBinary(name) {
+			return fmt.Errorf("Windows 发布包禁止包含无头或命令行组件: %s", name)
 		}
 		wantHex, exists := recordedHashes[name]
 		if !exists {
@@ -929,6 +986,20 @@ func VerifyCompliantBundleZip(zipPath string) error {
 		return errors.New("发布归档内未包含任何可执行产物文件")
 	}
 	return nil
+}
+
+func isWindowsBundleZip(zipPath string) bool {
+	return strings.Contains(strings.ToLower(filepath.Base(zipPath)), "windows")
+}
+
+func isForbiddenWindowsBinary(entryName string) bool {
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(entryName, "\\", "/")))
+	switch base {
+	case "rockpan-cli.exe", "rockpan-cli", "rockpan-core.exe", "rockpan-core":
+		return true
+	default:
+		return false
+	}
 }
 
 func isDocOrPatchPath(name string) bool {
@@ -967,14 +1038,44 @@ func buildSourceTxt(version, commit, platformSlug, patchSHA256 string) string {
 }
 
 func buildReadmeTxt(version, platformSlug string, binaries []string) string {
+	var hasWinGUI, hasLinuxCore, hasCLI, hasAPK bool
+	for _, bin := range binaries {
+		base := strings.ToLower(filepath.Base(strings.ReplaceAll(bin, "\\", "/")))
+		switch {
+		case base == "rockpan.exe":
+			hasWinGUI = true
+		case base == "rockpan-core":
+			hasLinuxCore = true
+		case base == "rockpan-cli" || base == "rockpan-cli.exe":
+			hasCLI = true
+		case strings.HasSuffix(base, ".apk"):
+			hasAPK = true
+		}
+	}
+
+	var quickLines []string
+	if hasWinGUI {
+		quickLines = append(quickLines, "- Windows 桌面版：直接双击运行 RockPan.exe（默认仅监听本机 127.0.0.1:8730，无需管理员权限）。")
+	}
+	if hasLinuxCore {
+		quickLines = append(quickLines, "- Linux 无头版：执行 ./rockpan-core --data-dir ~/.local/share/rockpan（或挂载 FUSE：--mount /mnt/rockpan）。")
+	}
+	if hasCLI {
+		quickLines = append(quickLines, "- 命令行辅助工具：运行 rockpan-cli --help 查看加密建号与诊断子命令。")
+	}
+	if hasAPK {
+		quickLines = append(quickLines, "- Android 客户端：在手机上安装归档内 APK 文件，启用系统“文件”应用中的 RockPan SAF 文档提供程序。")
+	}
+	if len(quickLines) == 0 {
+		quickLines = append(quickLines, "- 请运行归档内的可执行程序启动 RockPan。")
+	}
+
 	return fmt.Sprintf(`RockPan %s (%s) — 快速使用说明
 
 包含可执行组件：%s
 
 【快速启动】
-- Windows 桌面版：直接双击运行 RockPan.exe（默认仅监听本机 127.0.0.1:8730，无需管理员权限）。
-- Linux 无头版：执行 ./rockpan-core --data-dir ~/.local/share/rockpan（或挂载 FUSE：--mount /mnt/rockpan）。
-- 命令行辅助工具：运行 rockpan-cli --help 查看加密建号与诊断子命令。
+%s
 
 【隐私与安全承诺】
 - 所有网盘登录凭据均在本机经 Argon2id + 系统硬件密钥（DPAPI / Keystore / 0600 Keyfile）+ AES-256-GCM(AAD) 加密存储，SQLite 零明文落盘。
@@ -983,7 +1084,128 @@ func buildReadmeTxt(version, platformSlug string, binaries []string) string {
 【开源合规】
 本软件遵循 GNU AGPL-3.0 协议分发。您拥有运行、研究、修改及再分发本软件的完整自由；
 完整对应源码地址、上游修改说明及依赖物料清单请分别查阅同目录下的 SOURCE.txt、NOTICE、THIRD-PARTY-NOTICES.md 与 sbom.json。
-`, version, platformSlug, strings.Join(binaries, ", "))
+`, version, platformSlug, strings.Join(binaries, ", "), strings.Join(quickLines, "\n"))
+}
+
+var (
+	reSemverTag      = regexp.MustCompile(`^v\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$`)
+	reUIReleaseVer   = regexp.MustCompile(`APP_RELEASE_VERSION\s*=\s*['"]([^'"]+)['"]`)
+	reAndroidVerName = regexp.MustCompile(`versionName\s*=\s*"([^"]+)"`)
+)
+
+// ValidateSemverTag 校验正式发布版本标签格式，并拒绝仅用于 CI 预构建的 -ci 后缀。
+func ValidateSemverTag(version string) error {
+	v := strings.TrimSpace(version)
+	if !reSemverTag.MatchString(v) {
+		return fmt.Errorf("版本号 %q 格式非法，必须形如 vX.Y.Z（如 v2.5.0）", version)
+	}
+	if strings.HasSuffix(strings.ToLower(v), "-ci") {
+		return fmt.Errorf("版本号 %q 仅用于 CI 预构建，禁止作为正式发布标签", version)
+	}
+	return nil
+}
+
+// ValidateRepoReleaseVersion 校验仓库内 UI 与 Android 声明版本号与待发布标签一致。
+func ValidateRepoReleaseVersion(repoRoot, version string) error {
+	v := strings.TrimSpace(version)
+	uiClientPath := filepath.Join(repoRoot, "ui", "src", "api", "client.ts")
+	if raw, err := os.ReadFile(uiClientPath); err == nil {
+		m := reUIReleaseVer.FindStringSubmatch(string(raw))
+		if len(m) < 2 {
+			return fmt.Errorf("无法在 %s 中解析 APP_RELEASE_VERSION", uiClientPath)
+		}
+		if strings.TrimSpace(m[1]) != v {
+			return fmt.Errorf("UI 版本号 (%s) 与待发布标签 (%s) 不一致，请先同步更新 %s", m[1], v, uiClientPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	gradlePath := filepath.Join(repoRoot, "android", "app", "build.gradle.kts")
+	if raw, err := os.ReadFile(gradlePath); err == nil {
+		m := reAndroidVerName.FindStringSubmatch(string(raw))
+		if len(m) < 2 {
+			return fmt.Errorf("无法在 %s 中解析 Android versionName", gradlePath)
+		}
+		androidTag := "v" + strings.TrimSpace(m[1])
+		if androidTag != v {
+			return fmt.Errorf("Android 版本号 (%s) 与待发布标签 (%s) 不一致，请先同步更新 %s", m[1], v, gradlePath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// PublishGitHubRelease 校验版本、清理状态与标签归属，原子推送分支与版本标签至远端以触发 GitHub Release。
+func PublishGitHubRelease(repoRoot, version, remote, branch string, forceTag bool) error {
+	ver := strings.TrimSpace(version)
+	remote = strings.TrimSpace(remote)
+	branch = strings.TrimSpace(branch)
+	if remote == "" {
+		remote = "origin"
+	}
+	if branch == "" {
+		branch = "main"
+	}
+
+	if err := ValidateSemverTag(ver); err != nil {
+		return err
+	}
+	if err := ValidateRepoReleaseVersion(repoRoot, ver); err != nil {
+		return err
+	}
+	if out, err := runCmd(repoRoot, nil, "git", "diff", "--quiet"); err != nil {
+		return fmt.Errorf("工作区存在未暂存修改，请先提交后再发布: %v\n%s", err, out)
+	}
+	if out, err := runCmd(repoRoot, nil, "git", "diff", "--cached", "--quiet"); err != nil {
+		return fmt.Errorf("暂存区存在未提交修改，请先提交后再发布: %v\n%s", err, out)
+	}
+
+	headOut, err := runCmd(repoRoot, nil, "git", "rev-parse", "HEAD")
+	if err != nil {
+		return fmt.Errorf("获取当前 Git HEAD 失败: %v\n%s", err, headOut)
+	}
+	headSHA := strings.TrimSpace(headOut)
+
+	noPromptEnv := []string{"GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never"}
+	tagCommitOut, tagErr := runCmd(repoRoot, nil, "git", "rev-list", "-n", "1", ver)
+	if tagErr != nil {
+		if out, err := runCmd(repoRoot, nil, "git", "tag", "-a", ver, "-m", "Release "+ver); err != nil {
+			return fmt.Errorf("创建本地版本标签 %s 失败: %v\n%s", ver, err, out)
+		}
+	} else if strings.TrimSpace(tagCommitOut) != headSHA {
+		if !forceTag {
+			return fmt.Errorf("本地标签 %s 当前指向 %s（非 HEAD %s）；若确认该标签尚未推送到 %s，请追加 --force-tag", ver, strings.TrimSpace(tagCommitOut), headSHA, remote)
+		}
+		lsOut, lsErr := runCmd(repoRoot, noPromptEnv, "git", "-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=15", "ls-remote", "--exit-code", "--tags", remote, "refs/tags/"+ver)
+		if lsErr == nil {
+			return fmt.Errorf("远端 %s 已存在标签 %s，禁止使用 --force-tag 覆盖已发布标签，请升级版本号", remote, ver)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(lsErr, &exitErr) || exitErr.ExitCode() != 2 {
+			return fmt.Errorf("无法确认远端 %s 是否已存在标签 %s（停止强改本地标签）: %v\n%s", remote, ver, lsErr, lsOut)
+		}
+		if out, err := runCmd(repoRoot, nil, "git", "tag", "-f", "-a", ver, "-m", "Release "+ver); err != nil {
+			return fmt.Errorf("更新本地标签 %s 失败: %v\n%s", ver, err, out)
+		}
+	}
+
+	pushArgs := []string{
+		"-c", "http.lowSpeedLimit=1",
+		"-c", "http.lowSpeedTime=20",
+		"push", "--atomic", remote,
+		"HEAD:refs/heads/" + branch,
+		"refs/tags/" + ver,
+	}
+	if out, err := runCmd(repoRoot, noPromptEnv, "git", pushArgs...); err != nil {
+		return fmt.Errorf("推送分支 %s 与标签 %s 至 %s 失败: %v\n%s", branch, ver, remote, err, out)
+	}
+
+	fmt.Printf("🚀 已推送 %s 与标签 %s 至 %s，已触发 GitHub Actions 自动构建与 Release 发布\n", branch, ver, remote)
+	fmt.Printf("   - Actions 流水线: %s/actions\n", mainSourceRepoURL)
+	fmt.Printf("   - GitHub Release: %s/releases/tag/%s\n", mainSourceRepoURL, ver)
+	return nil
 }
 
 func writeTopLevelSums(outDir string, zipPaths []string) (string, error) {

@@ -112,9 +112,27 @@ cd android && gradle assembleRelease
 发布给任何用户的二进制归档都必须通过 `tools/release` 自动附带 `LICENSE`、`NOTICE`、`THIRD-PARTY-NOTICES.md`、`SOURCE.txt`、`README.txt`、`sbom.json` 与 `SHA256SUMS.txt`：
 
 ```powershell
-# 同步 patches/SUMMARY.md 并在 dist/ 生成并校验合规发布包
-go run ./tools/release --sync-patch-summary --build-local-bundles --version v0.3.0 --out-dir dist
+# 同步 patches/SUMMARY.md 并在 dist/ 生成并校验合规发布包（Windows 仅打包 RockPan.exe，不含 rockpan-cli.exe；Linux 含 rockpan-core + rockpan-cli）
+go run ./tools/release --sync-patch-summary --build-local-bundles --version v2.5.0 --out-dir dist
 
-# 运行跨平台六项门禁验收
+# 按平台筛选构建（如仅构建 Windows 桌面端或 Linux arm64 无头端）
+go run ./tools/release --sync-patch-summary --build-local-bundles --targets windows --version v2.5.0 --out-dir dist
+
+# 运行跨平台七项门禁验收
 go run ./tools/verify
 ```
+
+## 6. 本地版本更新自动触发 GitHub Release
+
+仓库内置 `.githooks/post-commit` 与 GitHub Actions（`.github/workflows/ci-release.yml`）联动机制：
+
+1. **首次克隆后在本机启用仓库 Git Hook**（只需执行一次）：
+   ```bash
+   git config --local core.hooksPath .githooks
+   ```
+2. **本地版本更新即自动发版**：当在 `main` 分支提交升级 `ui/src/api/client.ts`（`APP_RELEASE_VERSION`）与 `android/app/build.gradle.kts`（`versionName`/`versionCode`）的 commit 时，`post-commit` 会自动校验版本一致性、创建对应 `vX.Y.Z` 附注标签并将 `main` 与标签原子推送至 `origin`，直接触发 GitHub Release 全平台构建与发布。
+3. **手动补推或按需发版**（如离线提交后补推，或首次发布已有版本）：
+   ```bash
+   go run ./tools/release --publish-github --version v2.5.0
+   ```
+   > `.github/workflows/ci-release.yml` 同时支持在仅推送包含未发布版本号的 `main` 提交或推送 `v*` 标签时自动完成 `publish-release`。

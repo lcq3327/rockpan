@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${CI:-}" = "true" ] || [ "${ROCKPAN_SKIP_AUTO_RELEASE:-0}" = "1" ]; then
+  exit 0
+fi
+
+BRANCH="$(git symbolic-ref --short -q HEAD 2>/dev/null || true)"
+if [ "${BRANCH}" != "main" ]; then
+  exit 0
+fi
+
+if ! git rev-parse --verify -q HEAD~1 >/dev/null 2>&1; then
+  exit 0
+fi
+
+extract_ui_ver() {
+  local rev="$1"
+  git show "${rev}:ui/src/api/client.ts" 2>/dev/null \
+    | grep -E "APP_RELEASE_VERSION[[:space:]]*=" \
+    | head -n1 \
+    | sed -E "s/.*['\"]([^'\"]+)['\"].*/\1/" || true
+}
+
+extract_android_ver() {
+  local rev="$1"
+  git show "${rev}:android/app/build.gradle.kts" 2>/dev/null \
+    | grep -E "versionName[[:space:]]*=" \
+    | head -n1 \
+    | sed -E 's/.*"([^"]+)".*/\1/' || true
+}
+
+CUR_VER="$(extract_ui_ver HEAD)"
+PREV_VER="$(extract_ui_ver HEAD~1)"
+
+if [ -z "${CUR_VER}" ] || [ "${CUR_VER}" = "${PREV_VER}" ]; then
+  exit 0
+fi
+
+ANDROID_VER="$(extract_android_ver HEAD)"
+if [ -n "${ANDROID_VER}" ] && [ "${CUR_VER}" != "v${ANDROID_VER}" ]; then
+  echo "[rockpan-release-hook] 警告：ui 版本 (${CUR_VER}) 与 android versionName (v${ANDROID_VER}) 不一致，已跳过自动发版。" >&2
+  exit 0
+fi
+
+if ! [[ "${CUR_VER}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+  echo "[rockpan-release-hook] 警告：版本号 ${CUR_VER} 格式非法，已跳过自动发版。" >&2
+  exit 0
+fi
+
+if ! git rev-parse --verify -q "refs/tags/${CUR_VER}" >/dev/null 2>&1; then
+  git tag -a "${CUR_VER}" -m "Release ${CUR_VER}"
+fi
+
+echo "[rockpan-release-hook] 检测到版本更新 ${PREV_VER:-none} -> ${CUR_VER}，正在推送 main 与标签至 origin 触发 GitHub Release..."
+if ! GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=20 push --atomic origin "HEAD:refs/heads/main" "refs/tags/${CUR_VER}"; then
+  echo "[rockpan-release-hook] 警告：自动推送至 GitHub 失败（可稍后手动执行：go run ./tools/release --publish-github --version ${CUR_VER}）。" >&2
+  exit 0
+fi

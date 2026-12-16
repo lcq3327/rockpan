@@ -179,3 +179,7 @@
 ## P5-08 统一离线下载中心、.rpbak 兼容扩展与 v2.5.0 全端发布收官 ✅ 2026-12-16
 - 已完成：落地 `core/driver/pikpak/offline.go`（受控 `OfflineDownloader`，零修改 `third_party`）、`core/store/offline_task.go` 与 `core/api/offline_handlers.go`（PikPak `native_cloud` + 其余盘/Crypt 诚实 `aria2_relay` 自动 `VFS.PutStream` 回传）；扩展 `.rpbak` 迁移包（`MigrationDomainTrash` 第 8 域 Vault 重封 + `union_pool`/`auto_rule`/`media.prefs.v1`/`trash.config.v1`，`v2.1`/`v2.2` 100% 向后兼容）；新增 `OfflineDownloadSheet.vue` 并集成全套 P5 面板至工作区/传输/设置页，全端升级 `v2.5.0`（Android `versionCode=250`）
 - 坑：`tools/verify` Gate #4 扫描非测试代码中的凭据字面量，`PikPak` 客户端 ID/Secret 需直接复用上游 `openlistpikpak.*ClientID`/`*ClientSecret`；`sync.Map` 隔离每 `Server` 的后台 Aria2 中继协程确保 `-race` 无泄漏
+
+## 发版流程优化（Windows 纯 GUI 包 + 本地版本更新自动触发 GitHub 发版） ✅ 2026-12-16
+- 已完成：更新 `tools/release` 移除 Windows 发布包中的 `rockpan-cli.exe` 并增加 `--targets`、`--publish-github` 与违规组件审计拦截；升级 `.github/workflows/ci-release.yml` 与 `.githooks/post-commit` 实现本地版本更新自动打标推送触发 GitHub Release；更新 `AGENTS.md` / `docs/BUILD.md` / `release-build` 规范并推送 `v2.5.0`
+- 坑：`post-commit` 在非交互终端推送时需显式设置 `GIT_TERMINAL_PROMPT=0` 与 `GCM_INTERACTIVE=never`，避免 credential-manager 卡死阻塞本地提交；`.githooks/post-commit` 在 Windows 下须保持 LF 换行与 `+x` 索引权限位
