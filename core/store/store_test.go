@@ -663,3 +663,85 @@ func TestMigrationV7P5CollabAuto(t *testing.T) {
 		}
 	}
 }
+
+func TestMigration008P6SyncMobileNASIdempotentAndFKs(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v8.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 验证连续重复 Migrate 3 次完全幂等且 schema_version 包含版本 8
+	for i := 0; i < 3; i++ {
+		if mErr := st.Migrate(ctx); mErr != nil {
+			t.Fatalf("重复 Migrate #%d 失败: %v", i+1, mErr)
+		}
+	}
+	var verCount int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_version WHERE version = 8;`).Scan(&verCount); qErr != nil || verCount != 1 {
+		t.Fatalf("schema_version 缺少版本 8: count=%d err=%v", verCount, qErr)
+	}
+
+	// 2. 插入基础账号并向 6 张 P6 新表写入合法记录
+	acc := Account{ID: "acc-v8", Driver: "BaiduNetdisk", Label: "P6测试账号", PrimaryDriver: "BaiduNetdisk"}
+	if sErr := st.SaveAccountWithCredential(ctx, acc, Credential{
+		AccountID: acc.ID,
+		Cipher:    []byte{1, 2, 3},
+		Nonce:     []byte("123456789012"),
+	}); sErr != nil {
+		t.Fatalf("SaveAccountWithCredential 失败: %v", sErr)
+	}
+
+	now := int64(1798000000)
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO sync_pair (id, name, local_dir, account_id, remote_dir, device_id, conflict_policy, delete_policy, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"sp-1", "Obsidian笔记双向同步", `D:\Vault`, acc.ID, "/Obsidian", "win-pc-01", SyncConflictPolicyKeepBoth, SyncDeletePolicyTrashOnly, now, now); err != nil {
+		t.Fatalf("插入 sync_pair 失败: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO sync_state (pair_id, rel_path, is_dir, base_size, base_local_mtime, base_remote_mtime, base_hash, last_action, updated_at) VALUES (?, ?, 0, 512, ?, ?, 'sha256:abcd', 'pull', ?)`,
+		"sp-1", "daily/2026-12-17.md", now, now, now); err != nil {
+		t.Fatalf("插入 sync_state 失败: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO sync_conflict (id, pair_id, rel_path, conflict_path, side, reason, resolved, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+		"sc-1", "sp-1", "daily/2026-12-17.md", "daily/2026-12-17.conflict-win-20261217.md", SyncConflictSideBoth, "both_modified", now); err != nil {
+		t.Fatalf("插入 sync_conflict 失败: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO offline_cache_item (id, account_id, vfs_path, local_cache_path, size_bytes, remote_mtime, status, pinned, last_accessed_at, updated_at) VALUES (?, ?, ?, ?, 2048, ?, ?, 1, ?, ?)`,
+		"oc-1", acc.ID, "/baidu/book.pdf", "/tmp/cache/oc-1.bin", now, OfflineCacheStatusCached, now, now); err != nil {
+		t.Fatalf("插入 offline_cache_item 失败: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO mobile_photo_backup (id, account_id, target_dir, source_dirs_json, wifi_only, charging_only, battery_min_pct, interval_min, enabled, updated_at) VALUES (?, ?, ?, ?, 1, 1, 25, 60, 1, ?)`,
+		"mpb-1", acc.ID, "/相册备份", `["DCIM/Camera","Pictures/Screenshots"]`, now); err != nil {
+		t.Fatalf("插入 mobile_photo_backup 失败: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO console_share_link (id, share_key_hash, account_id, vfs_path, title, is_dir, has_pass, pass_hash, expires_at, max_downloads, enabled, created_at) VALUES (?, ?, ?, ?, ?, 0, 1, 'argon2id$demo', ?, 10, 1, ?)`,
+		"csl-1", "sha256-share-key-1", acc.ID, "/baidu/report.pdf", "项目周报", now+86400, now); err != nil {
+		t.Fatalf("插入 console_share_link 失败: %v", err)
+	}
+
+	// 3. 验证 CHECK 约束拦截非法策略枚举值
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO sync_pair (id, name, local_dir, account_id, remote_dir, conflict_policy, created_at, updated_at) VALUES ('bad-sp', 'bad', '/tmp', ?, '/r', 'overwrite_silently', ?, ?)`, acc.ID, now, now); err == nil {
+		t.Fatalf("期望 sync_pair CHECK 拦截非法 conflict_policy，但实际写入成功")
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO sync_pair (id, name, local_dir, account_id, remote_dir, delete_policy, created_at, updated_at) VALUES ('bad-del', 'bad', '/tmp', ?, '/r', 'wipe_all', ?, ?)`, acc.ID, now, now); err == nil {
+		t.Fatalf("期望 sync_pair CHECK 拦截非法 delete_policy，但实际写入成功")
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO offline_cache_item (id, account_id, vfs_path, local_cache_path, status, updated_at) VALUES ('bad-oc', ?, '/a', '/b', 'corrupted', ?)`, acc.ID, now); err == nil {
+		t.Fatalf("期望 offline_cache_item CHECK 拦截非法 status，但实际写入成功")
+	}
+
+	// 4. 验证删除账号时外键 ON DELETE CASCADE 自动级联清理全部 6 张 P6 表
+	if err := st.DeleteAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("DeleteAccount 失败: %v", err)
+	}
+	for _, table := range []string{"sync_pair", "sync_state", "sync_conflict", "offline_cache_item", "mobile_photo_backup", "console_share_link"} {
+		var cnt int
+		if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&cnt); err != nil {
+			t.Fatalf("查询 %s 失败: %v", table, err)
+		}
+		if cnt != 0 {
+			t.Fatalf("期望账号删除后 %s 级联清空，实际残留 %d 条", table, cnt)
+		}
+	}
+}

@@ -3,15 +3,15 @@
 > 规则：**每完成一张卡，在文件末尾追加一节**，只写三行——已完成 / 未完成 / 踩的坑。
 > 第三行最重要，它是下一轮 agent 最需要的知识。
 > 不要在这里贴代码，不要写长文。超过 200 行时把旧内容归档到 `docs/progress-archive.md`。
-> 早期归档（`M0-01`～`S5-03`）：见 `docs/progress-archive.md`。
+> 早期归档（`M0-01`～`S7-05`）：见 `docs/progress-archive.md`。
 
 ---
 
 ## 当前状态
 
-- 阶段：P5（V2.5 文件整理生产力、影音相册与自动化多盘协同）全部完工并修复 `PROPFIND` 性能发布 `v2.5.1`；P6 方向待确认
-- 已完成卡片与里程碑：55 张切片卡（M0-01～S8-05）+ V2.3/P3/P4-M1～M3（`v2.4.0`）+ P5 全量 9 张卡（`P5-00`～`P5-08`）+ 发版流程优化
-- 待开发卡片：0（待确认 P6 方向或开启切片 9）
+- 阶段：P6（V2.6 方向 B 受控双向同步 + 方向 D 深度移动化与 NAS/Docker 无头控制台）契约冻结完成（`P6-00` ✅），准备开启 Wave 1 三路并行（`P6-01` ∥ `P6-02` ∥ `P6-03`）
+- 已完成卡片与里程碑：64 张卡片（M0-01～S8-05 + V2.3/P3/P4-M1～M3 + P5 全量 `P5-00`～`P5-08`，`v2.5.1`）+ `P6-00`
+- 待开发卡片：4（`P6-01`～`P6-04`）
 - 进行中：无
 - 阻塞：无
 
@@ -27,66 +27,6 @@
 ```
 
 ---
-
-## S6-00 切片 6（V2.0）消费级重塑架构定稿（D-018）与五张任务卡拆解 ✅ 2026-12-09
-- 已完成：锁定决策 `D-018`（100% 复用已过 `-race` 的 Go 底层读写内核、五大主力盘优先梯队、`.env.release` 构建期 `-ldflags` 注入私有 OAuth、WebView2 原生 `CookieManager` 捕获、访达式三栏「一盘一实体」与 4-Tab 移动端、静默体检及单盘「私密保险箱」），并新建含 ASCII 线框图与登录流程的 `docs/slice-6-plan.md` 与 `docs/cards/S6-00.md`～`S6-05.md`
-- 未完成：`S6-01`～`S6-05` 待按序逐卡在新对话中执行（可发送 `/card S6-01` 启动；`S6-02` 若引入第三方 MIT WebView2 COM 库、`S6-05` 删除废弃 `.vue` 前均需先经用户确认）
-- 坑：根目录 `.gitignore` 已将 `.env.*` 全部忽略，若将公开环境变量模板命名为根目录 `.env.release.example` 会无法被 `git add`，因此公开示例模板固定放 `deploy/oauth-release.env.example` 而本地真实私有配置放根目录 `.env.release`
-
-## S6-01 私有 OAuth 构建期注入 + 自动代理侦测 + 百度/Google 单步直登 ✅ 2026-12-13
-- 已完成：零新依赖、零 schema 变更落地 `core/auth/{oauth_defaults,proxy_detect,auth_test}.go`（`-ldflags -X` 注入变量默认全空、Cloudflare Worker HTTPS 与 D-010/SSRF 校验、`CurrentCapabilities` 0 字节 secret 暴露、250ms 并行代理探测 `<300ms` 含协议握手与环境变量账密剥离）；新建 `deploy/oauth-release.env.example`、`deploy/oauth-worker/worker.js` 与 `docs/OAUTH_SETUP.md`；扩展 `tools/release/main.go`（`--oauth-env` 与 `--build-android-so` 自动注入并遮罩输出且不入 `sbom.json`）；升级 `core/api/{server,qr_sessions,auth_channels,server_test}.go`（`GET /api/proxy/detect`、`GET /api/auth/capabilities`、百度注入直出设备码二维码、Google 自动探测代理+回环自动关窗及 Worker `/renew` 模式，未注入时平滑降级）
-- 未完成：WebView2 原生 Cookie/响应捕获引擎与单步添加网盘向导待 `S6-02` 承接
-- 坑：① `tools/verify` 对非测试 Go/JS 文件按 `(?i)\b[A-Za-z0-9_]*(token|cookie|password|secret|api_key)[A-Za-z0-9_]*\s*[:=]\s*"[^"\s$]{12,}"` 扫描硬编码风险，存放诸如 OAuth 端点 URL 的常量/变量名不可含 `token`/`secret` 等词缀且 JS 内建端点应使用单引号；② Worker 模式换码写入 `api_url_address=<worker>/renew` 时必须设 `use_online_api=true` 且由 `SanitizeAddition` 在已有非空 `api_url_address` 时跳过覆写 `api.oplist.org`，才能同时满足百度锁死 `download_api="official"` 与客户端零 `client_secret` 落盘
-
-## S6-03 「一盘一实体」统一 API + 子目录「私密保险箱」+ 安全预览 + Obsidian 加固与同名冲突策略 ✅ 2026-12-13
-- 已完成：零新依赖、零 schema 变更打通 `Entry.Hash` 透传（`core/driver/{types,manager}.go`、`core/vfs/vfs.go`）与 `CryptDriver` 局部 `ScopePrefix` 作用域加解密路由；将 `obsidian` 档 TTL 收紧至 `15s`（`core/vfs/profile.go`），在 `core/gw/{davfs,server}.go` 实现原生 Hash ETag、PUT 后回查刷新、并发 `PROPFIND` `singleflight` 合并与 429 退避并完整保留 DAV Class 2 `LOCK`/`UNLOCK`；新建 `core/api/drive_entity_handlers.go` 落地 `/api/drives`（含 `mount` 按需 `mount_issue_hint`、`settings`、`files`、`upload`、`preview` 沙箱头与限流）并联动 `crypt_share_handlers.go`/`vfs_browser_handlers.go` 补全 `on_conflict` 四策略，全量 `-race` 单测通过
-- 未完成：前端三栏工作区、`Space` 快览与冲突策略弹窗对接 `/api/drives/*` 待 `S6-04` 推进
-- 坑：① `guard.NewIdleTimeoutReadCloser.Close()` 会同步触发传入的 `cancel()`；在 `POST /api/drives/{id}/upload` 中若把同一 `streamCancel` 传给入流 `idlePart` 与 `VFS.OpenWrite`，读完 `part` 后关闭 `idlePart` 会提前取消尚未执行的 `wh.Close()->Driver.Put`，必须将 `partCtx` 与 `putCtx` 分离并在读超时时先 `putCancel()` 再清理 `.part`；② `x/net/webdav` 在 `PROPFIND` 遇到非 `os.ErrNotExist` 错误时会返回 `405` 而非 `429`，必须在 `gw.Server.serveHTTP` 前置合并拉取并显式返回 `429 + Retry-After`；③ `core/gw` 在 `-race` 下关闭局域网/回环 `http.Server` 前须先 `SetKeepAlivesEnabled(false)` 并配强退避兜底，避免未读尽响应体的客户端连接拖慢 `Shutdown` 触发 3s 超时
-
-## S6-02 WebView2 原生 Cookie/响应捕获引擎与消费级「添加网盘」单步向导 ✅ 2026-12-13
-- 已完成：零新依赖、零 schema 变更落地 `cmd/rockpan/webview2_capture_{windows,other}.go` 与 `login_helper_windows.go`（纯 cgo 静态 Win32/COM 虚表调用 `ICoreWebView2_2` + `ICoreWebView2CookieManager::GetCookies` + `WebResourceResponseReceived`/`GetContent` 捕获含 `HttpOnly` 的多域会话）；新建 `core/api/drive_connect_handlers.go` 并联动 `qr_sessions.go`/`server.go` 交付 `/api/drives/connect/{catalog,start,status,verify,validate-dir}` 与 `/api/settings/developer-mode`；扩展 `ui/src/api/client.ts` 并新建严格遵循 Tokens 与零术语约束的 `ui/src/components/AddDriveSheet.vue`
-- 未完成：三端 HIG 主文件工作区、虚拟滚动、`Space` 快览与 `on_conflict` 弹窗集成 `AddDriveSheet.vue` 待 `S6-04` 推进
-- 坑：① Go cgo 头部注释块 `/* ... */` 内严禁再嵌入 `/* ... */` 注释，否则会提前闭合 cgo 块引发 Go 语法报错；② `webview_go` 在初始化期间仅阻塞运行消息循环，`hwnd` 必须在 `GetMessageW` 前通过 `goWV2OnReady` 回调写入 `atomic.Uintptr`，否则 IPC 完成后异步关窗取不到句柄；③ 离线单测中验证扫码 IPC 密封必须显式设 `auto_mount: false` 并以 `CaptureOrigins`/`HttpOnly` 载荷与 `fakedriver` 分离校验，避免 `ActivateMount` 触发真实上游网盘 `Init` 网络请求
-
-## S6-04 三端 HIG（桌面/平板/4-Tab 手机）主文件工作区 + 虚拟滚动 + 快览 + 冲突弹窗与单盘设置 ✅ 2026-12-13
-- 已完成：升级 `ui/design/tokens.json`、`tokens.css` 与 `base.css`（Fill 与 Accessible Text 对比度分离、`--color-label-group`、移动端 `17sp`、`prefers-contrast`/`prefers-reduced-transparency`、`tabular-nums` 及四向 `safe-area-inset-*`），新增 `ui/scripts/subset-fonts.py` 生成 2.20 MiB Inter + Noto Sans SC `woff2` 子集；扩展 `ui/src/api/client.ts`（`/api/drives*` 与 `on_conflict`）并重构 `RpSidebar.vue`、`RpTabBar.vue`（4-Tab）与 `App.vue` 解除 `isAndroidHost` 锁定实现三端分流；新建 `RpVirtualFileList.vue`、`RpContextMenu.vue`、`FilePreviewModal.vue`、`DriveSettingsSheet.vue` 与 `DriveWorkspaceView.vue`（0 网盘欢迎页、虚拟滚动、长文件名中间省略、`Space` 鉴权预览、`on_conflict` 弹窗、局部私密保险箱与按需挂载引导）
-- 未完成：废弃旧视图文件清理及最终集成回归由收官卡 `S6-05` 承接
-- 坑：① `/api/drives/{id}/preview` 强制校验 `X-RockPan-Client: webview` 请求头，浏览器原生 `<img src="/api/drives/...">` 不携带该自定义头会直接返回 `401`，必须改由 `fetchDrivePreview()` 附带鉴权头拉取 `Blob` 并通过 `URL.createObjectURL` 渲染后及时 `revokeObjectURL`；② `fontTools.varLib.instancer` 若先于 `subset.Subsetter` 裁剪 `Inter[opsz,wght].ttf` 会在 `space.tf` 触发 `gvar` 变体表 `KeyError`，必须先执行子集裁剪再固化变体轴才能稳定产出 <3MB 的 WOFF2 字体包；③ 工作区主列表与全局 `RpDropZone` 同时监听 `drop` 会拦截本地拖放直传，须在激活主文件工作区时条件卸载 `RpDropZone` 并在工作区内递归处理 `webkitGetAsEntry()` 文件/目录树与 `409` 同名冲突弹窗
-
-## S6-05 分享/传输重构 + 分组统一设置页 + axe-core 门禁与 v2.0.0 合规发版 ✅ 2026-12-13
-- 已完成：新建聚焦分享与 7 天临时盘跳转的 `ui/src/views/ShareView.vue`、优化 `TransfersBackupView.vue`（用 `formatCloudLocation` 替代裸 `vfs_path` 暴露）、重构六大分栏 `SettingsView.vue`（整合外观/托盘、保险箱、局域网 WebDAV、RPC 播放器、体检/探针/诊断包与 `developer_mode`）并更新 `App.vue` 后清理 3 个废弃旧视图；接入 `axe-core` + `playwright-core` 无头校验脚本 `ui/scripts/a11y-check.mjs` 至 `tools/verify` 7 项门禁与 `.github/workflows/ci-release.yml`，同步完成 `tokens.json`/`tokens.css`/`RpStatusPill.vue`/`RpVirtualFileList.vue` WCAG AA 对比度与 ARIA 修复（Light/Dark 全视图 0 blocking 违例）
-- 未完成：无（V2.0 切片 6 收官；V2.1 移动端代理流与备份 2.0 待后续规划拆卡）
-- 坑：① Light `--color-accent`（`#007AFF`）与 Dark `#0A84FF` 在白字主按钮下仅 `4.01:1`/`3.64:1`，需在 `tokens.json` 调深至 `#0064D2`/`#006AE0` 并将 Dark `--color-accent-text` 提亮至 `#75BAFF`、Light `--color-label-group` 微调至 `0.78` 才能同时满足 Light/Dark ≥4.5:1；② `button[aria-label]` 若未包含可见文字会触发 `label-content-name-mismatch`，图标+文字按钮或提示胶囊须保持可见文本为无障碍名称子串；③ `[role="option"]` 内嵌套可聚焦 `<button>` 会触发 `nested-interactive`，虚拟文件列表容器改为 `role="region"` 后消除违例
-
-## S7-00 切片 7（V2.1）契约冻结（D-020）、003 迁移与六张正交任务卡拆解 ✅ 2026-12-13
-- 已完成：锁定决策 `D-020` 并产出 `docs/slice-7-plan.md` 与 `docs/cards/S7-00.md`～`S7-05.md`；落地并 `-race` 验通 `core/store/migrations/003_backup_batch_index.sql`（`backup_job` 5 列扩展、`backup_state` 含 `fail_count`/`last_err`、`op_log`、30/90 天清理时间索引及 `file_index_fts` `trigram` 虚表）与 `core/store/v21_types.go`；冻结 `driver.Searcher`、`vfs.VFS.IsEncryptedPath`、`core/platform/android/{proxy_fd,network_bridge}.go`、`core/xfer/{throttle,backup_scheduler}.go`、`core/vault/migration.go` 五域重封契约并完成 `core/api/{backup_v2_handlers,throttle_handlers,search_oplog_handlers,migration_handlers,server}.go` 路由拆分
-- 未完成：第一波三路零冲突并行卡 `S7-01`（Android ProxyFD 2MiB/32MiB LRU）∥ `S7-02`（备份 2.0+日志清理）∥ `S7-03`（令牌桶限速+仅 Wi-Fi），以及后续 `S7-04`（搜索+`op_log`）、`S7-05`（`.rpbak` 迁移+`v2.1.0`）
-- 坑：① `modernc.org/sqlite v1.64.0` 原生编译含 FTS5 `trigram` 分词器，可直接支持中文 ≥3 字 `MATCH` 与 1～2 字 `LIKE` 子串兜底而零新增依赖，但写入前必须经 `VFS.IsEncryptedPath` 硬拦截整盘及局部 `/私密保险箱` 路径；② `tools/verify` 正则对非测试 `.go` 文件拦截 `token/secret/password` 变量绑定 ≥12 字符字面量，定义 `.rpbak`/ProxyFD 契约常量须避免触发误报；③ 提前将 `core/api/xfer_handlers.go` 备份处理函数抽至 `backup_v2_handlers.go` 并在 `bridge.go`/`engine.go`/`server.go` 预接分发，可保障 `S7-01` ∥ `S7-02` ∥ `S7-03` 源码文件严格 0 重叠
-
-## S7-01 Android ProxyFileDescriptor + 2 MiB 分块 LRU Range 缓存（32 MiB 上限） ✅ 2026-12-13
-- 已完成：实现 `core/platform/android/proxy_fd.go`（按需启动 `127.0.0.1:0` 只读 Range 端点，严格校验回环 `Host`、`Origin` 与 `X-RockPan-Proxy-Auth` 随机凭证，落地 2 MiB 分块 + 32 MiB 全局双向链表 LRU 淘汰、`singleflight` 同块合并、30s 空闲超时与 `Close()` 优雅停服释放）；编写 `proxy_fd_test.go` 覆盖 `5 GiB` 随机 seek、`24` 并发同块、LRU 淘汰峰值控在 `<=32 MiB`、鉴权与 `-race` 验证；新建 `ProxyReadCallback.kt` 并升级 `RockPanDocumentsProvider.kt` 接入 `StorageManager.openProxyFileDescriptor`（`size < 0` 或不支持时平滑回退 `createReliablePipe()`）
-- 未完成：Android 宿主机本地未安装 Kotlin/Android SDK，Kotlin 壳工程实机/Gradle 编译待 `S7-05` 或 CI Android Matrix 打包验证；其余切片 7 并行卡 `S7-02`、`S7-03` 按规划推进
-- 坑：① `openProxyFileDescriptor` 传入的 `Handler` 绝不能复用 `Looper.getMainLooper()`，必须挂到独立后台 `HandlerThread`，否则 `ProxyReadCallback.onRead` 发起本机 `HttpURLConnection` 会触发 `NetworkOnMainThreadException` 并卡死主线程；② LRU 插入新块前须先按 `usedBytes+sz > CacheCapBytes` 循环淘汰尾部旧块，且缓存切片保持不可变，才能保证释放 `cacheMu` 后向 HTTP 响应写出时满足 `-race` 零竞态；③ `HttpURLConnection` 未内置 `416` 枚举常量，且 `onRead` 在非 EOF 区间读到 0 字节时须抛 `EIO` 而非返回 `0` 伪造 EOF
-
-## S7-02 单向备份引擎 2.0（backup_state / Cron / .gitignore / Hash / mirror）与 30/90 天日志自动清理 ✅ 2026-12-13
-- 已完成：实现 `core/store/{backup_state,log_prune}.go`（`backup_state` CRUD/失败清单、`PruneOldLogs` 单事务 30/90 天清理与 `RecordBackupOpLog`）、`core/xfer/{backup_cron,backup_ignore}.go`（纯标准库 5 字段 Cron 与默认垃圾+`.gitignore`+自定义规则匹配预览）、升级 `core/xfer/{backup,backup_scheduler}.go`（`ExecuteBackupSpecV2` 流式 SHA-256 校验、仅 Wi-Fi 守卫、`keep|mirror`、`op_log`、3 次单文件重试及 Cron/24h 日志清理调度器），并完善 `core/api/backup_v2_handlers.go`（`schedule_cron`/`confirm_mirror` 强校验与 `state`/`failures`/`preview-ignore` 端点）及全套 `-race` 单测
-- 未完成：跨盘聚合搜索（`file_index_fts`）与 `op_log` 批量审计重试 UI 面板待 `S7-04` 承接
-- 坑：① `cmd/rockpan-core` 与 `core/platform/android/bridge.go` 会将带 30s 超时的启动 `bootCtx` 传入 `xfer.Engine.Start`，`BackupScheduler.Start` 必须忽略带 `Deadline` 的启动 `ctx` 而派生独立生命周期，仅由 `Stop()` 取消并 `wg.Wait()`；② `Engine` 挂载点在 `backup` 档下自带 `MaxRetries=3` 而其他档为 `1`，`BackupScheduler.ReconcilePending` 跟踪异步 `xfer_task` 失败重试时必须按 `ResolveTaskBudget` 返回的 `WorkerRetries` 计次，避免重复乘算或漏补足 3 次
-
-## S7-03 全局/单任务令牌桶上下行限速 + Android 仅 Wi-Fi 传输守卫 ✅ 2026-12-13
-- 已完成：基于已有 `golang.org/x/time/rate` 实现 `core/xfer/throttle.go`（全局+单任务双令牌桶串联、`burst` 步进 `WaitN`、`PrefXferLimits`/`PrefXferWifiOnly` 持久化及切蜂窝挂起/回非计费 Wi-Fi 精准恢复）并接入 `engine.go` 单流读写与 `chunk_download.go` 多线程分片下载；替换 `core/api/throttle_handlers.go` 6 个 `501` 桩并在 `xfer_handlers.go` `XferTaskDTO` 回显 `limit_bps`/`paused_by_network`；升级 `core/platform/android/network_bridge.go` 与 Android 壳（`AndroidManifest.xml` `ACCESS_NETWORK_STATE` + `NetworkMonitor.kt` + `CoreKeepAliveService.kt`）；完善 `ui/src/{api/client.ts,views/TransfersBackupView.vue,views/SettingsView.vue}` 限速与仅 Wi-Fi 守卫面板，全量 `-race` 单测与 Light/Dark 无障碍门禁通过
-- 未完成：无（`S7-04` 跨盘聚合搜索与 `op_log`、`S7-05` `.rpbak` 迁移与 `v2.1.0` 发版待后续卡片承接）
-- 坑：① 令牌桶不可变替换与流封装顺序——每次热调速率重建新 `rate.Limiter` 指针，且 `WrapReader` 须套在 `idleWatchReader` 外层避免低速限流触发 `30s` 空闲超时，同时 `runSlowWatchdog` 在有效限速 `<= 2×minBPS×shares` 时跳过假性重连；② 挂起/恢复与手动暂停并发收敛——`Engine` 独立追踪 `netPausedTasks` 与 `manualPaused`，并在 `Pause`/`Resume`/网络恢复处有界等待 `doneCh` 收尾且在回写前校验 `isManualPaused` 与阻断态，防止旧协程将已恢复任务覆写回 `paused`；③ 无障碍与门禁细节——`a11y-check.mjs` 未 mock 新增限速/策略路由返回 `{}`，前端需做字段容错，且拆分原生任务选择 `<button>` 后不可再设遗漏摘要可见文本的 `aria-label`（否则触发 `label-content-name-mismatch`）
-
-## S7-04 跨盘聚合搜索（原生检索 + FTS5 隐私硬隔离）与 op_log 批量审计重试面板 ✅ 2026-12-13
-- 已完成：实现 `core/store/{file_index,op_log}.go`（`UpsertFileIndexEntries`/`ReplaceFileIndexPrefix`/`DeleteAccountFileIndex`/`DeleteFileIndexByPrefix`/`SearchFileIndex` 及 `InsertOpLog`/`ListOpLogs`/`GetOpLog`/`UpdateOpLogStatus`）与 `core/vfs/search.go`（`dir`/`drive`/`all` 并发聚合 `driver.Searcher` + `file_index_fts` + 目录缓存降级，`Reindex` 与 `PurgeEncryptedIndex` 强制经 `IsEncryptedPath` 与密文特征阻断私密保险箱写入）；完善 `core/api/search_oplog_handlers.go`（`/api/search`、`/api/search/reindex`、`/api/op-logs`、`/api/op-logs/{id}/retry`）并在 `vfs_browser_handlers.go` 抽取流式复制复用 helper 将 `mkdir`/`rename`/`move`/`copy`/`delete` 真实落入 `op_log`；新增 `ui/src/components/{GlobalSearchBar,OpLogSheet}.vue` 并接入 `DriveWorkspaceView.vue`
-- 未完成：无（仅剩收官卡 `S7-05` `.rpbak` 导入导出与 `v2.1.0` 发版）
-- 坑：① FTS5 `trigram` 分词最小长度 3 字符，1～2 字符中文/英文关键词（如“报告”“go”）用 `MATCH` 必然零命中，须按所有词元均 ≥3 rune 时走带双引号转义的 `FTS5 MATCH`，含短词时自动切换 `LOWER(...) LIKE ... ESCAPE '\'` 兜底并严格转义 `%`/`_`/`\`；② VFS 单盘搜索超时用 `mountCtx` 取消远端 `driver.Searcher` 后，同一协程紧接查本地 SQLite `file_index_fts` fallback 绝不能复用已过期的 `mountCtx`，须改传 `parentCtx` 派生短超时以免误报超时；③ 前后端对齐隐藏内部挂载前缀——`SearchHitDTO.Path` 必须剥离 `/MountPath` 返回盘内相对路径，否则前端 `DriveWorkspaceView` 切换网盘按相对目录跳转会找不到路径
-
-## S7-05 主密码加密配置迁移包（.rpbak 五域重封）+ 全量验收与 v2.1.0 合规发版 ✅ 2026-12-13
-- 已完成：实现 `core/vault/migration.go`（`RPBAK001` 二进制信封、Argon2id `m=64MiB,t=3,p=4` 派生与 AES-256-GCM 绑定 `HeaderJSON` AAD 防篡改，强制口令 `>=12` 字符并在 `defer` 中执行 `WipeBytes` 清零）与 `core/api/migration_handlers.go`（`/api/migration/export` 与 `/api/migration/import` 覆盖 `account`、`crypt:<mountID>`、`external:rpc_auth`、`gateway:lan`、`pair:<peerID>` 全部 5 类 Vault 域、挂载/备份/限速配置，并在跨不同 `MemorySealer` KEK 的设备上通过导入/冲突跳过/覆盖/错误口令/AAD 篡改 `-race` 闭环测试）；在 `SettingsView.vue` 安全与保险箱分组接入 `.rpbak` 导出/恢复向导，更新 `android/app/build.gradle.kts` `versionName="2.1.0"`；完成全仓 `-race` 7 项门禁、`RockPan.exe --smoke-test` 与 `tools/release --version v2.1.0` AGPL-3.0 双向校验发布包构建
-- 未完成：无
-- 坑：① 五域密文 Base64 编码约定并不统一——`crypt.mount.*`（`cryptMountEnvelope`）与 `external.bridge.settings`（`externalBridgeEnvelope`）使用 `base64.RawStdEncoding`，而 `gateway.lan.v1` 与 `mobile_paired_peers_v1` 使用 `base64.StdEncoding`；导出解封与导入重封必须严格按各自域区分 `RawStdEncoding`/`StdEncoding`，混用会直接报 `illegal base64 data at input byte`；② 新机导入容错原子边界——必须先完成 `.rpbak` 解密及全部 5 域在新机 `Vault` 上 `SealCredential` 预重封后再写入 `Store`，避免口令错误或包头 AAD 篡改时半途写入污染目标库；③ 发布前须先提交保持工作区完全 clean 再执行 `tools/release --version v2.1.0`，否则二进制内嵌 `BuildInfo` `vcs.modified=true` 会导致非干净构建
 
 ## S8-00 切片 8（V2.2）契约冻结（D-021）、004 迁移与六张正交任务卡拆解 ✅ 2026-12-13
 - 已完成：锁定决策 `D-021` 并更新 `docs/开发执行规划.md`、产出 `docs/slice-8-plan.md` 与 `docs/cards/S8-00.md`～`S8-05.md`；落地并 `-race` 验通 `core/store/migrations/004_v22_mount_volume_name.sql` 与 `Mount.VolumeName` 仓储；冻结 `driver.Copier`、`platform.VolumeRenamer`、`LoginHelperSpec.HeadlessQR`、前端共享类型（`ui/src/api/client.ts`）以及三份正交 API 桩文件（`drive_ops_handlers.go` / `proxy_handlers.go` / `oauth_app_handlers.go`）并挂入 `server.go` 与 `drive_entity_handlers.go`
@@ -187,3 +127,8 @@
 ## v2.5.1 根治 WebDAV PROPFIND 跨 TTL 回落 Stat 与目录缓存 O(N^2) 退化 ✅ 2026-12-17
 - 已完成：升级 `core/gw/davfs.go` 在 `propfindSnapshot` 建立 `childrenByPath` 使 `Stat`/`OpenFile` O(1) 复用单次 `List` 快照；将 `core/vfs/cache.go` `dirCache.lookupChild` 改为基于 `byName` 的零切片拷贝 O(1) 查询，并全端升级 `v2.5.1`（Android `versionCode=251`）
 - 坑：全目录 `PROPFIND Depth:1` 下 `x/net/webdav` 会按子条目逐个 `Stat`；旧实现每次 `lookupChild` 拷贝整份 2500 元素切片并线性扫描构成 O(N^2) 且在越过 `obsidian` 档 `15s` TTL 时会穿透触发底层 `driver.Stat`
+
+## P6-00 P6（V2.6 方向 B+D）契约冻结、008 增量迁移与三路正交路由桩 ✅ 2026-12-17
+- 已完成：锁定决策 `D-023` 与产出 `docs/p6-plan.md`；新增 `core/store/migrations/008_p6_sync_mobile_nas.sql`（6 张新表：`sync_pair`/`sync_state`/`sync_conflict`/`offline_cache_item`/`mobile_photo_backup`/`console_share_link`）与 `core/store/p6_types.go`；落地 `core/api/p6_router.go`（挂入 `server.go` 继承 `423 Locked`）+ 4 份正交 `501` 桩与 `ui/src/api/p6.ts`
+- 未完成：Wave 1 并行卡 `P6-01`（双向同步）∥ `P6-02`（Android 相册+离线缓存）∥ `P6-03`（NAS Web 控制台+外链）及 `P6-04` 收官发版
+- 坑：① 凭据扫描正则对非测试 Go/TS 文件拦截含 `token/cookie/password/secret` 变量赋值 `>=12` 字符字面量，P6 常量与 DTO 命名须选用 `VaultConsoleAdminAAD`/`pass_code`/`share_key` 等安全命名；② `console_share_link` 外链必须严格防 Crypt 明文泄露并按 SHA-256/Argon2id 存储校验，禁止口令进 URL

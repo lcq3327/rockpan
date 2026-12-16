@@ -240,6 +240,28 @@
 - 理由：在 `v2.4.0` 已打通 13 套驱动、三端挂载、传输/备份 2.0、查重与跨盘迁移的稳固底座上，补齐高感知的整理效率、大屏投屏观影、相册时间轴与自动化协同能力；同时严守零新依赖、零改 `third_party/openlist/`、零明文泄漏与隐私隔离铁律。
 - 影响：产出 [docs/p5-plan.md](docs/p5-plan.md)、`docs/cards/P5-00.md`～`P5-08.md`、`docs/网盘统一客户端设计方案.md`（升至 v1.0 新增 §26～§28）与 `docs/开发执行规划.md`（升至 v2.2 新增 §7.5/§8.5）；总预估 **18.5 人日**（`P5-00` 契约冻结 + 三波零冲突 `git worktree` 并行）。
 
+### D-023 P6 阶段（V2.6）方向 B 受控双向同步 + 方向 D Android 深度移动化与 NAS/Docker 无头控制台架构契约
+- 日期：2026-12-17
+- 状态：locked（已于 `P6-00` 锁定 `008` 增量迁移与跨层接口契约）
+- supersedes: D-003（部分：在保留单向备份 2.0 基础上新增可选、严格冲突保护的受控三方双向同步）
+- 决定：
+  1. **零新增三端依赖 & 只读 `third_party/openlist/`**：不修改 `go.mod`、`go.sum`、`ui/package.json` 与 `android/app/build.gradle.kts` 外部依赖，严守 `third_party/openlist/` 只读。Android 后台定时相册备份直接采用 Android API 26+ 原生 `android.app.job.JobScheduler` / `JobService`（系统原生支持 `NETWORK_TYPE_UNMETERED` 非计费 Wi-Fi、充电与低电量约束，无需引入 WorkManager）。
+  2. **数据库增量迁移 `008_p6_sync_mobile_nas.sql`（严格只追加 6 张表）**：新增 `sync_pair`、`sync_state`、`sync_conflict`、`offline_cache_item`、`mobile_photo_backup`、`console_share_link` 及必要外键/LRU 索引，零修改 `001`～`007` 既有表结构。
+  3. **方向 B：三方状态受控双向同步（`P6-01`）**：
+     - 基于 `(Baseline=sync_state, Local, Remote)` 三方状态比对，优先比较内容 Hash，次选 `Size + ModTime ±2s` 容差，复用 `backup_ignore.go` 规则、Cron 调度器与 `wifi_only` 网络守卫；
+     - **冲突绝不静默覆盖**：默认 `conflict_policy='keep_both'`，检测到双端自上次基线后均变更时自动保留 `.conflict-<device>-<YYYYMMDD-HHMMSS><ext>` 冲突副本，写回 `sync_conflict` 冲突表与 `op_log` 供人工裁决；本地落盘严格先写临时 `.part` 再原子 `os.Rename`；
+     - **删除传播门控**：默认 `delete_policy='trash_only'`（对侧移入 `/.rockpan_trash` 或本地 `.rockpan_trash` 软删），仅当规则显式设为 `propagate_delete` 且全局/单盘 `DeleteGateFailSafe` 同时开启时才执行物理删除；支持 `never_delete` 只增不删。
+  4. **方向 D1：Android 自动相册备份与星标文件离线缓存（`P6-02`）**：
+     - Android 原生 `PhotoBackupJobService` 按用户配置的周期、仅 Wi-Fi 与电量阈值唤醒 `CoreBridge` 执行 `photo_backup_tick`，复用现有 `backup_state` 完成拍照/截图目录去重上传；
+     - 应用内星标文件离线缓存（`offline_cache_item`）支持可配置磁盘上限（默认 `512 MiB`）与最近最少使用（LRU）淘汰及一键触发预缓存/清理；严守 **D-020**：严禁将 Crypt 加密作用域内的文件以明文落盘至离线缓存目录。
+  5. **方向 D2：NAS/Docker 无头 Web 控制台、只读外链分享与部署模板（`P6-03`）**：
+     - 桌面与 Android 端继续严格锁定 `127.0.0.1` 回环；仅无头 `rockpan-core` 支持显式开启 `--web-console`、配置 `ROCKPAN_ADMIN_PASSWORD`（≥12 位，经 Argon2id 校验，禁止通过命令行参数暴露给 `ps`）、`--allowed-hosts` 白名单与 `--trusted-proxies`（仅当来源 IP 命中受信任 CIDR 时才采信 `X-Forwarded-*`）；登录失败实施滑动窗口限流（5 次/5 分钟返回 `429`），会话 Cookie 固定 `HttpOnly; SameSite=Lax`（HTTPS 下附加 `Secure`）；
+     - 新增 `--api-bind-private` 自动绑定容器/NAS 首个 RFC1918 私网 IP，经 `gw.ValidateLANListenAddr` 强校验，严禁绑定通配未指定地址；
+     - 外链只读分享（`/share/{key}`）：仅保存分享键 SHA-256 哈希与可选提取码 Argon2id 哈希（禁止口令明文落库及 URL 传参），严格禁止分享 Crypt 加密作用域路径（D-020），支持过期时间戳与下载次数上限且严格零写权限；配套完善多平台 `deploy/` 容器镜像与反代指南。
+  6. **`.rpbak` 向后兼容与 `v2.6.0` 收官（`P6-04`）**：扩展 `.rpbak` 迁移包导出/导入 `sync_pair`、`mobile_photo_backup` 与脱敏分享规则元数据，100% 兼容 `v2.1`～`v2.5` 旧包并全端升级发布 `v2.6.0`。
+- 理由：在 `v2.5.1` 已完成全端自动化与高并发 `PROPFIND` 加固的基础上，一次性补全双向工作区同步（方向 B）与移动端自动相册+离线缓存+NAS Web 管理台（方向 D），兼顾多端生产力与私有自托管易用性。
+- 影响：产出 [docs/p6-plan.md](docs/p6-plan.md)、`core/store/migrations/008_p6_sync_mobile_nas.sql`、`core/store/p6_types.go`、`core/api/p6_router.go` 与 `ui/src/api/p6.ts`。
+
 ---
 
 ## 新增格式

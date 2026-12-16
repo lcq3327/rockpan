@@ -623,6 +623,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleDriveConnectVerify(w, r, cid)
 	case s.routeP5API(w, r):
 		return
+	case s.routeP6API(w, r):
+		return
 	case path == "/api/drives" || strings.HasPrefix(path, "/api/drives/"):
 		s.routeDrivesAPI(w, r)
 	default:
