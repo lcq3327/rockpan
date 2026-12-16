@@ -193,7 +193,7 @@ function buildApiMockPayload(pathname, opts = {}) {
       unlocked: true,
       locked: false,
       updated_at: nowSec,
-      app_version: 'v2.4.0',
+      app_version: 'v2.5.0',
       git_commit: 'release-check'
     }
   }
@@ -288,7 +288,7 @@ function buildApiMockPayload(pathname, opts = {}) {
         gateway_addr: '127.0.0.1:8730',
         accounts_count: 2,
         active_mounts_count: 1,
-        app_version: 'v2.4.0',
+        app_version: 'v2.5.0',
         git_commit: 'release-check',
         items: [
           { key: 'android_saf_provider', title: '系统级 DocumentsProvider 存储入口', status: 'ok', current: 'content://io.rockpan.documents', recommended: '已启用', message: '已挂载网盘已注册至系统文件菜单' },
@@ -306,7 +306,7 @@ function buildApiMockPayload(pathname, opts = {}) {
       gateway_addr: '127.0.0.1:8730',
       accounts_count: 2,
       active_mounts_count: 1,
-      app_version: 'v2.4.0',
+      app_version: 'v2.5.0',
       git_commit: 'release-check',
       items: [
         { key: 'webclient_service', title: 'WebClient 系统服务', status: 'ok', current: 'Running', recommended: 'Running', message: '盘符挂载通道就绪' },
@@ -319,11 +319,115 @@ function buildApiMockPayload(pathname, opts = {}) {
   }
   if (pathname === '/api/settings/update') {
     return {
-      current_version: 'v2.4.0',
+      current_version: 'v2.5.0',
       git_commit: 'release-check',
       release_api_url: '',
       effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
       use_proxy: false
+    }
+  }
+  if (pathname === '/api/storage/quotas') {
+    return {
+      items: [
+        { account_id: 'acc-baidu-1', driver: 'BaiduNetdisk', label: '工作文档', quota_supported: true, total_bytes: 2199023255552, used_bytes: 429496729600, free_bytes: 1769526525952, indexed_bytes: 21474836480 },
+        { account_id: 'acc-quark-1', driver: 'Quark', label: '个人资料', quota_supported: true, total_bytes: 1099511627776, used_bytes: 107374182400, free_bytes: 992137445376, indexed_bytes: 10737418240 }
+      ]
+    }
+  }
+  if (pathname === '/api/unions') {
+    return {
+      pools: [
+        {
+          id: 'union-a11y-1',
+          name: '常用影音融合池',
+          members: [
+            { account_id: 'acc-baidu-1', root_path: '/视频', priority: 1, read_only: false },
+            { account_id: 'acc-quark-1', root_path: '/Media', priority: 2, read_only: false }
+          ],
+          write_policy: 'most_free',
+          read_policy: 'all_merge',
+          enabled: true,
+          created_at: nowSec - 3600,
+          updated_at: nowSec
+        }
+      ]
+    }
+  }
+  if (pathname.startsWith('/api/unions/') && pathname.endsWith('/ls')) {
+    return {
+      ok: true,
+      pool_id: 'union-a11y-1',
+      path: '/',
+      entries: [
+        { name: '示例合集.mkv', path: '/示例合集.mkv', size: 1073741824, mod_time: nowSec - 600, is_dir: false, source_account_id: 'acc-baidu-1', source_vfs_path: '/baidu-1/视频/示例合集.mkv', source_count: 1 }
+      ],
+      member_errors: []
+    }
+  }
+  if (pathname.startsWith('/api/drives/') && pathname.endsWith('/batch-rename/preview')) {
+    return {
+      has_conflict: false,
+      items: [
+        { src_path: '/项目设计与规范文档.pdf', dst_path: '/[归档]_项目设计与规范文档.pdf', src_name: '项目设计与规范文档.pdf', dst_name: '[归档]_项目设计与规范文档.pdf', status: 'ok' }
+      ]
+    }
+  }
+  if (pathname.startsWith('/api/drives/') && pathname.endsWith('/batch-rename/execute')) {
+    return { ok: true, batch_id: 'br-a11y-1', renamed_count: 1 }
+  }
+  if (pathname.startsWith('/api/drives/') && pathname.endsWith('/batch-rename/rollback')) {
+    return { ok: true, restored_count: 1 }
+  }
+  if (pathname === '/api/vfs/diff') {
+    return {
+      truncated: false,
+      items: [
+        { rel_path: '新增报告.pdf', is_dir: false, category: 'only_left', left_size: 1048576, right_size: 0, left_mtime: nowSec - 120, right_mtime: 0 },
+        { rel_path: '草稿.md', is_dir: false, category: 'size_or_time_diff', left_size: 4096, right_size: 2048, left_mtime: nowSec - 60, right_mtime: nowSec - 300 }
+      ]
+    }
+  }
+  if (pathname === '/api/trash') {
+    return {
+      allow_delete: false,
+      items: [
+        { id: 'tr-a11y-1', account_id: 'acc-baidu-1', track: 'vfs_soft', is_encrypted: false, display_name: '旧版会议纪要.docx', orig_vfs_path: '/baidu-1/会议/旧版会议纪要.docx', trash_vfs_path: '/baidu-1/.rockpan_trash/tr-1', size_bytes: 524288, is_dir: false, deleted_at: nowSec - 3600, expires_at: nowSec + 86400 * 29 }
+      ]
+    }
+  }
+  if (pathname === '/api/trash/restore') {
+    return { ok: true, restored: 1 }
+  }
+  if (pathname === '/api/trash/purge') {
+    return { ok: true, purged: 0 }
+  }
+  if (pathname === '/api/auto-rules') {
+    return {
+      rules: [
+        { id: 'ar-a11y-1', name: '摄影照片自动备份', source_kind: 'local', source_account_id: '', source_dir: 'D:\\Photos', target_account_id: 'acc-baidu-1', target_dir: '/baidu-1/相册备份', action: 'copy_to', match_exts: ['.jpg', '.png'], match_regex: '', min_bytes: 0, max_bytes: 0, min_age_sec: 60, schedule_cron: '*/30 * * * *', wifi_only: false, enabled: true, last_run_at: nowSec - 1800 }
+      ]
+    }
+  }
+  if (pathname === '/api/offline-tasks') {
+    return {
+      tasks: [
+        { id: 'off-a11y-1', account_id: 'acc-baidu-1', mode: 'aria2_relay', source_url: 'https://example.com/debian.iso', target_vfs_dir: '/baidu-1/Downloads', task_name: 'debian.iso', remote_task_id: 'gid-1', xfer_task_id: '', status: 'running', progress_pct: 48, total_bytes: 671088640, err_msg: '', created_at: nowSec - 300, updated_at: nowSec - 10 },
+        { id: 'off-a11y-2', account_id: 'acc-quark-1', mode: 'native_cloud', source_url: 'magnet:?xt=urn:btih:demo', target_vfs_dir: '/quark-1', task_name: 'opensource-dataset.tar', remote_task_id: 'pp-1', xfer_task_id: '', status: 'done', progress_pct: 100, total_bytes: 1073741824, err_msg: '', created_at: nowSec - 900, updated_at: nowSec - 60 }
+      ],
+      capabilities: { 'acc-baidu-1': 'aria2_relay', 'acc-quark-1': 'aria2_relay' },
+      aria2_endpoint: 'http://127.0.0.1:16800/jsonrpc'
+    }
+  }
+  if (pathname === '/api/media/prefs') {
+    return { playback_rate: 1, auto_play_next: true, subtitle_lang: 'zh', volume: 1 }
+  }
+  if (pathname === '/api/storage/analytics') {
+    return {
+      total_indexed_bytes: 536870912,
+      by_account: [],
+      top_files: [],
+      cold_files: [],
+      empty_dirs: []
     }
   }
   if (pathname.startsWith('/api/drives/') && pathname.endsWith('/stream-url')) {
@@ -1082,7 +1186,7 @@ async function attachMockApiRouter(page, opts = {}) {
         status: 200,
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify({
-          current_version: 'v2.4.0',
+          current_version: 'v2.5.0',
           git_commit: 'release-check',
           release_api_url: body.release_api_url || '',
           effective_url:
@@ -1098,15 +1202,15 @@ async function attachMockApiRouter(page, opts = {}) {
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify({
           status: 'update_available',
-          current_version: 'v2.4.0',
-          latest_version: 'v2.5.0',
+          current_version: 'v2.5.0',
+          latest_version: 'v2.6.0',
           has_update: true,
-          release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.5.0',
-          release_notes: '- 内置 Markdown / PDF / 音视频预览\n- 手动更新检测与跨设备收藏迁移',
-          published_at: '2026-12-15T12:00:00Z',
+          release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.6.0',
+          release_notes: '- 统一离线下载中心与 .rpbak P5 协同迁移扩展\n- 内置 Markdown / PDF / 音视频预览',
+          published_at: '2026-12-16T12:00:00Z',
           checked_at: quickNow,
           effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
-          message: '发现可用新版本 v2.5.0（当前 v2.4.0）'
+          message: '发现可用新版本 v2.6.0（当前 v2.5.0）'
         })
       })
       return
@@ -1177,12 +1281,30 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       const rRoot = await runAxeAudit(phonePage, axeContent, `phone-${theme} / unified-root`)
       if (rRoot.blocking.length > 0) failures.push(rRoot)
 
-      // 2. 手机端单盘文件工作区
+      // 2. 手机端单盘文件工作区 + 离线下载/回收站抽屉无障碍与溢出校验
       await phonePage.locator('.rp-dw__phone-pill', { hasText: '工作文档' }).first().click()
       await phonePage.locator('.rp-vfl__row').first().waitFor({ state: 'visible', timeout: 5000 })
       await assertNoHorizontalOverflow(phonePage, `phone-${theme} / drives`)
       const rDrives = await runAxeAudit(phonePage, axeContent, `phone-${theme} / drives`)
       if (rDrives.blocking.length > 0) failures.push(rDrives)
+
+      await phonePage.locator('.rp-dw__tools-bar button', { hasText: '离线下载' }).first().click()
+      await phonePage.locator('[role="dialog"][aria-label="统一离线下载中心"]').waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(150)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / offline-download-sheet`)
+      const rPhoneOffline = await runAxeAudit(phonePage, axeContent, `phone-${theme} / offline-download-sheet`)
+      if (rPhoneOffline.blocking.length > 0) failures.push(rPhoneOffline)
+      await phonePage.evaluate(() => window.__rockpanHandleBack?.())
+      await phonePage.locator('[role="dialog"][aria-label="统一离线下载中心"]').waitFor({ state: 'hidden', timeout: 5000 })
+
+      await phonePage.locator('.rp-dw__tools-bar button', { hasText: '回收站' }).first().click()
+      await phonePage.locator('[role="dialog"][aria-label="双轨防误删回收站"]').waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(150)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / trash-center-sheet`)
+      const rPhoneTrash = await runAxeAudit(phonePage, axeContent, `phone-${theme} / trash-center-sheet`)
+      if (rPhoneTrash.blocking.length > 0) failures.push(rPhoneTrash)
+      await phonePage.evaluate(() => window.__rockpanHandleBack?.())
+      await phonePage.locator('[role="dialog"][aria-label="双轨防误删回收站"]').waitFor({ state: 'hidden', timeout: 5000 })
 
       // 3. 手机端全屏安全 Markdown 预览 + 返回键协议关闭浮层验证（单次点击直接预览）
       await phonePage.locator('.rp-dw__phone-pill', { hasText: '个人资料' }).first().click()
@@ -1235,6 +1357,13 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
         throw new Error(`[phone-${theme}] 按下返回键应关闭底部备份抽屉`)
       }
       await albumBtn.waitFor({ state: 'hidden', timeout: 5000 })
+
+      const rulesTabPhone = phonePage.locator('button[role="tab"]', { hasText: '自动整理' }).first()
+      await rulesTabPhone.click()
+      await phonePage.waitForTimeout(160)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / transfers-auto-rules`)
+      const rPhoneRules = await runAxeAudit(phonePage, axeContent, `phone-${theme} / transfers-auto-rules`)
+      if (rPhoneRules.blocking.length > 0) failures.push(rPhoneRules)
 
       // 5. 手机端分享解析
       await phonePage.locator('.rp-tabbar__item', { hasText: '分享' }).first().click()
@@ -1372,7 +1501,7 @@ async function main() {
         throw new Error(`[${theme}] 地址栏取消收藏按钮状态未恢复 aria-pressed="false": ${pressedOff}`)
       }
 
-      // 1b. 单盘文件工作区（勾选态批量操作栏）
+      // 1b. 单盘文件工作区（勾选态批量操作栏）+ P5 协同面板无障碍审计
       const firstRow = page.locator('.rp-vfl__row').first()
       if ((await firstRow.count()) > 0) {
         await firstRow.click()
@@ -1380,6 +1509,47 @@ async function main() {
         const rDrivesSel = await runAxeAudit(page, axeContent, `${theme} / drives-selection`)
         if (rDrivesSel.blocking.length > 0) failures.push(rDrivesSel)
       }
+
+      // 1b-2. P5 批量重命名 / 目录差异对比 / 统一离线下载 / 回收站 / 多盘合并池无障碍审计
+      await page.locator('.rp-dw__tools-bar button', { hasText: '批量重命名' }).first().click()
+      await page.locator('[role="dialog"][aria-label="批量重命名规则引擎"]').waitFor({ state: 'visible', timeout: 5000 })
+      await page.waitForTimeout(150)
+      const rBatchRename = await runAxeAudit(page, axeContent, `${theme} / p5-batch-rename`)
+      if (rBatchRename.blocking.length > 0) failures.push(rBatchRename)
+      await page.locator('[role="dialog"][aria-label="批量重命名规则引擎"] button[aria-label="关闭弹窗面板"]').first().click()
+      await page.locator('[role="dialog"][aria-label="批量重命名规则引擎"]').waitFor({ state: 'hidden', timeout: 5000 })
+
+      await page.locator('.rp-dw__tools-bar button', { hasText: '目录对比' }).first().click()
+      await page.locator('[role="dialog"][aria-label="目录差异对比与正向补齐"]').waitFor({ state: 'visible', timeout: 5000 })
+      await page.waitForTimeout(150)
+      const rFolderDiff = await runAxeAudit(page, axeContent, `${theme} / p5-folder-diff`)
+      if (rFolderDiff.blocking.length > 0) failures.push(rFolderDiff)
+      await page.locator('[role="dialog"][aria-label="目录差异对比与正向补齐"] button[aria-label="关闭弹窗面板"]').first().click()
+      await page.locator('[role="dialog"][aria-label="目录差异对比与正向补齐"]').waitFor({ state: 'hidden', timeout: 5000 })
+
+      await page.locator('.rp-dw__tools-bar button', { hasText: '离线下载' }).first().click()
+      await page.locator('[role="dialog"][aria-label="统一离线下载中心"]').waitFor({ state: 'visible', timeout: 5000 })
+      await page.waitForTimeout(150)
+      const rOfflineSheet = await runAxeAudit(page, axeContent, `${theme} / p5-offline-download`)
+      if (rOfflineSheet.blocking.length > 0) failures.push(rOfflineSheet)
+      await page.locator('[role="dialog"][aria-label="统一离线下载中心"] button[aria-label="关闭弹窗面板"]').first().click()
+      await page.locator('[role="dialog"][aria-label="统一离线下载中心"]').waitFor({ state: 'hidden', timeout: 5000 })
+
+      await page.locator('.rp-dw__tools-bar button', { hasText: '回收站' }).first().click()
+      await page.locator('[role="dialog"][aria-label="双轨防误删回收站"]').waitFor({ state: 'visible', timeout: 5000 })
+      await page.waitForTimeout(150)
+      const rTrashSheet = await runAxeAudit(page, axeContent, `${theme} / p5-trash-center`)
+      if (rTrashSheet.blocking.length > 0) failures.push(rTrashSheet)
+      await page.locator('[role="dialog"][aria-label="双轨防误删回收站"] button[aria-label="关闭弹窗面板"]').first().click()
+      await page.locator('[role="dialog"][aria-label="双轨防误删回收站"]').waitFor({ state: 'hidden', timeout: 5000 })
+
+      await page.locator('aside button', { hasText: '合并池与配额' }).first().click()
+      await page.locator('[role="dialog"][aria-label="多盘合并池与配额总览"]').waitFor({ state: 'visible', timeout: 5000 })
+      await page.waitForTimeout(180)
+      const rPoolsSheet = await runAxeAudit(page, axeContent, `${theme} / p5-storage-pools`)
+      if (rPoolsSheet.blocking.length > 0) failures.push(rPoolsSheet)
+      await page.locator('[role="dialog"][aria-label="多盘合并池与配额总览"] button[aria-label="关闭弹窗面板"]').first().click()
+      await page.locator('[role="dialog"][aria-label="多盘合并池与配额总览"]').waitFor({ state: 'hidden', timeout: 5000 })
 
       // 1c. 顶部多标签页工作区（新开第二个标签并切到不同网盘）
       await page.locator('button[aria-label^="新建工作区标签页"]').click()
@@ -1580,6 +1750,13 @@ async function main() {
         await page.waitForTimeout(150)
         const rTransfersBackup = await runAxeAudit(page, axeContent, `${theme} / transfers-backup`)
         if (rTransfersBackup.blocking.length > 0) failures.push(rTransfersBackup)
+      }
+      const rulesTabBtn = page.locator('button[role="tab"]', { hasText: '自动整理' }).first()
+      if ((await rulesTabBtn.count()) > 0) {
+        await rulesTabBtn.click()
+        await page.waitForTimeout(150)
+        const rTransfersRules = await runAxeAudit(page, axeContent, `${theme} / transfers-auto-rules`)
+        if (rTransfersRules.blocking.length > 0) failures.push(rTransfersRules)
       }
 
       // 3. 分享解析

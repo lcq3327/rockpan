@@ -257,14 +257,14 @@ onBeforeUnmount(() => {
       title="客户端运行版本"
       :subtitle="
         appCommit && appCommit !== 'unknown'
-          ? `当前内核与界面版本 ${appVersion || 'v2.4.0'}（提交 ${appCommit}）`
-          : `当前内核与界面版本 ${appVersion || 'v2.4.0'}`
+          ? `当前内核与界面版本 ${appVersion || 'v2.5.0'}（提交 ${appCommit}）`
+          : `当前内核与界面版本 ${appVersion || 'v2.5.0'}`
       "
       status-dot="ok"
     >
       <template #trailing>
         <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
-          {{ appVersion || 'v2.4.0' }}
+          {{ appVersion || 'v2.5.0' }}
         </span>
       </template>
     </RpRow>
@@ -310,14 +310,14 @@ onBeforeUnmount(() => {
       title="客户端运行版本"
       :subtitle="
         appCommit && appCommit !== 'unknown'
-          ? `当前内核与界面版本 ${appVersion || 'v2.4.0'}（提交 ${appCommit}）`
-          : `当前内核与界面版本 ${appVersion || 'v2.4.0'}`
+          ? `当前内核与界面版本 ${appVersion || 'v2.5.0'}（提交 ${appCommit}）`
+          : `当前内核与界面版本 ${appVersion || 'v2.5.0'}`
       "
       status-dot="ok"
     >
       <template #trailing>
         <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
-          {{ appVersion || 'v2.4.0' }}
+          {{ appVersion || 'v2.5.0' }}
         </span>
       </template>
     </RpRow>

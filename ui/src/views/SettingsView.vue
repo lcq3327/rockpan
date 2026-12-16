@@ -9,21 +9,26 @@ import {
   RefreshCw,
   ShieldCheck,
   Stethoscope,
+  Trash2,
   Wifi
 } from 'lucide-vue-next'
 import {
   api,
   formatTimestampSec,
+  type DriveEntityDTO,
   type PreflightResponse,
   type ProbesSummaryResponse,
   type UpdateCheckResultDTO,
   type UpdateSettingsDTO,
   type VaultStatusResponse
 } from '../api/client'
+import { p5Api, type MediaPrefsDTO } from '../api/p5'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpRow from '../components/RpRow.vue'
 import RpSwitch from '../components/RpSwitch.vue'
 import type SettingsLanPanelType from '../components/settings/SettingsLanPanel.vue'
+
+const TrashCenterSheet = defineAsyncComponent(() => import('../components/TrashCenterSheet.vue'))
 
 const SettingsDiagnosticsPanel = defineAsyncComponent(
   () => import('../components/settings/SettingsDiagnosticsPanel.vue')
@@ -150,7 +155,7 @@ const updateStatusHeadline = computed(() => {
 })
 
 const updateStatusSubtitle = computed(() => {
-  const ver = updateInfo.value?.current_version || props.appVersion || 'v2.4.0'
+  const ver = updateInfo.value?.current_version || props.appVersion || 'v2.5.0'
   const checkedAt = updateResult.value?.checked_at || updateInfo.value?.last_checked_at || 0
   const msg = updateResult.value?.message || updateInfo.value?.last_message || ''
   const parts = [`当前版本：${ver}`]
@@ -245,6 +250,47 @@ watch(
 
 const localDevMode = ref(Boolean(props.developerMode))
 const devModeBusy = ref(false)
+const trashSheetOpen = ref(false)
+const drivesList = ref<DriveEntityDTO[]>([])
+const mediaPrefs = ref<MediaPrefsDTO>({
+  playback_rate: 1,
+  auto_play_next: true,
+  subtitle_lang: 'zh',
+  volume: 1
+})
+const mediaPrefsSaving = ref(false)
+
+async function loadMediaPrefsAndDrives() {
+  const [mpRes, drvRes] = await Promise.all([
+    p5Api.getMediaPrefs().catch(() => null),
+    api.listDrives().catch(() => null)
+  ])
+  if (mpRes) {
+    mediaPrefs.value = {
+      playback_rate: Number(mpRes.playback_rate ?? 1),
+      auto_play_next: Boolean(mpRes.auto_play_next ?? true),
+      subtitle_lang: String(mpRes.subtitle_lang ?? 'zh'),
+      volume: Number(mpRes.volume ?? 1)
+    }
+  }
+  if (drvRes && Array.isArray(drvRes.drives)) {
+    drivesList.value = drvRes.drives
+  }
+}
+
+async function handleSaveMediaPrefs() {
+  if (mediaPrefsSaving.value) return
+  mediaPrefsSaving.value = true
+  try {
+    const saved = await p5Api.saveMediaPrefs(mediaPrefs.value)
+    mediaPrefs.value = saved
+    emit('notify', 'success', '已保存媒体播放默认偏好设置')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '保存媒体播放偏好失败')
+  } finally {
+    mediaPrefsSaving.value = false
+  }
+}
 
 watch(
   () => props.developerMode,
@@ -289,6 +335,7 @@ async function handleToggleDeveloperMode(nextVal: boolean) {
 
 onMounted(async () => {
   void loadUpdateSettings()
+  void loadMediaPrefsAndDrives()
   await loadDeveloperMode()
   const params = new URLSearchParams(window.location.search)
   const incomingPair = params.get('pair_uri')
@@ -483,7 +530,7 @@ onMounted(async () => {
 
           <RpInsetList title="关于与开源合规">
             <RpRow
-              :title="`RockPan 统一网盘挂载客户端 · ${appVersion || 'v2.4.0'} (Windows / Linux / Android)`"
+              :title="`RockPan 统一网盘挂载客户端 · ${appVersion || 'v2.5.0'} (Windows / Linux / Android)`"
               :subtitle="
                 appCommit && appCommit !== 'unknown'
                   ? `构建提交：${appCommit} · 许可证：GNU AGPL-3.0 · 底层驱动基于 OpenList v4.2.10 公开派生分支`
@@ -492,20 +539,44 @@ onMounted(async () => {
             >
               <template #trailing>
                 <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
-                  {{ appVersion || 'v2.4.0' }}
+                  {{ appVersion || 'v2.5.0' }}
                 </span>
               </template>
             </RpRow>
           </RpInsetList>
         </template>
 
-        <SettingsSecurityPanel
-          v-else-if="activeGroup === 'security'"
-          :vault-status="vaultStatus"
-          :gateway-addr="gatewayAddr"
-          @vault-changed="emit('vaultChanged', $event)"
-          @notify="(t, m) => emit('notify', t, m)"
-        />
+        <template v-else-if="activeGroup === 'security'">
+          <SettingsSecurityPanel
+            :vault-status="vaultStatus"
+            :gateway-addr="gatewayAddr"
+            @vault-changed="emit('vaultChanged', $event)"
+            @notify="(t, m) => emit('notify', t, m)"
+          />
+
+          <RpInsetList
+            title="双轨防误删回收站"
+            footer="加密区回收站条目元数据经本机 Vault 零明文加密存储，彻底清空仍受云端删除保护开关约束。"
+          >
+            <RpRow
+              title="云端软删除与原生回收站管理"
+              subtitle="按网盘查看并一键还原或彻底清理双轨回收站项目"
+            >
+              <template #icon>
+                <Trash2 :size="18" :stroke-width="1.6" />
+              </template>
+              <template #trailing>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                  @click="trashSheetOpen = true"
+                >
+                  打开回收站管理
+                </button>
+              </template>
+            </RpRow>
+          </RpInsetList>
+        </template>
 
         <SettingsNetworkPanel
           v-else-if="activeGroup === 'network'"
@@ -519,10 +590,86 @@ onMounted(async () => {
           @notify="(t, m) => emit('notify', t, m)"
         />
 
-        <SettingsExternalPanel
-          v-else-if="activeGroup === 'external'"
-          @notify="(t, m) => emit('notify', t, m)"
-        />
+        <template v-else-if="activeGroup === 'external'">
+          <SettingsExternalPanel @notify="(t, m) => emit('notify', t, m)" />
+
+          <RpInsetList
+            title="内置媒体播放默认偏好"
+            footer="应用于剧集连播、音视频内置播放器与默认字幕轨道匹配。"
+          >
+            <RpRow title="默认播放倍速" subtitle="内置音视频播放器初始播放速率">
+              <template #trailing>
+                <select
+                  id="media-pref-rate"
+                  v-model.number="mediaPrefs.playback_rate"
+                  class="rp-select rp-media-select"
+                  aria-label="默认播放倍速"
+                >
+                  <option :value="0.5">0.5x</option>
+                  <option :value="0.75">0.75x</option>
+                  <option :value="1">1.0x（正常）</option>
+                  <option :value="1.25">1.25x</option>
+                  <option :value="1.5">1.5x</option>
+                  <option :value="2">2.0x</option>
+                  <option :value="3">3.0x</option>
+                </select>
+              </template>
+            </RpRow>
+
+            <RpRow title="自动连播下一集" subtitle="当前视频或音频播放完毕后自动连续播放同目录下一项">
+              <template #trailing>
+                <RpSwitch
+                  v-model="mediaPrefs.auto_play_next"
+                  label="切换自动连播下一集"
+                />
+              </template>
+            </RpRow>
+
+            <RpRow title="默认字幕偏好" subtitle="优先匹配同名或语言后缀的外挂 .srt / .vtt 字幕">
+              <template #trailing>
+                <select
+                  id="media-pref-sub"
+                  v-model="mediaPrefs.subtitle_lang"
+                  class="rp-select rp-media-select"
+                  aria-label="默认字幕偏好"
+                >
+                  <option value="zh">简体中文 (zh)</option>
+                  <option value="en">英文 (en)</option>
+                  <option value="ja">日文 (ja)</option>
+                  <option value="">关闭默认加载</option>
+                </select>
+              </template>
+            </RpRow>
+
+            <RpRow title="默认播放音量" subtitle="桌面端与移动端内置播放器初始音量比例">
+              <template #trailing>
+                <select
+                  id="media-pref-vol"
+                  v-model.number="mediaPrefs.volume"
+                  class="rp-select rp-media-select"
+                  aria-label="默认播放音量"
+                >
+                  <option :value="1">100%</option>
+                  <option :value="0.8">80%</option>
+                  <option :value="0.5">50%</option>
+                  <option :value="0.2">20%</option>
+                  <option :value="0">静音 (0%)</option>
+                </select>
+              </template>
+            </RpRow>
+
+            <div class="rp-media-prefs__footer">
+              <button
+                type="button"
+                class="rp-btn rp-btn--primary rp-btn--sm"
+                :disabled="mediaPrefsSaving"
+                @click="handleSaveMediaPrefs"
+              >
+                {{ mediaPrefsSaving ? '保存中…' : '保存播放偏好' }}
+              </button>
+            </div>
+          </RpInsetList>
+        </template>
 
         <SettingsDiagnosticsPanel
           v-else-if="activeGroup === 'diagnostics'"
@@ -567,6 +714,14 @@ onMounted(async () => {
         </template>
       </div>
     </div>
+
+    <TrashCenterSheet
+      v-if="trashSheetOpen"
+      :open="trashSheetOpen"
+      :drives="drivesList"
+      @close="trashSheetOpen = false"
+      @notify="(t, m) => emit('notify', t, m)"
+    />
   </div>
 </template>
 
@@ -693,9 +848,17 @@ onMounted(async () => {
   }
 }
 
-.rp-theme-select {
+.rp-theme-select,
+.rp-media-select {
   width: 11rem;
   max-width: 100%;
+}
+
+.rp-media-prefs__footer {
+  padding: var(--space-3) var(--space-4);
+  display: flex;
+  justify-content: flex-end;
+  border-top: 1px solid var(--color-separator);
 }
 
 .rp-settings-ver-pill {

@@ -4,34 +4,36 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+
+	"github.com/lcq3327/rockpan/core/vfs"
 )
 
-func TestP5ContractRoutesReturn501AndPreserveExistingRoutes(t *testing.T) {
-	srv, _, v := newS803TestServer(t, nil)
+func TestP5ContractRoutesImplementedAndPreserveExistingRoutes(t *testing.T) {
+	srv, _, v := newS803TestServer(t, func(cfg *Config) {
+		cfg.VFS = vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	})
 
-	// 1. 验证 P5-01～P5-08 全部冻结路由均返回 501 与正确归属卡号，不误伤已有路由
-	cases := []struct {
-		method string
-		path   string
-		card   string
-	}{
-		{http.MethodGet, "/api/offline-tasks", "P5-08"},
-		{http.MethodPost, "/api/offline-tasks", "P5-08"},
-		{http.MethodPost, "/api/offline-tasks/t1/cancel", "P5-08"},
+	// 1. 验证原 P5 路由已全部摘除 501 桩并正常分发（P5-01～P5-08 全部就位）
+	respList, rawList := callS803API(t, srv, http.MethodGet, "/api/offline-tasks", nil)
+	if respList.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/offline-tasks 期望 200，实际 %d: %s", respList.StatusCode, string(rawList))
+	}
+	var listBody map[string]any
+	if err := json.Unmarshal(rawList, &listBody); err != nil {
+		t.Fatalf("GET /api/offline-tasks JSON 解析失败: %v", err)
+	}
+	if _, ok := listBody["tasks"]; !ok {
+		t.Fatalf("GET /api/offline-tasks 缺少 tasks 字段: %s", string(rawList))
 	}
 
-	for _, tc := range cases {
-		resp, raw := callS803API(t, srv, tc.method, tc.path, map[string]any{})
-		if resp.StatusCode != http.StatusNotImplemented {
-			t.Fatalf("%s %s 期望 501，实际 %d: %s", tc.method, tc.path, resp.StatusCode, string(raw))
-		}
-		var out map[string]any
-		if err := json.Unmarshal(raw, &out); err != nil {
-			t.Fatalf("%s %s JSON 解析失败: %v", tc.method, tc.path, err)
-		}
-		if out["code"] != "not_implemented" || out["card"] != tc.card {
-			t.Fatalf("%s %s 响应字段不匹配: got=%v wantCard=%s", tc.method, tc.path, out, tc.card)
-		}
+	respBadPost, _ := callS803API(t, srv, http.MethodPost, "/api/offline-tasks", map[string]any{})
+	if respBadPost.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /api/offline-tasks 空参数期望 400，实际 %d", respBadPost.StatusCode)
+	}
+
+	respMissingCancel, _ := callS803API(t, srv, http.MethodPost, "/api/offline-tasks/t-not-exist/cancel", map[string]any{})
+	if respMissingCancel.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST /api/offline-tasks/t-not-exist/cancel 期望 404，实际 %d", respMissingCancel.StatusCode)
 	}
 
 	// 2. 验证错用 Method 返回 405，且已有 /api/drives 与 /api/drives/connect/catalog 不被劫持
@@ -48,8 +50,10 @@ func TestP5ContractRoutesReturn501AndPreserveExistingRoutes(t *testing.T) {
 
 	// 3. 验证保险箱锁定时全部 P5 路由自动受 423 Locked 守卫保护
 	v.Lock()
-	respLocked, rawLocked := callS803API(t, srv, http.MethodGet, "/api/trash", nil)
-	if respLocked.StatusCode != http.StatusLocked {
-		t.Fatalf("Vault 锁定时期望 423，实际 %d: %s", respLocked.StatusCode, string(rawLocked))
+	for _, lockedPath := range []string{"/api/trash", "/api/offline-tasks"} {
+		respLocked, rawLocked := callS803API(t, srv, http.MethodGet, lockedPath, nil)
+		if respLocked.StatusCode != http.StatusLocked {
+			t.Fatalf("Vault 锁定时期望 %s 返回 423，实际 %d: %s", lockedPath, respLocked.StatusCode, string(rawLocked))
+		}
 	}
 }

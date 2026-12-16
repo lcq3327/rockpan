@@ -755,3 +755,286 @@ func TestMigrationV22SevenDomainsVolumeNameProxyAndOAuthAppClosure(t *testing.T)
 		t.Fatalf("expected legacy mount imported with empty volume_name cleanly, got %+v err=%v", legacyMnt, err)
 	}
 }
+
+func TestMigrationCrossDeviceP5DomainsAndTrashReseal(t *testing.T) {
+	lightKDF := vault.KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+	prevKDF := migrationTestKDF
+	migrationTestKDF = &lightKDF
+	defer func() { migrationTestKDF = prevKDF }()
+
+	ctx := context.Background()
+	sealerA, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealerB, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvA, stA, vltA, _ := newV22MigrationTestDevice(t, sealerA, "DeviceA-P5-MasterPass!")
+
+	// 1. 种子账号与挂载
+	accCredCipher, accCredNonce, err := vltA.SealCredential("acc-p5-a", []byte(`{"refresh_token":"rt_p5_a"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stA.SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-p5-a",
+		Driver:        baidu.DriverName,
+		Label:         "工作主盘",
+		PrimaryDriver: baidu.DriverName,
+		Status:        "ok",
+	}, store.Credential{AccountID: "acc-p5-a", Cipher: accCredCipher, Nonce: accCredNonce}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stA.SaveMount(ctx, store.Mount{
+		ID: "mnt-p5-a", AccountID: "acc-p5-a", VFSPath: "/work", Profile: vfs.ProfileStream,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 写入 P5 union_pool / auto_rule / media.prefs.v1 / trash.config.v1 / 明文与加密 trash_item
+	if _, err := stA.CreateUnionPool(ctx, store.UnionPool{
+		ID:          "union-media",
+		Name:        "影音全盘池",
+		MembersJSON: `[{"account_id":"acc-p5-a","root_path":"/Media","priority":1,"read_only":false}]`,
+		WritePolicy: store.UnionWriteMostFree,
+		ReadPolicy:  store.UnionReadAllMerge,
+		Enabled:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stA.CreateAutoRule(ctx, store.AutoRule{
+		ID:              "ar-p5-1",
+		Name:            "归档视频",
+		SourceKind:      store.AutoRuleSourceLocal,
+		SourceDir:       `D:\Capture`,
+		TargetAccountID: "acc-p5-a",
+		TargetDir:       "/work/Videos",
+		Action:          store.AutoRuleActionCopy,
+		MatchExtJSON:    `[".mp4"]`,
+		ScheduleCron:    "*/15 * * * *",
+		WifiOnly:        true,
+		Enabled:         true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stA.SetPref(ctx, store.PrefMediaPrefs, `{"playback_rate":1.75,"auto_play_next":true,"subtitle_lang":"zh","volume":0.85}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := stA.SetPref(ctx, store.PrefTrashConfig, `{"enabled":true,"retention_days":45}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stA.InsertTrashItem(ctx, store.TrashItem{
+		ID:           "tr-plain-1",
+		AccountID:    "acc-p5-a",
+		Track:        store.TrashTrackVFSSoft,
+		IsEncrypted:  false,
+		DisplayName:  "草稿.txt",
+		OrigVFSPath:  "/work/草稿.txt",
+		TrashVFSPath: "/work/.rockpan_trash/draft.txt",
+		SizeBytes:    256,
+		DeletedAt:    1700000100,
+		ExpiresAt:    1703000100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	encTrashID := "tr-enc-99"
+	encMetaPlain := `{"display_name":"最高机密财报.xlsx","orig_vfs_path":"/work/vault/最高机密财报.xlsx","trash_vfs_path":"/work/vault/.rockpan_trash/cipher-name"}`
+	tCipher, tNonce, err := vltA.SealCredential(vfs.TrashVaultAADPrefix+encTrashID, []byte(encMetaPlain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tEnvBytes, _ := json.Marshal(migrationSealedTrashEnvelope{Nonce: tNonce, Cipher: tCipher})
+	tSealedA := base64.StdEncoding.EncodeToString(tEnvBytes)
+	if _, err := stA.InsertTrashItem(ctx, store.TrashItem{
+		ID:            encTrashID,
+		AccountID:     "acc-p5-a",
+		Track:         store.TrashTrackVFSSoft,
+		IsEncrypted:   true,
+		SealedMetaB64: tSealedA,
+		SizeBytes:     8192,
+		DeletedAt:     1700000200,
+		ExpiresAt:     1703000200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 导出 .rpbak 并校验绝不泄露加密回收站明文文件名/路径
+	migPass := "P5-CrossDevice-Pass-2026!"
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/migration/export", bytes.NewBufferString(`{"passphrase":"`+migPass+`"}`))
+	srvA.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("P5 export failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	bundleBytes := rec.Body.Bytes()
+	if bytes.Contains(bundleBytes, []byte("最高机密财报.xlsx")) || bytes.Contains(bundleBytes, []byte("影音全盘池")) {
+		t.Fatalf(".rpbak 导出包不得泄露任何明文加密文件名或合并池名称")
+	}
+
+	// 4. 导入至设备 B（不同 Sealer 与主密码）
+	srvB, stB, vltB, _ := newV22MigrationTestDevice(t, sealerB, "DeviceB-P5-MasterPass!")
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/migration/import", bytes.NewBufferString(`{"bundle_b64":"`+base64.StdEncoding.EncodeToString(bundleBytes)+`","passphrase":"`+migPass+`","conflict_policy":"overwrite"}`))
+	req.Header.Set("Content-Type", "application/json")
+	srvB.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("P5 import failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	var sum MigrationImportSummaryDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+		t.Fatal(err)
+	}
+	if sum.UnionPoolsRestored != 1 || sum.AutoRulesRestored != 1 || sum.TrashItemsRestored != 2 || len(sum.VaultDomainsSealed) < 2 {
+		t.Fatalf("P5 导入汇总计数异常: %+v", sum)
+	}
+
+	// 校验 UnionPool、AutoRule、Prefs 完整还原
+	gotPool, err := stB.GetUnionPool(ctx, "union-media")
+	if err != nil || gotPool.Name != "影音全盘池" {
+		t.Fatalf("合并池恢复失败: %+v err=%v", gotPool, err)
+	}
+	gotRule, err := stB.GetAutoRule(ctx, "ar-p5-1")
+	if err != nil || gotRule.Name != "归档视频" || !gotRule.WifiOnly {
+		t.Fatalf("自动整理规则恢复失败: %+v err=%v", gotRule, err)
+	}
+	if rawMP, err := stB.GetPref(ctx, store.PrefMediaPrefs); err != nil || !strings.Contains(rawMP, "1.75") {
+		t.Fatalf("media.prefs.v1 未恢复: raw=%q err=%v", rawMP, err)
+	}
+	if rawTC, err := stB.GetPref(ctx, store.PrefTrashConfig); err != nil || !strings.Contains(rawTC, "45") {
+		t.Fatalf("trash.config.v1 未恢复: raw=%q err=%v", rawTC, err)
+	}
+
+	// 校验加密回收站条目：数据库明文列仍为 0 明文，且已用设备 B Vault 重封（设备 A 无法解封，设备 B TrashManager 正常解封）
+	rawTrashRow, err := stB.GetTrashItem(ctx, encTrashID)
+	if err != nil {
+		t.Fatalf("GetTrashItem failed: %v", err)
+	}
+	if rawTrashRow.DisplayName != "" || rawTrashRow.OrigVFSPath != "" || rawTrashRow.TrashVFSPath != "" {
+		t.Fatalf("设备 B SQLite 加密回收站明文列非空: %+v", rawTrashRow)
+	}
+	if rawTrashRow.SealedMetaB64 == "" || rawTrashRow.SealedMetaB64 == tSealedA {
+		t.Fatalf("期望使用设备 B Vault 重新封装 sealed_meta_b64，实际未重封")
+	}
+
+	tmB := &vfs.TrashManager{Store: stB, Vault: vltB}
+	viewsB, err := tmB.ListAll(ctx, "acc-p5-a")
+	if err != nil || len(viewsB) != 2 {
+		t.Fatalf("设备 B TrashManager.ListAll 失败: len=%d err=%v", len(viewsB), err)
+	}
+	foundEnc := false
+	for _, vw := range viewsB {
+		if vw.ID == encTrashID {
+			foundEnc = true
+			if vw.Locked || vw.DisplayName != "最高机密财报.xlsx" || vw.OrigVFSPath != "/work/vault/最高机密财报.xlsx" {
+				t.Fatalf("设备 B 解封加密回收站元数据不一致: %+v", vw)
+			}
+		}
+	}
+	if !foundEnc {
+		t.Fatalf("设备 B 未找到重封后的加密回收站条目 %s", encTrashID)
+	}
+
+	// 验证旧设备 Vault 无法解封新设备密文
+	tmWrongVault := &vfs.TrashManager{Store: stB, Vault: vltA}
+	wrongViews, _ := tmWrongVault.ListAll(ctx, "acc-p5-a")
+	for _, vw := range wrongViews {
+		if vw.ID == encTrashID && !vw.Locked {
+			t.Fatalf("设备 A Vault 不应能解封设备 B 重封后的加密回收站密文")
+		}
+	}
+
+	// 5. 验证 skip 冲突策略保留设备 B 已修改的合并池名称
+	gotPool.Name = "设备B本地定制池名"
+	if _, err := stB.UpdateUnionPool(ctx, gotPool); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/migration/import", bytes.NewBufferString(`{"bundle_b64":"`+base64.StdEncoding.EncodeToString(bundleBytes)+`","passphrase":"`+migPass+`","conflict_policy":"skip"}`))
+	req.Header.Set("Content-Type", "application/json")
+	srvB.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("P5 skip import failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	afterSkipPool, _ := stB.GetUnionPool(ctx, "union-media")
+	if afterSkipPool.Name != "设备B本地定制池名" {
+		t.Fatalf("skip 策略下应保留设备 B 本地修改，实际=%q", afterSkipPool.Name)
+	}
+}
+
+func TestMigrationBackwardCompatV21AndV22Archives(t *testing.T) {
+	lightKDF := vault.KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+	prevKDF := migrationTestKDF
+	migrationTestKDF = &lightKDF
+	defer func() { migrationTestKDF = prevKDF }()
+
+	ctx := context.Background()
+	sealerB, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass := "Legacy-Archive-Compat-2026"
+
+	// 1. 旧版 V2.1.0 包（仅含五域，无 P5 扩展字段）
+	v21Payload := vault.MigrationPayload{
+		FormatVersion: 1,
+		Accounts: []vault.MigrationAccount{
+			{ID: "acc-v21", Driver: baidu.DriverName, Label: "V21老盘"},
+		},
+		MountsJSON: `[{"id":"mnt-v21","account_id":"acc-v21","vfs_path":"/v21","profile":"stream"}]`,
+		Prefs: map[string]string{
+			xfer.PrefXferSpeedTier: "normal",
+		},
+		VaultEntries: []vault.MigrationVaultEntry{
+			{Domain: vault.MigrationDomainAccount, KeyID: "acc-v21", ValueB64: base64.StdEncoding.EncodeToString([]byte(`{"refresh_token":"v21_rt"}`))},
+		},
+	}
+	v21Bundle, err := vault.SealMigrationBundle(v21Payload, pass, lightKDF)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 旧版 V2.2.0 包（含代理与自建 OAuth 7 域，无 P5 扩展字段）
+	v22Payload := vault.MigrationPayload{
+		FormatVersion: 1,
+		Accounts: []vault.MigrationAccount{
+			{ID: "acc-v22", Driver: gdrive.DriverName, Label: "V22谷歌盘"},
+		},
+		MountsJSON: `[{"id":"mnt-v22","account_id":"acc-v22","vfs_path":"/v22","volume_name":"GDrive-22","profile":"transfer"}]`,
+		Prefs: map[string]string{
+			PrefNetworkProxy: `{"enabled":false,"type":"http","host":"127.0.0.1","port":7890}`,
+		},
+		VaultEntries: []vault.MigrationVaultEntry{
+			{Domain: vault.MigrationDomainAccount, KeyID: "acc-v22", ValueB64: base64.StdEncoding.EncodeToString([]byte(`{"refresh_token":"v22_rt"}`))},
+			{Domain: vault.MigrationDomainProxy, KeyID: VaultProxyGlobalAAD, ValueB64: base64.StdEncoding.EncodeToString([]byte("proxy_p22"))},
+		},
+	}
+	v22Bundle, err := vault.SealMigrationBundle(v22Payload, pass, lightKDF)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvDest, stDest, _, _ := newV22MigrationTestDevice(t, sealerB, "Dest-Compat-Pass!")
+	for _, tc := range []struct {
+		name      string
+		bundle    []byte
+		wantAccID string
+	}{
+		{name: "v2.1.0", bundle: v21Bundle, wantAccID: "acc-v21"},
+		{name: "v2.2.0", bundle: v22Bundle, wantAccID: "acc-v22"},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/migration/import", bytes.NewBufferString(`{"bundle_b64":"`+base64.StdEncoding.EncodeToString(tc.bundle)+`","passphrase":"`+pass+`","conflict_policy":"overwrite"}`))
+		req.Header.Set("Content-Type", "application/json")
+		srvDest.routeAPI(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s 兼容导入失败: status=%d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		if _, err := stDest.GetAccount(ctx, tc.wantAccID); err != nil {
+			t.Fatalf("%s 账号未还原: %v", tc.name, err)
+		}
+	}
+}

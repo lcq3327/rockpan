@@ -31,7 +31,7 @@ const (
 	maxMigrationBundleBytes = 32 * 1024 * 1024 // 32 MiB 迁移包体上限
 	gcmMinTagBytes          = 16
 
-	// 以下 7 类常量枚举导出与新设备导入重封时覆盖的全部 Vault 凭据域（兼容 V2.1 五域 + V2.2 新增代理/OAuth 域）：
+	// 以下 8 类常量枚举导出与新设备导入重封时覆盖的全部 Vault 凭据域（兼容 V2.1 五域 + V2.2 代理/OAuth 域 + V2.5 加密回收站域）：
 	MigrationDomainAccount     = "account"
 	MigrationDomainCrypt       = "crypt"
 	MigrationDomainExternalRPC = "external_rpc"
@@ -39,6 +39,7 @@ const (
 	MigrationDomainPairedPeer  = "paired_peer"
 	MigrationDomainProxy       = "proxy"
 	MigrationDomainOAuthApp    = "oauth_app"
+	MigrationDomainTrash       = "trash"
 )
 
 var (
@@ -86,12 +87,15 @@ type MigrationVaultEntry struct {
 
 // MigrationPayload 描述加密封存在 .rpbak 密文主体内的全量可恢复环境配置。
 type MigrationPayload struct {
-	FormatVersion int                   `json:"format_version"`
-	Accounts      []MigrationAccount    `json:"accounts,omitempty"`
-	MountsJSON    string                `json:"mounts_json,omitempty"`
-	BackupsJSON   string                `json:"backups_json,omitempty"`
-	Prefs         map[string]string     `json:"prefs,omitempty"`
-	VaultEntries  []MigrationVaultEntry `json:"vault_entries,omitempty"`
+	FormatVersion  int                   `json:"format_version"`
+	Accounts       []MigrationAccount    `json:"accounts,omitempty"`
+	MountsJSON     string                `json:"mounts_json,omitempty"`
+	BackupsJSON    string                `json:"backups_json,omitempty"`
+	UnionPoolsJSON string                `json:"union_pools_json,omitempty"`
+	AutoRulesJSON  string                `json:"auto_rules_json,omitempty"`
+	TrashItemsJSON string                `json:"trash_items_json,omitempty"`
+	Prefs          map[string]string     `json:"prefs,omitempty"`
+	VaultEntries   []MigrationVaultEntry `json:"vault_entries,omitempty"`
 }
 
 // ValidateMigrationPassphrase 校验一次性迁移口令长度必须达到 MinMigrationPassphraseLen（12 字符）。

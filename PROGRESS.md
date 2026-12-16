@@ -175,3 +175,7 @@
 ## P5-07 自动化整理规则引擎与双轨防误删回收站 ✅ 2026-12-16
 - 已完成：落地 `core/store/{auto_rules,trash_store}.go`、`core/vfs/trash.go`（Track A `/.rockpan_trash` 软删除 + Crypt `Vault` 密封零明文落库 + Track B `driver.TrashBin`）、`core/xfer/auto_rules.go`（`min_age_sec` 稳定期、`wifi_only` 与删源门控）及 `TrashCenterSheet.vue` / `AutoRulesPanel.vue`
 - 坑：`EnqueueOptions` 未带 `WifiOnly` 字段，`EvaluateAutoRule` 在调度入队阶段直接通过 `IsWifiOnlyBlocked()` 执行网络守卫；后续 `P5-08` 再视需要挂载 UI 弹窗入口
+
+## P5-08 统一离线下载中心、.rpbak 兼容扩展与 v2.5.0 全端发布收官 ✅ 2026-12-16
+- 已完成：落地 `core/driver/pikpak/offline.go`（受控 `OfflineDownloader`，零修改 `third_party`）、`core/store/offline_task.go` 与 `core/api/offline_handlers.go`（PikPak `native_cloud` + 其余盘/Crypt 诚实 `aria2_relay` 自动 `VFS.PutStream` 回传）；扩展 `.rpbak` 迁移包（`MigrationDomainTrash` 第 8 域 Vault 重封 + `union_pool`/`auto_rule`/`media.prefs.v1`/`trash.config.v1`，`v2.1`/`v2.2` 100% 向后兼容）；新增 `OfflineDownloadSheet.vue` 并集成全套 P5 面板至工作区/传输/设置页，全端升级 `v2.5.0`（Android `versionCode=250`）
+- 坑：`tools/verify` Gate #4 扫描非测试代码中的凭据字面量，`PikPak` 客户端 ID/Secret 需直接复用上游 `openlistpikpak.*ClientID`/`*ClientSecret`；`sync.Map` 隔离每 `Server` 的后台 Aria2 中继协程确保 `-race` 无泄漏

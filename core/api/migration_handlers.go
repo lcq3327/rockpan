@@ -16,6 +16,7 @@ import (
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/vfs"
 	"github.com/lcq3327/rockpan/core/xfer"
 )
 
@@ -54,8 +55,16 @@ type MigrationImportSummaryDTO struct {
 	AccountsSkipped    int      `json:"accounts_skipped"`
 	MountsRestored     int      `json:"mounts_restored"`
 	BackupsRestored    int      `json:"backups_restored"`
+	UnionPoolsRestored int      `json:"union_pools_restored,omitempty"`
+	AutoRulesRestored  int      `json:"auto_rules_restored,omitempty"`
+	TrashItemsRestored int      `json:"trash_items_restored,omitempty"`
 	PrefsRestored      int      `json:"prefs_restored"`
 	VaultDomainsSealed []string `json:"vault_domains_sealed"`
+}
+
+type migrationSealedTrashEnvelope struct {
+	Nonce  []byte `json:"nonce"`
+	Cipher []byte `json:"cipher"`
 }
 
 func (s *Server) handleMigrationExport(w http.ResponseWriter, r *http.Request) {
@@ -378,7 +387,74 @@ func (s *Server) buildMigrationExportPayload(ctx context.Context) (vault.Migrati
 		}
 	}
 
-	// 9. 其余非敏运行偏好（限速/仅 Wi-Fi/速率档/删保护/分享策略/开发者模式）
+	// 9. P5 协同设定：多盘合并池、自动化整理规则与双轨回收站元数据（含域 8 encrypted trash 重封）
+	unionPools, err := s.cfg.Store.ListUnionPools(ctx)
+	if err != nil {
+		return vault.MigrationPayload{}, err
+	}
+	if len(unionPools) > 0 {
+		rawPools, pErr := json.Marshal(unionPools)
+		if pErr != nil {
+			return vault.MigrationPayload{}, pErr
+		}
+		payload.UnionPoolsJSON = string(rawPools)
+	}
+
+	autoRules, err := s.cfg.Store.ListAutoRules(ctx)
+	if err != nil {
+		return vault.MigrationPayload{}, err
+	}
+	if len(autoRules) > 0 {
+		rawRules, rErr := json.Marshal(autoRules)
+		if rErr != nil {
+			return vault.MigrationPayload{}, rErr
+		}
+		payload.AutoRulesJSON = string(rawRules)
+	}
+
+	trashItems, err := s.cfg.Store.ListTrashItems(ctx, "")
+	if err != nil {
+		return vault.MigrationPayload{}, err
+	}
+	if len(trashItems) > 0 {
+		exportedTrash := make([]store.TrashItem, 0, len(trashItems))
+		for _, item := range trashItems {
+			cp := item
+			if item.IsEncrypted && strings.TrimSpace(item.SealedMetaB64) != "" {
+				envBytes, dErr := decodeMigrationB64(strings.TrimSpace(item.SealedMetaB64))
+				if dErr != nil {
+					return vault.MigrationPayload{}, fmt.Errorf("解码加密回收站信封 (%s) 失败: %w", item.ID, dErr)
+				}
+				var env migrationSealedTrashEnvelope
+				if uErr := json.Unmarshal(envBytes, &env); uErr != nil {
+					return vault.MigrationPayload{}, fmt.Errorf("解析加密回收站信封 (%s) 失败: %w", item.ID, uErr)
+				}
+				plain, oErr := s.cfg.Vault.OpenCredential(vfs.TrashVaultAADPrefix+item.ID, env.Cipher, env.Nonce)
+				if oErr != nil {
+					return vault.MigrationPayload{}, fmt.Errorf("解封加密回收站元数据 (%s) 失败: %w", item.ID, oErr)
+				}
+				payload.VaultEntries = append(payload.VaultEntries, vault.MigrationVaultEntry{
+					Domain:   vault.MigrationDomainTrash,
+					KeyID:    item.ID,
+					ValueB64: base64.StdEncoding.EncodeToString(plain),
+				})
+				vault.WipeBytes(plain)
+				// 加密回收站条目严禁携带旧设备密文或明文列名出境
+				cp.SealedMetaB64 = ""
+				cp.DisplayName = ""
+				cp.OrigVFSPath = ""
+				cp.TrashVFSPath = ""
+			}
+			exportedTrash = append(exportedTrash, cp)
+		}
+		rawTrash, tErr := json.Marshal(exportedTrash)
+		if tErr != nil {
+			return vault.MigrationPayload{}, tErr
+		}
+		payload.TrashItemsJSON = string(rawTrash)
+	}
+
+	// 10. 其余非敏运行偏好（限速/仅 Wi-Fi/速率档/删保护/分享策略/开发者模式/P5 媒体与回收站配置）
 	scalarPrefKeys := []string{
 		xfer.PrefXferSpeedTier,
 		xfer.PrefXferLimits,
@@ -388,6 +464,8 @@ func (s *Server) buildMigrationExportPayload(ctx context.Context) (vault.Migrati
 		prefDeveloperMode,
 		PrefQuickAccessFavorites,
 		prefUpdateCheckConfig,
+		store.PrefMediaPrefs,
+		store.PrefTrashConfig,
 	}
 	for _, k := range scalarPrefKeys {
 		if val, pErr := s.cfg.Store.GetPref(ctx, k); pErr == nil && val != "" {
@@ -518,12 +596,31 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 			return MigrationImportSummaryDTO{}, http.StatusBadRequest, fmt.Errorf("backups_json 解析失败: %w", err)
 		}
 	}
+	var unionPools []store.UnionPool
+	if strings.TrimSpace(payload.UnionPoolsJSON) != "" {
+		if err := json.Unmarshal([]byte(payload.UnionPoolsJSON), &unionPools); err != nil {
+			return MigrationImportSummaryDTO{}, http.StatusBadRequest, fmt.Errorf("union_pools_json 解析失败: %w", err)
+		}
+	}
+	var autoRules []store.AutoRule
+	if strings.TrimSpace(payload.AutoRulesJSON) != "" {
+		if err := json.Unmarshal([]byte(payload.AutoRulesJSON), &autoRules); err != nil {
+			return MigrationImportSummaryDTO{}, http.StatusBadRequest, fmt.Errorf("auto_rules_json 解析失败: %w", err)
+		}
+	}
+	var trashItems []store.TrashItem
+	if strings.TrimSpace(payload.TrashItemsJSON) != "" {
+		if err := json.Unmarshal([]byte(payload.TrashItemsJSON), &trashItems); err != nil {
+			return MigrationImportSummaryDTO{}, http.StatusBadRequest, fmt.Errorf("trash_items_json 解析失败: %w", err)
+		}
+	}
 
 	// 阶段 1（无库副作用预校验与新设备 Vault 重封装）：确保全部密文在新设备上成功重封后再写数据库。
 	sealedAccounts := make(map[string]resealedPair)
 	sealedCrypts := make(map[string]resealedPair)
 	sealedPeers := make(map[string]resealedPair)
 	sealedOAuthApps := make(map[string]resealedPair)
+	sealedTrash := make(map[string]resealedPair)
 	var sealedExt *resealedPair
 	var sealedLAN *resealedPair
 	var sealedProxy *resealedPair
@@ -535,6 +632,7 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 			return MigrationImportSummaryDTO{}, http.StatusBadRequest, fmt.Errorf("迁移载荷凭据 Base64 损坏 (%s)", entry.Domain)
 		}
 		var aad string
+		var cleanTrashID string
 		switch entry.Domain {
 		case vault.MigrationDomainAccount:
 			aad = entry.KeyID
@@ -558,6 +656,13 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 			} else {
 				aad = VaultOAuthAppAADPrefix + strings.TrimSpace(entry.KeyID)
 			}
+		case vault.MigrationDomainTrash:
+			cleanTrashID = strings.TrimPrefix(strings.TrimSpace(entry.KeyID), vfs.TrashVaultAADPrefix)
+			if cleanTrashID == "" {
+				vault.WipeBytes(plain)
+				return MigrationImportSummaryDTO{}, http.StatusBadRequest, errors.New("迁移载荷 trash 凭据缺少条目 ID")
+			}
+			aad = vfs.TrashVaultAADPrefix + cleanTrashID
 		default:
 			vault.WipeBytes(plain)
 			return MigrationImportSummaryDTO{}, http.StatusBadRequest, fmt.Errorf("未知凭据域: %s", entry.Domain)
@@ -585,6 +690,8 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 			sealedProxy = &resealedPair{Cipher: cBlob, Nonce: nonce}
 		case vault.MigrationDomainOAuthApp:
 			sealedOAuthApps[aad] = resealedPair{Cipher: cBlob, Nonce: nonce}
+		case vault.MigrationDomainTrash:
+			sealedTrash[cleanTrashID] = resealedPair{Cipher: cBlob, Nonce: nonce}
 		}
 	}
 
@@ -673,6 +780,93 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 			return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
 		}
 		summary.BackupsRestored++
+	}
+
+	// 写入 P5 多盘合并池（union_pool）
+	for _, pool := range unionPools {
+		_, pErr := s.cfg.Store.GetUnionPool(ctx, pool.ID)
+		exists := pErr == nil
+		if exists && policy == migrationPolicySkip {
+			continue
+		}
+		if exists {
+			if _, err := s.cfg.Store.UpdateUnionPool(ctx, pool); err != nil {
+				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+			}
+		} else {
+			if _, err := s.cfg.Store.CreateUnionPool(ctx, pool); err != nil {
+				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+			}
+		}
+		summary.UnionPoolsRestored++
+	}
+
+	// 写入 P5 自动化整理规则（auto_rule）
+	for _, rule := range autoRules {
+		if _, err := s.cfg.Store.GetAccount(ctx, rule.TargetAccountID); err != nil {
+			continue
+		}
+		if strings.EqualFold(rule.SourceKind, store.AutoRuleSourceCloud) && strings.TrimSpace(rule.SourceAccountID) != "" {
+			if _, err := s.cfg.Store.GetAccount(ctx, rule.SourceAccountID); err != nil {
+				continue
+			}
+		}
+		_, rErr := s.cfg.Store.GetAutoRule(ctx, rule.ID)
+		exists := rErr == nil
+		if exists && policy == migrationPolicySkip {
+			continue
+		}
+		if exists {
+			if _, err := s.cfg.Store.UpdateAutoRule(ctx, rule); err != nil {
+				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+			}
+			if rule.LastRunAt > 0 {
+				_ = s.cfg.Store.TouchAutoRuleLastRun(ctx, rule.ID, rule.LastRunAt)
+			}
+		} else {
+			if _, err := s.cfg.Store.CreateAutoRule(ctx, rule); err != nil {
+				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+			}
+		}
+		summary.AutoRulesRestored++
+	}
+
+	// 写入 P5 双轨回收站条目（trash_item；加密条目强制回填本机 Vault 重封密文，零明文入库）
+	for _, item := range trashItems {
+		if _, err := s.cfg.Store.GetAccount(ctx, item.AccountID); err != nil {
+			continue
+		}
+		if item.IsEncrypted {
+			sp, ok := sealedTrash[item.ID]
+			if !ok {
+				continue
+			}
+			envBytes, mErr := json.Marshal(migrationSealedTrashEnvelope{
+				Nonce:  sp.Nonce,
+				Cipher: sp.Cipher,
+			})
+			if mErr != nil {
+				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, mErr
+			}
+			item.SealedMetaB64 = base64.StdEncoding.EncodeToString(envBytes)
+			item.DisplayName = ""
+			item.OrigVFSPath = ""
+			item.TrashVFSPath = ""
+		}
+		_, tErr := s.cfg.Store.GetTrashItem(ctx, item.ID)
+		exists := tErr == nil
+		if exists && policy == migrationPolicySkip {
+			continue
+		}
+		if exists {
+			if err := s.cfg.Store.DeleteTrashItem(ctx, item.ID); err != nil && !errors.Is(err, errs.ErrNotFound) {
+				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+			}
+		}
+		if _, err := s.cfg.Store.InsertTrashItem(ctx, item); err != nil {
+			return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+		}
+		summary.TrashItemsRestored++
 	}
 
 	// 写入 prefs 并回填域 2～5 的重封新密文

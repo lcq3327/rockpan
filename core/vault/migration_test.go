@@ -164,3 +164,70 @@ func TestSealAndOpenMigrationBundleSevenDomainsV22AndBackwardCompat(t *testing.T
 		t.Fatalf("expected volume_name preserved in MountsJSON, got %s", gotPayload.MountsJSON)
 	}
 }
+
+func TestSealAndOpenMigrationBundleV25EightDomainsAndLegacyCompat(t *testing.T) {
+	pass := "Migrate-V25-Passphrase-2026"
+	testKDF := KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+
+	trashPlain := `{"display_name":"绝密合同.pdf","orig_vfs_path":"/work/vault/绝密合同.pdf","trash_vfs_path":"/work/vault/.rockpan_trash/item-1"}`
+	payload := MigrationPayload{
+		Accounts: []MigrationAccount{
+			{ID: "acc-1", Driver: "BaiduNetdisk", Label: "主力盘"},
+		},
+		MountsJSON:     `[{"id":"m-1","account_id":"acc-1","vfs_path":"/work"}]`,
+		UnionPoolsJSON: `[{"id":"u-1","name":"全盘媒体聚合","members_json":"[{\"account_id\":\"acc-1\",\"root_path\":\"/\"}]","write_policy":"most_free","read_policy":"all_merge","enabled":true}]`,
+		AutoRulesJSON:  `[{"id":"ar-1","name":"文档自动归档","source_kind":"local","source_dir":"D:\\Inbox","target_account_id":"acc-1","target_dir":"/work/Archive","action":"copy_to"}]`,
+		TrashItemsJSON: `[{"id":"tr-enc-1","account_id":"acc-1","track":"vfs_soft","is_encrypted":true,"size_bytes":2048}]`,
+		Prefs: map[string]string{
+			"media.prefs.v1":  `{"playback_rate":1.5,"auto_play_next":true,"subtitle_lang":"zh","volume":0.8}`,
+			"trash.config.v1": `{"enabled":true,"retention_days":30}`,
+		},
+		VaultEntries: []MigrationVaultEntry{
+			{Domain: MigrationDomainAccount, KeyID: "acc-1", ValueB64: base64.StdEncoding.EncodeToString([]byte("acc_tok"))},
+			{Domain: MigrationDomainCrypt, KeyID: "m-1", ValueB64: base64.StdEncoding.EncodeToString([]byte("crypt_pwd"))},
+			{Domain: MigrationDomainExternalRPC, KeyID: "external:rpc_auth", ValueB64: base64.StdEncoding.EncodeToString([]byte("rpc_sec"))},
+			{Domain: MigrationDomainLANGateway, KeyID: "gateway:lan", ValueB64: base64.StdEncoding.EncodeToString([]byte("lan_sec"))},
+			{Domain: MigrationDomainPairedPeer, KeyID: "peer:p1", ValueB64: base64.StdEncoding.EncodeToString([]byte("peer_sec"))},
+			{Domain: MigrationDomainProxy, KeyID: "proxy:global", ValueB64: base64.StdEncoding.EncodeToString([]byte("proxy_sec"))},
+			{Domain: MigrationDomainOAuthApp, KeyID: "oauth_app:BaiduNetdisk", ValueB64: base64.StdEncoding.EncodeToString([]byte("oauth_sec"))},
+			{Domain: MigrationDomainTrash, KeyID: "tr-enc-1", ValueB64: base64.StdEncoding.EncodeToString([]byte(trashPlain))},
+		},
+	}
+
+	bundle, err := SealMigrationBundle(payload, pass, testKDF)
+	if err != nil {
+		t.Fatalf("SealMigrationBundle V2.5 failed: %v", err)
+	}
+	if bytes.Contains(bundle, []byte("绝密合同.pdf")) || bytes.Contains(bundle, []byte("全盘媒体聚合")) {
+		t.Fatalf("V2.5 .rpbak 不得泄漏任何明文回收站文件名或合并池配置")
+	}
+
+	gotPayload, gotHdr, err := OpenMigrationBundle(bundle, pass)
+	if err != nil {
+		t.Fatalf("OpenMigrationBundle V2.5 failed: %v", err)
+	}
+	if len(gotHdr.VaultDomains) != 8 || len(gotPayload.VaultEntries) != 8 {
+		t.Fatalf("期望 8 个 Vault 域，实际 domains=%v entries=%d", gotHdr.VaultDomains, len(gotPayload.VaultEntries))
+	}
+	if !strings.Contains(gotPayload.UnionPoolsJSON, "全盘媒体聚合") ||
+		!strings.Contains(gotPayload.AutoRulesJSON, "文档自动归档") ||
+		!strings.Contains(gotPayload.TrashItemsJSON, "tr-enc-1") {
+		t.Fatalf("P5 扩展载荷字段未完整还原: %+v", gotPayload)
+	}
+
+	// 验证 V2.1 (无新增字段的旧 JSON) 载荷依旧可由当前 OpenMigrationBundle 兼容打开
+	v21Minimal := MigrationPayload{
+		Accounts: []MigrationAccount{{ID: "acc-old", Driver: "Quark", Label: "旧盘"}},
+	}
+	v21Bundle, err := SealMigrationBundle(v21Minimal, pass, testKDF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotLegacy, _, err := OpenMigrationBundle(v21Bundle, pass)
+	if err != nil {
+		t.Fatalf("旧版载荷解包失败: %v", err)
+	}
+	if gotLegacy.UnionPoolsJSON != "" || gotLegacy.AutoRulesJSON != "" || gotLegacy.TrashItemsJSON != "" || len(gotLegacy.Accounts) != 1 {
+		t.Fatalf("旧版载荷反序列化字段异常: %+v", gotLegacy)
+	}
+}

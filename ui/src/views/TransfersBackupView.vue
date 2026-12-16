@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
   ArrowLeftRight,
   ArrowUpFromLine,
+  CloudDownload,
   FolderSync,
   Plus,
   RefreshCw,
@@ -22,6 +23,7 @@ import {
   type XferSpeedTier,
   type XferTaskItem
 } from '../api/client'
+import { p5Api } from '../api/p5'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpProgressRing from '../components/RpProgressRing.vue'
 import RpSegmented, { type SegmentedOption } from '../components/RpSegmented.vue'
@@ -29,6 +31,13 @@ import RpSheet from '../components/RpSheet.vue'
 import BackupJobsPanel from '../components/transfers/BackupJobsPanel.vue'
 import NewTransferTaskSheet from '../components/transfers/NewTransferTaskSheet.vue'
 import TransferPolicyControls from '../components/transfers/TransferPolicyControls.vue'
+
+const AutoRulesPanel = defineAsyncComponent(
+  () => import('../components/transfers/AutoRulesPanel.vue')
+)
+const OfflineDownloadSheet = defineAsyncComponent(
+  () => import('../components/OfflineDownloadSheet.vue')
+)
 
 const props = defineProps<{
   drives?: DriveEntityDTO[]
@@ -46,11 +55,15 @@ const emit = defineEmits<{
   taskDeleted: [taskId: string]
 }>()
 
-type TransferSegment = 'active' | 'done' | 'backup'
+type TransferSegment = 'active' | 'done' | 'backup' | 'rules'
 
 const activeSegment = ref<TransferSegment>('active')
 const tasks = ref<XferTaskItem[]>([])
 const backupJobs = ref<BackupJobItem[]>([])
+const autoRulesCount = ref(0)
+const activeOfflineCount = ref(0)
+const vfsAllowDelete = ref(false)
+const showOfflineSheet = ref(false)
 const loading = ref(false)
 const busy = ref(false)
 
@@ -99,7 +112,8 @@ const displayedTasks = computed(() =>
 const segmentOptions = computed<SegmentedOption[]>(() => [
   { value: 'active', label: '进行中', count: activeTasks.value.length },
   { value: 'done', label: '已完成', count: doneTasks.value.length },
-  { value: 'backup', label: '自动备份', count: backupJobs.value.length }
+  { value: 'backup', label: '自动备份', count: backupJobs.value.length },
+  { value: 'rules', label: '自动整理', count: autoRulesCount.value }
 ])
 
 const runningOrQueuedCount = computed(
@@ -148,17 +162,27 @@ function kbsToBytesPerSec(kbs: number): number {
 async function loadData(silent = false) {
   if (!silent) loading.value = true
   try {
-    const [tRes, bRes, limRes, polRes, cloudRes] = await Promise.all([
+    const [tRes, bRes, limRes, polRes, cloudRes, rulesRes, offRes, vfsSetRes] = await Promise.all([
       api.listXferTasks(),
       api.listBackupJobs(),
       api.getXferLimits().catch(() => null),
       api.getNetworkPolicy().catch(() => null),
-      api.getCloudXferSettings().catch(() => null)
+      api.getCloudXferSettings().catch(() => null),
+      p5Api.listAutoRules().catch(() => ({ rules: [] })),
+      p5Api.listOfflineTasks().catch(() => ({ tasks: [] })),
+      api.getVFSSettings().catch(() => ({ allow_delete: false }))
     ])
     const taskList = Array.isArray(tRes?.tasks) ? tRes.tasks : []
     const jobList = Array.isArray(bRes?.jobs) ? bRes.jobs : []
     tasks.value = taskList
     backupJobs.value = jobList
+    autoRulesCount.value = Array.isArray(rulesRes?.rules) ? rulesRes.rules.length : 0
+    activeOfflineCount.value = Array.isArray(offRes?.tasks)
+      ? offRes.tasks.filter(
+          (ot) => ot.status === 'queued' || ot.status === 'running' || ot.status === 'uploading'
+        ).length
+      : 0
+    vfsAllowDelete.value = Boolean(vfsSetRes?.allow_delete)
     liveSummary.value = tRes?.summary ?? null
     if (tRes?.speed_tier) {
       speedTier.value = tRes.speed_tier
@@ -570,6 +594,10 @@ function taskSummaryLine(t: XferTaskItem): string {
         </p>
       </div>
       <div class="rp-view__actions">
+        <button type="button" class="rp-btn rp-btn--secondary" @click="showOfflineSheet = true">
+          <CloudDownload :size="16" :stroke-width="1.5" />
+          <span>{{ activeOfflineCount > 0 ? `离线下载 (${activeOfflineCount})` : '离线下载' }}</span>
+        </button>
         <button type="button" class="rp-btn rp-btn--secondary" @click="showTaskSheet = true">
           <Plus :size="16" :stroke-width="1.5" />
           <span>新建传输</span>
@@ -630,7 +658,7 @@ function taskSummaryLine(t: XferTaskItem): string {
     </div>
 
     <TransferPolicyControls
-      v-if="activeSegment !== 'backup'"
+      v-if="activeSegment === 'active' || activeSegment === 'done'"
       :speed-tier="speedTier"
       :active-chunk-workers="activeChunkWorkers"
       :tier-busy="tierBusy"
@@ -663,9 +691,17 @@ function taskSummaryLine(t: XferTaskItem): string {
       @notify="(t, m) => emit('notify', t, m)"
     />
 
+    <!-- P5 自动化文件整理规则面板 -->
+    <AutoRulesPanel
+      v-if="activeSegment === 'rules'"
+      :drives="drives ?? []"
+      :allow-delete="vfsAllowDelete"
+      @notify="(t, m) => emit('notify', t, m)"
+    />
+
     <!-- 分片断点传输队列（单行严格 ≤ 3 要素，详情收归 Inspector） -->
     <RpInsetList
-      v-if="activeSegment !== 'backup'"
+      v-if="activeSegment === 'active' || activeSegment === 'done'"
       :loading="loading && displayedTasks.length === 0"
       :empty="displayedTasks.length === 0"
       :empty-text="
@@ -756,6 +792,15 @@ function taskSummaryLine(t: XferTaskItem): string {
       :mounts="mounts"
       @close="showTaskSheet = false"
       @created="loadData(true)"
+      @notify="(t, m) => emit('notify', t, m)"
+    />
+
+    <OfflineDownloadSheet
+      v-if="showOfflineSheet"
+      :open="showOfflineSheet"
+      :drives="drives ?? []"
+      @close="showOfflineSheet = false"
+      @submitted="loadData(true)"
       @notify="(t, m) => emit('notify', t, m)"
     />
 
@@ -871,6 +916,7 @@ function taskSummaryLine(t: XferTaskItem): string {
 <style scoped>
 .rp-view__header {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: var(--space-4);
@@ -891,6 +937,7 @@ function taskSummaryLine(t: XferTaskItem): string {
 
 .rp-view__actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
 }

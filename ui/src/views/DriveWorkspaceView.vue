@@ -1,12 +1,17 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   ChevronDown,
   ChevronUp,
   Cloud,
+  CloudDownload,
+  Database,
+  FileEdit,
+  GitCompareArrows,
   HardDrive,
   Plus,
-  QrCode
+  QrCode,
+  Trash2
 } from 'lucide-vue-next'
 import {
   api,
@@ -30,6 +35,14 @@ import RpSheet from '../components/RpSheet.vue'
 import type { InternalDragPayload } from '../components/RpVirtualFileList.vue'
 import DrivePane from '../components/workspace/DrivePane.vue'
 import WorkspaceTabBar from '../components/workspace/WorkspaceTabBar.vue'
+
+const BatchRenameModal = defineAsyncComponent(() => import('../components/BatchRenameModal.vue'))
+const FolderDiffModal = defineAsyncComponent(() => import('../components/FolderDiffModal.vue'))
+const OfflineDownloadSheet = defineAsyncComponent(
+  () => import('../components/OfflineDownloadSheet.vue')
+)
+const TrashCenterSheet = defineAsyncComponent(() => import('../components/TrashCenterSheet.vue'))
+const StoragePoolsView = defineAsyncComponent(() => import('./StoragePoolsView.vue'))
 
 interface FallbackProviderCard {
   driver: string
@@ -72,7 +85,7 @@ const props = withDefaults(
   {
     mountIssueHint: null,
     loadingDrives: false,
-    appVersion: 'v2.4.0'
+    appVersion: 'v2.5.0'
   }
 )
 
@@ -271,9 +284,95 @@ function isEditableInputEl(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(active.isContentEditable)
 }
 
+const showBatchRename = ref(false)
+const batchRenameDriveId = ref('')
+const batchRenamePaths = ref<string[]>([])
+const batchRenameLoading = ref(false)
+const showFolderDiff = ref(false)
+const folderDiffLeftPath = ref('')
+const showOfflineSheet = ref(false)
+const offlineInitAccountId = ref('')
+const offlineInitTargetDir = ref('/')
+const showTrashSheet = ref(false)
+const showPoolsSheet = ref(false)
+
+async function openBatchRenameTool() {
+  const loc = focusedLocation.value
+  if (loc.kind !== 'drive' || !loc.driveId) {
+    emit('notify', 'info', '请先打开具体网盘目录后再执行批量重命名')
+    return
+  }
+  if (batchRenameLoading.value) return
+  batchRenameLoading.value = true
+  try {
+    const res = await api.listDriveFiles(loc.driveId, { path: loc.path || '/' })
+    const paths = (res.entries ?? [])
+      .filter((it) => it.name !== '.rockpan_trash')
+      .map((it) => it.path)
+    if (paths.length === 0) {
+      emit('notify', 'info', '当前目录暂无可批量重命名的条目')
+      return
+    }
+    batchRenameDriveId.value = loc.driveId
+    batchRenamePaths.value = paths
+    showBatchRename.value = true
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '读取当前目录文件列表失败')
+  } finally {
+    batchRenameLoading.value = false
+  }
+}
+
+function openFolderDiffTool() {
+  let leftVfsPath = ''
+  const loc = focusedLocation.value
+  if (loc.kind === 'drive' && loc.driveId) {
+    const m = props.mounts.find((item) => item.account_id === loc.driveId)
+    if (m) {
+      const mountBase = m.vfs_path.replace(/\/+$/, '') || ''
+      const rel = (loc.path || '/').replace(/^\/+/, '')
+      leftVfsPath = rel ? `${mountBase}/${rel}` : m.vfs_path
+    }
+  }
+  folderDiffLeftPath.value = leftVfsPath
+  showFolderDiff.value = true
+}
+
+function openOfflineDownloadTool() {
+  const loc = focusedLocation.value
+  if (loc.kind === 'drive' && loc.driveId) {
+    offlineInitAccountId.value = loc.driveId
+    offlineInitTargetDir.value = loc.path || '/'
+  } else {
+    const firstWritable = props.drives.find((d) => !d.is_temp_share && !d.read_only)
+    offlineInitAccountId.value = firstWritable?.id ?? ''
+    offlineInitTargetDir.value = '/'
+  }
+  showOfflineSheet.value = true
+}
+
+function handleBatchRenameMutated() {
+  if (batchRenameDriveId.value) {
+    leftPaneRef.value?.refreshIfShowingDrives([batchRenameDriveId.value])
+    rightPaneRef.value?.refreshIfShowingDrives([batchRenameDriveId.value])
+  }
+}
+
+function handleTrashRestored() {
+  emit('reload')
+  const ids = props.drives.map((d) => d.id)
+  leftPaneRef.value?.refreshIfShowingDrives(ids)
+  rightPaneRef.value?.refreshIfShowingDrives(ids)
+}
+
 function anyModalOpen(): boolean {
   return Boolean(
     showImportPairSheet.value ||
+      showBatchRename.value ||
+      showFolderDiff.value ||
+      showOfflineSheet.value ||
+      showTrashSheet.value ||
+      showPoolsSheet.value ||
       leftPaneRef.value?.hasBlockingModalOpen() ||
       rightPaneRef.value?.hasBlockingModalOpen()
   )
@@ -490,6 +589,51 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
       @notify="(t, m) => emit('notify', t, m)"
     />
 
+    <!-- P5 协同工具条：批重命名 / 目录差异对比 / 离线下载 / 防误删回收站 / 多盘合并池 -->
+    <div class="rp-dw__tools-bar" role="toolbar" aria-label="P5 效率与协同工具">
+      <button
+        type="button"
+        class="rp-btn rp-btn--subtle rp-btn--sm"
+        :disabled="batchRenameLoading"
+        @click="openBatchRenameTool"
+      >
+        <FileEdit :size="14" :stroke-width="1.6" />
+        <span>批量重命名</span>
+      </button>
+      <button
+        type="button"
+        class="rp-btn rp-btn--subtle rp-btn--sm"
+        @click="openFolderDiffTool"
+      >
+        <GitCompareArrows :size="14" :stroke-width="1.6" />
+        <span>目录对比</span>
+      </button>
+      <button
+        type="button"
+        class="rp-btn rp-btn--subtle rp-btn--sm"
+        @click="openOfflineDownloadTool"
+      >
+        <CloudDownload :size="14" :stroke-width="1.6" />
+        <span>离线下载</span>
+      </button>
+      <button
+        type="button"
+        class="rp-btn rp-btn--subtle rp-btn--sm"
+        @click="showTrashSheet = true"
+      >
+        <Trash2 :size="14" :stroke-width="1.6" />
+        <span>回收站</span>
+      </button>
+      <button
+        type="button"
+        class="rp-btn rp-btn--subtle rp-btn--sm"
+        @click="showPoolsSheet = true"
+      >
+        <Database :size="14" :stroke-width="1.6" />
+        <span>合并池与配额</span>
+      </button>
+    </div>
+
     <!-- 主浏览区：单栏或左右双栏并排 -->
     <div class="rp-dw__panes" :class="{ 'rp-dw__panes--split': splitEnabled }">
       <DrivePane
@@ -583,6 +727,63 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         @notify="(t, m) => emit('notify', t, m)"
       />
     </div>
+
+    <BatchRenameModal
+      v-if="showBatchRename"
+      :open="showBatchRename"
+      :drive-id="batchRenameDriveId"
+      :paths="batchRenamePaths"
+      @close="showBatchRename = false"
+      @executed="handleBatchRenameMutated"
+      @rolled-back="handleBatchRenameMutated"
+      @notify="(t, m) => emit('notify', t, m)"
+    />
+
+    <FolderDiffModal
+      v-if="showFolderDiff"
+      :open="showFolderDiff"
+      initial-left-kind="cloud"
+      :initial-left-path="folderDiffLeftPath"
+      initial-right-kind="local"
+      @close="showFolderDiff = false"
+      @synced="emit('navigateTransfers')"
+      @notify="(t, m) => emit('notify', t, m)"
+    />
+
+    <OfflineDownloadSheet
+      v-if="showOfflineSheet"
+      :open="showOfflineSheet"
+      :drives="drives"
+      :initial-account-id="offlineInitAccountId"
+      :initial-target-dir="offlineInitTargetDir"
+      @close="showOfflineSheet = false"
+      @submitted="emit('reload')"
+      @notify="(t, m) => emit('notify', t, m)"
+    />
+
+    <TrashCenterSheet
+      v-if="showTrashSheet"
+      :open="showTrashSheet"
+      :drives="drives"
+      @close="showTrashSheet = false"
+      @restored="handleTrashRestored"
+      @notify="(t, m) => emit('notify', t, m)"
+    />
+
+    <Teleport to="body">
+      <RpSheet
+        v-if="showPoolsSheet"
+        :open="showPoolsSheet"
+        title="多盘合并池与配额总览"
+        @close="showPoolsSheet = false"
+      >
+        <StoragePoolsView
+          :drives="drives"
+          @pools-changed="emit('reload')"
+          @notify="(t, m) => emit('notify', t, m)"
+        />
+      </RpSheet>
+    </Teleport>
   </section>
 </template>
 
@@ -742,6 +943,13 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
   height: 100%;
   display: flex;
   flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rp-dw__tools-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-2);
 }
 
