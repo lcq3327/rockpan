@@ -215,6 +215,31 @@
 - 理由：响应 `v2.1.0` 桌面实机试跑后的 7 项核心体验与架构反馈，在不破坏内核稳定层（`third_party/openlist` 只读、零新增依赖、Vault 零明文落盘）的前提下，用契约先行与三路并行零冲突方式快速交付 V2.2。
 - 影响：新增 `004_v22_mount_volume_name.sql`、`core/api/{drive_ops_handlers,proxy_handlers,oauth_app_handlers}.go`、`docs/slice-8-plan.md` 与 `docs/cards/S8-00.md`～`S8-05.md`；Linux 桌面版按需顺延至切片 9（V2.3）。
 
+### D-022 P5 阶段（V2.5）文件整理与生产力、影音相册体验与自动化多盘协同架构契约
+- 日期：2026-12-16
+- 状态：proposed（待确认 `007_p5_collab_auto.sql` 增量迁移与三波并行范围后在 `P5-00` 锁定）
+- 决定：
+  1. **零新增第三方依赖 & 严守 `third_party/openlist/` 只读边界**：P5 全部 12 项新能力（`P5-00`～`P5-08`）继续不改动 `go.mod`/`go.sum`、`ui/package.json` 与 `third_party/openlist/`：
+     - **云端压缩包**：基于 Go 标准库 `archive/zip`、`archive/tar`、`compress/gzip` + 自研受控 Range `io.ReaderAt`（优先复用 `FSDriver.ResolveLink().OpenRange`）实现 ZIP 中央目录精确偏移拉取与单文件按需流式解压，严禁在浏览阶段下载整包。
+     - **轻量 EXIF 与相册时间轴**：基于纯 Go 手写 JPEG APP1（TIFF IFD0/ExifIFD）最小解析器提取拍摄时间（`DateTimeOriginal`）、相机型号与旋转方向（`Orientation`），无需引入 C 库或第三方 EXIF 包；若网络/文件无 EXIF 则回退文件系统 `ModTime`。
+     - **局域网 DLNA 投屏**：基于 Go 标准库 `net` UDP 多播（`239.255.255.250:1900` SSDP `M-SEARCH`）与最小 XML/SOAP（`AVTransport:1` `SetAVTransportURI` / `Play` / `Pause` / `Stop` / `Seek`）实现。
+     - **PikPak 离线下载**：在已有 `core/driver/pikpak` 内利用 `CustomDriverDeps` / 私有受控 REST 调用封装，不修改 `third_party/openlist/drivers/pikpak`。
+  2. **数据库增量迁移 `007_p5_collab_auto.sql`（严格只增不改）**：仅追加 5 张 P5 专属表及外键/清理索引——`union_pool`（合并池定义）、`auto_rule`（自动化整理规则）、`auto_rule_run`（规则执行历史与 90 天清理）、`trash_item`（双轨回收站元数据）、`offline_task`（统一离线下载队列）——零修改 `001`～`006` 既有表结构。
+  3. **压缩包、批量重命名、差异对比与空目录清理安全红线**：
+     - **防 Zip Bomb / Zip Slip**：在线浏览 ZIP/TAR 目录条目上限 `50,000` 项；单文件解压体积上限 `512 MiB`、压缩膨胀比硬上限 `100:1`（超限立即中止流读）、目录树解析单次超时 `30s`；所有成员路径经 `path.Clean` 拦截 `..`、绝对路径与驱动器前缀，并走目标盘已有文件名合法转义。
+     - **批量重命名强制三段式**：必须先调用预览接口生成逐行对照表与冲突检查（拒绝目标同目录重名覆盖与拓扑成环自改），执行阶段按依赖逆序逐条调用 `VFS.Rename` 并整体关联同批 `op_log` ID 支持逆序一键回滚。
+     - **目录差异对比 & 空目录清理**：Folder Diff 默认「仅展示差异、按勾选正向补齐缺失/较新文件」，不自动删除对侧文件；空间治理中心的一键清理空目录严格复查 `DeleteGateFailSafe`（全局及每盘删除开关未开时返回 `403 delete_gate_disabled`）且绝不清理挂载根或 `.rockpan_trash` 保留目录。
+  4. **局域网 DLNA 投屏与相册/时间轴隐私隔离（对齐 D-017 & D-020）**：
+     - DLNA 发现与控制接口仅允许向符合 `ValidateLANListenAddr` 标准的 RFC1918 私网 / Tailscale（`100.64.0.0/10`）渲染器发送 SSDP/SOAP，**严禁向公网 IP、回环管理端口自身或云厂商元数据地址转发控制指令（阻断 SSRF）**。
+     - 投屏媒体流必须经本机随机端口 HTTP 服务或网关 **选定私网 IP** 监听并通过短时效（默认 `6h`）HMAC 签名 URL（复用 `gw.Server.SignStreamURL`）提供字节切片/Range 拉取，严禁监听全网卡通配地址；关闭投屏或超时后立即撤销对应会话。
+     - 图片 EXIF 提取与时间轴聚合严格遵守 **D-020**：任何处于 Crypt 加密作用域内的目录（整盘加密或 `/私密保险箱`）**禁止写入任何明文 EXIF、缩略图缓存落盘、目录空间统计明细或时间轴索引**，仅支持实时内存解密单图灯箱查看。
+  5. **多盘合并池、双轨防误删回收站与诚实离线能力矩阵**：
+     - **Union View 加密隔离与写策略**：禁止把启用 Crypt 的网盘/子目录与明文网盘混编进同一个 `union_pool`；支持 `most_free`（优先剩余配额最多，对不返回配额的 `139Yun`/`WebDav`/`S3` 视作未知并放在有明确配额盘之后按兜底序选择）、`first_fit` 与 `round_robin` 写入路由；读取合并目录同名冲突支持显式优先级策略与来源标签。
+     - **双轨防误删回收站（`TrashBin` + `/.rockpan_trash/`）**：所有删前操作默认迁入「轨道 A：同盘隐藏目录 `/.rockpan_trash/<id>__<name>`」实现全 13 盘统一可撤回（可配合可选接口 `driver.TrashBin` 在轨道 B 查看/还原云盘原生回收站）；若操作处于 Crypt 加密作用域内，软件回收站落入 `<CryptScopeRoot>/.rockpan_trash`（保持密文），且 `trash_item` 数据库表不保存明文文件名与明文路径，仅存 Vault 封装信封与脱敏摘要；`trash_item` 保留期（默认 30 天）支持自动物理清理与手动清空。
+     - **统一离线下载诚实分流**：在 `core/driver/types.go` 冻结可选 `driver.OfflineDownloader` 接口。首期仅原生支持的驱动（`PikPak`）直连云端离线 API 提交与轮询状态；其余无官方离线接口的网盘诚实展示能力标识，并可选「代理离线模式」（通过已有 Aria2/Motrix RPC 下载到本地暂存后再自动上传目标网盘）。
+- 理由：在 `v2.4.0` 已打通 13 套驱动、三端挂载、传输/备份 2.0、查重与跨盘迁移的稳固底座上，补齐高感知的整理效率、大屏投屏观影、相册时间轴与自动化协同能力；同时严守零新依赖、零改 `third_party/openlist/`、零明文泄漏与隐私隔离铁律。
+- 影响：产出 [docs/p5-plan.md](docs/p5-plan.md)、`docs/cards/P5-00.md`～`P5-08.md`、`docs/网盘统一客户端设计方案.md`（升至 v1.0 新增 §26～§28）与 `docs/开发执行规划.md`（升至 v2.2 新增 §7.5/§8.5）；总预估 **18.5 人日**（`P5-00` 契约冻结 + 三波零冲突 `git worktree` 并行）。
+
 ---
 
 ## 新增格式
