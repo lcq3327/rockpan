@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   AlertTriangle,
+  Cast,
   ChevronLeft,
   ChevronRight,
   Code2,
@@ -12,12 +13,19 @@ import {
   Eye,
   FileText,
   Film,
+  Info,
+  ListVideo,
   Loader2,
+  Maximize2,
+  Minimize2,
   Music,
+  PictureInPicture2,
   Play,
   RotateCcw,
   RotateCw,
   Save,
+  SkipBack,
+  SkipForward,
   Subtitles,
   WrapText,
   X,
@@ -32,7 +40,14 @@ import {
   type DriveStreamURLResponse,
   type DriveSubtitleTrackDTO
 } from '../api/client'
-import { p5Api, type ArchiveEntryDTO, type ArchiveListResponse } from '../api/p5'
+import { p5Api, type ArchiveEntryDTO, type ArchiveListResponse, type PhotoExifDTO } from '../api/p5'
+import {
+  collectSiblingEpisodes,
+  collectSiblingImages,
+  loadMediaPrefs,
+  readCachedMediaPrefs,
+  saveMediaPrefs
+} from '../utils/mediaPrefs'
 import { renderSafeMarkdown } from '../utils/safeMarkdown'
 import ArchiveExtractSheet from './ArchiveExtractSheet.vue'
 import {
@@ -112,7 +127,10 @@ const TEXT_EXTS = new Set([
 ])
 const VIDEO_EXTS = new Set(['.mp4', '.m4v', '.webm', '.mov', '.mkv', '.avi', '.flv', '.ts', '.m2ts', '.wmv'])
 const AUDIO_EXTS = new Set(['.mp3', '.wav', '.flac', '.aac', '.m4a', '.ogg', '.opus', '.wma'])
-const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2]
+const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3]
+
+const internalEntry = ref<DriveFileEntryDTO | null>(null)
+const currentEntry = computed<DriveFileEntryDTO | null>(() => internalEntry.value ?? props.entry)
 
 const loading = ref(false)
 const errMsg = ref('')
@@ -126,6 +144,22 @@ const mdRawMode = ref(false)
 const jsonRawMode = ref(false)
 const imageZoom = ref(1)
 const imageRotation = ref(0)
+const imagePanX = ref(0)
+const imagePanY = ref(0)
+const isPanning = ref(false)
+const imageFitMode = ref<'fit' | 'actual'>('fit')
+const imgNaturalWidth = ref(0)
+const imgNaturalHeight = ref(0)
+const imageWrapRef = ref<HTMLElement | null>(null)
+const imageElRef = ref<HTMLImageElement | null>(null)
+
+// 图片 EXIF 抽屉与相邻图预加载
+const exifOpen = ref(false)
+const exifLoading = ref(false)
+const exifLoaded = ref(false)
+const exifSupported = ref(false)
+const exifError = ref('')
+const exifData = ref<PhotoExifDTO>({})
 
 // 在线编辑与并发冲突保护状态
 const editMode = ref(false)
@@ -135,11 +169,14 @@ const savingText = ref(false)
 const saveConflict = ref<{ message: string; currentModTime?: number; currentSize?: number } | null>(null)
 const pendingDiscardAction = ref<'close' | 'prev' | 'next' | null>(null)
 
-// 音视频流、字幕轨与续播进度状态
+// 音视频流、字幕轨、倍速偏好、剧集连播与 PiP 状态
 const streamInfo = ref<DriveStreamURLResponse | null>(null)
 const forceInlineMedia = ref(false)
 const mediaPlayError = ref('')
-const playbackRate = ref(1)
+const playbackRate = ref(readCachedMediaPrefs().playback_rate)
+const mediaVolume = ref(readCachedMediaPrefs().volume)
+const autoPlayNext = ref(readCachedMediaPrefs().auto_play_next)
+const preferredSubLang = ref(readCachedMediaPrefs().subtitle_lang)
 const mediaElRef = ref<HTMLMediaElement | null>(null)
 const subTracks = ref<DriveSubtitleTrackDTO[]>([])
 const activeSubPath = ref('')
@@ -149,13 +186,26 @@ const activeSubLang = ref('und')
 const savedResumeSec = ref(0)
 const resumedNotice = ref(false)
 const appliedResumeSec = ref(0)
+const parentDirEntries = ref<DriveFileEntryDTO[]>([])
+const episodesOpen = ref(true)
+const nextCountdownSec = ref(0)
+const autoStartAfterSwitch = ref(false)
+const isInPiP = ref(false)
 
 let loadSeq = 0
 let lastProgressSavedAt = 0
 let lastSavedProgressPos = -1
+let countdownTimer: number | null = null
+let volumeSaveTimer: number | null = null
+let applyingInitialMediaPrefs = false
+let panDragState: { pointerId: number; startX: number; startY: number; origX: number; origY: number } | null = null
+
+const dirListingCache = new Map<string, DriveFileEntryDTO[]>()
+const prefetchedImageBlobs = new Map<string, Blob>()
+const MAX_PREFETCHED_BLOBS = 4
 
 const fileExt = computed(() => {
-  const name = props.entry?.name || ''
+  const name = currentEntry.value?.name || ''
   const idx = name.lastIndexOf('.')
   if (idx <= 0 || idx === name.length - 1) return ''
   return name.slice(idx).toLowerCase()
@@ -201,7 +251,7 @@ function memberExtension(path: string): string {
 }
 
 const previewKind = computed<PreviewKind>(() => {
-  const ent = props.entry
+  const ent = currentEntry.value
   if (!ent) return 'unsupported'
   if (isArchiveFileName(ent.name || ent.path)) return 'archive'
   const ext = fileExt.value
@@ -320,7 +370,8 @@ function closeArchiveMemberPreview() {
 }
 
 async function openArchiveMemberPreview(item: ArchiveEntryDTO) {
-  if (!props.entry || !props.driveId || !canPreviewArchiveMember(item)) return
+  const ent = currentEntry.value
+  if (!ent || !props.driveId || !canPreviewArchiveMember(item)) return
   const seq = loadSeq
   revokeArchiveMemberUrl()
   archivePreviewEntry.value = item
@@ -330,7 +381,7 @@ async function openArchiveMemberPreview(item: ArchiveEntryDTO) {
   archivePreviewText.value = ''
   try {
     const q = new URLSearchParams({
-      path: props.entry.path,
+      path: ent.path,
       entry: item.path
     })
     const resp = await fetch(
@@ -436,14 +487,54 @@ const displayedTextContent = computed(() => {
 })
 
 const imageTransformStyle = computed(() => ({
-  transform: `scale(${imageZoom.value}) rotate(${imageRotation.value}deg)`
+  transform: `translate3d(${imagePanX.value}px, ${imagePanY.value}px, 0) scale(${imageZoom.value}) rotate(${imageRotation.value}deg)`
 }))
 
 const mediaKindLabel = computed(() => {
-  if (streamInfo.value?.media_kind === 'audio' || AUDIO_EXTS.has(fileExt.value) || props.entry?.category === 'audio') {
+  if (streamInfo.value?.media_kind === 'audio' || AUDIO_EXTS.has(fileExt.value) || currentEntry.value?.category === 'audio') {
     return 'audio'
   }
   return 'video'
+})
+
+const pipSupported = computed(() => {
+  if (typeof document === 'undefined') return false
+  return Boolean((document as Document & { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled)
+})
+
+const siblingEpisodes = computed(() => {
+  const ent = currentEntry.value
+  if (!ent || previewKind.value !== 'media') return []
+  return collectSiblingEpisodes(parentDirEntries.value, ent)
+})
+
+const currentEpisodeIndex = computed(() => {
+  const ent = currentEntry.value
+  if (!ent || siblingEpisodes.value.length === 0) return -1
+  return siblingEpisodes.value.findIndex((item) => item.path === ent.path)
+})
+
+const prevEpisode = computed(() =>
+  currentEpisodeIndex.value > 0 ? siblingEpisodes.value[currentEpisodeIndex.value - 1] : null
+)
+
+const nextEpisode = computed(() =>
+  currentEpisodeIndex.value >= 0 && currentEpisodeIndex.value < siblingEpisodes.value.length - 1
+    ? siblingEpisodes.value[currentEpisodeIndex.value + 1]
+    : null
+)
+
+const hasExifDetails = computed(() => {
+  const d = exifData.value
+  return Boolean(
+    d.make ||
+      d.model ||
+      d.date_time_original ||
+      d.focal_length ||
+      d.f_number ||
+      d.iso ||
+      d.orientation
+  )
 })
 
 function formatTimeSec(sec: number): string {
@@ -475,8 +566,78 @@ function revokeBlobUrls() {
   revokeArchiveMemberUrl()
 }
 
+function cancelAutoPlayCountdown() {
+  if (countdownTimer !== null) {
+    window.clearInterval(countdownTimer)
+    countdownTimer = null
+  }
+  nextCountdownSec.value = 0
+}
+
+function parentDirOf(rawPath: string): string {
+  const clean = (rawPath || '/').trim().replace(/\/+$/, '')
+  const idx = clean.lastIndexOf('/')
+  if (idx <= 0) return '/'
+  return clean.slice(0, idx)
+}
+
+async function ensureParentDirEntries(driveId: string, entryPath: string, seqSnap: number) {
+  const dirPath = parentDirOf(entryPath)
+  const key = `${driveId}::${dirPath}`
+  const cached = dirListingCache.get(key)
+  if (cached) {
+    if (seqSnap === loadSeq) {
+      parentDirEntries.value = cached
+    }
+    return cached
+  }
+  try {
+    const res = await api.listDriveFiles(driveId, {
+      path: dirPath,
+      sort_by: 'name',
+      order: 'asc'
+    })
+    const entries = Array.isArray(res?.entries) ? res.entries : []
+    dirListingCache.set(key, entries)
+    if (seqSnap === loadSeq) {
+      parentDirEntries.value = entries
+    }
+    return entries
+  } catch {
+    return [] as DriveFileEntryDTO[]
+  }
+}
+
+function prefetchAdjacentImages(driveId: string, ent: DriveFileEntryDTO, dirEntries: DriveFileEntryDTO[], seqSnap: number) {
+  const imgs = collectSiblingImages(dirEntries, ent)
+  const idx = imgs.findIndex((it) => it.path === ent.path)
+  if (idx < 0) return
+  const neighbors = [imgs[idx - 1], imgs[idx + 1]].filter((it): it is DriveFileEntryDTO => Boolean(it))
+  for (const adj of neighbors) {
+    if (adj.in_crypt_scope || adj.size <= 0 || adj.size > 10 * 1024 * 1024) continue
+    const cacheKey = `${driveId}::${adj.path}::${adj.mod_time || 0}`
+    if (prefetchedImageBlobs.has(cacheKey)) continue
+    void api
+      .fetchDrivePreview(driveId, adj.path)
+      .then((res) => {
+        if (seqSnap !== loadSeq || res.kind !== 'image' || !res.blob) return
+        if (prefetchedImageBlobs.size >= MAX_PREFETCHED_BLOBS) {
+          const firstKey = prefetchedImageBlobs.keys().next().value
+          if (firstKey) prefetchedImageBlobs.delete(firstKey)
+        }
+        prefetchedImageBlobs.set(cacheKey, res.blob)
+      })
+      .catch(() => {})
+  }
+}
+
 function resetPerEntryState() {
   revokeBlobUrls()
+  cancelAutoPlayCountdown()
+  if (volumeSaveTimer !== null) {
+    window.clearTimeout(volumeSaveTimer)
+    volumeSaveTimer = null
+  }
   errMsg.value = ''
   archiveFormat.value = ''
   archiveTruncated.value = false
@@ -498,7 +659,11 @@ function resetPerEntryState() {
   streamInfo.value = null
   forceInlineMedia.value = false
   mediaPlayError.value = ''
-  playbackRate.value = 1
+  const cachedPrefs = readCachedMediaPrefs()
+  playbackRate.value = cachedPrefs.playback_rate
+  mediaVolume.value = cachedPrefs.volume
+  autoPlayNext.value = cachedPrefs.auto_play_next
+  preferredSubLang.value = cachedPrefs.subtitle_lang
   subTracks.value = []
   activeSubPath.value = ''
   activeSubLabel.value = ''
@@ -508,15 +673,35 @@ function resetPerEntryState() {
   appliedResumeSec.value = 0
   lastProgressSavedAt = 0
   lastSavedProgressPos = -1
+  isInPiP.value = false
   imageZoom.value = 1
   imageRotation.value = 0
+  imagePanX.value = 0
+  imagePanY.value = 0
+  isPanning.value = false
+  panDragState = null
+  imageFitMode.value = 'fit'
+  imgNaturalWidth.value = 0
+  imgNaturalHeight.value = 0
+  exifOpen.value = false
+  exifLoading.value = false
+  exifLoaded.value = false
+  exifSupported.value = false
+  exifError.value = ''
+  exifData.value = {}
   mdRawMode.value = false
   jsonRawMode.value = false
 }
 
 function adjustImageZoom(delta: number) {
   const next = Math.round((imageZoom.value + delta) * 100) / 100
-  imageZoom.value = Math.min(3, Math.max(0.5, next))
+  const clamped = Math.min(4, Math.max(0.5, next))
+  imageZoom.value = clamped
+  imageFitMode.value = clamped === 1 ? 'fit' : 'actual'
+  if (clamped <= 1) {
+    imagePanX.value = 0
+    imagePanY.value = 0
+  }
 }
 
 function rotateImage90() {
@@ -526,6 +711,100 @@ function rotateImage90() {
 function resetImageView() {
   imageZoom.value = 1
   imageRotation.value = 0
+  imagePanX.value = 0
+  imagePanY.value = 0
+  imageFitMode.value = 'fit'
+}
+
+function handleImageLoaded() {
+  const img = imageElRef.value
+  if (!img) return
+  imgNaturalWidth.value = img.naturalWidth || 0
+  imgNaturalHeight.value = img.naturalHeight || 0
+}
+
+function toggleImageFitOrActual() {
+  if (imageZoom.value !== 1 || imageFitMode.value === 'actual') {
+    imageZoom.value = 1
+    imagePanX.value = 0
+    imagePanY.value = 0
+    imageFitMode.value = 'fit'
+    return
+  }
+  const img = imageElRef.value
+  let targetZoom = 2
+  if (img && img.clientWidth > 0 && imgNaturalWidth.value > 0) {
+    const ratio = imgNaturalWidth.value / img.clientWidth
+    targetZoom = ratio > 1.15 ? Math.min(4, Math.max(1.25, Math.round(ratio * 100) / 100)) : 2
+  }
+  imageZoom.value = targetZoom
+  imagePanX.value = 0
+  imagePanY.value = 0
+  imageFitMode.value = 'actual'
+}
+
+function handleImagePointerDown(event: PointerEvent) {
+  if (previewKind.value !== 'image' || imageZoom.value <= 1 || event.button !== 0) return
+  const target = event.currentTarget as HTMLElement | null
+  if (target && typeof target.setPointerCapture === 'function') {
+    try {
+      target.setPointerCapture(event.pointerId)
+    } catch {
+      // 忽略部分环境捕获异常
+    }
+  }
+  isPanning.value = true
+  panDragState = {
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    origX: imagePanX.value,
+    origY: imagePanY.value
+  }
+}
+
+function handleImagePointerMove(event: PointerEvent) {
+  if (!isPanning.value || !panDragState || event.pointerId !== panDragState.pointerId) return
+  imagePanX.value = panDragState.origX + (event.clientX - panDragState.startX)
+  imagePanY.value = panDragState.origY + (event.clientY - panDragState.startY)
+}
+
+function handleImagePointerUp(event: PointerEvent) {
+  if (!panDragState || event.pointerId !== panDragState.pointerId) return
+  const target = event.currentTarget as HTMLElement | null
+  if (target && typeof target.releasePointerCapture === 'function') {
+    try {
+      target.releasePointerCapture(event.pointerId)
+    } catch {
+      // 忽略
+    }
+  }
+  isPanning.value = false
+  panDragState = null
+}
+
+async function toggleExifDrawer() {
+  exifOpen.value = !exifOpen.value
+  const ent = currentEntry.value
+  if (!exifOpen.value || exifLoaded.value || exifLoading.value || !ent || !props.driveId) return
+  const seqSnap = loadSeq
+  const targetPath = ent.path
+  exifLoading.value = true
+  exifError.value = ''
+  try {
+    const res = await p5Api.getPhotoExif(props.driveId, targetPath)
+    if (seqSnap !== loadSeq || currentEntry.value?.path !== targetPath) return
+    exifSupported.value = Boolean(res?.supported)
+    exifData.value = res?.exif && typeof res.exif === 'object' ? res.exif : {}
+    exifLoaded.value = true
+  } catch (err) {
+    if (seqSnap !== loadSeq || currentEntry.value?.path !== targetPath) return
+    exifError.value = err instanceof Error ? err.message : '读取 EXIF 信息失败'
+  } finally {
+    if (seqSnap === loadSeq) {
+      exifLoading.value = false
+    }
+  }
 }
 
 function handleImageWheel(event: WheelEvent) {
@@ -539,19 +818,110 @@ function setMediaPlaybackRate(rate: number) {
   if (mediaElRef.value) {
     mediaElRef.value.playbackRate = rate
   }
+  void saveMediaPrefs({ playback_rate: rate })
 }
 
-async function selectSubtitleTrack(subPath: string, seqSnap = loadSeq) {
+function toggleAutoPlayNext() {
+  autoPlayNext.value = !autoPlayNext.value
+  if (!autoPlayNext.value) {
+    cancelAutoPlayCountdown()
+  }
+  void saveMediaPrefs({ auto_play_next: autoPlayNext.value })
+}
+
+function handleMediaVolumeChange() {
+  if (applyingInitialMediaPrefs) return
+  const el = mediaElRef.value
+  if (!el || !Number.isFinite(el.volume)) return
+  const nextVol = Math.round(el.volume * 1000) / 1000
+  if (Math.abs(nextVol - mediaVolume.value) < 0.005) return
+  mediaVolume.value = nextVol
+  if (volumeSaveTimer !== null) {
+    window.clearTimeout(volumeSaveTimer)
+  }
+  volumeSaveTimer = window.setTimeout(() => {
+    volumeSaveTimer = null
+    void saveMediaPrefs({ volume: mediaVolume.value })
+  }, 350)
+}
+
+async function togglePictureInPicture() {
+  const el = mediaElRef.value
+  if (!el || mediaKindLabel.value !== 'video') return
+  const vid = el as HTMLVideoElement
+  try {
+    if (typeof document !== 'undefined' && document.pictureInPictureElement === vid) {
+      await document.exitPictureInPicture()
+    } else if (typeof vid.requestPictureInPicture === 'function') {
+      await vid.requestPictureInPicture()
+    } else {
+      emit('notify', 'error', '当前运行环境不支持画中画模式')
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '切换画中画失败')
+  }
+}
+
+function dispatchDlnaCast() {
+  const ent = currentEntry.value
+  if (!ent || !props.driveId) return
+  window.dispatchEvent(
+    new CustomEvent('rockpan:dlna-cast', {
+      detail: { driveId: props.driveId, entry: ent }
+    })
+  )
+  emit('notify', 'info', `已触发投屏设备选择：${ent.name}`)
+}
+
+function switchToEpisode(target: DriveFileEntryDTO, autoPlay = true) {
+  if (!target || target.path === currentEntry.value?.path) return
+  cancelAutoPlayCountdown()
+  if (previewKind.value === 'media') {
+    void flushMediaProgress(true)
+  }
+  autoStartAfterSwitch.value = autoPlay
+  internalEntry.value = target
+  void loadPreview()
+}
+
+function playNextCountdownNow() {
+  const target = nextEpisode.value
+  cancelAutoPlayCountdown()
+  if (target) {
+    switchToEpisode(target, true)
+  }
+}
+
+function pickPreferredSubtitleTrack(tracks: DriveSubtitleTrackDTO[], prefLang: string): DriveSubtitleTrackDTO | null {
+  if (tracks.length === 0) return null
+  const clean = prefLang.trim().toLowerCase()
+  if (!clean) return null
+  const exact = tracks.find((t) => (t.lang || '').trim().toLowerCase() === clean)
+  if (exact) return exact
+  const prefix = tracks.find((t) => (t.lang || '').trim().toLowerCase().startsWith(clean))
+  if (prefix) return prefix
+  return tracks[0]
+}
+
+async function selectSubtitleTrack(subPath: string, seqSnap = loadSeq, persistPref = false) {
   revokeSubtitleUrl()
   activeSubPath.value = subPath
   if (!subPath || !props.driveId) {
     activeSubLabel.value = ''
     activeSubLang.value = 'und'
+    if (persistPref) {
+      preferredSubLang.value = ''
+      void saveMediaPrefs({ subtitle_lang: '' })
+    }
     return
   }
   const track = subTracks.value.find((t) => t.path === subPath)
   activeSubLabel.value = track?.label || track?.name || '外挂字幕'
   activeSubLang.value = track?.lang || 'und'
+  if (persistPref && track?.lang) {
+    preferredSubLang.value = track.lang
+    void saveMediaPrefs({ subtitle_lang: track.lang })
+  }
   try {
     const vtt = await api.fetchDriveSubtitleVTT(props.driveId, subPath)
     if (seqSnap !== loadSeq || activeSubPath.value !== subPath) return
@@ -567,13 +937,23 @@ async function selectSubtitleTrack(subPath: string, seqSnap = loadSeq) {
 function handleMediaLoadedMetadata() {
   const el = mediaElRef.value
   if (!el) return
+  applyingInitialMediaPrefs = true
   el.playbackRate = playbackRate.value
+  el.volume = Math.min(1, Math.max(0, mediaVolume.value))
+  window.setTimeout(() => {
+    applyingInitialMediaPrefs = false
+  }, 60)
+
   const resumeAt = savedResumeSec.value
   const dur = Number.isFinite(el.duration) ? el.duration : 0
   if (resumeAt >= 5 && (dur <= 0 || resumeAt < dur - 5)) {
     el.currentTime = resumeAt
     appliedResumeSec.value = resumeAt
     resumedNotice.value = true
+  }
+  if (autoStartAfterSwitch.value) {
+    autoStartAfterSwitch.value = false
+    void el.play().catch(() => {})
   }
 }
 
@@ -583,7 +963,8 @@ function handleMediaTimeUpdate() {
 
 function handleMediaEnded() {
   const el = mediaElRef.value
-  if (!el || !props.driveId || !props.entry || !streamInfo.value) return
+  const ent = currentEntry.value
+  if (!el || !props.driveId || !ent || !streamInfo.value) return
   const dur = Number.isFinite(el.duration) ? el.duration : el.currentTime
   resumedNotice.value = false
   savedResumeSec.value = 0
@@ -592,26 +973,40 @@ function handleMediaEnded() {
   void api
     .saveMediaProgress({
       drive_id: props.driveId,
-      path: props.entry.path,
+      path: ent.path,
       position_sec: dur,
       duration_sec: dur
     })
     .catch(() => {})
+
+  if (autoPlayNext.value && nextEpisode.value) {
+    cancelAutoPlayCountdown()
+    nextCountdownSec.value = 5
+    countdownTimer = window.setInterval(() => {
+      if (nextCountdownSec.value <= 1) {
+        playNextCountdownNow()
+      } else {
+        nextCountdownSec.value -= 1
+      }
+    }, 1000)
+  }
 }
 
 function restartMediaFromZero() {
   const el = mediaElRef.value
+  const ent = currentEntry.value
+  cancelAutoPlayCountdown()
   resumedNotice.value = false
   savedResumeSec.value = 0
   if (el) {
     el.currentTime = 0
   }
-  if (props.driveId && props.entry) {
+  if (props.driveId && ent) {
     const dur = el && Number.isFinite(el.duration) ? el.duration : 0
     void api
       .saveMediaProgress({
         drive_id: props.driveId,
-        path: props.entry.path,
+        path: ent.path,
         position_sec: 0,
         duration_sec: dur
       })
@@ -622,7 +1017,7 @@ function restartMediaFromZero() {
 async function flushMediaProgress(force: boolean) {
   const el = mediaElRef.value
   const drvId = props.driveId
-  const entPath = props.entry?.path
+  const entPath = currentEntry.value?.path
   if (previewKind.value !== 'media' || !streamInfo.value || !el || !drvId || !entPath) {
     return
   }
@@ -683,12 +1078,13 @@ function formatJsonInEditor() {
 }
 
 async function handleSaveText(force = false) {
-  if (!props.driveId || !props.entry || savingText.value) return
+  const ent = currentEntry.value
+  if (!props.driveId || !ent || savingText.value) return
   savingText.value = true
   saveConflict.value = null
   try {
     const res = await api.saveDriveTextFile(props.driveId, {
-      path: props.entry.path,
+      path: ent.path,
       content: editDraft.value,
       expected_mod_time: loadedModTime.value,
       expected_size: loadedSize.value,
@@ -699,8 +1095,8 @@ async function handleSaveText(force = false) {
     loadedSize.value = res.size
     editMode.value = false
     pendingDiscardAction.value = null
-    emit('saved', { path: props.entry.path, size: res.size, mod_time: res.mod_time })
-    emit('notify', 'success', `已保存「${props.entry.name}」`)
+    emit('saved', { path: ent.path, size: res.size, mod_time: res.mod_time })
+    emit('notify', 'success', `已保存「${ent.name}」`)
   } catch (err) {
     if (err instanceof APIError && (err.status === 409 || err.code === 'conflict')) {
       saveConflict.value = {
@@ -754,7 +1150,8 @@ async function loadPreview() {
   const seq = ++loadSeq
   resetPerEntryState()
 
-  if (!props.open || !props.entry || !props.driveId) {
+  const ent = currentEntry.value
+  if (!props.open || !ent || !props.driveId) {
     loading.value = false
     return
   }
@@ -768,7 +1165,7 @@ async function loadPreview() {
   if (kind === 'archive') {
     loading.value = true
     try {
-      const res = await p5Api.listArchiveEntries(props.driveId, props.entry.path)
+      const res = await p5Api.listArchiveEntries(props.driveId, ent.path)
       if (seq !== loadSeq) return
       archiveFormat.value = res.format
       archiveTruncated.value = Boolean(res.truncated)
@@ -786,23 +1183,31 @@ async function loadPreview() {
 
   if (kind === 'media') {
     loading.value = true
+    const isAudio = AUDIO_EXTS.has(fileExt.value) || ent.category === 'audio'
     try {
-      const [info, progressRes, subsRes] = await Promise.all([
-        api.getDriveStreamURL(props.driveId, props.entry.path),
-        api.getMediaProgress(props.driveId, props.entry.path).catch(() => null),
-        AUDIO_EXTS.has(fileExt.value) || props.entry.category === 'audio'
+      const [info, progressRes, subsRes, prefsRes] = await Promise.all([
+        api.getDriveStreamURL(props.driveId, ent.path),
+        api.getMediaProgress(props.driveId, ent.path).catch(() => null),
+        isAudio
           ? Promise.resolve({ ok: true, tracks: [] as DriveSubtitleTrackDTO[] })
-          : api.listDriveSubtitles(props.driveId, props.entry.path).catch(() => ({ ok: true, tracks: [] as DriveSubtitleTrackDTO[] }))
+          : api.listDriveSubtitles(props.driveId, ent.path).catch(() => ({ ok: true, tracks: [] as DriveSubtitleTrackDTO[] })),
+        loadMediaPrefs()
       ])
       if (seq !== loadSeq) return
       streamInfo.value = info
+      playbackRate.value = prefsRes.playback_rate
+      mediaVolume.value = prefsRes.volume
+      autoPlayNext.value = prefsRes.auto_play_next
+      preferredSubLang.value = prefsRes.subtitle_lang
       if (progressRes && progressRes.position_sec >= 5) {
         savedResumeSec.value = progressRes.position_sec
       }
       subTracks.value = subsRes.tracks || []
-      if (subTracks.value.length > 0) {
-        void selectSubtitleTrack(subTracks.value[0].path, seq)
+      const matchedSub = pickPreferredSubtitleTrack(subTracks.value, prefsRes.subtitle_lang)
+      if (matchedSub) {
+        void selectSubtitleTrack(matchedSub.path, seq, false)
       }
+      void ensureParentDirEntries(props.driveId, ent.path, seq)
     } catch (err) {
       if (seq !== loadSeq) return
       errMsg.value = err instanceof Error ? err.message : '获取媒体在线播放流地址失败'
@@ -816,12 +1221,31 @@ async function loadPreview() {
 
   loading.value = true
   try {
-    const res = await api.fetchDrivePreview(props.driveId, props.entry.path)
+    const cacheKey = `${props.driveId}::${ent.path}::${ent.mod_time || 0}`
+    const cachedBlob = kind === 'image' ? prefetchedImageBlobs.get(cacheKey) : undefined
+    if (cachedBlob) {
+      if (seq !== loadSeq) return
+      loadedModTime.value = ent.mod_time > 0 ? ent.mod_time : undefined
+      loadedSize.value = ent.size
+      imageUrl.value = URL.createObjectURL(cachedBlob)
+      void ensureParentDirEntries(props.driveId, ent.path, seq).then((dirList) => {
+        if (seq === loadSeq && dirList.length > 0) {
+          prefetchAdjacentImages(props.driveId, ent, dirList, seq)
+        }
+      })
+      return
+    }
+    const res = await api.fetchDrivePreview(props.driveId, ent.path)
     if (seq !== loadSeq) return
-    loadedModTime.value = res.modTime ?? (props.entry.mod_time > 0 ? props.entry.mod_time : undefined)
-    loadedSize.value = res.size ?? props.entry.size
+    loadedModTime.value = res.modTime ?? (ent.mod_time > 0 ? ent.mod_time : undefined)
+    loadedSize.value = res.size ?? ent.size
     if (res.kind === 'image' && res.blob) {
       imageUrl.value = URL.createObjectURL(res.blob)
+      void ensureParentDirEntries(props.driveId, ent.path, seq).then((dirList) => {
+        if (seq === loadSeq && dirList.length > 0) {
+          prefetchAdjacentImages(props.driveId, ent, dirList, seq)
+        }
+      })
     } else if (res.kind === 'pdf' && res.blob) {
       pdfUrl.value = URL.createObjectURL(res.blob)
     } else {
@@ -840,6 +1264,9 @@ async function loadPreview() {
 watch(
   () => [props.open, props.driveId, props.entry?.path] as const,
   ([isOpen]) => {
+    internalEntry.value = null
+    episodesOpen.value = true
+    autoStartAfterSwitch.value = false
     if (!isOpen) {
       loadSeq += 1
       loading.value = false
@@ -872,6 +1299,19 @@ function handleKeydown(event: KeyboardEvent) {
   const insideControl = activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select'
   if (insideControl || editMode.value) return
 
+  if (event.shiftKey && previewKind.value === 'media') {
+    const keyLower = event.key.toLowerCase()
+    if (keyLower === 'n' && nextEpisode.value) {
+      event.preventDefault()
+      switchToEpisode(nextEpisode.value, true)
+      return
+    }
+    if (keyLower === 'p' && prevEpisode.value) {
+      event.preventDefault()
+      switchToEpisode(prevEpisode.value, true)
+      return
+    }
+  }
   if (event.key === ' ' && previewKind.value === 'media' && mediaElRef.value) {
     if (activeTag === 'button' || activeTag === 'a') return
     event.preventDefault()
@@ -909,25 +1349,32 @@ onMounted(() => {
   window.addEventListener('rockpan:back', handleAndroidBack)
 })
 onBeforeUnmount(() => {
+  cancelAutoPlayCountdown()
+  if (volumeSaveTimer !== null) {
+    window.clearTimeout(volumeSaveTimer)
+    volumeSaveTimer = null
+  }
   if (props.open && previewKind.value === 'media') {
     void flushMediaProgress(true)
   }
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('rockpan:back', handleAndroidBack)
   loadSeq += 1
+  prefetchedImageBlobs.clear()
+  dirListingCache.clear()
   revokeBlobUrls()
 })
 </script>
 
 <template>
   <Teleport to="body">
-    <div v-if="open && entry" class="rp-preview-backdrop" @click.self="requestActionWithGuard('close')">
-      <section class="rp-preview" role="dialog" aria-modal="true" :aria-label="`快速预览 ${entry.name}`">
+    <div v-if="open && currentEntry" class="rp-preview-backdrop" @click.self="requestActionWithGuard('close')">
+      <section class="rp-preview" role="dialog" aria-modal="true" :aria-label="`快速预览 ${currentEntry.name}`">
         <header class="rp-preview__header">
           <div class="rp-preview__title-wrap">
-            <h3 class="rp-preview__title" :title="entry.name">{{ entry.name }}</h3>
+            <h3 class="rp-preview__title" :title="currentEntry.name">{{ currentEntry.name }}</h3>
             <span class="rp-preview__meta rp-tabular">
-              {{ formatByteSize(loadedSize ?? entry.size) }} · {{ entry.path }}
+              {{ formatByteSize(loadedSize ?? currentEntry.size) }} · {{ currentEntry.path }}
             </span>
           </div>
           <div class="rp-preview__controls">
@@ -967,12 +1414,24 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="rp-preview__icon-btn"
-                :disabled="imageZoom >= 3"
+                :disabled="imageZoom >= 4"
                 aria-label="放大图片"
                 title="放大图片"
                 @click="adjustImageZoom(0.25)"
               >
                 <ZoomIn :size="16" :stroke-width="1.6" />
+              </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary rp-btn--sm"
+                :aria-pressed="imageZoom !== 1"
+                aria-label="切换适应窗口与原始 1:1 缩放"
+                title="切换适应窗口与 1:1 原图"
+                @click="toggleImageFitOrActual"
+              >
+                <Minimize2 v-if="imageZoom !== 1" :size="14" :stroke-width="1.6" />
+                <Maximize2 v-else :size="14" :stroke-width="1.6" />
+                <span>{{ imageZoom !== 1 ? '适应' : '1:1' }}</span>
               </button>
               <button
                 type="button"
@@ -984,7 +1443,7 @@ onBeforeUnmount(() => {
                 <RotateCw :size="16" :stroke-width="1.6" />
               </button>
               <button
-                v-if="imageZoom !== 1 || imageRotation !== 0"
+                v-if="imageZoom !== 1 || imageRotation !== 0 || imagePanX !== 0 || imagePanY !== 0"
                 type="button"
                 class="rp-preview__icon-btn"
                 aria-label="重置图片缩放与旋转"
@@ -992,6 +1451,16 @@ onBeforeUnmount(() => {
                 @click="resetImageView"
               >
                 <RotateCcw :size="16" :stroke-width="1.6" />
+              </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary rp-btn--sm"
+                :aria-expanded="exifOpen"
+                aria-label="查看或收起图片 EXIF 拍摄信息"
+                @click="toggleExifDrawer"
+              >
+                <Info :size="14" :stroke-width="1.7" />
+                <span>EXIF</span>
               </button>
             </template>
 
@@ -1085,7 +1554,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="rp-btn rp-btn--secondary rp-btn--sm"
-              @click="emit('download', entry)"
+              @click="emit('download', currentEntry)"
             >
               <Download :size="15" :stroke-width="1.6" />
               <span>下载</span>
@@ -1108,24 +1577,94 @@ onBeforeUnmount(() => {
             <p class="rp-preview__hint">正在通过安全沙箱通道载入预览…</p>
           </div>
 
-          <div
-            v-else-if="previewKind === 'image' && imageUrl"
-            class="rp-preview__image-wrap"
-            @wheel.prevent="handleImageWheel"
-          >
-            <img
-              :src="imageUrl"
-              :alt="entry.name"
-              class="rp-preview__img"
-              :style="imageTransformStyle"
-            />
+          <div v-else-if="previewKind === 'image' && imageUrl" class="rp-preview__image-stage">
+            <div
+              ref="imageWrapRef"
+              class="rp-preview__image-wrap"
+              :class="{
+                'rp-preview__image-wrap--zoomed': imageZoom > 1,
+                'rp-preview__image-wrap--panning': isPanning
+              }"
+              @wheel.prevent="handleImageWheel"
+              @pointerdown="handleImagePointerDown"
+              @pointermove="handleImagePointerMove"
+              @pointerup="handleImagePointerUp"
+              @pointercancel="handleImagePointerUp"
+            >
+              <img
+                ref="imageElRef"
+                :src="imageUrl"
+                :alt="currentEntry.name"
+                draggable="false"
+                class="rp-preview__img"
+                :class="{ 'rp-preview__img--panning': isPanning }"
+                :style="imageTransformStyle"
+                @load="handleImageLoaded"
+                @dblclick="toggleImageFitOrActual"
+              />
+            </div>
+
+            <aside v-if="exifOpen" class="rp-preview__exif-drawer" aria-label="图片 EXIF 元数据抽屉">
+              <div class="rp-preview__exif-head">
+                <span class="rp-preview__exif-title">拍摄信息 (EXIF)</span>
+                <button
+                  type="button"
+                  class="rp-preview__icon-btn"
+                  aria-label="收起 EXIF 抽屉"
+                  @click="exifOpen = false"
+                >
+                  <X :size="14" :stroke-width="1.7" />
+                </button>
+              </div>
+              <p v-if="currentEntry.in_crypt_scope" class="rp-preview__exif-badge">
+                加密图片仅实时内存读取头部 64 KiB，绝不落盘缓存
+              </p>
+              <div v-if="exifLoading" class="rp-preview__exif-state">
+                <Loader2 :size="16" :stroke-width="1.7" class="rp-preview__spin" />
+                <span>正在读取 EXIF 头…</span>
+              </div>
+              <p v-else-if="exifError" class="rp-preview__exif-error">{{ exifError }}</p>
+              <p v-else-if="!exifSupported || !hasExifDetails" class="rp-preview__exif-empty">
+                当前图片未包含 EXIF 拍摄元数据（非 JPEG 或信息已移除）。
+              </p>
+              <dl v-else class="rp-preview__exif-list">
+                <div v-if="exifData.make" class="rp-preview__exif-row">
+                  <dt>相机品牌</dt>
+                  <dd>{{ exifData.make }}</dd>
+                </div>
+                <div v-if="exifData.model" class="rp-preview__exif-row">
+                  <dt>相机型号</dt>
+                  <dd>{{ exifData.model }}</dd>
+                </div>
+                <div v-if="exifData.date_time_original" class="rp-preview__exif-row">
+                  <dt>拍摄时间</dt>
+                  <dd class="rp-tabular">{{ exifData.date_time_original }}</dd>
+                </div>
+                <div v-if="exifData.focal_length" class="rp-preview__exif-row">
+                  <dt>焦距</dt>
+                  <dd class="rp-tabular">{{ exifData.focal_length }}</dd>
+                </div>
+                <div v-if="exifData.f_number" class="rp-preview__exif-row">
+                  <dt>光圈</dt>
+                  <dd class="rp-tabular">{{ exifData.f_number }}</dd>
+                </div>
+                <div v-if="exifData.iso" class="rp-preview__exif-row">
+                  <dt>感光度</dt>
+                  <dd class="rp-tabular">ISO {{ exifData.iso }}</dd>
+                </div>
+                <div v-if="exifData.orientation" class="rp-preview__exif-row">
+                  <dt>方向</dt>
+                  <dd class="rp-tabular">{{ exifData.orientation }}</dd>
+                </div>
+              </dl>
+            </aside>
           </div>
 
           <div v-else-if="previewKind === 'pdf' && pdfUrl" class="rp-preview__pdf-wrap">
             <iframe
               :src="pdfUrl"
               class="rp-preview__pdf"
-              :title="`PDF 文档预览: ${entry.name}`"
+              :title="`PDF 文档预览: ${currentEntry.name}`"
             />
           </div>
 
@@ -1210,7 +1749,7 @@ onBeforeUnmount(() => {
                 v-model="editDraft"
                 class="rp-preview__editor"
                 spellcheck="false"
-                :aria-label="`编辑文本内容：${entry.name}`"
+                :aria-label="`编辑文本内容：${currentEntry.name}`"
               />
               <div
                 v-if="previewKind === 'markdown' && editSplitPreview"
@@ -1257,13 +1796,37 @@ onBeforeUnmount(() => {
                 </button>
               </div>
 
+              <div v-if="nextCountdownSec > 0 && nextEpisode" class="rp-preview__next-banner" role="status">
+                <span class="rp-tabular">
+                  即将自动播放下一集「{{ nextEpisode.name }}」（{{ nextCountdownSec }} 秒）
+                </span>
+                <div class="rp-preview__cta-row">
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--primary rp-btn--sm"
+                    @click="playNextCountdownNow"
+                  >
+                    <Play :size="14" :stroke-width="1.6" />
+                    <span>立即播放</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--secondary rp-btn--sm"
+                    @click="cancelAutoPlayCountdown"
+                  >
+                    <X :size="14" :stroke-width="1.6" />
+                    <span>取消连播</span>
+                  </button>
+                </div>
+              </div>
+
               <div v-if="mediaKindLabel === 'audio'" class="rp-preview__audio-card">
                 <div class="rp-preview__audio-head">
                   <Music :size="36" :stroke-width="1.5" class="rp-preview__hero-icon" />
                   <div class="rp-preview__audio-meta">
-                    <h4 class="rp-preview__media-title">{{ entry.name }}</h4>
+                    <h4 class="rp-preview__media-title">{{ currentEntry.name }}</h4>
                     <p class="rp-preview__hint rp-tabular">
-                      {{ streamInfo.mime_type }} · {{ formatByteSize(entry.size) }}
+                      {{ streamInfo.mime_type }} · {{ formatByteSize(currentEntry.size) }}
                     </p>
                   </div>
                 </div>
@@ -1273,9 +1836,10 @@ onBeforeUnmount(() => {
                   controls
                   preload="metadata"
                   class="rp-preview__audio"
-                  :aria-label="`内置音频播放器: ${entry.name}`"
+                  :aria-label="`内置音频播放器: ${currentEntry.name}`"
                   @loadedmetadata="handleMediaLoadedMetadata"
                   @timeupdate="handleMediaTimeUpdate"
+                  @volumechange="handleMediaVolumeChange"
                   @pause="flushMediaProgress(true)"
                   @ended="handleMediaEnded"
                   @error="onMediaPlaybackError"
@@ -1290,9 +1854,12 @@ onBeforeUnmount(() => {
                   playsinline
                   preload="metadata"
                   class="rp-preview__video"
-                  :aria-label="`内置视频播放器: ${entry.name}`"
+                  :aria-label="`内置视频播放器: ${currentEntry.name}`"
                   @loadedmetadata="handleMediaLoadedMetadata"
                   @timeupdate="handleMediaTimeUpdate"
+                  @volumechange="handleMediaVolumeChange"
+                  @enterpictureinpicture="isInPiP = true"
+                  @leavepictureinpicture="isInPiP = false"
                   @pause="flushMediaProgress(true)"
                   @ended="handleMediaEnded"
                   @error="onMediaPlaybackError"
@@ -1325,13 +1892,23 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
 
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                  :class="{ 'rp-preview__pill--active': autoPlayNext }"
+                  :aria-pressed="autoPlayNext"
+                  @click="toggleAutoPlayNext"
+                >
+                  <span>自动连播</span>
+                </button>
+
                 <div v-if="mediaKindLabel === 'video' && subTracks.length > 0" class="rp-preview__sub-group">
                   <Subtitles :size="15" :stroke-width="1.6" />
                   <select
                     class="rp-select rp-preview__sub-select"
                     aria-label="选择外挂字幕"
                     :value="activeSubPath"
-                    @change="selectSubtitleTrack(($event.target as HTMLSelectElement).value)"
+                    @change="selectSubtitleTrack(($event.target as HTMLSelectElement).value, loadSeq, true)"
                   >
                     <option value="">关闭字幕</option>
                     <option v-for="tr in subTracks" :key="tr.path" :value="tr.path">
@@ -1342,9 +1919,29 @@ onBeforeUnmount(() => {
 
                 <div class="rp-preview__cta-row">
                   <button
+                    v-if="mediaKindLabel === 'video'"
                     type="button"
                     class="rp-btn rp-btn--secondary rp-btn--sm"
-                    @click="emit('playExternal', entry)"
+                    :disabled="!pipSupported"
+                    :aria-pressed="isInPiP"
+                    title="画中画悬浮播放"
+                    @click="togglePictureInPicture"
+                  >
+                    <PictureInPicture2 :size="15" :stroke-width="1.6" />
+                    <span>{{ isInPiP ? '退出画中画' : '画中画' }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--secondary rp-btn--sm"
+                    @click="dispatchDlnaCast"
+                  >
+                    <Cast :size="15" :stroke-width="1.6" />
+                    <span>投屏 (DLNA)</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--secondary rp-btn--sm"
+                    @click="emit('playExternal', currentEntry)"
                   >
                     <ExternalLink :size="15" :stroke-width="1.6" />
                     <span>系统播放器</span>
@@ -1352,10 +1949,62 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     class="rp-btn rp-btn--secondary rp-btn--sm"
-                    @click="emit('streamPlay', entry)"
+                    @click="emit('streamPlay', currentEntry)"
                   >
                     <Play :size="15" :stroke-width="1.6" />
                     <span>边下边播</span>
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="siblingEpisodes.length > 1" class="rp-preview__episodes">
+                <div class="rp-preview__episodes-head">
+                  <button
+                    type="button"
+                    class="rp-preview__episodes-toggle"
+                    :aria-expanded="episodesOpen"
+                    @click="episodesOpen = !episodesOpen"
+                  >
+                    <ListVideo :size="15" :stroke-width="1.7" />
+                    <span class="rp-tabular">
+                      剧集目录（第 {{ currentEpisodeIndex + 1 }} / {{ siblingEpisodes.length }} 集）
+                    </span>
+                  </button>
+                  <div class="rp-preview__episodes-nav">
+                    <button
+                      type="button"
+                      class="rp-btn rp-btn--subtle rp-btn--sm"
+                      :disabled="!prevEpisode"
+                      title="上一集 (Shift+P)"
+                      @click="prevEpisode && switchToEpisode(prevEpisode, true)"
+                    >
+                      <SkipBack :size="13" :stroke-width="1.7" />
+                      <span>上一集</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="rp-btn rp-btn--subtle rp-btn--sm"
+                      :disabled="!nextEpisode"
+                      title="下一集 (Shift+N)"
+                      @click="nextEpisode && switchToEpisode(nextEpisode, true)"
+                    >
+                      <span>下一集</span>
+                      <SkipForward :size="13" :stroke-width="1.7" />
+                    </button>
+                  </div>
+                </div>
+                <div v-if="episodesOpen" class="rp-preview__episodes-list" role="group" aria-label="同目录剧集列表">
+                  <button
+                    v-for="(ep, idx) in siblingEpisodes"
+                    :key="ep.path"
+                    type="button"
+                    class="rp-preview__ep-item"
+                    :class="{ 'rp-preview__ep-item--active': ep.path === currentEntry.path }"
+                    :aria-current="ep.path === currentEntry.path ? 'true' : undefined"
+                    @click="switchToEpisode(ep, true)"
+                  >
+                    <span class="rp-preview__ep-num rp-tabular">{{ idx + 1 }}</span>
+                    <span class="rp-preview__ep-name" :title="ep.name">{{ ep.name }}</span>
                   </button>
                 </div>
               </div>
@@ -1368,7 +2017,7 @@ onBeforeUnmount(() => {
 
             <div v-else class="rp-preview__center">
               <Film :size="44" :stroke-width="1.4" class="rp-preview__hero-icon" />
-              <h4 class="rp-preview__media-title">{{ entry.name }}</h4>
+              <h4 class="rp-preview__media-title">{{ currentEntry.name }}</h4>
               <p class="rp-preview__hint">
                 当前封装格式（{{ fileExt || streamInfo.mime_type }}）无法在所有内置解码器下保证流畅播放，推荐使用本机播放器或尝试实验性内置播放。
               </p>
@@ -1376,7 +2025,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="rp-btn rp-btn--primary rp-preview__save-btn"
-                  @click="emit('playExternal', entry)"
+                  @click="emit('playExternal', currentEntry)"
                 >
                   <ExternalLink :size="16" :stroke-width="1.6" />
                   <span>使用系统播放器播放</span>
@@ -1392,7 +2041,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="rp-btn rp-btn--secondary"
-                  @click="emit('streamPlay', entry)"
+                  @click="emit('streamPlay', currentEntry)"
                 >
                   <Play :size="16" :stroke-width="1.6" />
                   <span>下载并顺序边播</span>
@@ -1400,7 +2049,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="rp-btn rp-btn--secondary"
-                  @click="emit('download', entry)"
+                  @click="emit('download', currentEntry)"
                 >
                   <Download :size="16" :stroke-width="1.6" />
                   <span>下载到本地</span>
@@ -1594,7 +2243,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="rp-btn rp-btn--primary rp-preview__save-btn"
-                @click="emit('download', entry)"
+                @click="emit('download', currentEntry)"
               >
                 <Download :size="16" :stroke-width="1.6" />
                 <span>下载此文件</span>
@@ -1603,7 +2252,7 @@ onBeforeUnmount(() => {
                 v-if="previewKind === 'media'"
                 type="button"
                 class="rp-btn rp-btn--secondary"
-                @click="emit('playExternal', entry)"
+                @click="emit('playExternal', currentEntry)"
               >
                 <ExternalLink :size="16" :stroke-width="1.6" />
                 <span>使用系统播放器</span>
@@ -1615,11 +2264,11 @@ onBeforeUnmount(() => {
     </div>
 
     <ArchiveExtractSheet
-      v-if="entry"
+      v-if="currentEntry"
       :open="extractSheetOpen"
       :drive-id="driveId"
-      :archive-path="entry.path"
-      :archive-name="entry.name"
+      :archive-path="currentEntry.path"
+      :archive-name="currentEntry.name"
       :selected-entries="extractSheetEntries"
       @close="extractSheetOpen = false"
       @extracted="handleArchiveExtracted"
@@ -1777,14 +2426,34 @@ onBeforeUnmount(() => {
   background-color: var(--color-bg-base);
 }
 
+.rp-preview__image-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background-color: var(--color-bg-secondary);
+}
+
 .rp-preview__image-wrap {
   flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: var(--space-4);
   overflow: auto;
   background-color: var(--color-bg-secondary);
+}
+
+.rp-preview__image-wrap--zoomed {
+  cursor: grab;
+  touch-action: none;
+  overflow: hidden;
+}
+
+.rp-preview__image-wrap--panning {
+  cursor: grabbing;
 }
 
 .rp-preview__img {
@@ -1795,6 +2464,92 @@ onBeforeUnmount(() => {
   box-shadow: var(--shadow-elevated);
   transition: transform var(--dur-fast) var(--ease-press);
   transform-origin: center center;
+  user-select: none;
+}
+
+.rp-preview__img--panning {
+  transition: none;
+}
+
+.rp-preview__exif-drawer {
+  width: 18.5rem;
+  flex-shrink: 0;
+  border-left: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  overflow-y: auto;
+}
+
+.rp-preview__exif-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rp-preview__exif-title {
+  font-size: var(--text-subheadline);
+  font-weight: 700;
+  color: var(--color-label-primary);
+}
+
+.rp-preview__exif-badge {
+  margin: 0;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-xs);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.rp-preview__exif-state,
+.rp-preview__exif-empty {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+}
+
+.rp-preview__exif-error {
+  margin: 0;
+  font-size: var(--text-footnote);
+  color: var(--color-red-text);
+}
+
+.rp-preview__exif-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rp-preview__exif-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-bottom: var(--space-1);
+  border-bottom: 1px solid var(--color-separator);
+  font-size: var(--text-footnote);
+}
+
+.rp-preview__exif-row dt {
+  color: var(--color-label-secondary);
+  flex-shrink: 0;
+}
+
+.rp-preview__exif-row dd {
+  margin: 0;
+  color: var(--color-label-primary);
+  font-weight: 600;
+  text-align: right;
+  word-break: break-word;
 }
 
 .rp-preview__pdf-wrap {
@@ -2484,5 +3239,124 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: var(--space-1);
   flex-shrink: 0;
+}
+
+.rp-preview__next-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-accent-tint);
+  border: 1px solid var(--color-accent);
+  color: var(--color-label-primary);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+}
+
+.rp-preview__pill--active {
+  background-color: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+}
+
+.rp-preview__episodes {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  padding: var(--space-2) var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rp-preview__episodes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.rp-preview__episodes-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) 0;
+  border: none;
+  background: transparent;
+  color: var(--color-label-primary);
+  font-size: var(--text-footnote);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.rp-preview__episodes-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-preview__episodes-list {
+  max-height: 9rem;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
+  gap: var(--space-1);
+}
+
+.rp-preview__ep-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-primary);
+  font-size: var(--text-caption);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.rp-preview__ep-item:hover {
+  background-color: var(--color-bg-hover);
+  border-color: var(--color-separator-strong);
+}
+
+.rp-preview__ep-item--active {
+  background-color: var(--color-bg-active);
+  border-color: var(--color-accent);
+  color: var(--color-accent-text);
+  font-weight: 700;
+}
+
+.rp-preview__ep-num {
+  color: var(--color-label-secondary);
+  flex-shrink: 0;
+}
+
+.rp-preview__ep-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 767px) {
+  .rp-preview__image-stage {
+    flex-direction: column;
+  }
+
+  .rp-preview__exif-drawer {
+    width: 100%;
+    max-height: 12rem;
+    border-left: none;
+    border-top: 1px solid var(--color-separator);
+  }
 }
 </style>

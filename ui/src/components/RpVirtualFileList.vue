@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   Archive,
+  Calendar,
   File,
   FileText,
   Film,
@@ -14,6 +15,8 @@ import {
   RefreshCw
 } from 'lucide-vue-next'
 import { formatByteSize, formatTimestampSec, type DriveFileEntryDTO } from '../api/client'
+import AlbumTimelinePanel from './AlbumTimelinePanel.vue'
+import { isAlbumImageEntry } from '../utils/mediaPrefs'
 import {
   getCachedThumbURL,
   isThumbCandidate,
@@ -34,7 +37,7 @@ export interface InternalDragPayload {
 const props = withDefaults(
   defineProps<{
     entries: DriveFileEntryDTO[]
-    viewMode: 'list' | 'grid'
+    viewMode: 'list' | 'grid' | 'timeline'
     selectedPaths: string[]
     driveId?: string
     canDrag?: boolean
@@ -103,6 +106,22 @@ const viewportHeight = ref(480)
 const viewportWidth = ref(800)
 const showSkeleton = ref(false)
 const focusedIndex = ref(0)
+const timelineActive = ref(false)
+const isTimelineMode = computed(() => props.viewMode === 'timeline' || timelineActive.value)
+const hasImagesInDir = computed(() =>
+  props.entries.some((e) => !e.in_crypt_scope && isAlbumImageEntry(e))
+)
+
+watch(
+  () => [props.driveId, props.currentPath, props.viewMode] as const,
+  () => {
+    timelineActive.value = false
+  }
+)
+
+function handleTimelineSelect(entry: DriveFileEntryDTO) {
+  emit('select', { entry, multi: false, range: false })
+}
 
 // 应用内拖拽状态
 const activeDrag = ref<InternalDragPayload | null>(null)
@@ -188,12 +207,14 @@ const overscanRows = 4
 const bottomBlankHeight = 72
 
 const gridCols = computed(() => {
-  if (props.viewMode !== 'grid') return 1
+  if (props.viewMode !== 'grid' || isTimelineMode.value) return 1
   const usable = Math.max(280, viewportWidth.value - 16)
   return Math.max(2, Math.floor((usable + 12) / (gridMinColWidth + 12)))
 })
 
-const rowHeight = computed(() => (props.viewMode === 'grid' ? gridRowHeight : listRowHeight.value))
+const rowHeight = computed(() =>
+  props.viewMode === 'grid' && !isTimelineMode.value ? gridRowHeight : listRowHeight.value
+)
 
 const totalRows = computed(() => {
   if (props.entries.length === 0) return 0
@@ -685,7 +706,7 @@ function handlePointerMove(ev: PointerEvent) {
 }
 
 function handleKeydown(ev: KeyboardEvent) {
-  if (props.entries.length === 0) return
+  if (isTimelineMode.value || props.entries.length === 0) return
   const step = props.viewMode === 'grid' ? gridCols.value : 1
   if (ev.key === 'ArrowDown') {
     ev.preventDefault()
@@ -727,7 +748,7 @@ const thumbUrlMap = ref<Record<string, string>>({})
 
 function thumbUrlFor(entry: DriveFileEntryDTO): string {
   const drvId = props.driveId || ''
-  if (!drvId || props.viewMode !== 'grid' || !isThumbCandidate(entry)) {
+  if (!drvId || props.viewMode !== 'grid' || isTimelineMode.value || !isThumbCandidate(entry)) {
     return ''
   }
   const key = thumbCacheKey(drvId, entry)
@@ -736,7 +757,7 @@ function thumbUrlFor(entry: DriveFileEntryDTO): string {
 
 function scheduleVisibleThumbnails() {
   const drvId = props.driveId || ''
-  if (!drvId || props.viewMode !== 'grid') return
+  if (!drvId || props.viewMode !== 'grid' || isTimelineMode.value) return
   for (const row of visibleRows.value) {
     for (const item of row.items) {
       if (!isThumbCandidate(item)) continue
@@ -759,7 +780,7 @@ function scheduleVisibleThumbnails() {
 }
 
 watch(
-  [() => props.viewMode, () => props.driveId, visibleRows],
+  [() => props.viewMode, () => props.driveId, isTimelineMode, visibleRows],
   () => scheduleVisibleThumbnails(),
   { immediate: true }
 )
@@ -805,7 +826,7 @@ onUnmounted(() => {
     </div>
 
     <div
-      v-else-if="!loading && entries.length === 0"
+      v-else-if="!loading && entries.length === 0 && viewMode !== 'timeline'"
       class="rp-vfl__state"
       @contextmenu="handleEmptyContextMenu"
     >
@@ -828,9 +849,9 @@ onUnmounted(() => {
 
     <template v-else>
       <div
-        v-if="entries.length > 0"
+        v-if="entries.length > 0 || isTimelineMode"
         class="rp-vfl__header"
-        :class="viewMode === 'list' ? 'rp-vfl__header--list' : 'rp-vfl__header--grid'"
+        :class="viewMode === 'list' && !isTimelineMode ? 'rp-vfl__header--list' : 'rp-vfl__header--grid'"
       >
         <label class="rp-vfl__check-cell rp-vfl__check-cell--header" @click.stop>
           <input
@@ -842,7 +863,15 @@ onUnmounted(() => {
             @change="emit('toggleSelectAll')"
           />
         </label>
-        <template v-if="viewMode === 'list'">
+        <template v-if="isTimelineMode">
+          <span class="rp-vfl__header-name">
+            相册时间轴
+            <span v-if="selectedPaths.length > 0" class="rp-vfl__header-count rp-tabular">
+              （已选 {{ selectedPaths.length }}）
+            </span>
+          </span>
+        </template>
+        <template v-else-if="viewMode === 'list'">
           <span class="rp-vfl__header-name">
             名称
             <span v-if="selectedPaths.length > 0" class="rp-vfl__header-count rp-tabular">
@@ -851,7 +880,11 @@ onUnmounted(() => {
           </span>
           <span class="rp-vfl__size rp-vfl__header-col">大小</span>
           <span class="rp-vfl__mtime rp-vfl__header-col">修改时间</span>
-          <span class="rp-vfl__header-action-spacer" aria-hidden="true" />
+          <span
+            v-if="!(hasImagesInDir || timelineActive)"
+            class="rp-vfl__header-action-spacer"
+            aria-hidden="true"
+          />
         </template>
         <template v-else>
           <span class="rp-vfl__header-name">
@@ -861,9 +894,33 @@ onUnmounted(() => {
             </span>
           </span>
         </template>
+
+        <button
+          v-if="viewMode !== 'timeline' && (hasImagesInDir || timelineActive)"
+          type="button"
+          class="rp-vfl__timeline-btn"
+          :class="{ 'rp-vfl__timeline-btn--active': timelineActive }"
+          :aria-pressed="timelineActive"
+          aria-label="切换相册时间轴视图"
+          @click.stop="timelineActive = !timelineActive"
+        >
+          <Calendar :size="13" :stroke-width="1.7" />
+          <span>{{ timelineActive ? '返回文件' : '时间轴' }}</span>
+        </button>
       </div>
 
+      <AlbumTimelinePanel
+        v-if="isTimelineMode"
+        :drive-id="driveId || ''"
+        :current-path="currentPath || '/'"
+        :entries="entries"
+        :selected-paths="selectedPaths"
+        @preview="emit('preview', $event)"
+        @select="handleTimelineSelect"
+      />
+
       <div
+        v-else
         ref="viewportEl"
         class="rp-vfl__viewport"
         tabindex="0"
@@ -1199,6 +1256,40 @@ onUnmounted(() => {
 .rp-vfl__header-action-spacer {
   width: 2.75rem;
   flex-shrink: 0;
+}
+
+.rp-vfl__timeline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 1.625rem;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-separator-strong);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-label-primary);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-press),
+    border-color var(--dur-fast) var(--ease-press),
+    color var(--dur-fast) var(--ease-press);
+}
+
+.rp-vfl__timeline-btn:hover {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-vfl__timeline-btn--active {
+  background-color: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+}
+
+.rp-vfl__timeline-btn--active:hover {
+  background-color: var(--color-accent-hover);
 }
 
 .rp-vfl__check-cell {
