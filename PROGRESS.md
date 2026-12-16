@@ -167,3 +167,11 @@
 ## P5-05 局域网 DLNA 投屏与自然序 .m3u 播单导出 ✅ 2026-12-16
 - 已完成：新增纯标准库 `core/dlna/{ssdp,soap}.go`（2.5s SSDP 多播、RFC1918/Tailscale 私网 SSRF 防护与 `AVTransport` SOAP）及 `core/api/dlna_handlers.go`（单私网 IP `:0` 206 `Range` + WebVTT HMAC 流中继、`.m3u` 自然序导出）与 `DlnaCastSheet.vue` / `DrivePane.vue`
 - 坑：`dlna_handlers` 使用 `sync.Map` 管理每 `Server` 懒加载中继监听器并通过 `dlnaAllowLoopbackForTest` 严格隔离测试与生产 SSRF 防线
+
+## P5-06 多盘合并池（Union View）与 13 盘汇总配额仪表盘 ✅ 2026-12-16
+- 已完成：落地 `core/store/union_pool.go`、`core/vfs/union.go`（`all_merge`/`first_found` 目录融合与 `most_free`/`first_fit`/`round_robin` 选盘及无配额降级）及 `core/api/union_handlers.go`（13 盘并发配额汇总、D-020 禁止 Crypt 成员 `400 union_crypt_forbidden`、合并浏览与路由上传）、`StoragePoolsView.vue` 与 `RpSidebar.vue`
+- 坑：合并池上传将 multipart 流暂存于受控 `0600` 临时分片以精确传入 `size` 兼容需确定长度的上游驱动；对局部/整盘 Crypt 祖先目录重叠同样强阻断
+
+## P5-07 自动化整理规则引擎与双轨防误删回收站 ✅ 2026-12-16
+- 已完成：落地 `core/store/{auto_rules,trash_store}.go`、`core/vfs/trash.go`（Track A `/.rockpan_trash` 软删除 + Crypt `Vault` 密封零明文落库 + Track B `driver.TrashBin`）、`core/xfer/auto_rules.go`（`min_age_sec` 稳定期、`wifi_only` 与删源门控）及 `TrashCenterSheet.vue` / `AutoRulesPanel.vue`
+- 坑：`EnqueueOptions` 未带 `WifiOnly` 字段，`EvaluateAutoRule` 在调度入队阶段直接通过 `IsWifiOnlyBlocked()` 执行网络守卫；后续 `P5-08` 再视需要挂载 UI 弹窗入口

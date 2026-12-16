@@ -15,22 +15,6 @@ func TestP5ContractRoutesReturn501AndPreserveExistingRoutes(t *testing.T) {
 		path   string
 		card   string
 	}{
-		{http.MethodGet, "/api/storage/quotas", "P5-06"},
-		{http.MethodGet, "/api/unions", "P5-06"},
-		{http.MethodPost, "/api/unions", "P5-06"},
-		{http.MethodPatch, "/api/unions/u1", "P5-06"},
-		{http.MethodDelete, "/api/unions/u1", "P5-06"},
-		{http.MethodGet, "/api/unions/u1/ls", "P5-06"},
-		{http.MethodPost, "/api/unions/u1/upload", "P5-06"},
-		{http.MethodGet, "/api/auto-rules", "P5-07"},
-		{http.MethodPost, "/api/auto-rules", "P5-07"},
-		{http.MethodPatch, "/api/auto-rules/r1", "P5-07"},
-		{http.MethodDelete, "/api/auto-rules/r1", "P5-07"},
-		{http.MethodPost, "/api/auto-rules/r1/dry-run", "P5-07"},
-		{http.MethodPost, "/api/auto-rules/r1/run", "P5-07"},
-		{http.MethodGet, "/api/trash", "P5-07"},
-		{http.MethodPost, "/api/trash/restore", "P5-07"},
-		{http.MethodPost, "/api/trash/purge", "P5-07"},
 		{http.MethodGet, "/api/offline-tasks", "P5-08"},
 		{http.MethodPost, "/api/offline-tasks", "P5-08"},
 		{http.MethodPost, "/api/offline-tasks/t1/cancel", "P5-08"},
