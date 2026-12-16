@@ -181,5 +181,5 @@
 - 坑：`tools/verify` Gate #4 扫描非测试代码中的凭据字面量，`PikPak` 客户端 ID/Secret 需直接复用上游 `openlistpikpak.*ClientID`/`*ClientSecret`；`sync.Map` 隔离每 `Server` 的后台 Aria2 中继协程确保 `-race` 无泄漏
 
 ## 发版流程优化（Windows 纯 GUI 包 + 本地版本更新自动触发 GitHub 发版） ✅ 2026-12-16
-- 已完成：更新 `tools/release` 移除 Windows 发布包中的 `rockpan-cli.exe` 并增加 `--targets`、`--publish-github` 与违规组件审计拦截；升级 `.github/workflows/ci-release.yml` 与 `.githooks/post-commit` 实现本地版本更新自动打标推送触发 GitHub Release；更新 `AGENTS.md` / `docs/BUILD.md` / `release-build` 规范并推送 `v2.5.0`
+- 已完成：更新 `tools/release` 移除 Windows 发布包中的 `rockpan-cli.exe` 并增加 `--targets`、`--publish-github` 与违规组件审计拦截；升级 `.github/workflows/ci-release.yml` 与 `.githooks/post-commit` 实现本地版本更新自动打标推送触发 GitHub Release；更新 `AGENTS.md` / `docs/BUILD.md` / `release-build` 规范，本地重打并审计 `v2.5.0` 三端包（待完成 GitHub 凭据登录后执行 `--publish-github --version v2.5.0`）
 - 坑：`post-commit` 在非交互终端推送时需显式设置 `GIT_TERMINAL_PROMPT=0` 与 `GCM_INTERACTIVE=never`，避免 credential-manager 卡死阻塞本地提交；`.githooks/post-commit` 在 Windows 下须保持 LF 换行与 `+x` 索引权限位
