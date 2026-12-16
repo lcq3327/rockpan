@@ -15,14 +15,6 @@ func TestP5ContractRoutesReturn501AndPreserveExistingRoutes(t *testing.T) {
 		path   string
 		card   string
 	}{
-		{http.MethodGet, "/api/media/prefs", "P5-04"},
-		{http.MethodPut, "/api/media/prefs", "P5-04"},
-		{http.MethodGet, "/api/drives/d1/exif?path=/a.jpg", "P5-04"},
-		{http.MethodGet, "/api/drives/d1/album-timeline", "P5-04"},
-		{http.MethodGet, "/api/dlna/devices", "P5-05"},
-		{http.MethodPost, "/api/dlna/cast", "P5-05"},
-		{http.MethodPost, "/api/dlna/control", "P5-05"},
-		{http.MethodGet, "/api/drives/d1/playlist.m3u", "P5-05"},
 		{http.MethodGet, "/api/storage/quotas", "P5-06"},
 		{http.MethodGet, "/api/unions", "P5-06"},
 		{http.MethodPost, "/api/unions", "P5-06"},

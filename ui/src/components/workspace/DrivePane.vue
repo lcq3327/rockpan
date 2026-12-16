@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
+  Cast,
   Copy,
   ExternalLink,
   FolderInput,
@@ -44,6 +45,7 @@ import type { PaneSide, WorkspaceTab } from '../../composables/useWorkspaceTabs'
 const FilePreviewModal = defineAsyncComponent(() => import('../FilePreviewModal.vue'))
 const OpLogSheet = defineAsyncComponent(() => import('../OpLogSheet.vue'))
 const CryptMigrateModal = defineAsyncComponent(() => import('../CryptMigrateModal.vue'))
+const DlnaCastSheet = defineAsyncComponent(() => import('../DlnaCastSheet.vue'))
 import RpContextMenu, { type ContextMenuAction } from '../RpContextMenu.vue'
 import RpFileBrowserSheet from '../RpFileBrowserSheet.vue'
 import RpVirtualFileList, { type InternalDragPayload } from '../RpVirtualFileList.vue'
@@ -134,6 +136,8 @@ const fileInputEl = ref<HTMLInputElement | null>(null)
 const showOpLogSheet = ref(false)
 const showCryptMigrateModal = ref(false)
 const cryptMigrateDirection = ref<'encrypt_in' | 'decrypt_out'>('encrypt_in')
+const showDlnaSheet = ref(false)
+const dlnaEntry = ref<DriveFileEntryDTO | null>(null)
 const workspaceDragDepth = ref(0)
 const internalDropState = ref<'idle' | 'active' | 'forbidden'>('idle')
 const internalDropMode = ref<'copy' | 'move'>('copy')
@@ -363,6 +367,53 @@ const previewIndex = computed(() => {
   return previewCandidates.value.findIndex((e) => e.path === previewEntry.value?.path)
 })
 
+const dlnaMediaEntries = computed(() =>
+  rawEntries.value.filter(
+    (e) =>
+      !e.is_dir &&
+      (e.category === 'video' ||
+        e.category === 'audio' ||
+        /\.(mp4|m4v|webm|mov|mkv|avi|wmv|flv|ts|m2ts|mp3|m4a|flac|ogg|opus|wav|aac|wma|ape)$/i.test(
+          e.name
+        ))
+  )
+)
+
+function openDlnaCastSheet(preferred?: DriveFileEntryDTO | null) {
+  if (!activeDrive.value) return
+  let target = preferred ?? null
+  if (!target && sel.selectedEntries.value.length > 0) {
+    target = sel.selectedEntries.value.find((e) => !e.is_dir) ?? null
+  }
+  dlnaEntry.value = target
+  showDlnaSheet.value = true
+}
+
+function handleDlnaCastEvent(ev: Event) {
+  if (props.tab.location.kind !== 'drive' || !activeDrive.value) return
+  const detail = (
+    ev as CustomEvent<{
+      driveId?: string
+      drive_id?: string
+      entry?: DriveFileEntryDTO | null
+      path?: string
+    }>
+  ).detail
+  const targetDriveId = detail?.driveId || detail?.drive_id || ''
+  if (targetDriveId) {
+    if (activeDrive.value.id !== targetDriveId) return
+    if (props.isSplit && !props.isFocused) return
+  } else if (!props.isFocused) {
+    return
+  }
+  let targetEntry = detail?.entry ?? null
+  if (!targetEntry && detail?.path) {
+    const norm = normalizeRelPath(detail.path)
+    targetEntry = rawEntries.value.find((e) => normalizeRelPath(e.path) === norm) ?? null
+  }
+  openDlnaCastSheet(targetEntry)
+}
+
 const isCurrentPathInCryptScope = computed(() => {
   const drv = activeDrive.value
   if (!drv?.crypt?.enabled) return false
@@ -559,6 +610,8 @@ watch(
       sel.selectedPaths.value = []
       previewOpen.value = false
       previewEntry.value = null
+      showDlnaSheet.value = false
+      dlnaEntry.value = null
       if (props.isFocused) {
         emit('selectFile', null)
       }
@@ -570,6 +623,8 @@ watch(
       filesMountMeta.value = null
       previewOpen.value = false
       previewEntry.value = null
+      showDlnaSheet.value = false
+      dlnaEntry.value = null
     }
     void fetchDirectory(path)
   },
@@ -1330,7 +1385,8 @@ function hasBlockingModalOpen(): boolean {
       ops.showMountHintSheet.value ||
       ops.pickerState.open ||
       showOpLogSheet.value ||
-      showCryptMigrateModal.value
+      showCryptMigrateModal.value ||
+      showDlnaSheet.value
   )
 }
 
@@ -1501,6 +1557,11 @@ defineExpose({
 })
 
 function handlePaneAndroidBack(ev: Event) {
+  if (showDlnaSheet.value) {
+    showDlnaSheet.value = false
+    ev.preventDefault()
+    return
+  }
   if (showCryptMigrateModal.value) {
     showCryptMigrateModal.value = false
     ev.preventDefault()
@@ -1520,10 +1581,12 @@ function handlePaneAndroidBack(ev: Event) {
 onMounted(() => {
   window.addEventListener('keydown', handlePaneKeydown)
   window.addEventListener('rockpan:back', handlePaneAndroidBack)
+  window.addEventListener('rockpan:dlna-cast', handleDlnaCastEvent)
 })
 onUnmounted(() => {
   window.removeEventListener('keydown', handlePaneKeydown)
   window.removeEventListener('rockpan:back', handlePaneAndroidBack)
+  window.removeEventListener('rockpan:dlna-cast', handleDlnaCastEvent)
 })
 </script>
 
@@ -1749,6 +1812,15 @@ onUnmounted(() => {
             <span>{{ activeDrive.crypt.scope_prefix ? '局部保险箱' : '全盘加密' }}</span>
           </span>
           <button
+            type="button"
+            class="rp-dw__status-btn"
+            title="局域网 DLNA 投屏与 .m3u 播单导出"
+            @click="openDlnaCastSheet()"
+          >
+            <Cast :size="13" :stroke-width="1.6" />
+            <span>投屏 / .m3u</span>
+          </button>
+          <button
             v-if="effectiveMountHint?.need_fix && !activeDrive.mounted"
             type="button"
             class="rp-dw__status-btn rp-dw__status-btn--warn"
@@ -1911,6 +1983,17 @@ onUnmounted(() => {
         :allow-delete="allowDelete"
         @close="showCryptMigrateModal = false"
         @submitted="handleCryptMigrateSubmitted"
+        @notify="(t, m) => emit('notify', t, m)"
+      />
+
+      <DlnaCastSheet
+        v-if="showDlnaSheet"
+        :open="showDlnaSheet"
+        :drive-id="activeDrive.id"
+        :entry="dlnaEntry"
+        :current-dir="currentPath"
+        :media-entries="dlnaMediaEntries"
+        @close="showDlnaSheet = false"
         @notify="(t, m) => emit('notify', t, m)"
       />
     </template>

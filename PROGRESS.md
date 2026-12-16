@@ -159,3 +159,11 @@
 ## P5-03 空间治理中心与全局 Ctrl+K 命令面板 ✅ 2026-12-16
 - 已完成：落地 `core/store/storage_analytics.go`（`file_index_fts` 聚合目录/大文件/冷文件/候选空目录）与 `core/api/storage_analytics_handlers.go`（D-020 加密隔离与 `DeleteGateFailSafe` + 实时空目录核验），升级 `DedupeCleanupView.vue` 并替换 `CommandPaletteModal.vue`（`combobox` 键盘导航与最近 5 条记忆）
 - 坑：升级 `DedupeCleanupView.vue` 默认保持查重分段与既有选择器完整不变以兼容 `a11y-check.mjs`；`CommandPaletteModal.vue` 改用 `tokens.css` 合法语义变量（原占位 `--color-text-secondary` 不存在）
+
+## P5-04 剧集连播、音频队列、纯 Go EXIF 与相册时间轴 ✅ 2026-12-16
+- 已完成：落地 `core/api/{media_prefs_handlers,photo_exif,album_handlers}.go`（`media.prefs.v1`、纯 Go 前 `64 KiB` JPEG APP1 EXIF 与 D-020 隔离时间轴），升级 `FilePreviewModal.vue`（剧集自然序/`Shift+N`/`P`/PiP/EXIF 抽屉/DLNA 事件）、`AudioMiniBar.vue`、`RpVirtualFileList.vue` 与 `AlbumTimelinePanel.vue`
+- 坑：`RpVirtualFileList` 保留既有 `'list'`/`'grid'` DOM，仅扩展 `'timeline'` 与顶部图标开关以免回归 `drives-grid-thumbs` 无障碍检测
+
+## P5-05 局域网 DLNA 投屏与自然序 .m3u 播单导出 ✅ 2026-12-16
+- 已完成：新增纯标准库 `core/dlna/{ssdp,soap}.go`（2.5s SSDP 多播、RFC1918/Tailscale 私网 SSRF 防护与 `AVTransport` SOAP）及 `core/api/dlna_handlers.go`（单私网 IP `:0` 206 `Range` + WebVTT HMAC 流中继、`.m3u` 自然序导出）与 `DlnaCastSheet.vue` / `DrivePane.vue`
+- 坑：`dlna_handlers` 使用 `sync.Map` 管理每 `Server` 懒加载中继监听器并通过 `dlnaAllowLoopbackForTest` 严格隔离测试与生产 SSRF 防线
