@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -423,4 +424,306 @@ func TestPreflightAndroidPermissionsAndHints(t *testing.T) {
 	if got := os.Getenv("ROCKPAN_ANDROID_DOWNLOADS_DIR"); got != filepath.Clean(extDL) {
 		t.Fatalf("ROCKPAN_ANDROID_DOWNLOADS_DIR = %q, want %q", got, filepath.Clean(extDL))
 	}
+}
+
+func startPhotoBackupTestRuntime(t *testing.T) (*Runtime, *fakedriver.FakeDriver, string) {
+	t.Helper()
+	vault.ClearAndroidHardwareKEK()
+	tmp := t.TempDir()
+	rt := NewRuntime()
+	t.Cleanup(func() {
+		_ = rt.Stop()
+		vault.ClearAndroidHardwareKEK()
+	})
+
+	seedB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x55}, 32))
+	autoRestore := false
+	if _, err := rt.Start(StartConfig{
+		DataDir:           filepath.Join(tmp, "data"),
+		CacheDir:          filepath.Join(tmp, "cache"),
+		KeystoreSeedB64:   seedB64,
+		AutoRestoreMounts: &autoRestore,
+		Hints: RuntimeHints{
+			Manufacturer: "Google",
+			Brand:        "Pixel",
+			SDKInt:       34,
+		},
+	}); err != nil {
+		t.Fatalf("启动测试 Runtime 失败: %v", err)
+	}
+
+	ctx := context.Background()
+	const accID = "acc-photo-test"
+	if err := rt.Store().SaveAccountWithCredential(ctx, store.Account{
+		ID:            accID,
+		Driver:        "Quark",
+		Label:         "相册备份测试盘",
+		PrimaryDriver: "Quark",
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: accID,
+		Cipher:    []byte{1, 2, 3, 4},
+		Nonce:     []byte("123456789012"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drv := fakedriver.New(accID, "Quark", nil)
+	mnt := store.Mount{
+		ID:        "mnt-photo-test",
+		AccountID: accID,
+		VFSPath:   "/quark",
+		Profile:   vfs.ProfileStream,
+	}
+	if err := rt.Store().SaveMount(ctx, mnt); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.VFS().Mount(mnt, drv); err != nil {
+		t.Fatal(err)
+	}
+
+	albumDir := filepath.Join(tmp, "DCIM", "Camera")
+	if err := os.MkdirAll(albumDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return rt, drv, albumDir
+}
+
+func callBridgeMap(t *testing.T, rt *Runtime, req BridgeRequest) map[string]any {
+	t.Helper()
+	b, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := rt.CallJSON(string(b))
+	var env struct {
+		OK    bool           `json:"ok"`
+		Error string         `json:"err"`
+		Data  map[string]any `json:"d"`
+	}
+	if err := json.Unmarshal([]byte(raw), &env); err != nil {
+		t.Fatalf("解析桥接响应失败 (%s): %v", raw, err)
+	}
+	if !env.OK {
+		t.Fatalf("CallJSON(%s) 失败: %s", req.Op, raw)
+	}
+	return env.Data
+}
+
+func TestPhotoBackupPowerAndNetworkGating(t *testing.T) {
+	ctx := context.Background()
+	rt, drv, albumDir := startPhotoBackupTestRuntime(t)
+
+	// 写入混合媒体与非媒体文件（.txt / .tmp 应被扩展名过滤器忽略）
+	if err := os.WriteFile(filepath.Join(albumDir, "IMG_001.jpg"), []byte("jpeg-bytes-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(albumDir, "VID_002.mp4"), []byte("mp4-bytes-2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(albumDir, "notes.txt"), []byte("ignore-text"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(albumDir, "IMG_003.jpg.tmp"), []byte("ignore-tmp"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srcJSON, _ := json.Marshal([]string{albumDir})
+	cfg, err := rt.Store().SaveMobilePhotoBackup(ctx, store.MobilePhotoBackupConfig{
+		ID:             "mpb-gate-1",
+		AccountID:      "acc-photo-test",
+		TargetDir:      "/quark/CameraBackup",
+		SourceDirsJSON: string(srcJSON),
+		WifiOnly:       true,
+		ChargingOnly:   true,
+		BatteryMinPct:  30,
+		IntervalMin:    30,
+		Enabled:        false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 未启用时应优雅跳过
+	disabledTick := callBridgeMap(t, rt, BridgeRequest{Op: "photo_backup_tick"})
+	if disabledTick["blocked_reason"] != "disabled" || int(disabledTick["uploaded"].(float64)) != 0 {
+		t.Fatalf("未启用时应返回 disabled 跳过: %v", disabledTick)
+	}
+
+	// 开启开关
+	cfg.Enabled = true
+	if _, err := rt.Store().SaveMobilePhotoBackup(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 蜂窝/计费网络拦截
+	meteredTrue := true
+	callBridgeMap(t, rt, BridgeRequest{Op: "set_network", NetworkType: NetworkTypeCellular, IsMetered: &meteredTrue})
+	chargingTrue := true
+	highBatt := 90
+	callBridgeMap(t, rt, BridgeRequest{Op: "set_power", Charging: &chargingTrue, BatteryPct: &highBatt})
+
+	wifiBlockedTick := callBridgeMap(t, rt, BridgeRequest{Op: "photo_backup_tick"})
+	if wifiBlockedTick["blocked_reason"] != "wifi_only" || int(wifiBlockedTick["uploaded"].(float64)) != 0 {
+		t.Fatalf("蜂窝网络下应被仅 Wi-Fi 拦截: %v", wifiBlockedTick)
+	}
+
+	// 3. 切回 Wi-Fi 但未充电拦截
+	meteredFalse := false
+	callBridgeMap(t, rt, BridgeRequest{Op: "set_network", NetworkType: NetworkTypeWiFi, IsMetered: &meteredFalse})
+	chargingFalse := false
+	callBridgeMap(t, rt, BridgeRequest{Op: "set_power", Charging: &chargingFalse, BatteryPct: &highBatt})
+
+	notChargingTick := callBridgeMap(t, rt, BridgeRequest{Op: "photo_backup_tick"})
+	if notChargingTick["blocked_reason"] != "not_charging" || int(notChargingTick["uploaded"].(float64)) != 0 {
+		t.Fatalf("未充电时应被 ChargingOnly 拦截: %v", notChargingTick)
+	}
+
+	// 4. 已充电但低电量拦截 (15% < 30%)
+	lowBatt := 15
+	callBridgeMap(t, rt, BridgeRequest{Op: "set_power", Charging: &chargingTrue, BatteryPct: &lowBatt})
+	lowBattTick := callBridgeMap(t, rt, BridgeRequest{Op: "photo_backup_tick"})
+	if lowBattTick["blocked_reason"] != "low_battery" || int(lowBattTick["uploaded"].(float64)) != 0 {
+		t.Fatalf("低电量时应被 BatteryMinPct 拦截: %v", lowBattTick)
+	}
+
+	// 5. 全部条件满足：Wi-Fi + 充电 + 85% 电量，仅上传 2 个媒体文件
+	okBatt := 85
+	pwrSnap := callBridgeMap(t, rt, BridgeRequest{Op: "set_power", Charging: &chargingTrue, BatteryPct: &okBatt})
+	if pwrSnap["charging"] != true || int(pwrSnap["battery_pct"].(float64)) != 85 {
+		t.Fatalf("set_power 返回快照异常: %v", pwrSnap)
+	}
+
+	okTick := callBridgeMap(t, rt, BridgeRequest{Op: "photo_backup_tick"})
+	if int(okTick["uploaded"].(float64)) != 2 || int(okTick["skipped"].(float64)) != 0 {
+		t.Fatalf("满足条件后应上传 2 个媒体文件: %v", okTick)
+	}
+
+	// 校验远端仅存在媒体文件
+	remoteEntries, err := drv.List(ctx, "/CameraBackup")
+	if err != nil || len(remoteEntries) != 2 {
+		t.Fatalf("远端备份目录应仅包含 2 个媒体文件: entries=%+v err=%v", remoteEntries, err)
+	}
+	if _, err := drv.Stat(ctx, "/CameraBackup/notes.txt"); err == nil {
+		t.Fatalf("非媒体文件 notes.txt 不应被上传")
+	}
+
+	updatedCfg, err := rt.Store().GetMobilePhotoBackup(ctx)
+	if err != nil || updatedCfg.UploadedCount != 2 || updatedCfg.LastErr != "" {
+		t.Fatalf("统计字段更新异常: %+v err=%v", updatedCfg, err)
+	}
+}
+
+func TestPhotoBackupIncrementalDeduplicationAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	rt, drv, albumDir := startPhotoBackupTestRuntime(t)
+
+	subDir := filepath.Join(albumDir, "2026")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	photo1 := filepath.Join(albumDir, "a.png")
+	photo2 := filepath.Join(subDir, "b.heic")
+	if err := os.WriteFile(photo1, []byte("png-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(photo2, []byte("heic-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 故意将库中 SourceDirs 留空或指向别处，验证测试 SourceDirs 注入覆盖生效
+	if _, err := rt.Store().SaveMobilePhotoBackup(ctx, store.MobilePhotoBackupConfig{
+		ID:             "mpb-dedup-1",
+		AccountID:      "acc-photo-test",
+		TargetDir:      "/quark/MobilePhotos",
+		SourceDirsJSON: "[]",
+		WifiOnly:       true,
+		ChargingOnly:   false,
+		BatteryMinPct:  20,
+		IntervalMin:    30,
+		Enabled:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgResp := callBridgeMap(t, rt, BridgeRequest{Op: "photo_backup_config"})
+	if cfgResp["configured"] != true || cfgResp["enabled"] != true {
+		t.Fatalf("photo_backup_config 返回异常: %v", cfgResp)
+	}
+
+	meteredFalse := false
+	callBridgeMap(t, rt, BridgeRequest{Op: "set_network", NetworkType: NetworkTypeWiFi, IsMetered: &meteredFalse})
+	chargingFalse := false
+	battPct := 75
+	callBridgeMap(t, rt, BridgeRequest{Op: "set_power", Charging: &chargingFalse, BatteryPct: &battPct})
+
+	// 第一次 tick（注入 SourceDirs）应上传 2 个文件并写入 backup_state
+	tick1 := callBridgeMap(t, rt, BridgeRequest{
+		Op:         "photo_backup_tick",
+		SourceDirs: []string{albumDir},
+	})
+	if int(tick1["uploaded"].(float64)) != 2 || int(tick1["skipped"].(float64)) != 0 {
+		t.Fatalf("首次增量备份期望 uploaded=2 skipped=0，实际=%v", tick1)
+	}
+
+	stateKey := "mobile-photo:mpb-dedup-1"
+	stA, err := rt.Store().GetBackupState(ctx, stateKey, "a.png")
+	if err != nil || stA.Size != int64(len("png-v1")) {
+		t.Fatalf("backup_state 未记录 a.png: %+v err=%v", stA, err)
+	}
+
+	// 第二次 tick：无变更应全部跳过
+	tick2 := callBridgeMap(t, rt, BridgeRequest{
+		Op:         "photo_backup_tick",
+		SourceDirs: []string{albumDir},
+	})
+	if int(tick2["uploaded"].(float64)) != 0 || int(tick2["skipped"].(float64)) != 2 {
+		t.Fatalf("第二次 tick 应增量跳过已上传文件: %v", tick2)
+	}
+
+	// 修改 a.png 内容与时间并新增 c.webp -> 第三次 tick 应仅传 2 个（a.png 更新 + c.webp 新增），跳过 1 个（b.heic）
+	if err := os.WriteFile(photo1, []byte("png-v2-modified-content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newTime := time.Now().Add(2 * time.Minute)
+	_ = os.Chtimes(photo1, newTime, newTime)
+	if err := os.WriteFile(filepath.Join(albumDir, "c.webp"), []byte("webp-new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tick3 := callBridgeMap(t, rt, BridgeRequest{
+		Op:         "photo_backup_tick",
+		SourceDirs: []string{albumDir},
+	})
+	if int(tick3["uploaded"].(float64)) != 2 || int(tick3["skipped"].(float64)) != 1 {
+		t.Fatalf("第三次增量备份期望 uploaded=2 skipped=1，实际=%v", tick3)
+	}
+
+	// 验证远端文件已是最新版本
+	lk, err := drv.ResolveLink(ctx, "/MobilePhotos/a.png", make(http.Header))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := lk.OpenRange(ctx, 0, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteData, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(remoteData) != "png-v2-modified-content" {
+		t.Fatalf("远端更新后内容不符: %q", string(remoteData))
+	}
+
+	// 并发测试 set_power / set_network / photo_backup_tick 无数据竞争
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			p := 60 + idx
+			c := idx%2 == 0
+			_ = callBridgeMap(t, rt, BridgeRequest{Op: "set_power", Charging: &c, BatteryPct: &p})
+			_ = callBridgeMap(t, rt, BridgeRequest{Op: "photo_backup_tick", SourceDirs: []string{albumDir}})
+		}(i)
+	}
+	wg.Wait()
 }

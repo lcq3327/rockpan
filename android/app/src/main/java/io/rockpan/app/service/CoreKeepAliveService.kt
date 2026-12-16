@@ -49,6 +49,7 @@ class CoreKeepAliveService : Service() {
                 CoreBridge.ensureStarted(applicationContext, foregroundRunning = true)
                 CoreBridge.syncRuntimeHints(applicationContext, foregroundRunning = true)
                 networkMonitor?.pushCurrentState(force = true)
+                runCatching { PhotoBackupJobService.syncFromCoreConfig(applicationContext) }
                 checkHealthAndSelfHeal()
             }
         }
@@ -95,6 +96,7 @@ class CoreKeepAliveService : Service() {
                 runCatching {
                     CoreBridge.restartCore(applicationContext, foregroundRunning = true)
                     networkMonitor?.pushCurrentState(force = true)
+                    runCatching { PhotoBackupJobService.syncFromCoreConfig(applicationContext) }
                     updateNotification(0, "已完成核心自动自愈重连")
                 }
             }

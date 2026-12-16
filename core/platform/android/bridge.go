@@ -97,6 +97,9 @@ type BridgeRequest struct {
 	HandleID    string       `json:"hid,omitempty"`
 	NetworkType string       `json:"net,omitempty"`
 	IsMetered   *bool        `json:"metered,omitempty"`
+	Charging    *bool        `json:"charging,omitempty"`
+	BatteryPct  *int         `json:"battery_pct,omitempty"`
+	SourceDirs  []string     `json:"source_dirs,omitempty"`
 	Hints       RuntimeHints `json:"hints,omitempty"`
 	AllGuides   bool         `json:"all,omitempty"`
 }
@@ -138,6 +141,10 @@ type Runtime struct {
 	apiSrv     *api.Server
 	platMgr    *Manager
 	proxyFD    *ProxyFDManager
+	powerMu    sync.RWMutex
+	powerKnown bool
+	charging   bool
+	batteryPct int
 	bgCancel   context.CancelFunc
 	bgWG       sync.WaitGroup
 }
@@ -444,6 +451,12 @@ func (rt *Runtime) Stop() error {
 	rt.platMgr = nil
 	rt.proxyFD = nil
 	rt.bgCancel = nil
+
+	rt.powerMu.Lock()
+	rt.powerKnown = false
+	rt.charging = false
+	rt.batteryPct = 0
+	rt.powerMu.Unlock()
 	return nil
 }
 
@@ -626,6 +639,15 @@ func (rt *Runtime) CallJSON(rawReq string) string {
 
 	case "set_network":
 		return handleSetNetworkBridge(xferEng, req)
+
+	case "set_power":
+		return handleSetPowerBridge(rt, req)
+
+	case "photo_backup_tick":
+		return handlePhotoBackupTickBridge(rt, req)
+
+	case "photo_backup_config":
+		return handlePhotoBackupConfigBridge(st)
 
 	default:
 		return marshalErr(errs.WrapWithDetail(errs.ErrNotSupported, "android", "call", "unknown_op", fmt.Sprintf("未知桥接指令: %q", req.Op), nil))

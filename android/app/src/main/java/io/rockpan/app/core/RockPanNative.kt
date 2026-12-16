@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
 import io.rockpan.app.security.KeystoreManager
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
@@ -79,6 +80,41 @@ object CoreBridge {
             put("hints", buildRuntimeHints(context.applicationContext, foregroundRunning))
         }
         return call(req)
+    }
+
+    fun reportPowerState(charging: Boolean, batteryPct: Int): JSONObject {
+        val req = JSONObject().apply {
+            put("op", "set_power")
+            put("charging", charging)
+            put("battery_pct", batteryPct.coerceIn(0, 100))
+        }
+        return call(req)
+    }
+
+    fun triggerPhotoBackupTick(sourceDirs: List<String>? = null): JSONObject {
+        val req = JSONObject().apply {
+            put("op", "photo_backup_tick")
+            if (!sourceDirs.isNullOrEmpty()) {
+                val arr = JSONArray()
+                for (dir in sourceDirs) {
+                    val clean = dir.trim()
+                    if (clean.isNotEmpty()) {
+                        arr.put(clean)
+                    }
+                }
+                if (arr.length() > 0) {
+                    put("source_dirs", arr)
+                }
+            }
+        }
+        return call(req)
+    }
+
+    fun fetchPhotoBackupConfig(context: Context? = null): JSONObject {
+        if (context != null) {
+            ensureStarted(context.applicationContext, foregroundRunning = false)
+        }
+        return call(JSONObject().put("op", "photo_backup_config"))
     }
 
     fun buildRuntimeHints(appCtx: Context, foregroundRunning: Boolean): JSONObject {
