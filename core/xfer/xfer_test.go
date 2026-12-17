@@ -1053,10 +1053,12 @@ func TestMultiChunkSpeedTierConcurrencyAndFallback(t *testing.T) {
 	if err := eng2.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(eng2.Close)
 	if got := eng2.GetSpeedTier(); got != SpeedTierTurbo {
+		eng2.Close()
 		t.Fatalf("重启新引擎应从 pref 恢复 turbo 倍率，实际=%q", got)
 	}
+	// 验证完持久化倍率后立即关闭临时引擎，避免双引擎同时消费同一 store 争抢 .part 重命名。
+	eng2.Close()
 
 	dst := filepath.Join(t.TempDir(), "no_range.bin")
 	task, err := eng.Enqueue(ctx, accID, "download", dst, "/pan/no_range.bin")
@@ -1125,6 +1127,118 @@ func TestIdleWatchReaderCancelDoesNotRaceCallerBuf(t *testing.T) {
 	for i, b := range callerBuf {
 		if b != 0x55 {
 			t.Fatalf("callerBuf[%d]=0x%02x 遭到后台滞留协程污染，期望=0x55", i, b)
+		}
+	}
+}
+
+type multiRoundGateDriver struct {
+	*fakedriver.FakeDriver
+	raw           []byte
+	headGateBytes int64
+
+	mu          sync.Mutex
+	releaseGate chan struct{}
+	headReached chan struct{}
+	once        *sync.Once
+}
+
+func (d *multiRoundGateDriver) resetGate() (release, reached chan struct{}) {
+	release = make(chan struct{})
+	reached = make(chan struct{})
+	d.mu.Lock()
+	d.releaseGate = release
+	d.headReached = reached
+	d.once = &sync.Once{}
+	d.mu.Unlock()
+	return release, reached
+}
+
+func (d *multiRoundGateDriver) ResolveLink(_ context.Context, _ string, _ http.Header) (*driver.ResolvedLink, error) {
+	return &driver.ResolvedLink{
+		Policy:        driver.LinkMustProxy,
+		ContentLength: int64(len(d.raw)),
+		Header:        make(http.Header),
+		OpenRange: func(ctx context.Context, start, length int64) (io.ReadCloser, error) {
+			end := int64(len(d.raw))
+			if length > 0 && start+length < end {
+				end = start + length
+			}
+			slice := d.raw[start:end]
+			d.mu.Lock()
+			rel := d.releaseGate
+			rch := d.headReached
+			once := d.once
+			d.mu.Unlock()
+
+			if start == 0 && rel != nil && d.headGateBytes > 0 && int64(len(slice)) > d.headGateBytes {
+				return &gatedHeadReader{
+					ctx:         ctx,
+					head:        slice[:d.headGateBytes],
+					rest:        slice[d.headGateBytes:],
+					releaseGate: rel,
+					onGate: func() {
+						if once != nil {
+							once.Do(func() {
+								if rch != nil {
+									close(rch)
+								}
+							})
+						}
+					},
+				}, nil
+			}
+			return io.NopCloser(bytes.NewReader(slice)), nil
+		},
+	}, nil
+}
+
+func TestDeleteTaskWithDeleteTempNeverResurrectsPartFile(t *testing.T) {
+	ctx := context.Background()
+	raw := makePatternBytes(256 * 1024)
+	base := fakedriver.New("acc-test-s403", "139Yun", nil)
+	_ = base.Put(ctx, "/", "race_del.bin", bytes.NewReader(raw), int64(len(raw)), time.Now())
+
+	drv := &multiRoundGateDriver{
+		FakeDriver:    base,
+		raw:           raw,
+		headGateBytes: 32 * 1024,
+	}
+	st, _, eng, accID := setupCustomEngineEnv(t, drv, func(c *Config) {
+		c.MaxConcurrent = 4
+		c.Watchdog = WatchdogConfig{Disabled: true}
+	})
+
+	outDir := t.TempDir()
+	for round := 0; round < 15; round++ {
+		_, reached := drv.resetGate()
+		dst := filepath.Join(outDir, "round_"+string(rune('a'+round))+".bin")
+		tk, err := eng.Enqueue(ctx, accID, "download", dst, "/pan/race_del.bin")
+		if err != nil {
+			t.Fatalf("round %d Enqueue 失败: %v", round, err)
+		}
+		select {
+		case <-reached:
+		case <-time.After(4 * time.Second):
+			t.Fatalf("round %d 等待首块写入超时", round)
+		}
+
+		if err := eng.DeleteTask(ctx, tk.ID, true); err != nil {
+			t.Fatalf("round %d DeleteTask(true) 失败: %v", round, err)
+		}
+		if _, err := os.Stat(dst + ".part"); !os.IsNotExist(err) {
+			t.Fatalf("round %d DeleteTask 后 .part 应立即删除，实际 err=%v", round, err)
+		}
+		if _, err := st.GetXferTask(ctx, tk.ID); !errors.Is(err, errs.ErrNotFound) {
+			t.Fatalf("round %d DeleteTask 后数据库记录应不存在，实际 err=%v", round, err)
+		}
+
+		// 等待一个短窗口复检：绝不允许兄弟 worker 协程误把已删除任务回写为 queued 并重建 .part。
+		time.Sleep(30 * time.Millisecond)
+		if _, err := os.Stat(dst + ".part"); !os.IsNotExist(err) {
+			t.Fatalf("round %d DeleteTask 后 .part 被兄弟协程复活，实际 err=%v", round, err)
+		}
+		if _, err := st.GetXferTask(ctx, tk.ID); !errors.Is(err, errs.ErrNotFound) {
+			t.Fatalf("round %d DeleteTask 后数据库记录被兄弟协程复活，实际 err=%v", round, err)
 		}
 	}
 }

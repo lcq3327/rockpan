@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：P6（V2.6 方向 B+D）5 张卡片（`P6-00`～`P6-04`）✅ 全部完工并集成发布 `v2.6.0`
-- 已完成卡片与里程碑：69 张卡片（M0-01～S8-05 + V2.3/P3/P4-M1～M3 + P5 全量 + `P6-00`～`P6-04`，发布基线 `v2.6.0`）
+- 阶段：P6（V2.6 方向 B+D）5 张卡片（`P6-00`～`P6-04`）✅ 全部完工并修复 CI 竞态发布 `v2.6.1`
+- 已完成卡片与里程碑：69 张卡片（M0-01～S8-05 + V2.3/P3/P4-M1～M3 + P5 全量 + `P6-00`～`P6-04`，发布基线 `v2.6.1`）
 - 待开发卡片：0
 - 进行中：无
 - 阻塞：无
@@ -149,3 +149,7 @@
 - 已完成：扩展 `core/vault/migration.go`（`SyncPairsJSON`/`MobilePhotoBackupJSON`/`ConsoleSharesJSON`）与 `core/api/migration_handlers.go`（支持 P6 同步对、Android 相册策略、`offline.cache.v1` 与哈希态只读外链 `.rpbak` 跨机密文往返及 `skip`/`overwrite` 策略并兼容 `v2.1`～`v2.5` 旧包）；将 `SyncPairsPanel`、`MobileOfflinePanel` 与 `ConsoleSharesPanel` 懒加载挂入 `TransfersBackupView.vue` / `SettingsView.vue` 并升级 `a11y-check.mjs`；全端版本号升至 `v2.6.0`（Android `versionCode=260`）
 - 未完成：无（P6 / V2.6 全阶段收官）
 - 坑：`ConsoleShareLink` 库结构体把 `ShareKeyHash` 与 `PassHash` 标为 `json:"-"`，迁移必须经专有内部信封 `migrationConsoleShareRecord` 仅在 `.rpbak` AES-256-GCM 密文载荷内往返，并在 `overwrite` 导入时按 `ShareKeyHash` 查重清理旧记录防唯一键冲突；同时确认所有挂载到主视图的 P6 子组件在桌面与 390×844 窄屏 Light/Dark 均 0 溢出、0 对比度/ARIA 违例
+
+## v2.6.1 修复云端 CI 并发竞态（DeleteTask 复活 .part 与双引擎测试争抢） ✅ 2026-12-17
+- 已完成：在 `core/xfer/engine.go` 引入 `deletingTasks` 拦截集合与 `runningEntry.deleted` 标记，杜绝 `DeleteTask(ctx, id, true)` 取消协程后在删库间隙被 `pickAndExecuteOne` / `Resume` / 网络恢复协程回写 `queued` 并复活 `.part`；修复 `core/xfer/xfer_test.go` `TestMultiChunkSpeedTierConcurrencyAndFallback` 及时关闭共享 `store` 的临时第二引擎 `eng2`，新增 15 轮并发压测 `TestDeleteTaskWithDeleteTempNeverResurrectsPartFile` 并升版至 `v2.6.1`（Android `versionCode=261`）
+- 坑：① `DeleteTask` 清空 `manualPaused` / `netPausedTasks` 并取消 `running` 后若不标记 `deletingTasks`，兄弟 worker 在 `DeleteXferTask` 落库前会把 `wasPaused` 任务误判为可恢复 `queued` 重启下载并重建 `.part`；② 同库持久化重启校验临时创建的 `eng2` 必须先显式 `Close()` 再入队后续并发测试，否则双引擎共享 SQLite 会争抢同一任务的 `.part` 重命名导致 `no such file or directory`

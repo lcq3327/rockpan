@@ -85,7 +85,7 @@ const props = withDefaults(
   {
     mountIssueHint: null,
     loadingDrives: false,
-    appVersion: 'v2.6.0'
+    appVersion: 'v2.6.1'
   }
 )
 
