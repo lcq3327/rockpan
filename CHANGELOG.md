@@ -1,0 +1,57 @@
+# RockPan 变更记录（Changelog）
+
+本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范维护，作为每次正式发版前的**硬性门禁校验依据**（由 `tools/release`、`.githooks/post-commit` 与 GitHub Actions `ci-release.yml` 强制核验）与 GitHub Release Notes 正文来源。
+
+> **快速回退指引**
+> - 查看已发布标签：`git tag -l --sort=-v:refname`
+> - 回退到指定版本（新建安全回退分支或检出源码）：`git checkout <tag>`
+> - 在 `main` 上撤销某次版本提交（保留历史可追溯）：`git revert --no-commit <bad-commit>..HEAD && git commit -m "revert: rollback to <tag>"`
+> - 二进制直接回退：前往对应版本的 GitHub Release（`https://github.com/lcq3327/rockpan/releases/tag/<tag>`）下载上一稳定版本归档并核对 `SHA256SUMS.txt`；数据库升级均为向后兼容增量迁移，跨大版本降级前请优先导出 `.rpbak` 安全备份。
+
+---
+
+## [v2.6.2] - 2026-12-17
+
+- **基线提交**：`fe6a7ba`
+- **影响范围**：Windows 桌面端挂载引擎（`core/platform/windows`）、本地 WebDAV 网关（`core/gw`）、UI 版本治理与诊断面板（`ui/src/api/client.ts`、`SettingsDiagnosticsPanel.vue`）、发版工具与 CI 流水线（`tools/release`、`.github/workflows/ci-release.yml`）。
+
+### Fixed
+- 修复 Windows 11 家庭版（26H1）环境下执行 `Start-Service WebClient` 后仍无法挂载本地盘符的问题：
+  - 在 `core/gw/server.go` 引入仅限本机回环的随机 128-bit 能力令牌路径 `/dav/<token>/...` 与无状态 `OPTIONS /` 快速探活，彻底绕过 Win11 家庭版 `BasicAuthLevel=1` 对未认证 HTTP 基本认证挂载的拦截，并用 `rawRemotes` 隔离映射命令，避免令牌泄露到回显 `RemoteUNC`。
+  - 重构 `core/platform/windows/{manager,volume_label,winfsp_host_*}.go`，精准识别 `WebClient` 缺失/禁用、`MRxDAV` 异常、代理冲突、参数修改未重启服务等 7 类故障，修复修改注册表后未重启服务的失效脚本（合并去重执行 `Restart-Service -Name WebClient -Force`）。
+- 修正 CI 与本地桌面端构建中的 `WinFsp` CGO 条件编译漏传问题：桌面端启用 `-tags winfsp` 真实链接 `fuse.h`，`.github/workflows/ci-release.yml` 自动安装 WinFsp SDK 并通过 `tools/release --require-winfsp` 强校验。
+- 收敛前端版本常量至单一真相源 `APP_RELEASE_VERSION`，清理诊断面板中的重复版本展示与 `'v2.5.0'` 残留字样。
+
+### 回退指引
+- 若 `v2.6.2` 在特定环境存在兼容问题，可回退至上一版本 `v2.6.1`（提交 `111d824`）：
+  `git checkout v2.6.1` 或访问 `https://github.com/lcq3327/rockpan/releases/tag/v2.6.1`
+
+---
+
+## [v2.6.1] - 2026-12-17
+
+- **基线提交**：`111d824`
+- **影响范围**：传输调度引擎（`core/xfer/engine.go`）与并发单测套件（`core/xfer/xfer_test.go`）。
+
+### Fixed
+- 修复 `DeleteTask(ctx, id, true)` 在取消传输协程与删除数据库记录的窗口期内，被兄弟调度器或网络恢复协程误判为可恢复任务从而回写 `queued` 并复活 `.part` 临时文件的竞态缺陷（新增 `deletingTasks` 拦截集合与 `runningEntry.deleted` 状态标记）。
+- 修复 `TestMultiChunkSpeedTierConcurrencyAndFallback` 中临时恢复引擎 `eng2` 未先关闭导致双引擎争抢同一 SQLite 任务与 `.part` 重命名报错的测试缺陷，并补充 15 轮并发删除压测 `TestDeleteTaskWithDeleteTempNeverResurrectsPartFile`。
+
+### 回退指引
+- 回退至 `v2.6.0`（提交 `0878d8a`）：`git checkout v2.6.0`
+
+---
+
+## [v2.6.0] - 2026-12-17
+
+- **基线提交**：`0878d8a`
+- **影响范围**：核心存储与迁移（`008_p6_sync_mobile_nas.sql`、`.rpbak` 迁移包）、双向同步引擎（`core/xfer/sync_engine.go`）、Android 壳与后台相册备份（`PhotoBackupJobService.kt`、`core/vfs/offline_cache.go`）、无头 NAS/Docker 控制台与外链（`cmd/rockpan-core`、`core/api/web_console.go`、`deploy/`）、UI 三大协同面板。
+
+### Added
+- **方向 B 三方受控双向同步**：新增增量同步引擎、Dry-Run 预检与冲突副本面板（`SyncPairsPanel.vue`），支持 `.conflict-<dev>-<ts>` 双保留与受控软删回收站联动。
+- **方向 D1 Android 自动相册备份与离线缓存**：新增 `JobScheduler` Wi-Fi / 充电后台相册去重备份，及 `512 MiB` 星标文件有界 LRU 离线缓存（遵循 `D-020` 加密目录禁明文落盘）。
+- **方向 D2 NAS/Docker 无头 Web 控制台与只读外链**：新增 `--web-console`、`--allowed-hosts`、`--trusted-proxies`（CIDR）、Argon2id 密码与次数限流外链 `/share/{key}` 及 Docker/Nginx/Caddy 部署模板。
+- **跨端迁移与全端集成**：`.rpbak` 迁移包全面支持 P6 同步对、相册备份、离线缓存策略与哈希态只读外链，并完成桌面/窄屏全量 Light/Dark 无障碍验收。
+
+### 回退指引
+- 回退至 `v2.5.1`（提交 `2cb6c15`）：`git checkout v2.5.1`

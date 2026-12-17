@@ -289,9 +289,10 @@ func TestValidateSemverTagAndRepoVersion(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(fakeRepo, "android", "app"), 0o755)
 	_ = os.WriteFile(filepath.Join(fakeRepo, "ui", "src", "api", "client.ts"), []byte("export const APP_RELEASE_VERSION = 'v2.5.0'\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(fakeRepo, "android", "app", "build.gradle.kts"), []byte("android {\n  defaultConfig {\n    versionCode = 250\n    versionName = \"2.5.0\"\n  }\n}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(fakeRepo, "CHANGELOG.md"), []byte("# Changelog\n\n## [v2.5.0] - 2026-12-16\n\n- 初始测试发布说明\n"), 0o644)
 
 	if err := ValidateRepoReleaseVersion(fakeRepo, "v2.5.0"); err != nil {
-		t.Fatalf("一致的版本号应通过校验: %v", err)
+		t.Fatalf("一致的版本号与完整 CHANGELOG 应通过校验: %v", err)
 	}
 	gotResolved, rErr := ResolveRepoReleaseVersion(fakeRepo)
 	if rErr != nil || gotResolved != "v2.5.0" {
@@ -300,6 +301,13 @@ func TestValidateSemverTagAndRepoVersion(t *testing.T) {
 	if err := ValidateRepoReleaseVersion(fakeRepo, "v2.5.1"); err == nil {
 		t.Fatalf("UI/Android 版本不一致时必须报错拦截")
 	}
+
+	// 缺少对应版本 CHANGELOG 条目时必须拦截
+	_ = os.WriteFile(filepath.Join(fakeRepo, "CHANGELOG.md"), []byte("# Changelog\n\n## [v2.4.9] - 2026-12-10\n\n- 旧版本\n"), 0o644)
+	if err := ValidateRepoReleaseVersion(fakeRepo, "v2.5.0"); err == nil {
+		t.Fatalf("缺少 CHANGELOG 对应版本条目时必须报错拦截")
+	}
+	_ = os.WriteFile(filepath.Join(fakeRepo, "CHANGELOG.md"), []byte("# Changelog\n\n## [v2.5.0] - 2026-12-16\n\n- 初始测试发布说明\n"), 0o644)
 
 	_ = os.WriteFile(filepath.Join(fakeRepo, "android", "app", "build.gradle.kts"), []byte("android {\n  defaultConfig {\n    versionCode = 251\n    versionName = \"2.5.0\"\n  }\n}\n"), 0o644)
 	if err := ValidateRepoReleaseVersion(fakeRepo, "v2.5.0"); err == nil {
@@ -317,5 +325,59 @@ func TestValidateSemverTagAndRepoVersion(t *testing.T) {
 	}
 	if gotMiss := detectWinFspIncludeDirFrom(t.TempDir(), []string{t.TempDir()}); gotMiss != "" {
 		t.Fatalf("缺失 fuse.h 时应返回空串，实际=%q", gotMiss)
+	}
+}
+
+func TestValidateAndExtractChangelog(t *testing.T) {
+	dir := t.TempDir()
+	if err := ValidateChangelogEntry(dir, "v2.6.2"); err == nil {
+		t.Fatalf("缺失 CHANGELOG.md 时必须报错")
+	}
+
+	changelogBody := `# RockPan Changelog
+
+## [v2.6.20] - 2026-12-18
+
+- 更晚的未来补丁，不能被 v2.6.2 前缀误匹配
+
+---
+
+## [v2.6.2] - 2026-12-17
+
+### Fixed
+- 修复 Win11 WebClient 挂盘故障
+
+### 回退指引
+- 回退至 v2.6.1
+
+---
+
+## [v2.6.1] - 2026-12-17
+
+- 修复并发删任务竞态
+
+## [v2.6.0]
+
+`
+	if err := os.WriteFile(filepath.Join(dir, "CHANGELOG.md"), []byte(changelogBody), 0o644); err != nil {
+		t.Fatalf("写入测试 CHANGELOG.md 失败: %v", err)
+	}
+
+	sec, err := ExtractChangelogSection(dir, "v2.6.2")
+	if err != nil {
+		t.Fatalf("提取 v2.6.2 失败: %v", err)
+	}
+	if !strings.Contains(sec, "## [v2.6.2] - 2026-12-17") || !strings.Contains(sec, "修复 Win11 WebClient 挂盘故障") {
+		t.Fatalf("提取内容缺少预期正文: %s", sec)
+	}
+	if strings.Contains(sec, "v2.6.20") || strings.Contains(sec, "## [v2.6.1]") || strings.Contains(sec, "修复并发删任务竞态") || strings.HasSuffix(sec, "---") {
+		t.Fatalf("提取内容发生前缀误匹配或串节/残留分隔符: %s", sec)
+	}
+
+	if err := ValidateChangelogEntry(dir, "v2.6.3"); err == nil {
+		t.Fatalf("缺失 v2.6.3 节时必须拦截")
+	}
+	if err := ValidateChangelogEntry(dir, "v2.6.0"); err == nil {
+		t.Fatalf("仅有标题无正文内容的空节必须拦截")
 	}
 }

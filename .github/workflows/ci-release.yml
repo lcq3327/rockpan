@@ -68,6 +68,19 @@ jobs:
             fi
           fi
 
+          if [ ! -f "CHANGELOG.md" ]; then
+            echo "Missing CHANGELOG.md at repository root" >&2
+            exit 1
+          fi
+          if ! grep -Eq "^## \[${APP_VER}\]([[:space:] -]|$)" CHANGELOG.md; then
+            echo "CHANGELOG.md missing section header: ## [${APP_VER}]" >&2
+            exit 1
+          fi
+          if [ -n "${RELEASE_TAG}" ] && ! grep -Eq "^## \[${RELEASE_TAG}\]([[:space:] -]|$)" CHANGELOG.md; then
+            echo "CHANGELOG.md missing section header for release tag: ## [${RELEASE_TAG}]" >&2
+            exit 1
+          fi
+
           echo "release_version=${RELEASE_VER}" >> "${GITHUB_OUTPUT}"
           echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
           echo "should_publish=${SHOULD_PUBLISH}" >> "${GITHUB_OUTPUT}"
@@ -503,14 +516,20 @@ jobs:
           done
           (cd release-bundles && sha256sum *.zip *.apk > SHA256SUMS.txt)
           go run ./tools/release --sync-patch-summary
+          go run ./tools/release --extract-changelog release-changelog.md --version "${{ needs.verify-gate.outputs.release_tag }}"
+          {
+            cat release-changelog.md
+            printf '\n---\n\n'
+            cat patches/SUMMARY.md
+          } > release-notes.md
 
-      - name: Create GitHub Release with patch summary
+      - name: Create GitHub Release with changelog and patch summary
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.verify-gate.outputs.release_tag }}
           name: RockPan ${{ needs.verify-gate.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
-          body_path: patches/SUMMARY.md
+          body_path: release-notes.md
           files: |
             release-bundles/*.zip
             release-bundles/*.apk

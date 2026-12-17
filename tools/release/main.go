@@ -102,9 +102,11 @@ func main() {
 		pkgExtraFlag       = flag.String("extra-binary", "", "可选附加二进制路径（如 Linux 端 rockpan-cli）")
 		platformFlag       = flag.String("platform", "", "目标平台标识（如 windows-amd64 / linux-amd64-headless / android-universal）")
 		sbomBinFlag        = flag.String("sbom-binary", "", "当主产物为 APK 时，指定用于提取 Go BuildInfo 的 librockpan.so 路径")
-		verifyZipFlag      = flag.String("verify-zip", "", "对指定 .zip 发布包执行独立 AGPL-3.0 合规完备性与 SHA256 审计")
-		publishGHFlag      = flag.Bool("publish-github", false, "校验版本并推送分支与版本标签至远端以触发 GitHub Release")
-		remoteFlag         = flag.String("remote", "origin", "配合 --publish-github 使用的 Git 远端名")
+		verifyZipFlag        = flag.String("verify-zip", "", "对指定 .zip 发布包执行独立 AGPL-3.0 合规完备性与 SHA256 审计")
+		publishGHFlag        = flag.Bool("publish-github", false, "校验版本并推送分支与版本标签至远端以触发 GitHub Release")
+		checkChangelogFlag   = flag.Bool("check-changelog", false, "校验仓库 CHANGELOG.md 是否包含指定版本的非空变更记录")
+		extractChangelogFlag = flag.String("extract-changelog", "", "提取 CHANGELOG.md 中指定版本的变更记录节写入目标文件（传 - 则输出到 stdout）")
+		remoteFlag           = flag.String("remote", "origin", "配合 --publish-github 使用的 Git 远端名")
 		branchFlag         = flag.String("branch", "main", "配合 --publish-github 推送的目标分支名")
 		forceTagFlag       = flag.Bool("force-tag", false, "允许移动尚未推送到远端的本地已有版本标签至当前 HEAD")
 	)
@@ -123,20 +125,50 @@ func main() {
 		return
 	}
 
-	if !*syncPatchFlag && !*buildLocalFlag && !*buildAndroidSOFlag && *pkgBinFlag == "" && !*publishGHFlag {
-		fatalf("请至少指定一项操作：--sync-patch-summary、--build-local-bundles、--build-android-so、--package-binary、--verify-zip 或 --publish-github")
+	extractPath := strings.TrimSpace(*extractChangelogFlag)
+	if !*syncPatchFlag && !*buildLocalFlag && !*buildAndroidSOFlag && *pkgBinFlag == "" && !*publishGHFlag && !*checkChangelogFlag && extractPath == "" {
+		fatalf("请至少指定一项操作：--sync-patch-summary、--build-local-bundles、--build-android-so、--package-binary、--verify-zip、--check-changelog、--extract-changelog 或 --publish-github")
 	}
 
 	releaseVer := strings.TrimSpace(*versionFlag)
-	if releaseVer == "" && (*pkgBinFlag != "" || *buildLocalFlag || *buildAndroidSOFlag || *publishGHFlag) {
+	if releaseVer == "" && (*pkgBinFlag != "" || *buildLocalFlag || *buildAndroidSOFlag || *publishGHFlag || *checkChangelogFlag || extractPath != "") {
 		releaseVer, err = ResolveRepoReleaseVersion(absRoot)
 		if err != nil {
-			if *publishGHFlag || !errors.Is(err, os.ErrNotExist) {
+			if *publishGHFlag || *checkChangelogFlag || extractPath != "" || !errors.Is(err, os.ErrNotExist) {
 				fatalf("自动解析仓库版本号失败，请显式传入 --version: %v", err)
 			}
 			// 仅当以合成/微型测试仓库运行非发布命令且缺少 ui/src/api/client.ts 时回退历史默认版本号，保持向后兼容。
 			releaseVer = "v0.3.0"
 		}
+	}
+
+	if *checkChangelogFlag {
+		if err := ValidateChangelogEntry(absRoot, releaseVer); err != nil {
+			fatalf("CHANGELOG 校验失败 (%s): %v", releaseVer, err)
+		}
+		fmt.Printf("✅ CHANGELOG.md 包含完整变更记录: %s\n", releaseVer)
+	}
+	if extractPath != "" {
+		sec, err := ExtractChangelogSection(absRoot, releaseVer)
+		if err != nil {
+			fatalf("提取 CHANGELOG 节失败 (%s): %v", releaseVer, err)
+		}
+		if extractPath == "-" {
+			fmt.Println(sec)
+		} else {
+			if dir := filepath.Dir(extractPath); dir != "" && dir != "." {
+				if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+					fatalf("创建变更记录输出目录失败 (%s): %v", dir, mkErr)
+				}
+			}
+			if wErr := os.WriteFile(extractPath, []byte(sec+"\n"), 0o644); wErr != nil {
+				fatalf("写入变更记录文件失败 (%s): %v", extractPath, wErr)
+			}
+			fmt.Printf("✅ 已提取 %s 变更记录至: %s\n", releaseVer, extractPath)
+		}
+	}
+	if (*checkChangelogFlag || extractPath != "") && !*syncPatchFlag && !*buildLocalFlag && !*buildAndroidSOFlag && *pkgBinFlag == "" && !*publishGHFlag {
+		return
 	}
 
 	var oauthCfg OAuthBuildConfig
@@ -1236,7 +1268,73 @@ func ValidateRepoReleaseVersion(repoRoot, version string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if err := ValidateChangelogEntry(repoRoot, v); err != nil {
+		return err
+	}
 	return nil
+}
+
+// ExtractChangelogSection 从仓库根目录 CHANGELOG.md 精准提取指定版本的完整变更节文本。
+func ExtractChangelogSection(repoRoot, version string) (string, error) {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return "", errors.New("未指定版本号，无法读取 CHANGELOG.md")
+	}
+	changelogPath := filepath.Join(repoRoot, "CHANGELOG.md")
+	raw, err := os.ReadFile(changelogPath)
+	if err != nil {
+		return "", fmt.Errorf("读取变更记录 %s 失败: %w", changelogPath, err)
+	}
+	norm := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+
+	wantPrefix := "## [" + v + "]"
+	startIdx := -1
+	for i, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == wantPrefix || strings.HasPrefix(trimmed, wantPrefix+" ") || strings.HasPrefix(trimmed, wantPrefix+"-") {
+			startIdx = i
+			break
+		}
+	}
+	if startIdx < 0 {
+		return "", fmt.Errorf("%s 缺少版本标题 %q，发版前请先补齐本版本变更记录", changelogPath, wantPrefix)
+	}
+
+	var sectionLines []string
+	for i := startIdx; i < len(lines); i++ {
+		if i > startIdx && strings.HasPrefix(strings.TrimSpace(lines[i]), "## [") {
+			break
+		}
+		sectionLines = append(sectionLines, lines[i])
+	}
+	for len(sectionLines) > 1 {
+		last := strings.TrimSpace(sectionLines[len(sectionLines)-1])
+		if last == "" || last == "---" {
+			sectionLines = sectionLines[:len(sectionLines)-1]
+			continue
+		}
+		break
+	}
+
+	hasBody := false
+	for _, ln := range sectionLines[1:] {
+		t := strings.TrimSpace(ln)
+		if t != "" && t != "---" {
+			hasBody = true
+			break
+		}
+	}
+	if !hasBody {
+		return "", fmt.Errorf("%s 中 %q 仅有标题、缺少实质变更正文", changelogPath, wantPrefix)
+	}
+	return strings.TrimSpace(strings.Join(sectionLines, "\n")), nil
+}
+
+// ValidateChangelogEntry 校验仓库根目录 CHANGELOG.md 存在且包含待发布版本的非空变更节。
+func ValidateChangelogEntry(repoRoot, version string) error {
+	_, err := ExtractChangelogSection(repoRoot, version)
+	return err
 }
 
 // PublishGitHubRelease 校验版本、清理状态与标签归属，原子推送分支与版本标签至远端以触发 GitHub Release。

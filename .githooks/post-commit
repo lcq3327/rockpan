@@ -48,6 +48,11 @@ if ! [[ "${CUR_VER}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
   exit 0
 fi
 
+if ! git show "HEAD:CHANGELOG.md" 2>/dev/null | grep -Fq "## [${CUR_VER}]"; then
+  echo "[rockpan-release-hook] 警告：CHANGELOG.md 缺少 ## [${CUR_VER}] 变更记录，已阻止自动打标与发版。" >&2
+  exit 0
+fi
+
 if ! git rev-parse --verify -q "refs/tags/${CUR_VER}" >/dev/null 2>&1; then
   git tag -a "${CUR_VER}" -m "Release ${CUR_VER}"
 fi
