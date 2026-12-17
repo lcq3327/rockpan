@@ -24,6 +24,7 @@ import {
   type XferTaskItem
 } from '../api/client'
 import { p5Api } from '../api/p5'
+import { listSyncPairs } from '../api/p6'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpProgressRing from '../components/RpProgressRing.vue'
 import RpSegmented, { type SegmentedOption } from '../components/RpSegmented.vue'
@@ -34,6 +35,9 @@ import TransferPolicyControls from '../components/transfers/TransferPolicyContro
 
 const AutoRulesPanel = defineAsyncComponent(
   () => import('../components/transfers/AutoRulesPanel.vue')
+)
+const SyncPairsPanel = defineAsyncComponent(
+  () => import('../components/SyncPairsPanel.vue')
 )
 const OfflineDownloadSheet = defineAsyncComponent(
   () => import('../components/OfflineDownloadSheet.vue')
@@ -55,11 +59,12 @@ const emit = defineEmits<{
   taskDeleted: [taskId: string]
 }>()
 
-type TransferSegment = 'active' | 'done' | 'backup' | 'rules'
+type TransferSegment = 'active' | 'done' | 'backup' | 'sync' | 'rules'
 
 const activeSegment = ref<TransferSegment>('active')
 const tasks = ref<XferTaskItem[]>([])
 const backupJobs = ref<BackupJobItem[]>([])
+const syncPairsCount = ref(0)
 const autoRulesCount = ref(0)
 const activeOfflineCount = ref(0)
 const vfsAllowDelete = ref(false)
@@ -113,6 +118,7 @@ const segmentOptions = computed<SegmentedOption[]>(() => [
   { value: 'active', label: '进行中', count: activeTasks.value.length },
   { value: 'done', label: '已完成', count: doneTasks.value.length },
   { value: 'backup', label: '自动备份', count: backupJobs.value.length },
+  { value: 'sync', label: '双向同步', count: syncPairsCount.value },
   { value: 'rules', label: '自动整理', count: autoRulesCount.value }
 ])
 
@@ -162,7 +168,7 @@ function kbsToBytesPerSec(kbs: number): number {
 async function loadData(silent = false) {
   if (!silent) loading.value = true
   try {
-    const [tRes, bRes, limRes, polRes, cloudRes, rulesRes, offRes, vfsSetRes] = await Promise.all([
+    const [tRes, bRes, limRes, polRes, cloudRes, rulesRes, offRes, vfsSetRes, syncRes] = await Promise.all([
       api.listXferTasks(),
       api.listBackupJobs(),
       api.getXferLimits().catch(() => null),
@@ -170,12 +176,14 @@ async function loadData(silent = false) {
       api.getCloudXferSettings().catch(() => null),
       p5Api.listAutoRules().catch(() => ({ rules: [] })),
       p5Api.listOfflineTasks().catch(() => ({ tasks: [] })),
-      api.getVFSSettings().catch(() => ({ allow_delete: false }))
+      api.getVFSSettings().catch(() => ({ allow_delete: false })),
+      listSyncPairs().catch(() => ({ pairs: [] }))
     ])
     const taskList = Array.isArray(tRes?.tasks) ? tRes.tasks : []
     const jobList = Array.isArray(bRes?.jobs) ? bRes.jobs : []
     tasks.value = taskList
     backupJobs.value = jobList
+    syncPairsCount.value = Array.isArray(syncRes?.pairs) ? syncRes.pairs.length : 0
     autoRulesCount.value = Array.isArray(rulesRes?.rules) ? rulesRes.rules.length : 0
     activeOfflineCount.value = Array.isArray(offRes?.tasks)
       ? offRes.tasks.filter(
@@ -690,6 +698,9 @@ function taskSummaryLine(t: XferTaskItem): string {
       @refresh="loadData(true)"
       @notify="(t, m) => emit('notify', t, m)"
     />
+
+    <!-- P6 受控三方双向同步对与冲突副本面板 -->
+    <SyncPairsPanel v-if="activeSegment === 'sync'" />
 
     <!-- P5 自动化文件整理规则面板 -->
     <AutoRulesPanel

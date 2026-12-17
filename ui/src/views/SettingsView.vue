@@ -45,6 +45,12 @@ const SettingsNetworkPanel = defineAsyncComponent(
 const SettingsSecurityPanel = defineAsyncComponent(
   () => import('../components/settings/SettingsSecurityPanel.vue')
 )
+const MobileOfflinePanel = defineAsyncComponent(
+  () => import('../components/MobileOfflinePanel.vue')
+)
+const ConsoleSharesPanel = defineAsyncComponent(
+  () => import('../components/ConsoleSharesPanel.vue')
+)
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type SettingsGroupKey =
@@ -67,7 +73,7 @@ const SETTINGS_GROUPS: SettingsGroupSpec[] = [
   { key: 'general', label: '外观与通用', desc: '主题色阶、托盘常驻与开源许可', icon: Palette },
   { key: 'security', label: '安全与保险箱', desc: '主密码双因子与云端防误删护栏', icon: ShieldCheck },
   { key: 'network', label: '网络与代理', desc: '全局代理与按网盘路由策略', icon: Globe },
-  { key: 'lan', label: '跨端与局域网', desc: '私网共享开关与设备扫码配对', icon: Wifi },
+  { key: 'lan', label: '跨端与局域网', desc: '私网共享、设备配对、离线缓存、相册备份与无头外链', icon: Wifi },
   { key: 'external', label: '下载与播放', desc: 'Aria2 / Motrix 与外部播放器', icon: Download },
   { key: 'diagnostics', label: '系统体检与诊断', desc: '挂载自检、探针巡检与诊断包', icon: Stethoscope },
   { key: 'advanced', label: '高级（开发者）', desc: '开发者模式与原始调试凭据入口', icon: Code2 }
@@ -155,7 +161,7 @@ const updateStatusHeadline = computed(() => {
 })
 
 const updateStatusSubtitle = computed(() => {
-  const ver = updateInfo.value?.current_version || props.appVersion || 'v2.5.1'
+  const ver = updateInfo.value?.current_version || props.appVersion || 'v2.6.0'
   const checkedAt = updateResult.value?.checked_at || updateInfo.value?.last_checked_at || 0
   const msg = updateResult.value?.message || updateInfo.value?.last_message || ''
   const parts = [`当前版本：${ver}`]
@@ -530,7 +536,7 @@ onMounted(async () => {
 
           <RpInsetList title="关于与开源合规">
             <RpRow
-              :title="`RockPan 统一网盘挂载客户端 · ${appVersion || 'v2.5.1'} (Windows / Linux / Android)`"
+              :title="`RockPan 统一网盘挂载客户端 · ${appVersion || 'v2.6.0'} (Windows / Linux / Android)`"
               :subtitle="
                 appCommit && appCommit !== 'unknown'
                   ? `构建提交：${appCommit} · 许可证：GNU AGPL-3.0 · 底层驱动基于 OpenList v4.2.10 公开派生分支`
@@ -539,7 +545,7 @@ onMounted(async () => {
             >
               <template #trailing>
                 <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
-                  {{ appVersion || 'v2.5.1' }}
+                  {{ appVersion || 'v2.6.0' }}
                 </span>
               </template>
             </RpRow>
@@ -583,12 +589,21 @@ onMounted(async () => {
           @notify="(t, m) => emit('notify', t, m)"
         />
 
-        <SettingsLanPanel
-          v-else-if="activeGroup === 'lan'"
-          ref="lanPanelRef"
-          :gateway-addr="gatewayAddr"
-          @notify="(t, m) => emit('notify', t, m)"
-        />
+        <div v-else-if="activeGroup === 'lan'" class="rp-settings-stack">
+          <SettingsLanPanel
+            ref="lanPanelRef"
+            :gateway-addr="gatewayAddr"
+            @notify="(t, m) => emit('notify', t, m)"
+          />
+          <MobileOfflinePanel
+            :drives="drivesList"
+            @notify="(t, m) => emit('notify', t, m)"
+          />
+          <ConsoleSharesPanel
+            :drives="drivesList"
+            @notify="(t, m) => emit('notify', t, m)"
+          />
+        </div>
 
         <template v-else-if="activeGroup === 'external'">
           <SettingsExternalPanel @notify="(t, m) => emit('notify', t, m)" />
@@ -819,6 +834,13 @@ onMounted(async () => {
 }
 
 .rp-settings-panel {
+  min-width: 0;
+}
+
+.rp-settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
   min-width: 0;
 }
 

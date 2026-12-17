@@ -393,7 +393,7 @@ onMounted(() => {
             {{ formatByteSize(usedBytes) }} / {{ formatByteSize(capBytes) }} ({{ cacheUsagePct }}%)
           </span>
         </div>
-        <div class="rp-mobile-quota__track" role="progressbar" :aria-valuenow="cacheUsagePct" aria-valuemin="0" aria-valuemax="100">
+        <div class="rp-mobile-quota__track" role="progressbar" aria-label="星标离线缓存空间占用比例" :aria-valuenow="cacheUsagePct" aria-valuemin="0" aria-valuemax="100">
           <div
             class="rp-mobile-quota__fill"
             :class="cacheUsageBarToneClass"

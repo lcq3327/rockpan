@@ -193,7 +193,7 @@ function buildApiMockPayload(pathname, opts = {}) {
       unlocked: true,
       locked: false,
       updated_at: nowSec,
-      app_version: 'v2.5.0',
+      app_version: 'v2.6.0',
       git_commit: 'release-check'
     }
   }
@@ -288,7 +288,7 @@ function buildApiMockPayload(pathname, opts = {}) {
         gateway_addr: '127.0.0.1:8730',
         accounts_count: 2,
         active_mounts_count: 1,
-        app_version: 'v2.5.0',
+        app_version: 'v2.6.0',
         git_commit: 'release-check',
         items: [
           { key: 'android_saf_provider', title: '系统级 DocumentsProvider 存储入口', status: 'ok', current: 'content://io.rockpan.documents', recommended: '已启用', message: '已挂载网盘已注册至系统文件菜单' },
@@ -306,7 +306,7 @@ function buildApiMockPayload(pathname, opts = {}) {
       gateway_addr: '127.0.0.1:8730',
       accounts_count: 2,
       active_mounts_count: 1,
-      app_version: 'v2.5.0',
+      app_version: 'v2.6.0',
       git_commit: 'release-check',
       items: [
         { key: 'webclient_service', title: 'WebClient 系统服务', status: 'ok', current: 'Running', recommended: 'Running', message: '盘符挂载通道就绪' },
@@ -319,7 +319,7 @@ function buildApiMockPayload(pathname, opts = {}) {
   }
   if (pathname === '/api/settings/update') {
     return {
-      current_version: 'v2.5.0',
+      current_version: 'v2.6.0',
       git_commit: 'release-check',
       release_api_url: '',
       effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
@@ -610,6 +610,105 @@ function buildApiMockPayload(pathname, opts = {}) {
     return {
       matched: { vendor_key: 'xiaomi', display_name: '小米 / HyperOS', primary_intent: '', vendor_component: '', summary: '关闭神隐模式限制', steps: ['允许自启动', '省电策略选无限制'] },
       guides: [{ vendor_key: 'xiaomi', display_name: '小米 / HyperOS', primary_intent: '', vendor_component: '', summary: '关闭神隐模式限制', steps: ['允许自启动', '省电策略选无限制'] }]
+    }
+  }
+  if (pathname === '/api/sync-pairs') {
+    return {
+      pairs: [
+        {
+          id: 'sp-a11y-1',
+          name: '工作笔记本双向同步',
+          local_dir: 'D:\\SyncNotes',
+          account_id: 'acc-baidu-1',
+          remote_dir: '/baidu-1/Notes',
+          device_id: 'desktop-main',
+          conflict_policy: 'keep_both',
+          delete_policy: 'trash_only',
+          ignore_rules: '*.tmp\n*.part',
+          schedule_cron: '*/15 * * * *',
+          wifi_only: false,
+          enabled: true,
+          last_run_at: nowSec - 600,
+          last_status: 'ok',
+          last_summary: '推送 1 个，跳过 12 个',
+          created_at: nowSec - 86400,
+          updated_at: nowSec - 600
+        }
+      ]
+    }
+  }
+  if (pathname.startsWith('/api/sync-pairs/') && pathname.endsWith('/conflicts')) {
+    return { conflicts: [] }
+  }
+  if (pathname === '/api/offline-cache') {
+    return {
+      cap_bytes: 536870912,
+      used_bytes: 4280320,
+      items: [
+        {
+          id: 'oc-a11y-1',
+          account_id: 'acc-baidu-1',
+          vfs_path: '/baidu-1/项目设计与规范文档.pdf',
+          local_cache_path: 'offline_cache/oc-a11y-1.pdf',
+          size_bytes: 4280320,
+          remote_mtime: nowSec - 1200,
+          remote_hash: 'sha256:demo',
+          status: 'cached',
+          pinned: true,
+          last_accessed_at: nowSec - 300,
+          updated_at: nowSec - 300
+        }
+      ]
+    }
+  }
+  if (pathname === '/api/mobile/photo-backup') {
+    return {
+      config: {
+        id: 'mobile-photo-default',
+        account_id: 'acc-baidu-1',
+        target_dir: '/baidu-1/手机相册备份',
+        source_dirs: ['/storage/emulated/0/DCIM/Camera', '/storage/emulated/0/Pictures'],
+        wifi_only: true,
+        charging_only: false,
+        battery_min_pct: 20,
+        interval_min: 30,
+        enabled: true,
+        last_scan_at: nowSec - 1800,
+        uploaded_count: 14,
+        skipped_count: 120,
+        last_err: '',
+        updated_at: nowSec - 1800
+      }
+    }
+  }
+  if (pathname === '/api/console/status') {
+    return {
+      headless: false,
+      web_console_enabled: false,
+      api_addr: '127.0.0.1:8731',
+      gateway_addr: '127.0.0.1:8730',
+      allowed_hosts: [],
+      trusted_proxies: [],
+      active_shares: 1
+    }
+  }
+  if (pathname === '/api/console/shares') {
+    return {
+      shares: [
+        {
+          id: 'csl-a11y-1',
+          account_id: 'acc-baidu-1',
+          vfs_path: '/baidu-1/项目设计与规范文档.pdf',
+          title: '技术架构设计分享',
+          is_dir: false,
+          has_pass: true,
+          expires_at: nowSec + 86400 * 7,
+          max_downloads: 50,
+          download_count: 2,
+          enabled: true,
+          created_at: nowSec - 3600
+        }
+      ]
     }
   }
   return {}
@@ -1186,7 +1285,7 @@ async function attachMockApiRouter(page, opts = {}) {
         status: 200,
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify({
-          current_version: 'v2.5.0',
+          current_version: 'v2.6.0',
           git_commit: 'release-check',
           release_api_url: body.release_api_url || '',
           effective_url:
@@ -1202,15 +1301,15 @@ async function attachMockApiRouter(page, opts = {}) {
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify({
           status: 'update_available',
-          current_version: 'v2.5.0',
-          latest_version: 'v2.6.0',
+          current_version: 'v2.6.0',
+          latest_version: 'v2.7.0',
           has_update: true,
-          release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.6.0',
-          release_notes: '- 统一离线下载中心与 .rpbak P5 协同迁移扩展\n- 内置 Markdown / PDF / 音视频预览',
-          published_at: '2026-12-16T12:00:00Z',
+          release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.7.0',
+          release_notes: '- 受控双向同步与 Android 相册增量备份\n- 无头 Web 控制台与只读外链分享',
+          published_at: '2026-12-17T12:00:00Z',
           checked_at: quickNow,
           effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
-          message: '发现可用新版本 v2.6.0（当前 v2.5.0）'
+          message: '发现可用新版本 v2.7.0（当前 v2.6.0）'
         })
       })
       return
@@ -1358,6 +1457,14 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       }
       await albumBtn.waitFor({ state: 'hidden', timeout: 5000 })
 
+      const syncTabPhone = phonePage.locator('button[role="tab"]', { hasText: '双向同步' }).first()
+      await syncTabPhone.click()
+      await phonePage.locator('.sync-panel').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(180)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / transfers-sync-pairs`)
+      const rPhoneSync = await runAxeAudit(phonePage, axeContent, `phone-${theme} / transfers-sync-pairs`)
+      if (rPhoneSync.blocking.length > 0) failures.push(rPhoneSync)
+
       const rulesTabPhone = phonePage.locator('button[role="tab"]', { hasText: '自动整理' }).first()
       await rulesTabPhone.click()
       await phonePage.waitForTimeout(160)
@@ -1389,6 +1496,14 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       const rSetUpd = await runAxeAudit(phonePage, axeContent, `phone-${theme} / settings:general-update`)
       if (rSetUpd.blocking.length > 0) failures.push(rSetUpd)
       await phonePage.locator('button', { hasText: '收起配置' }).first().click()
+
+      await phonePage.locator('#settings-tab-lan').click()
+      await phonePage.locator('.rp-mobile-panel').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.locator('.cs-panel').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(220)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / settings:lan`)
+      const rPhoneLan = await runAxeAudit(phonePage, axeContent, `phone-${theme} / settings:lan`)
+      if (rPhoneLan.blocking.length > 0) failures.push(rPhoneLan)
 
       await phonePage.locator('#settings-tab-diagnostics').click()
       await phonePage.locator('button', { hasText: '打开系统文件' }).first().waitFor({ state: 'visible', timeout: 5000 })
@@ -1751,6 +1866,14 @@ async function main() {
         const rTransfersBackup = await runAxeAudit(page, axeContent, `${theme} / transfers-backup`)
         if (rTransfersBackup.blocking.length > 0) failures.push(rTransfersBackup)
       }
+      const syncTabBtn = page.locator('button[role="tab"]', { hasText: '双向同步' }).first()
+      if ((await syncTabBtn.count()) > 0) {
+        await syncTabBtn.click()
+        await page.locator('.sync-panel').first().waitFor({ state: 'visible', timeout: 5000 })
+        await page.waitForTimeout(180)
+        const rTransfersSync = await runAxeAudit(page, axeContent, `${theme} / transfers-sync-pairs`)
+        if (rTransfersSync.blocking.length > 0) failures.push(rTransfersSync)
+      }
       const rulesTabBtn = page.locator('button[role="tab"]', { hasText: '自动整理' }).first()
       if ((await rulesTabBtn.count()) > 0) {
         await rulesTabBtn.click()
@@ -1802,7 +1925,11 @@ async function main() {
       for (const tabKey of tabs) {
         await page.locator(`#settings-tab-${tabKey}`).click()
         await page.locator('#settings-active-panel > *').first().waitFor({ state: 'visible', timeout: 5000 })
-        await page.waitForTimeout(120)
+        if (tabKey === 'lan') {
+          await page.locator('.rp-mobile-panel').first().waitFor({ state: 'visible', timeout: 5000 })
+          await page.locator('.cs-panel').first().waitFor({ state: 'visible', timeout: 5000 })
+        }
+        await page.waitForTimeout(150)
         const rTab = await runAxeAudit(page, axeContent, `${theme} / settings:${tabKey}`)
         if (rTab.blocking.length > 0) failures.push(rTab)
         if (tabKey === 'general') {

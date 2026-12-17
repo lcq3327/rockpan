@@ -1038,3 +1038,177 @@ func TestMigrationBackwardCompatV21AndV22Archives(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrationCrossDeviceP6SyncMobileAndConsoleShares(t *testing.T) {
+	lightKDF := vault.KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+	prevKDF := migrationTestKDF
+	migrationTestKDF = &lightKDF
+	defer func() { migrationTestKDF = prevKDF }()
+
+	ctx := context.Background()
+	sealerA, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealerB, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvA, stA, vltA, _ := newV22MigrationTestDevice(t, sealerA, "DeviceA-P6-MasterPass!")
+
+	// 1. 种子账号与挂载
+	accCipherA, accNonceA, err := vltA.SealCredential("acc-p6-main", []byte(`{"refresh_token":"rt_p6_main"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stA.SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-p6-main",
+		Driver:        baidu.DriverName,
+		Label:         "P6主力云盘",
+		PrimaryDriver: baidu.DriverName,
+		Status:        "ok",
+	}, store.Credential{AccountID: "acc-p6-main", Cipher: accCipherA, Nonce: accNonceA}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stA.SaveMount(ctx, store.Mount{
+		ID: "mnt-p6-main", AccountID: "acc-p6-main", VFSPath: "/work", Profile: vfs.ProfileStream,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 写入 P6 三类核心实体与 offline.cache.v1 配额偏好
+	if _, err := stA.SaveSyncPair(ctx, store.SyncPair{
+		ID:             "sp-p6-1",
+		Name:           "Obsidian 笔记双向同步",
+		LocalDir:       `D:\ObsidianVault`,
+		AccountID:      "acc-p6-main",
+		RemoteDir:      "/work/Notes",
+		DeviceID:       "win-workstation",
+		ConflictPolicy: store.SyncConflictPolicyKeepBoth,
+		DeletePolicy:   store.SyncDeletePolicyTrashOnly,
+		IgnoreRules:    "*.tmp\n.obsidian/workspace*",
+		ScheduleCron:   "*/10 * * * *",
+		WifiOnly:       true,
+		Enabled:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stA.SaveMobilePhotoBackup(ctx, store.MobilePhotoBackupConfig{
+		ID:             "mobile-photo-default",
+		AccountID:      "acc-p6-main",
+		TargetDir:      "/work/手机相册自动备份",
+		SourceDirsJSON: `["/storage/emulated/0/DCIM/Camera","/storage/emulated/0/Pictures/Screenshots"]`,
+		WifiOnly:       true,
+		ChargingOnly:   true,
+		BatteryMinPct:  35,
+		IntervalMin:    45,
+		Enabled:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const sampleShareKeyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	const samplePassHash = "argon2id$salt$secretHashP6"
+	if _, err := stA.SaveConsoleShareLink(ctx, store.ConsoleShareLink{
+		ID:            "csl-p6-1",
+		ShareKeyHash:  sampleShareKeyHash,
+		AccountID:     "acc-p6-main",
+		VFSPath:       "/work/公开安装包.zip",
+		Title:         "内网共享分发包",
+		IsDir:         false,
+		HasPass:       true,
+		PassHash:      samplePassHash,
+		ExpiresAt:     1893456000,
+		MaxDownloads:  20,
+		DownloadCount: 3,
+		Enabled:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stA.SetPref(ctx, store.PrefOfflineCacheConfig, `{"cap_bytes":1073741824}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 导出 .rpbak 并校验 0 明文泄漏
+	migPass := "P6-CrossDevice-Pass-2026!"
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/migration/export", bytes.NewBufferString(`{"passphrase":"`+migPass+`"}`))
+	srvA.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("P6 export failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	bundleBytes := rec.Body.Bytes()
+	for _, secretText := range []string{"Obsidian 笔记双向同步", "ObsidianVault", "手机相册自动备份", "内网共享分发包", sampleShareKeyHash, samplePassHash} {
+		if bytes.Contains(bundleBytes, []byte(secretText)) {
+			t.Fatalf(".rpbak 导出包不得泄露明文配置片段 %q", secretText)
+		}
+	}
+
+	// 4. 导入至设备 B（不同 Sealer 与主密码，overwrite）
+	srvB, stB, _, _ := newV22MigrationTestDevice(t, sealerB, "DeviceB-P6-MasterPass!")
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/migration/import", bytes.NewBufferString(`{"bundle_b64":"`+base64.StdEncoding.EncodeToString(bundleBytes)+`","passphrase":"`+migPass+`","conflict_policy":"overwrite"}`))
+	req.Header.Set("Content-Type", "application/json")
+	srvB.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("P6 import failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	var sum MigrationImportSummaryDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+		t.Fatal(err)
+	}
+	if sum.SyncPairsRestored != 1 || !sum.MobilePhotoBackupRestored || sum.ConsoleSharesRestored != 1 {
+		t.Fatalf("P6 导入汇总计数异常: %+v", sum)
+	}
+
+	gotPair, err := stB.GetSyncPair(ctx, "sp-p6-1")
+	if err != nil || gotPair.Name != "Obsidian 笔记双向同步" || !gotPair.WifiOnly || gotPair.ScheduleCron != "*/10 * * * *" {
+		t.Fatalf("sync_pair 恢复不一致: %+v err=%v", gotPair, err)
+	}
+	gotPhoto, err := stB.GetMobilePhotoBackup(ctx)
+	if err != nil || gotPhoto.TargetDir != "/work/手机相册自动备份" || !gotPhoto.ChargingOnly || gotPhoto.BatteryMinPct != 35 {
+		t.Fatalf("mobile_photo_backup 恢复不一致: %+v err=%v", gotPhoto, err)
+	}
+	gotShare, err := stB.GetConsoleShareLinkByKeyHash(ctx, sampleShareKeyHash)
+	if err != nil || gotShare.Title != "内网共享分发包" || !gotShare.HasPass || gotShare.PassHash != samplePassHash || gotShare.MaxDownloads != 20 {
+		t.Fatalf("console_share_link 恢复不一致: %+v err=%v", gotShare, err)
+	}
+	if rawCacheCfg, err := stB.GetPref(ctx, store.PrefOfflineCacheConfig); err != nil || !strings.Contains(rawCacheCfg, "1073741824") {
+		t.Fatalf("offline.cache.v1 未恢复: raw=%q err=%v", rawCacheCfg, err)
+	}
+
+	// 5. 修改设备 B 本地记录后按 skip 策略导入，确认保留本地修改不覆盖
+	gotPair.Name = "设备B本地定制同步对"
+	if _, err := stB.SaveSyncPair(ctx, gotPair); err != nil {
+		t.Fatal(err)
+	}
+	gotPhoto.TargetDir = "/work/设备B相册"
+	if _, err := stB.SaveMobilePhotoBackup(ctx, gotPhoto); err != nil {
+		t.Fatal(err)
+	}
+	gotShare.Title = "设备B本地外链标题"
+	if _, err := stB.SaveConsoleShareLink(ctx, gotShare); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/migration/import", bytes.NewBufferString(`{"bundle_b64":"`+base64.StdEncoding.EncodeToString(bundleBytes)+`","passphrase":"`+migPass+`","conflict_policy":"skip"}`))
+	req.Header.Set("Content-Type", "application/json")
+	srvB.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("P6 skip import failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	var skipSum MigrationImportSummaryDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &skipSum); err != nil {
+		t.Fatal(err)
+	}
+	if skipSum.SyncPairsRestored != 0 || skipSum.MobilePhotoBackupRestored || skipSum.ConsoleSharesRestored != 0 {
+		t.Fatalf("skip 策略下不应覆盖已存在的 P6 配置，实际=%+v", skipSum)
+	}
+	afterPair, _ := stB.GetSyncPair(ctx, "sp-p6-1")
+	afterPhoto, _ := stB.GetMobilePhotoBackup(ctx)
+	afterShare, _ := stB.GetConsoleShareLinkByKeyHash(ctx, sampleShareKeyHash)
+	if afterPair.Name != "设备B本地定制同步对" || afterPhoto.TargetDir != "/work/设备B相册" || afterShare.Title != "设备B本地外链标题" {
+		t.Fatalf("skip 策略未完整保留设备 B 本地定制配置")
+	}
+}

@@ -87,15 +87,18 @@ type MigrationVaultEntry struct {
 
 // MigrationPayload 描述加密封存在 .rpbak 密文主体内的全量可恢复环境配置。
 type MigrationPayload struct {
-	FormatVersion  int                   `json:"format_version"`
-	Accounts       []MigrationAccount    `json:"accounts,omitempty"`
-	MountsJSON     string                `json:"mounts_json,omitempty"`
-	BackupsJSON    string                `json:"backups_json,omitempty"`
-	UnionPoolsJSON string                `json:"union_pools_json,omitempty"`
-	AutoRulesJSON  string                `json:"auto_rules_json,omitempty"`
-	TrashItemsJSON string                `json:"trash_items_json,omitempty"`
-	Prefs          map[string]string     `json:"prefs,omitempty"`
-	VaultEntries   []MigrationVaultEntry `json:"vault_entries,omitempty"`
+	FormatVersion         int                   `json:"format_version"`
+	Accounts              []MigrationAccount    `json:"accounts,omitempty"`
+	MountsJSON            string                `json:"mounts_json,omitempty"`
+	BackupsJSON           string                `json:"backups_json,omitempty"`
+	UnionPoolsJSON        string                `json:"union_pools_json,omitempty"`
+	AutoRulesJSON         string                `json:"auto_rules_json,omitempty"`
+	TrashItemsJSON        string                `json:"trash_items_json,omitempty"`
+	SyncPairsJSON         string                `json:"sync_pairs_json,omitempty"`
+	MobilePhotoBackupJSON string                `json:"mobile_photo_backup_json,omitempty"`
+	ConsoleSharesJSON     string                `json:"console_shares_json,omitempty"`
+	Prefs                 map[string]string     `json:"prefs,omitempty"`
+	VaultEntries          []MigrationVaultEntry `json:"vault_entries,omitempty"`
 }
 
 // ValidateMigrationPassphrase 校验一次性迁移口令长度必须达到 MinMigrationPassphraseLen（12 字符）。

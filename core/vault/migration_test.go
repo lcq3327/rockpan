@@ -231,3 +231,48 @@ func TestSealAndOpenMigrationBundleV25EightDomainsAndLegacyCompat(t *testing.T) 
 		t.Fatalf("旧版载荷反序列化字段异常: %+v", gotLegacy)
 	}
 }
+
+func TestSealAndOpenMigrationBundleV26P6FieldsAndZeroLeak(t *testing.T) {
+	pass := "Migrate-V26-Passphrase-2026!"
+	testKDF := KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+
+	payload := MigrationPayload{
+		Accounts: []MigrationAccount{
+			{ID: "acc-p6", Driver: "BaiduNetdisk", Label: "P6主盘"},
+		},
+		SyncPairsJSON:         `[{"id":"sp-1","name":"工作双向同步","local_dir":"D:\\SyncWork","account_id":"acc-p6","remote_dir":"/work/SyncWork","device_id":"desktop-a","conflict_policy":"keep_both","delete_policy":"trash_only","enabled":true}]`,
+		MobilePhotoBackupJSON: `{"id":"mobile-photo-default","account_id":"acc-p6","target_dir":"/work/相册备份","source_dirs_json":"[\"/storage/emulated/0/DCIM/Camera\"]","wifi_only":true,"charging_only":false,"battery_min_pct":25,"interval_min":30,"enabled":true}`,
+		ConsoleSharesJSON:     `[{"id":"csl-1","share_key_hash":"abcdef0123456789","account_id":"acc-p6","vfs_path":"/work/公开文档.pdf","title":"对外只读文档","has_pass":true,"pass_hash":"argon2id$salt$hash","enabled":true}]`,
+		Prefs: map[string]string{
+			"offline.cache.v1": `{"cap_bytes":536870912}`,
+		},
+		VaultEntries: []MigrationVaultEntry{
+			{Domain: MigrationDomainAccount, KeyID: "acc-p6", ValueB64: base64.StdEncoding.EncodeToString([]byte("acc_tok_p6"))},
+		},
+	}
+
+	bundle, err := SealMigrationBundle(payload, pass, testKDF)
+	if err != nil {
+		t.Fatalf("SealMigrationBundle V2.6 failed: %v", err)
+	}
+	if bytes.Contains(bundle, []byte("工作双向同步")) ||
+		bytes.Contains(bundle, []byte("SyncWork")) ||
+		bytes.Contains(bundle, []byte("对外只读文档")) ||
+		bytes.Contains(bundle, []byte("abcdef0123456789")) {
+		t.Fatalf("V2.6 .rpbak 不得泄漏任何同步对、相册配置或只读分享明文")
+	}
+
+	gotPayload, gotHdr, err := OpenMigrationBundle(bundle, pass)
+	if err != nil {
+		t.Fatalf("OpenMigrationBundle V2.6 failed: %v", err)
+	}
+	if gotHdr.AccountCnt != 1 || len(gotHdr.VaultDomains) != 1 {
+		t.Fatalf("unexpected V2.6 header: %+v", gotHdr)
+	}
+	if !strings.Contains(gotPayload.SyncPairsJSON, "工作双向同步") ||
+		!strings.Contains(gotPayload.MobilePhotoBackupJSON, "/storage/emulated/0/DCIM/Camera") ||
+		!strings.Contains(gotPayload.ConsoleSharesJSON, "abcdef0123456789") ||
+		!strings.Contains(gotPayload.Prefs["offline.cache.v1"], "536870912") {
+		t.Fatalf("V2.6 扩展载荷字段未完整还原: %+v", gotPayload)
+	}
+}

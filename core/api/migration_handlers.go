@@ -50,21 +50,41 @@ type MigrationExportRequest struct {
 
 // MigrationImportSummaryDTO 描述新设备导入 .rpbak 并重封入库后的恢复结果汇总。
 type MigrationImportSummaryDTO struct {
-	ConflictPolicy     string   `json:"conflict_policy"` // skip | overwrite
-	AccountsRestored   int      `json:"accounts_restored"`
-	AccountsSkipped    int      `json:"accounts_skipped"`
-	MountsRestored     int      `json:"mounts_restored"`
-	BackupsRestored    int      `json:"backups_restored"`
-	UnionPoolsRestored int      `json:"union_pools_restored,omitempty"`
-	AutoRulesRestored  int      `json:"auto_rules_restored,omitempty"`
-	TrashItemsRestored int      `json:"trash_items_restored,omitempty"`
-	PrefsRestored      int      `json:"prefs_restored"`
-	VaultDomainsSealed []string `json:"vault_domains_sealed"`
+	ConflictPolicy            string   `json:"conflict_policy"` // skip | overwrite
+	AccountsRestored          int      `json:"accounts_restored"`
+	AccountsSkipped           int      `json:"accounts_skipped"`
+	MountsRestored            int      `json:"mounts_restored"`
+	BackupsRestored           int      `json:"backups_restored"`
+	UnionPoolsRestored        int      `json:"union_pools_restored,omitempty"`
+	AutoRulesRestored         int      `json:"auto_rules_restored,omitempty"`
+	TrashItemsRestored        int      `json:"trash_items_restored,omitempty"`
+	SyncPairsRestored         int      `json:"sync_pairs_restored,omitempty"`
+	MobilePhotoBackupRestored bool     `json:"mobile_photo_backup_restored,omitempty"`
+	ConsoleSharesRestored     int      `json:"console_shares_restored,omitempty"`
+	PrefsRestored             int      `json:"prefs_restored"`
+	VaultDomainsSealed        []string `json:"vault_domains_sealed"`
 }
 
 type migrationSealedTrashEnvelope struct {
 	Nonce  []byte `json:"nonce"`
 	Cipher []byte `json:"cipher"`
+}
+
+// migrationConsoleShareRecord 专用于 .rpbak 密文载体内往返序列化无头只读分享元数据（含哈希校验字段）。
+type migrationConsoleShareRecord struct {
+	ID            string `json:"id"`
+	ShareKeyHash  string `json:"share_key_hash"`
+	AccountID     string `json:"account_id"`
+	VFSPath       string `json:"vfs_path"`
+	Title         string `json:"title"`
+	IsDir         bool   `json:"is_dir"`
+	HasPass       bool   `json:"has_pass"`
+	PassHash      string `json:"pass_hash,omitempty"`
+	ExpiresAt     int64  `json:"expires_at"`
+	MaxDownloads  int    `json:"max_downloads"`
+	DownloadCount int    `json:"download_count"`
+	Enabled       bool   `json:"enabled"`
+	CreatedAt     int64  `json:"created_at"`
 }
 
 func (s *Server) handleMigrationExport(w http.ResponseWriter, r *http.Request) {
@@ -454,7 +474,63 @@ func (s *Server) buildMigrationExportPayload(ctx context.Context) (vault.Migrati
 		payload.TrashItemsJSON = string(rawTrash)
 	}
 
-	// 10. 其余非敏运行偏好（限速/仅 Wi-Fi/速率档/删保护/分享策略/开发者模式/P5 媒体与回收站配置）
+	// 10. P6 扩展设定：受控双向同步对、Android 自动相册备份策略与 NAS 无头只读外链元数据
+	syncPairs, err := s.cfg.Store.ListSyncPairs(ctx)
+	if err != nil {
+		return vault.MigrationPayload{}, err
+	}
+	if len(syncPairs) > 0 {
+		rawPairs, spErr := json.Marshal(syncPairs)
+		if spErr != nil {
+			return vault.MigrationPayload{}, spErr
+		}
+		payload.SyncPairsJSON = string(rawPairs)
+	}
+
+	photoCfg, err := s.cfg.Store.GetMobilePhotoBackup(ctx)
+	if err != nil {
+		if !errors.Is(err, errs.ErrNotFound) {
+			return vault.MigrationPayload{}, err
+		}
+	} else {
+		rawPhoto, mpErr := json.Marshal(photoCfg)
+		if mpErr != nil {
+			return vault.MigrationPayload{}, mpErr
+		}
+		payload.MobilePhotoBackupJSON = string(rawPhoto)
+	}
+
+	consoleShares, err := s.cfg.Store.ListConsoleShareLinks(ctx)
+	if err != nil {
+		return vault.MigrationPayload{}, err
+	}
+	if len(consoleShares) > 0 {
+		recs := make([]migrationConsoleShareRecord, 0, len(consoleShares))
+		for _, cs := range consoleShares {
+			recs = append(recs, migrationConsoleShareRecord{
+				ID:            cs.ID,
+				ShareKeyHash:  cs.ShareKeyHash,
+				AccountID:     cs.AccountID,
+				VFSPath:       cs.VFSPath,
+				Title:         cs.Title,
+				IsDir:         cs.IsDir,
+				HasPass:       cs.HasPass,
+				PassHash:      cs.PassHash,
+				ExpiresAt:     cs.ExpiresAt,
+				MaxDownloads:  cs.MaxDownloads,
+				DownloadCount: cs.DownloadCount,
+				Enabled:       cs.Enabled,
+				CreatedAt:     cs.CreatedAt,
+			})
+		}
+		rawShares, csErr := json.Marshal(recs)
+		if csErr != nil {
+			return vault.MigrationPayload{}, csErr
+		}
+		payload.ConsoleSharesJSON = string(rawShares)
+	}
+
+	// 11. 其余非敏运行偏好（限速/仅 Wi-Fi/速率档/删保护/分享策略/开发者模式/P5 媒体与回收站/P6 离线缓存配额）
 	scalarPrefKeys := []string{
 		xfer.PrefXferSpeedTier,
 		xfer.PrefXferLimits,
@@ -466,6 +542,7 @@ func (s *Server) buildMigrationExportPayload(ctx context.Context) (vault.Migrati
 		prefUpdateCheckConfig,
 		store.PrefMediaPrefs,
 		store.PrefTrashConfig,
+		store.PrefOfflineCacheConfig,
 	}
 	for _, k := range scalarPrefKeys {
 		if val, pErr := s.cfg.Store.GetPref(ctx, k); pErr == nil && val != "" {
@@ -612,6 +689,26 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 	if strings.TrimSpace(payload.TrashItemsJSON) != "" {
 		if err := json.Unmarshal([]byte(payload.TrashItemsJSON), &trashItems); err != nil {
 			return MigrationImportSummaryDTO{}, http.StatusBadRequest, fmt.Errorf("trash_items_json 解析失败: %w", err)
+		}
+	}
+	var syncPairs []store.SyncPair
+	if strings.TrimSpace(payload.SyncPairsJSON) != "" {
+		if err := json.Unmarshal([]byte(payload.SyncPairsJSON), &syncPairs); err != nil {
+			return MigrationImportSummaryDTO{}, http.StatusBadRequest, fmt.Errorf("sync_pairs_json 解析失败: %w", err)
+		}
+	}
+	var photoBackupCfg *store.MobilePhotoBackupConfig
+	if strings.TrimSpace(payload.MobilePhotoBackupJSON) != "" {
+		var parsedPhoto store.MobilePhotoBackupConfig
+		if err := json.Unmarshal([]byte(payload.MobilePhotoBackupJSON), &parsedPhoto); err != nil {
+			return MigrationImportSummaryDTO{}, http.StatusBadRequest, fmt.Errorf("mobile_photo_backup_json 解析失败: %w", err)
+		}
+		photoBackupCfg = &parsedPhoto
+	}
+	var consoleShares []migrationConsoleShareRecord
+	if strings.TrimSpace(payload.ConsoleSharesJSON) != "" {
+		if err := json.Unmarshal([]byte(payload.ConsoleSharesJSON), &consoleShares); err != nil {
+			return MigrationImportSummaryDTO{}, http.StatusBadRequest, fmt.Errorf("console_shares_json 解析失败: %w", err)
 		}
 	}
 
@@ -867,6 +964,86 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 			return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
 		}
 		summary.TrashItemsRestored++
+	}
+
+	// 写入 P6 受控双向同步配置（sync_pair）
+	for _, sp := range syncPairs {
+		if !restoredAccounts[sp.AccountID] {
+			if _, err := s.cfg.Store.GetAccount(ctx, sp.AccountID); err != nil {
+				continue
+			}
+		}
+		_, spErr := s.cfg.Store.GetSyncPair(ctx, sp.ID)
+		if spErr == nil && policy == migrationPolicySkip {
+			continue
+		}
+		if _, err := s.cfg.Store.SaveSyncPair(ctx, sp); err != nil {
+			return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+		}
+		summary.SyncPairsRestored++
+	}
+
+	// 写入 P6 Android 自动相册备份配置（mobile_photo_backup）
+	if photoBackupCfg != nil && strings.TrimSpace(photoBackupCfg.AccountID) != "" {
+		hasAccount := restoredAccounts[photoBackupCfg.AccountID]
+		if !hasAccount {
+			if _, err := s.cfg.Store.GetAccount(ctx, photoBackupCfg.AccountID); err == nil {
+				hasAccount = true
+			}
+		}
+		if hasAccount {
+			existingPhoto, mpErr := s.cfg.Store.GetMobilePhotoBackup(ctx)
+			if mpErr == nil && policy == migrationPolicySkip {
+				// 跳过保留新设备已有相册备份策略
+			} else {
+				toSave := *photoBackupCfg
+				if mpErr == nil && policy == migrationPolicyOver && strings.TrimSpace(existingPhoto.ID) != "" {
+					toSave.ID = existingPhoto.ID
+				}
+				if _, err := s.cfg.Store.SaveMobilePhotoBackup(ctx, toSave); err != nil {
+					return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+				}
+				summary.MobilePhotoBackupRestored = true
+			}
+		}
+	}
+
+	// 写入 P6 NAS 无头只读外链元数据（console_share_link；仅包含哈希与限权约束）
+	for _, rec := range consoleShares {
+		if !restoredAccounts[rec.AccountID] {
+			if _, err := s.cfg.Store.GetAccount(ctx, rec.AccountID); err != nil {
+				continue
+			}
+		}
+		_, idErr := s.cfg.Store.GetConsoleShareLinkByID(ctx, rec.ID)
+		byKey, keyErr := s.cfg.Store.GetConsoleShareLinkByKeyHash(ctx, rec.ShareKeyHash)
+		if (idErr == nil || keyErr == nil) && policy == migrationPolicySkip {
+			continue
+		}
+		if policy == migrationPolicyOver && keyErr == nil && byKey.ID != rec.ID {
+			if err := s.cfg.Store.DeleteConsoleShareLink(ctx, byKey.ID); err != nil && !errors.Is(err, errs.ErrNotFound) {
+				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+			}
+		}
+		link := store.ConsoleShareLink{
+			ID:            rec.ID,
+			ShareKeyHash:  rec.ShareKeyHash,
+			AccountID:     rec.AccountID,
+			VFSPath:       rec.VFSPath,
+			Title:         rec.Title,
+			IsDir:         rec.IsDir,
+			HasPass:       rec.HasPass,
+			PassHash:      rec.PassHash,
+			ExpiresAt:     rec.ExpiresAt,
+			MaxDownloads:  rec.MaxDownloads,
+			DownloadCount: rec.DownloadCount,
+			Enabled:       rec.Enabled,
+			CreatedAt:     rec.CreatedAt,
+		}
+		if _, err := s.cfg.Store.SaveConsoleShareLink(ctx, link); err != nil {
+			return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+		}
+		summary.ConsoleSharesRestored++
 	}
 
 	// 写入 prefs 并回填域 2～5 的重封新密文

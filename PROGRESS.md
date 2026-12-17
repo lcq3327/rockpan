@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：P6（V2.6 方向 B+D）Wave 1 三路并行（`P6-01` ∥ `P6-02` ∥ `P6-03` ✅）全部完工；待收官卡 `P6-04`（`.rpbak` 兼容 + 主视图串联 + `v2.6.0` 发版）
-- 已完成卡片与里程碑：68 张卡片（M0-01～S8-05 + V2.3/P3/P4-M1～M3 + P5 全量 + `P6-00`～`P6-03`，基线 `v2.5.1`）
-- 待开发卡片：1（`P6-04`）
+- 阶段：P6（V2.6 方向 B+D）5 张卡片（`P6-00`～`P6-04`）✅ 全部完工并集成发布 `v2.6.0`
+- 已完成卡片与里程碑：69 张卡片（M0-01～S8-05 + V2.3/P3/P4-M1～M3 + P5 全量 + `P6-00`～`P6-04`，发布基线 `v2.6.0`）
+- 待开发卡片：0
 - 进行中：无
 - 阻塞：无
 
@@ -144,3 +144,8 @@
 ## P6-03 方向 D2 NAS/Docker 无头 Web 控制台、只读外链与部署模板 ✅ 2026-12-17
 - 已完成：落地 `core/store/console_share_repo.go`、`core/api/web_console.go`（Argon2id 口令/5 次 429 限流/`--allowed-hosts`/`--trusted-proxies` CIDR）、`console_share_handlers.go`（`/share/{key}` 只读防 Crypt 与次数/过期检查）、`cmd/rockpan-core/main.go`（`--web-console`/`--api-bind-private` 与启动信号早取消优雅退出）、`deploy/{Dockerfile,docker-compose.yml,Caddyfile.example,nginx-rockpan.conf}`、`docs/NAS_DOCKER.md` 与 `ConsoleSharesPanel.vue`
 - 坑：`TestHeadlessCoreGracefulSignalExit` 在高并发 `-race` 下 250ms 信号可能在 `store.Open` 迁移中途抵达，须在 `runHeadless` 识别 `ctx.Err() != nil && errors.Is(err, context.Canceled)` 优雅收尾并返回 `nil`
+
+## P6-04 .rpbak 迁移扩展、三面板全端集成与 v2.6.0 发布收官 ✅ 2026-12-17
+- 已完成：扩展 `core/vault/migration.go`（`SyncPairsJSON`/`MobilePhotoBackupJSON`/`ConsoleSharesJSON`）与 `core/api/migration_handlers.go`（支持 P6 同步对、Android 相册策略、`offline.cache.v1` 与哈希态只读外链 `.rpbak` 跨机密文往返及 `skip`/`overwrite` 策略并兼容 `v2.1`～`v2.5` 旧包）；将 `SyncPairsPanel`、`MobileOfflinePanel` 与 `ConsoleSharesPanel` 懒加载挂入 `TransfersBackupView.vue` / `SettingsView.vue` 并升级 `a11y-check.mjs`；全端版本号升至 `v2.6.0`（Android `versionCode=260`）
+- 未完成：无（P6 / V2.6 全阶段收官）
+- 坑：`ConsoleShareLink` 库结构体把 `ShareKeyHash` 与 `PassHash` 标为 `json:"-"`，迁移必须经专有内部信封 `migrationConsoleShareRecord` 仅在 `.rpbak` AES-256-GCM 密文载荷内往返，并在 `overwrite` 导入时按 `ShareKeyHash` 查重清理旧记录防唯一键冲突；同时确认所有挂载到主视图的 P6 子组件在桌面与 390×844 窄屏 Light/Dark 均 0 溢出、0 对比度/ARIA 违例
