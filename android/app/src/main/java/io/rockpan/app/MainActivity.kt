@@ -226,6 +226,17 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_IN_APP_LOGIN) {
+            if (this::webView.isInitialized && !isFinishing && !isDestroyed) {
+                runOnUiThread {
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('rockpan:oauth-return'))",
+                        null
+                    )
+                }
+            }
+            return
+        }
         if (requestCode != REQ_FILE_CHOOSER) return
         val cb = pendingFileCallback
         pendingFileCallback = null
@@ -585,6 +596,130 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
+        fun openInAppLogin(
+            provider: String,
+            title: String?,
+            targetUrl: String,
+            deliverUrl: String,
+            ipcKey: String,
+            captureOriginsJson: String?
+        ): Boolean {
+            val cleanTarget = targetUrl.trim()
+            val cleanDeliver = deliverUrl.trim()
+            val cleanKey = ipcKey.trim()
+            if (!cleanTarget.startsWith("https://", ignoreCase = true) ||
+                !cleanDeliver.startsWith("http://127.0.0.1:", ignoreCase = true) ||
+                cleanKey.isEmpty()
+            ) {
+                return false
+            }
+            val originsList = mutableListOf<String>()
+            if (!captureOriginsJson.isNullOrBlank()) {
+                runCatching {
+                    val arr = org.json.JSONArray(captureOriginsJson)
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim()
+                        if (s.startsWith("https://", ignoreCase = true)) {
+                            originsList.add(s)
+                        }
+                    }
+                }
+            }
+            val loginIntent = Intent(this@MainActivity, LoginWebViewActivity::class.java).apply {
+                putExtra(LoginWebViewActivity.EXTRA_PROVIDER, provider.trim())
+                putExtra(LoginWebViewActivity.EXTRA_TITLE, title?.trim().orEmpty())
+                putExtra(LoginWebViewActivity.EXTRA_TARGET_URL, cleanTarget)
+                putExtra(LoginWebViewActivity.EXTRA_DELIVER_URL, cleanDeliver)
+                putExtra(LoginWebViewActivity.EXTRA_IPC_KEY, cleanKey)
+                putExtra(LoginWebViewActivity.EXTRA_CAPTURE_ORIGINS, originsList.toTypedArray())
+            }
+            runOnUiThread {
+                runCatching {
+                    startActivityForResult(loginIntent, REQ_IN_APP_LOGIN)
+                }.onFailure {
+                    Toast.makeText(this@MainActivity, "打开应用内登录页面失败", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun saveQRImageToGallery(base64DataUrl: String, filename: String?): String {
+            val raw = base64DataUrl.trim()
+            val payloadB64 = raw.substringAfter(",", raw)
+            val bytes = runCatching { Base64.decode(payloadB64, Base64.DEFAULT) }.getOrElse {
+                return JSONObject().put("ok", false).put("error", "二维码图像解码失败").toString()
+            }
+            if (bytes.isEmpty() || bytes.size > 4 * 1024 * 1024) {
+                return JSONObject().put("ok", false).put("error", "二维码图像大小异常").toString()
+            }
+            val safeName = sanitizeExportFilename(filename?.takeIf { it.isNotBlank() } ?: "rockpan-qr.png", "rockpan-qr.png")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/RockPan")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val resolver = contentResolver
+                val itemUri = runCatching {
+                    resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                }.getOrNull() ?: return JSONObject().put("ok", false).put("error", "写入系统相册失败").toString()
+                return try {
+                    resolver.openOutputStream(itemUri)?.use { out ->
+                        out.write(bytes)
+                    } ?: throw IllegalStateException("openOutputStream returned null")
+                    resolver.update(itemUri, ContentValues().apply {
+                        put(MediaStore.Images.Media.IS_PENDING, 0)
+                    }, null, null)
+                    val displayPath = "Pictures/RockPan/$safeName"
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "二维码已保存至相册 ($displayPath)", Toast.LENGTH_SHORT).show()
+                    }
+                    JSONObject().put("ok", true).put("display_path", displayPath).toString()
+                } catch (err: Exception) {
+                    runCatching { resolver.delete(itemUri, null, null) }
+                    JSONObject().put("ok", false).put("error", err.message ?: "保存相册失败").toString()
+                }
+            }
+            return runCatching {
+                val dir = getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: filesDir
+                dir.mkdirs()
+                val outFile = File(dir, safeName)
+                outFile.writeBytes(bytes)
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "二维码已保存：${outFile.absolutePath}", Toast.LENGTH_SHORT).show()
+                }
+                JSONObject().put("ok", true).put("display_path", outFile.absolutePath).toString()
+            }.getOrElse { err ->
+                JSONObject().put("ok", false).put("error", err.message ?: "保存失败").toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun launchCloudApp(driverName: String): Boolean {
+            val pkgs = when (driverName.trim()) {
+                "BaiduNetdisk" -> listOf("com.baidu.netdisk")
+                "189CloudPC", "189Cloud" -> listOf("com.cn21.ecloud")
+                "139Yun" -> listOf("com.chinamobile.mcloud")
+                "WoPan" -> listOf("com.sinovatech.unicom.ui", "com.wo.pan")
+                "Quark" -> listOf("com.quark.browser")
+                "UC" -> listOf("com.UCMobile")
+                "AliyundriveOpen" -> listOf("com.alicloud.databox")
+                "Thunder", "ThunderX" -> listOf("com.xunlei.downloadprovider")
+                else -> emptyList()
+            }
+            for (pkg in pkgs) {
+                val launch = packageManager.getLaunchIntentForPackage(pkg) ?: continue
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (runCatching { startActivity(launch) }.isSuccess) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        @JavascriptInterface
         fun openMediaStream(streamUrl: String, mimeType: String?, title: String?): Boolean {
             val clean = streamUrl.trim()
             if (clean.isEmpty()) return false
@@ -800,6 +935,7 @@ class MainActivity : Activity() {
         private const val REQ_FILE_CHOOSER = 1001
         private const val REQ_NOTIFICATION_PERMISSION = 1002
         private const val REQ_STORAGE_PERMISSION = 1003
+        private const val REQ_IN_APP_LOGIN = 1004
         private const val DOUBLE_BACK_EXIT_MS = 2000L
         private const val MAX_EXPORT_BRIDGE_BYTES = 32 * 1024 * 1024
         private const val UI_PREFS_NAME = "rockpan_ui_prefs"

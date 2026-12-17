@@ -22,6 +22,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
+	"github.com/lcq3327/rockpan/core/driver/onedrive"
 	"github.com/lcq3327/rockpan/core/driver/quarkuc"
 	"github.com/lcq3327/rockpan/core/driver/thunder"
 	"github.com/lcq3327/rockpan/core/driver/wopan"
@@ -78,6 +79,7 @@ type smsStartRequest struct {
 	AutoMount    bool   `json:"auto_mount"`
 	Letter       string `json:"letter"`
 	Profile      string `json:"profile"`
+	Region       string `json:"region"`
 	Yun139Type   string `json:"yun139_type"`
 }
 
@@ -409,6 +411,7 @@ type oauthLinkSession struct {
 	autoMount         bool
 	letter            string
 	profile           string
+	region            string
 	yun139Type        string
 	expiresAt         time.Time
 
@@ -444,6 +447,7 @@ type oauthLinkStartRequest struct {
 	AutoMount    bool   `json:"auto_mount"`
 	Letter       string `json:"letter"`
 	Profile      string `json:"profile"`
+	Region       string `json:"region"`
 	Yun139Type   string `json:"yun139_type"`
 	ClientID     string `json:"client_id"`
 	ClientSec    string `json:"client_secret"`
@@ -485,6 +489,13 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	region := strings.ToLower(strings.TrimSpace(req.Region))
+	switch region {
+	case "global", "cn", "us", "de":
+	default:
+		region = "global"
+	}
+
 	sidSuffix, _ := randomHex(8)
 	sess := &oauthLinkSession{
 		id:                "olink-" + sidSuffix,
@@ -497,6 +508,7 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 		autoMount:         req.AutoMount,
 		letter:            strings.TrimSpace(req.Letter),
 		profile:           req.Profile,
+		region:            region,
 		yun139Type:        req.Yun139Type,
 		expiresAt:         time.Now().Add(8 * time.Minute),
 		state:             "waiting",
@@ -504,7 +516,7 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 
 	var cid, csec, workerURL string
 	var usedPrivate bool
-	if drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == aliyundrive.DriverName {
+	if drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == aliyundrive.DriverName || drvName == onedrive.DriverName {
 		resolved := s.resolveOAuthAppCredentials(r.Context(), drvName, req.ClientID, req.ClientSec)
 		defer resolved.Wipe()
 		cid = resolved.ClientID
@@ -514,7 +526,7 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
-	case (drvName == baidu.DriverName || drvName == gdrive.DriverName) && cid != "" && (csec != "" || workerURL != ""):
+	case (drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == onedrive.DriverName) && cid != "" && (csec != "" || workerURL != ""):
 		ln, lErr := net.Listen("tcp", "127.0.0.1:0")
 		if lErr != nil {
 			writeJSONError(w, http.StatusInternalServerError, "启动本地 OAuth 回调监听失败: "+lErr.Error())
@@ -534,9 +546,19 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 		sess.workerURL = workerURL
 		sess.usedPrivateOAuth = usedPrivate
 
-		if drvName == baidu.DriverName {
+		switch drvName {
+		case baidu.DriverName:
 			sess.authURL = baidu.BuildAuthorizeURL(cid, redirectURI, stateNonce)
-		} else {
+		case onedrive.DriverName:
+			verifier, challenge, pkceErr := onedrive.GeneratePKCE()
+			if pkceErr != nil {
+				_ = ln.Close()
+				writeJSONError(w, http.StatusInternalServerError, pkceErr.Error())
+				return
+			}
+			sess.pkceVerifier = verifier
+			sess.authURL = onedrive.BuildAuthorizeURL(region, cid, redirectURI, stateNonce, challenge)
+		default:
 			verifier, challenge, pkceErr := gdrive.GeneratePKCE()
 			if pkceErr != nil {
 				_ = ln.Close()
@@ -596,7 +618,7 @@ func (s *Server) handleOAuthLinkStart(w http.ResponseWriter, r *http.Request) {
 		go func() { _ = cbSrv.Serve(ln) }()
 		time.AfterFunc(8*time.Minute, sess.closeCallbackServer)
 
-	case drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == aliyundrive.DriverName:
+	case drvName == baidu.DriverName || drvName == gdrive.DriverName || drvName == aliyundrive.DriverName || drvName == onedrive.DriverName:
 		writeJSONError(w, http.StatusBadRequest, "请先在面板中配置该网盘的自建 OAuth 应用 Client ID 与 Client Secret")
 		return
 
@@ -778,6 +800,7 @@ func (s *Server) completeOAuthCodeExchange(ctx context.Context, sess *oauthLinkS
 	redirectURI := sess.redirectURI
 	verifier := sess.pkceVerifier
 	proxyURL := sess.proxyURL
+	region := sess.region
 	sess.mu.Unlock()
 
 	addMap := make(map[string]any)
@@ -785,8 +808,15 @@ func (s *Server) completeOAuthCodeExchange(ctx context.Context, sess *oauthLinkS
 
 	if workerURL != "" {
 		providerKey := "gdrive"
-		if drvName == baidu.DriverName {
+		switch drvName {
+		case baidu.DriverName:
 			providerKey = "baidu"
+		case onedrive.DriverName:
+			if region != "" && region != "global" {
+				providerKey = "onedrive:" + region
+			} else {
+				providerKey = "onedrive"
+			}
 		}
 		tok, err := auth.ExchangeCodeViaWorker(ctx, s.cfg.OAuthHTTPClient, workerURL, providerKey, code, redirectURI, verifier, proxyURL)
 		if err != nil {
@@ -811,10 +841,14 @@ func (s *Server) completeOAuthCodeExchange(ctx context.Context, sess *oauthLinkS
 		addMap["api_url_address"] = renewURL
 		addMap["access_token"] = tok.AccessToken
 		addMap["refresh_token"] = tok.RefreshToken
+		if drvName == onedrive.DriverName && region != "" {
+			addMap["region"] = region
+		}
 	} else {
 		addMap["client_id"] = cid
 		addMap["client_secret"] = csec
-		if drvName == baidu.DriverName {
+		switch drvName {
+		case baidu.DriverName:
 			tok, err := baidu.ExchangeAuthCode(ctx, s.cfg.OAuthHTTPClient, cid, csec, code, redirectURI)
 			if err != nil {
 				redErr := vault.Redact(err.Error())
@@ -826,7 +860,21 @@ func (s *Server) completeOAuthCodeExchange(ctx context.Context, sess *oauthLinkS
 			}
 			addMap["access_token"] = tok.AccessToken
 			addMap["refresh_token"] = tok.RefreshToken
-		} else {
+		case onedrive.DriverName:
+			tok, err := onedrive.ExchangeAuthCode(ctx, s.cfg.OAuthHTTPClient, "", proxyURL, region, cid, csec, code, redirectURI, verifier)
+			if err != nil {
+				redErr := vault.Redact(err.Error())
+				sess.mu.Lock()
+				sess.state = "error"
+				sess.message = redErr
+				sess.mu.Unlock()
+				return errors.New(redErr)
+			}
+			addMap["region"] = region
+			addMap["redirect_uri"] = redirectURI
+			addMap["access_token"] = tok.AccessToken
+			addMap["refresh_token"] = tok.RefreshToken
+		default:
 			tok, err := s.exchangeGoogleAuthCode(ctx, proxyURL, cid, csec, code, redirectURI, verifier)
 			if err != nil {
 				redErr := vault.Redact(err.Error())
@@ -1016,7 +1064,7 @@ func parsePastedCredentialForDriver(drvName, pasted, yun139Type string, useOnlin
 		}
 	} else {
 		switch drvName {
-		case baidu.DriverName, gdrive.DriverName, aliyundrive.DriverName:
+		case baidu.DriverName, gdrive.DriverName, aliyundrive.DriverName, onedrive.DriverName:
 			out["refresh_token"] = pasted
 		case thunder.DriverName, thunder.ExpertDriverName:
 			out["login_type"] = "refresh_token"

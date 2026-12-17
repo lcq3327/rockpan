@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"time"
 
@@ -78,7 +79,12 @@ func NativeCaptureOrigins(provider string) []string {
 	case quarkuc.UCDriverName:
 		return []string{"https://drive.uc.cn"}
 	case baidu.DriverName:
-		return []string{"https://pan.baidu.com", "https://openapi.baidu.com"}
+		return []string{
+			"https://pan.baidu.com",
+			"https://wappass.baidu.com",
+			"https://passport.baidu.com",
+			"https://openapi.baidu.com",
+		}
 	case gdrive.DriverName:
 		return []string{"https://accounts.google.com"}
 	case thunder.DriverName, thunder.ExpertDriverName:
@@ -104,7 +110,12 @@ func ExtractCredentialFromNativeCapture(provider string, ev NativeCaptureEvent) 
 		return extractQuarkUCFromNative(cookies, "quark.cn")
 	case quarkuc.UCDriverName:
 		return extractQuarkUCFromNative(cookies, "uc.cn")
-	case baidu.DriverName, gdrive.DriverName:
+	case baidu.DriverName:
+		if out, hint, ok := extractOAuthRefreshFromNative(provider, ev, cookies); ok {
+			return out, hint, true
+		}
+		return extractBaiduWebFromNative(cookies)
+	case gdrive.DriverName:
 		return extractOAuthRefreshFromNative(provider, ev, cookies)
 	case thunder.DriverName, thunder.ExpertDriverName:
 		return extractThunderFromNative(ev)
@@ -502,6 +513,53 @@ func extractQuarkUCFromNative(cookies []NativeCapturedCookie, domainSuffix strin
 	}, "", true
 }
 
+func extractBaiduWebFromNative(cookies []NativeCapturedCookie) (map[string]any, string, bool) {
+	var bdussVal, stokenVal, bdsTokenVal string
+	pairs := make([]string, 0, len(cookies))
+	seen := make(map[string]bool, len(cookies))
+	for _, c := range cookies {
+		if !matchCookieDomain(c.Domain, "baidu.com") {
+			continue
+		}
+		name := strings.TrimSpace(c.Name)
+		val := strings.TrimSpace(c.Value)
+		if name == "" || val == "" {
+			continue
+		}
+		switch strings.ToUpper(name) {
+		case "BDUSS":
+			if len(val) >= 20 {
+				bdussVal = val
+			}
+		case "STOKEN":
+			stokenVal = val
+		case "BDSTOKEN":
+			bdsTokenVal = val
+		}
+		if !seen[name] {
+			seen[name] = true
+			pairs = append(pairs, name+"="+val)
+		}
+	}
+	if bdussVal == "" {
+		return nil, "", false
+	}
+	out := map[string]any{
+		"auth_mode":      "web_cookie",
+		"bduss":          bdussVal,
+		"cookie":         strings.Join(pairs, "; "),
+		"download_api":   "official",
+		"use_online_api": false,
+	}
+	if stokenVal != "" {
+		out["stoken"] = stokenVal
+	}
+	if bdsTokenVal != "" {
+		out["bdstoken"] = bdsTokenVal
+	}
+	return out, "", true
+}
+
 func extractOAuthRefreshFromNative(provider string, ev NativeCaptureEvent, cookies []NativeCapturedCookie) (map[string]any, string, bool) {
 	isValid := func(v string) bool {
 		if strings.ContainsAny(v, " \t\r\n") {
@@ -637,6 +695,10 @@ func NormalizeScanCapturedPayload(
 
 	// 合入直接字段（仅在未被原生提取填充时兜底，保持安全键）
 	for _, directKey := range []string{
+		"auth_mode",
+		"bduss",
+		"stoken",
+		"bdstoken",
 		"authorization",
 		"access_token",
 		"refresh_token",
@@ -668,7 +730,10 @@ func NormalizeScanCapturedPayload(
 			addition["type"] = yun139Type
 		}
 	case baidu.DriverName, gdrive.DriverName, aliyundrive.DriverName:
-		if useOnlineAPI {
+		if authMode, _ := addition["auth_mode"].(string); driverName == baidu.DriverName && strings.EqualFold(authMode, "web_cookie") {
+			addition["use_online_api"] = false
+			addition["download_api"] = "official"
+		} else if useOnlineAPI {
 			addition["use_online_api"] = true
 		} else if strings.TrimSpace(clientID) != "" && strings.TrimSpace(clientSecret) != "" {
 			addition["use_online_api"] = false
@@ -785,31 +850,35 @@ type DriveConnectProviderDTO struct {
 
 // DriveConnectCatalogResponse 聚合五大主力盘与四大扩展盘的连接选项与环境能力。
 type DriveConnectCatalogResponse struct {
-	Primary       []DriveConnectProviderDTO `json:"primary"`
-	Extended      []DriveConnectProviderDTO `json:"extended"`
-	Capabilities  auth.AuthCapabilities     `json:"capabilities"`
-	FreeLetters   []string                  `json:"free_letters"`
-	DeveloperMode bool                      `json:"developer_mode"`
+	ClientPlatform string                    `json:"client_platform,omitempty"`
+	Primary        []DriveConnectProviderDTO `json:"primary"`
+	Extended       []DriveConnectProviderDTO `json:"extended"`
+	Capabilities   auth.AuthCapabilities     `json:"capabilities"`
+	FreeLetters    []string                  `json:"free_letters"`
+	DeveloperMode  bool                      `json:"developer_mode"`
 }
 
 // DriveConnectSessionDTO 统一表示添加网盘向导状态（零凭据透出）。
 type DriveConnectSessionDTO struct {
-	ConnectID         string `json:"connect_id"`
-	Kind              string `json:"kind"` // scan | oauth | sms | direct
-	SessionID         string `json:"session_id,omitempty"`
-	Driver            string `json:"driver"`
-	Method            string `json:"method"`
-	State             string `json:"state"` // waiting | scanned | need_sms | confirmed | expired | error
-	Message           string `json:"message"`
-	QRDataURL         string `json:"qr_data_url,omitempty"`
-	AuthURL           string `json:"auth_url,omitempty"`
-	RedirectURI       string `json:"redirect_uri,omitempty"`
-	ProxyURL          string `json:"proxy_url,omitempty"`
-	ProxyAutoDetected bool   `json:"proxy_auto_detected,omitempty"`
-	UsedPrivateOAuth  bool   `json:"used_private_oauth,omitempty"`
-	RootDir           string `json:"root_dir,omitempty"`
-	AccountID         string `json:"account_id,omitempty"`
-	MountedLetter     string `json:"mounted_letter,omitempty"`
+	ConnectID         string   `json:"connect_id"`
+	Kind              string   `json:"kind"` // scan | oauth | sms | direct
+	SessionID         string   `json:"session_id,omitempty"`
+	Driver            string   `json:"driver"`
+	Method            string   `json:"method"`
+	State             string   `json:"state"` // waiting | scanned | need_sms | confirmed | expired | error
+	Message           string   `json:"message"`
+	QRDataURL         string   `json:"qr_data_url,omitempty"`
+	AuthURL           string   `json:"auth_url,omitempty"`
+	RedirectURI       string   `json:"redirect_uri,omitempty"`
+	DeliverURL        string   `json:"deliver_url,omitempty"`
+	IPCKey            string   `json:"ipc_key,omitempty"`
+	CaptureOrigins    []string `json:"capture_origins,omitempty"`
+	ProxyURL          string   `json:"proxy_url,omitempty"`
+	ProxyAutoDetected bool     `json:"proxy_auto_detected,omitempty"`
+	UsedPrivateOAuth  bool     `json:"used_private_oauth,omitempty"`
+	RootDir           string   `json:"root_dir,omitempty"`
+	AccountID         string   `json:"account_id,omitempty"`
+	MountedLetter     string   `json:"mounted_letter,omitempty"`
 }
 
 func (s *Server) isDeveloperModeEnabled(ctx context.Context) bool {
@@ -858,34 +927,180 @@ func (s *Server) handleSetDeveloperMode(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatalogResponse {
+func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform string) DriveConnectCatalogResponse {
 	caps := auth.CurrentCapabilities()
 	devMode := s.isDeveloperModeEnabled(ctx)
 	baiduApp := s.buildOAuthAppStatusDTO(ctx, baidu.DriverName)
+	baiduOAuthReady := baiduApp.Configured || caps.Baidu.PrivateOAuthReady
+
+	isAndroidClient := false
+	switch strings.ToLower(strings.TrimSpace(clientPlatform)) {
+	case "android", "mobile", "phone":
+		isAndroidClient = true
+	case "desktop", "pc", "windows", "linux", "darwin":
+		isAndroidClient = false
+	default:
+		isAndroidClient = runtime.GOOS == "android"
+	}
+	platformTag := "desktop"
+	if isAndroidClient {
+		platformTag = "android"
+	}
 
 	var free []string
 	if s.cfg.Platform != nil {
 		free, _ = s.cfg.Platform.AvailableDriveLetters()
 	}
 
-	baiduPrimaryMethod := "native_qr"
-	baiduPrimaryLabel := "手机扫码直登"
-	baiduPrimaryHint := "打开手机「百度网盘 App」扫一扫应用内二维码免填密钥直接绑定（若已配置自建 OAuth 应用则自动优先走开放平台设备码）"
-	if !baiduApp.Configured && caps.Baidu.Mode == "private_worker" {
-		baiduPrimaryMethod = "oauth_browser"
-		baiduPrimaryLabel = "应用内授权"
-		baiduPrimaryHint = "在应用内生成百度官方授权二维码或链接完成绑定"
-	}
-
-	appendDevFallback := func(list []DriveConnectMethodOption) []DriveConnectMethodOption {
-		if !devMode {
-			return list
-		}
+	appendManualFallback := func(list []DriveConnectMethodOption) []DriveConnectMethodOption {
 		return append(list, DriveConnectMethodOption{
 			Method: "manual_token",
-			Label:  "开发者导入",
-			Hint:   "手动输入受信任授权参数并加密保存",
+			Label:  "手动输入 Token / 凭据",
+			Hint:   "手动粘贴认证令牌或结构化配置参数接入（其他方式不可用或高级配置时使用）",
 		})
+	}
+
+	baiduPrimaryMethod := "native_qr"
+	baiduPrimaryLabel := "手机扫码直登"
+	baiduPrimaryHint := "打开手机「百度网盘 App」扫一扫应用内二维码免填密钥直接绑定（若已配置开放平台应用则自动优先走设备码）"
+	var baiduFallbacks []DriveConnectMethodOption
+	if isAndroidClient {
+		if baiduOAuthReady {
+			baiduPrimaryMethod = "oauth_browser"
+			baiduPrimaryLabel = "浏览器一键授权"
+			baiduPrimaryHint = "跳转手机浏览器一键完成百度账号授权并自动返回挂盘（无需扫本机二维码）"
+			baiduFallbacks = []DriveConnectMethodOption{
+				{Method: "android_webview_login", Label: "应用内网页登录", Hint: "在应用内打开百度官方登录页，使用手机号/短信或账号直接登录"},
+				{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「百度网盘 App」识别登录"},
+			}
+		} else {
+			baiduPrimaryMethod = "android_webview_login"
+			baiduPrimaryLabel = "应用内网页登录"
+			baiduPrimaryHint = "在应用内打开百度官方登录页，使用手机号/短信或账号登录并自动捕获会话（告别扫本机屏幕）"
+			baiduFallbacks = []DriveConnectMethodOption{
+				{Method: "oauth_browser", Label: "网页授权链接", Hint: "配置 OAuth 应用后通过浏览器一键授权或复制授权链接"},
+				{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「百度网盘 App」识别登录"},
+			}
+		}
+	} else {
+		if !baiduApp.Configured && caps.Baidu.Mode == "private_worker" {
+			baiduPrimaryMethod = "oauth_browser"
+			baiduPrimaryLabel = "浏览器一键授权"
+			baiduPrimaryHint = "生成百度官方授权链接与二维码，支持系统浏览器授权或复制链接打开"
+			baiduFallbacks = []DriveConnectMethodOption{
+				{Method: "native_qr", Label: "手机扫码直登", Hint: "生成百度网盘官方登录二维码"},
+			}
+		} else {
+			baiduFallbacks = []DriveConnectMethodOption{
+				{Method: "oauth_browser", Label: "网页授权链接", Hint: "生成百度官方授权链接（支持跳转或复制链接）与授权二维码"},
+			}
+		}
+	}
+
+	c189Primary := "native_qr"
+	c189PrimaryLabel := "手机扫码直登"
+	c189PrimaryHint := "打开手机「天翼云盘 App」扫一扫应用内二维码即可绑定"
+	c189Fallbacks := []DriveConnectMethodOption{
+		{Method: "sms", Label: "短信验证码", Hint: "使用绑定手机号与短信验证码登录"},
+		{Method: "password", Label: "账号密码登录", Hint: "使用天翼账号与密码直登"},
+	}
+	if isAndroidClient {
+		c189Primary = "sms"
+		c189PrimaryLabel = "手机号短信登录"
+		c189PrimaryHint = "在手机端直接输入绑定手机号与短信验证码完成天翼云盘绑定"
+		c189Fallbacks = []DriveConnectMethodOption{
+			{Method: "password", Label: "账号密码登录", Hint: "使用天翼账号与密码直登"},
+			{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「天翼云盘 App」扫一扫"},
+		}
+	}
+
+	y139Primary := "webview_scan"
+	y139PrimaryLabel := "应用内扫码直登"
+	y139PrimaryHint := "应用内自动加载中国移动云盘官方二维码，扫码后自动完成绑定"
+	y139Fallbacks := []DriveConnectMethodOption{
+		{Method: "sms", Label: "短信验证码", Hint: "使用移动手机号与短信验证码登录"},
+	}
+	if isAndroidClient {
+		y139Primary = "sms"
+		y139PrimaryLabel = "手机号短信登录"
+		y139PrimaryHint = "使用中国移动手机号与短信验证码直接在手机上登录挂载"
+		y139Fallbacks = []DriveConnectMethodOption{
+			{Method: "android_webview_login", Label: "应用内网页登录", Hint: "在应用内打开中国移动云盘官方网页直接登录并自动捕获会话"},
+		}
+	}
+
+	woPrimary := "native_qr"
+	woPrimaryLabel := "手机扫码登录"
+	woPrimaryHint := "应用内直出联通云盘二维码，打开手机「联通云盘 App」扫一扫免输密码直接挂载"
+	woFallbacks := []DriveConnectMethodOption{
+		{Method: "sms", Label: "短信验证码", Hint: "使用联通手机号与短信验证码登录"},
+	}
+	if isAndroidClient {
+		woPrimary = "sms"
+		woPrimaryLabel = "手机号短信登录"
+		woPrimaryHint = "使用联通手机号与短信验证码直接在手机上完成登录挂载"
+		woFallbacks = []DriveConnectMethodOption{
+			{Method: "android_webview_login", Label: "应用内网页登录", Hint: "在应用内打开联通云盘官方登录页免密登录"},
+			{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「联通云盘 App」扫码"},
+		}
+	}
+
+	quarkPrimary := "native_qr"
+	quarkPrimaryLabel := "手机扫码直登"
+	quarkPrimaryHint := "打开手机「夸克 App」扫一扫应用内二维码直接绑定"
+	var quarkFallbacks []DriveConnectMethodOption
+	ucPrimary := "native_qr"
+	ucPrimaryLabel := "手机扫码直登"
+	ucPrimaryHint := "打开手机「UC 浏览器 App」扫一扫应用内二维码直接绑定"
+	var ucFallbacks []DriveConnectMethodOption
+	aliPrimary := "native_qr"
+	aliPrimaryLabel := "手机扫码直登"
+	aliPrimaryHint := "打开手机「阿里云盘 App」扫描应用内官方二维码完成绑定"
+	var aliFallbacks []DriveConnectMethodOption
+	thunderPrimary := "webview_scan"
+	thunderPrimaryLabel := "应用内扫码直登"
+	thunderPrimaryHint := "应用内自动加载迅雷官方二维码，手机「迅雷 App」扫码即完成绑定"
+	thunderFallbacks := []DriveConnectMethodOption{
+		{Method: "password", Label: "账号密码登录", Hint: "输入迅雷手机号/账号与密码直登"},
+	}
+
+	if isAndroidClient {
+		quarkPrimary = "android_webview_login"
+		quarkPrimaryLabel = "应用内网页登录"
+		quarkPrimaryHint = "在应用内打开夸克官方网页，通过手机号短信验证后自动完成挂载"
+		quarkFallbacks = []DriveConnectMethodOption{
+			{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「夸克 App」扫码"},
+		}
+
+		ucPrimary = "android_webview_login"
+		ucPrimaryLabel = "应用内网页登录"
+		ucPrimaryHint = "在应用内打开 UC 官方网页，通过手机号短信验证后自动完成挂载"
+		ucFallbacks = []DriveConnectMethodOption{
+			{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「UC 浏览器 App」扫码"},
+		}
+
+		aliPrimary = "android_webview_login"
+		aliPrimaryLabel = "应用内网页登录"
+		aliPrimaryHint = "在应用内打开阿里云盘官方登录页使用手机号/短信登录"
+		aliFallbacks = []DriveConnectMethodOption{
+			{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「阿里云盘 App」扫码"},
+		}
+
+		thunderPrimary = "password"
+		thunderPrimaryLabel = "账号密码登录"
+		thunderPrimaryHint = "输入迅雷手机号/账号与登录密码直接连接挂载"
+		thunderFallbacks = []DriveConnectMethodOption{
+			{Method: "android_webview_login", Label: "应用内网页登录", Hint: "在应用内打开迅雷官方网页登录"},
+		}
+	}
+
+	googlePrimaryHint := "跳转系统浏览器完成 Google 官方登录授权并自动回环挂盘（支持复制链接；可按需开启代理）"
+	if isAndroidClient {
+		googlePrimaryHint = "拉起手机系统浏览器（Chrome Custom Tabs）选号完成 Google 授权并自动返回（无需电脑与手填 Token）"
+	}
+	odPrimaryHint := "跳转浏览器完成 Microsoft 账号登录授权（支持全球版 / 世纪互联与复制授权链接）"
+	if isAndroidClient {
+		odPrimaryHint = "拉起手机系统浏览器一键完成 Microsoft 授权并自动返回挂载"
 	}
 
 	primary := []DriveConnectProviderDTO{
@@ -897,7 +1112,7 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 			PrimaryMethod:       baiduPrimaryMethod,
 			PrimaryLabel:        baiduPrimaryLabel,
 			PrimaryHint:         baiduPrimaryHint,
-			FallbackMethods:     appendDevFallback([]DriveConnectMethodOption{{Method: "oauth_browser", Label: "网页授权链接", Hint: "生成百度官方授权二维码与可复制链接完成绑定"}}),
+			FallbackMethods:     appendManualFallback(baiduFallbacks),
 			NeedsProxy:          false,
 			RequiresOnlineOptIn: false,
 			SupportsRootDir:     true,
@@ -907,10 +1122,10 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 			Name:                 "天翼云盘",
 			Tier:                 "primary",
 			Tagline:              "高速家庭个人云，支持双线路自动容灾",
-			PrimaryMethod:        "native_qr",
-			PrimaryLabel:         "手机扫码直登",
-			PrimaryHint:          "打开手机「天翼云盘 App」扫一扫应用内二维码即可绑定",
-			FallbackMethods:      appendDevFallback([]DriveConnectMethodOption{{Method: "sms", Label: "短信验证码", Hint: "使用绑定手机号与短信验证码登录"}, {Method: "password", Label: "账号密码登录", Hint: "使用天翼账号与密码直登"}}),
+			PrimaryMethod:        c189Primary,
+			PrimaryLabel:         c189PrimaryLabel,
+			PrimaryHint:          c189PrimaryHint,
+			FallbackMethods:      appendManualFallback(c189Fallbacks),
 			SupportsRootDir:      true,
 			SupportsBackupDriver: true,
 		},
@@ -919,10 +1134,10 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 			Name:            "移动云盘",
 			Tier:            "primary",
 			Tagline:         "原生支持本地流媒体直连播与快速挂载",
-			PrimaryMethod:   "webview_scan",
-			PrimaryLabel:    "应用内扫码直登",
-			PrimaryHint:     "应用内自动加载中国移动云盘官方二维码，扫码后自动完成绑定",
-			FallbackMethods: appendDevFallback([]DriveConnectMethodOption{{Method: "sms", Label: "短信验证码", Hint: "使用移动手机号与短信验证码登录"}}),
+			PrimaryMethod:   y139Primary,
+			PrimaryLabel:    y139PrimaryLabel,
+			PrimaryHint:     y139PrimaryHint,
+			FallbackMethods: appendManualFallback(y139Fallbacks),
 			SupportsRootDir: true,
 		},
 		{
@@ -930,21 +1145,21 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 			Name:            "联通云盘",
 			Tier:            "primary",
 			Tagline:         "稳定低延迟大文件读写，支持短信直登",
-			PrimaryMethod:   "native_qr",
-			PrimaryLabel:    "手机扫码登录",
-			PrimaryHint:     "应用内直出联通云盘二维码，打开手机「联通云盘 App」扫一扫免输密码直接挂载",
-			FallbackMethods: appendDevFallback([]DriveConnectMethodOption{{Method: "sms", Label: "短信验证码", Hint: "使用联通手机号与短信验证码登录"}}),
+			PrimaryMethod:   woPrimary,
+			PrimaryLabel:    woPrimaryLabel,
+			PrimaryHint:     woPrimaryHint,
+			FallbackMethods: appendManualFallback(woFallbacks),
 			SupportsRootDir: true,
 		},
 		{
 			Driver:              gdrive.DriverName,
 			Name:                "谷歌云盘",
 			Tier:                "primary",
-			Tagline:             "直连官方 OAuth 授权，支持独立开关代理通道",
+			Tagline:             "官方浏览器一键授权，支持独立代理开关",
 			PrimaryMethod:       "oauth_browser",
 			PrimaryLabel:        "浏览器网页授权",
-			PrimaryHint:         "跳转系统浏览器完成 Google 官方登录授权并自动回环挂盘（可按需开启代理）",
-			FallbackMethods:     appendDevFallback(nil),
+			PrimaryHint:         googlePrimaryHint,
+			FallbackMethods:     appendManualFallback(nil),
 			NeedsProxy:          true,
 			RequiresOnlineOptIn: false,
 			SupportsRootDir:     true,
@@ -957,10 +1172,10 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 			Name:            "夸克网盘",
 			Tier:            "extended",
 			Tagline:         "高清音视频流畅中继，支持免转存分享挂载",
-			PrimaryMethod:   "native_qr",
-			PrimaryLabel:    "手机扫码直登",
-			PrimaryHint:     "打开手机「夸克 App」扫一扫应用内二维码直接绑定",
-			FallbackMethods: appendDevFallback(nil),
+			PrimaryMethod:   quarkPrimary,
+			PrimaryLabel:    quarkPrimaryLabel,
+			PrimaryHint:     quarkPrimaryHint,
+			FallbackMethods: appendManualFallback(quarkFallbacks),
 			SupportsRootDir: true,
 		},
 		{
@@ -968,22 +1183,22 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 			Name:            "UC 网盘",
 			Tier:            "extended",
 			Tagline:         "原画直连中继，支持会话自动刷新",
-			PrimaryMethod:   "native_qr",
-			PrimaryLabel:    "手机扫码直登",
-			PrimaryHint:     "打开手机「UC 浏览器 App」扫一扫应用内二维码直接绑定",
-			FallbackMethods: appendDevFallback(nil),
+			PrimaryMethod:   ucPrimary,
+			PrimaryLabel:    ucPrimaryLabel,
+			PrimaryHint:     ucPrimaryHint,
+			FallbackMethods: appendManualFallback(ucFallbacks),
 			SupportsRootDir: true,
 		},
 		{
 			Driver:              aliyundrive.DriverName,
 			Name:                "阿里云盘",
 			Tier:                "extended",
-			Tagline:             "实验性开放接入，支持应用内自建 OAuth 扫码",
+			Tagline:             "开放平台官方接入，支持浏览器/扫码授权",
 			Experimental:        true,
-			PrimaryMethod:       "native_qr",
-			PrimaryLabel:        "手机扫码直登",
-			PrimaryHint:         "打开手机「阿里云盘 App」扫描应用内官方二维码完成绑定",
-			FallbackMethods:     appendDevFallback(nil),
+			PrimaryMethod:       aliPrimary,
+			PrimaryLabel:        aliPrimaryLabel,
+			PrimaryHint:         aliPrimaryHint,
+			FallbackMethods:     appendManualFallback(aliFallbacks),
 			RequiresOnlineOptIn: false,
 			SupportsRootDir:     true,
 		},
@@ -991,11 +1206,11 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 			Driver:          thunder.DriverName,
 			Name:            "迅雷云盘",
 			Tier:            "extended",
-			Tagline:         "应用内扫码直登，自动提取设备信任态",
-			PrimaryMethod:   "webview_scan",
-			PrimaryLabel:    "应用内扫码直登",
-			PrimaryHint:     "应用内自动加载迅雷官方二维码，手机「迅雷 App」扫码即完成绑定",
-			FallbackMethods: appendDevFallback([]DriveConnectMethodOption{{Method: "password", Label: "账号密码登录", Hint: "输入迅雷手机号/账号与密码直登"}}),
+			Tagline:         "应用内扫码或账密直登，自动提取设备信任态",
+			PrimaryMethod:   thunderPrimary,
+			PrimaryLabel:    thunderPrimaryLabel,
+			PrimaryHint:     thunderPrimaryHint,
+			FallbackMethods: appendManualFallback(thunderFallbacks),
 			SupportsRootDir: true,
 		},
 		{
@@ -1003,10 +1218,10 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 			Name:                "OneDrive",
 			Tier:                "extended",
 			Tagline:             "支持 Microsoft OneDrive 国际版、世纪互联与 SharePoint",
-			PrimaryMethod:       "onedrive_token",
-			PrimaryLabel:        "OAuth 凭据接入",
-			PrimaryHint:         "使用自建 Microsoft Entra ID 应用凭据与 refresh_token 安全挂载",
-			FallbackMethods:     appendDevFallback(nil),
+			PrimaryMethod:       "oauth_browser",
+			PrimaryLabel:        "浏览器网页授权",
+			PrimaryHint:         odPrimaryHint,
+			FallbackMethods:     appendManualFallback([]DriveConnectMethodOption{{Method: "onedrive_token", Label: "手动 OAuth 凭据", Hint: "填写 Entra ID Client ID、Secret 与 refresh_token 接入（含 SharePoint）"}}),
 			NeedsProxy:          true,
 			RequiresOnlineOptIn: false,
 			SupportsRootDir:     true,
@@ -1019,7 +1234,7 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 			PrimaryMethod:       "password",
 			PrimaryLabel:        "账号密码登录",
 			PrimaryHint:         "输入 PikPak 邮箱/手机号与登录密码挂载（可按需开启代理）",
-			FallbackMethods:     appendDevFallback(nil),
+			FallbackMethods:     appendManualFallback(nil),
 			NeedsProxy:          true,
 			RequiresOnlineOptIn: false,
 			SupportsRootDir:     true,
@@ -1032,7 +1247,7 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 			PrimaryMethod:       "s3_config",
 			PrimaryLabel:        "密钥配置接入",
 			PrimaryHint:         "填写 Endpoint、存储桶 Bucket 与 AccessKey 安全接入本机中继",
-			FallbackMethods:     appendDevFallback(nil),
+			FallbackMethods:     nil,
 			NeedsProxy:          false,
 			RequiresOnlineOptIn: false,
 			SupportsRootDir:     true,
@@ -1040,18 +1255,20 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context) DriveConnectCatal
 	}
 
 	return DriveConnectCatalogResponse{
-		Primary:       primary,
-		Extended:      extended,
-		Capabilities:  caps,
-		FreeLetters:   free,
-		DeveloperMode: devMode,
+		ClientPlatform: platformTag,
+		Primary:        primary,
+		Extended:       extended,
+		Capabilities:   caps,
+		FreeLetters:    free,
+		DeveloperMode:  devMode,
 	}
 }
 
 func (s *Server) handleDriveConnectCatalog(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	writeJSON(w, http.StatusOK, s.buildDriveConnectCatalog(ctx))
+	clientPlatform := strings.TrimSpace(r.URL.Query().Get("client"))
+	writeJSON(w, http.StatusOK, s.buildDriveConnectCatalog(ctx, clientPlatform))
 }
 
 func (s *Server) handleValidatePresetDir(w http.ResponseWriter, r *http.Request) {
@@ -1125,6 +1342,7 @@ type driveConnectStartRequest struct {
 	AutoMount      *bool          `json:"auto_mount"`
 	Letter         string         `json:"letter"`
 	Profile        string         `json:"profile"`
+	Region         string         `json:"region"`
 	Yun139Type     string         `json:"yun139_type"`
 	Phone          string         `json:"phone"`
 	Username       string         `json:"username"`
@@ -1132,11 +1350,12 @@ type driveConnectStartRequest struct {
 	ClientID       string         `json:"client_id"`
 	ClientSec      string         `json:"client_secret"`
 	OpenBrowser    bool           `json:"open_browser"`
+	PastedInput    string         `json:"pasted_input"`
 	Addition       map[string]any `json:"addition"`
 }
 
 func (s *Server) findProviderSpecInCatalog(ctx context.Context, drvName string) (DriveConnectProviderDTO, bool) {
-	cat := s.buildDriveConnectCatalog(ctx)
+	cat := s.buildDriveConnectCatalog(ctx, "")
 	for _, p := range cat.Primary {
 		if p.Driver == drvName {
 			return p, true
@@ -1205,7 +1424,7 @@ func (s *Server) handleDriveConnectStart(w http.ResponseWriter, r *http.Request)
 	}
 
 	switch method {
-	case "native_qr", "device_qr", "webview_scan":
+	case "native_qr", "device_qr", "webview_scan", "android_webview_login":
 		scanMode := method
 		useWebFB := req.UseWebFallback || (drvName == aliyundrive.DriverName && method == "webview_scan")
 		sess, code, startErr := s.startScanSessionInternal(ctx, scanStartRequest{
@@ -1230,7 +1449,7 @@ func (s *Server) handleDriveConnectStart(w http.ResponseWriter, r *http.Request)
 			writeJSONError(w, code, startErr.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, scanSessionToConnectDTO(sess, method))
+		writeJSON(w, http.StatusOK, s.scanSessionToConnectDTO(sess, method))
 
 	case "oauth_browser":
 		payload, _ := json.Marshal(oauthLinkStartRequest{
@@ -1243,6 +1462,7 @@ func (s *Server) handleDriveConnectStart(w http.ResponseWriter, r *http.Request)
 			AutoMount:    autoMount,
 			Letter:       req.Letter,
 			Profile:      profile,
+			Region:       req.Region,
 			Yun139Type:   yun139Type,
 			ClientID:     req.ClientID,
 			ClientSec:    req.ClientSec,
@@ -1503,25 +1723,34 @@ func (s *Server) handleDriveConnectStart(w http.ResponseWriter, r *http.Request)
 		})
 
 	case "manual_token":
-		if !s.isDeveloperModeEnabled(ctx) {
-			writeJSONError(w, http.StatusForbidden, "手动导入认证参数仅在「设置 → 开发者模式」开启后可用")
+		addMap := req.Addition
+		if len(addMap) == 0 && strings.TrimSpace(req.PastedInput) != "" {
+			parsedAdd, parseErr := parsePastedCredentialForDriver(drvName, strings.TrimSpace(req.PastedInput), yun139Type, req.UseOnlineAPI)
+			if parseErr != nil {
+				writeJSONError(w, http.StatusBadRequest, parseErr.Error())
+				return
+			}
+			addMap = parsedAdd
+		}
+		if len(addMap) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "请填写网盘所需的 Token、Cookie 或 JSON 凭据参数")
 			return
 		}
-		if len(req.Addition) == 0 {
-			writeJSONError(w, http.StatusBadRequest, "请填写网盘所需的开发者配置参数")
-			return
+		proxyVal := strings.TrimSpace(req.Proxy)
+		if req.UseProxy != nil && !*req.UseProxy {
+			proxyVal = ""
 		}
 		accID, mounted, msg, sealErr := s.sealAndMountAccount(ctx, sealAccountParams{
 			DriverName:   drvName,
 			Label:        req.Label,
-			ProxyURL:     strings.TrimSpace(req.Proxy),
+			ProxyURL:     proxyVal,
 			UseOnlineAPI: req.UseOnlineAPI,
 			EnableBackup: enableBackup,
 			AutoMount:    autoMount,
 			Letter:       strings.TrimSpace(req.Letter),
 			Profile:      profile,
 			RootDir:      normRootDir,
-			Addition:     req.Addition,
+			Addition:     addMap,
 		})
 		if sealErr != nil {
 			writeJSONError(w, http.StatusBadRequest, vault.Redact(sealErr.Error()))
@@ -1555,7 +1784,7 @@ func (s *Server) handleDriveConnectStatus(w http.ResponseWriter, r *http.Request
 			writeJSONError(w, code, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, scanSessionToConnectDTO(sess, ""))
+		writeJSON(w, http.StatusOK, s.scanSessionToConnectDTO(sess, ""))
 
 	case strings.HasPrefix(connectID, "olink-"):
 		code, respMap, rawErr := s.invokeJSONHandler(ctx, http.MethodGet, "/api/oauth-link/"+connectID+"/status", nil, func(rw http.ResponseWriter, req *http.Request) {
@@ -1753,7 +1982,7 @@ func (s *Server) applyAccountRootDirIfNeeded(ctx context.Context, accountID, roo
 	}
 }
 
-func scanSessionToConnectDTO(sess *scanSession, overrideMethod string) DriveConnectSessionDTO {
+func (s *Server) scanSessionToConnectDTO(sess *scanSession, overrideMethod string) DriveConnectSessionDTO {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 
@@ -1761,7 +1990,7 @@ func scanSessionToConnectDTO(sess *scanSession, overrideMethod string) DriveConn
 	if method == "" {
 		method = sess.mode
 	}
-	return DriveConnectSessionDTO{
+	dto := DriveConnectSessionDTO{
 		ConnectID:        sess.id,
 		Kind:             "scan",
 		SessionID:        sess.id,
@@ -1777,6 +2006,12 @@ func scanSessionToConnectDTO(sess *scanSession, overrideMethod string) DriveConn
 		AccountID:        sess.accountID,
 		MountedLetter:    sess.mountedLetter,
 	}
+	if sess.mode == "android_webview_login" {
+		dto.DeliverURL = s.BaseURL() + "/__scan_ipc/" + sess.id
+		dto.IPCKey = sess.ipcKey
+		dto.CaptureOrigins = NativeCaptureOrigins(sess.driverName)
+	}
+	return dto
 }
 
 func oauthMapToConnectDTO(m map[string]any, drvName, method, rootDir string) DriveConnectSessionDTO {

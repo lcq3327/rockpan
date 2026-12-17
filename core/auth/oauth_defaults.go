@@ -22,11 +22,13 @@ import (
 // 构建期通过 -ldflags "-X github.com/lcq3327/rockpan/core/auth.<Var>=..." 注入。
 // 源码仓库默认保持全部为空字符串，严禁在代码库中硬编码任何真实凭据。
 var (
-	BaiduClientID      = ""
-	BaiduClientSecret  = ""
-	GoogleClientID     = ""
-	GoogleClientSecret = ""
-	OAuthWorkerURL     = ""
+	BaiduClientID        = ""
+	BaiduClientSecret    = ""
+	GoogleClientID       = ""
+	GoogleClientSecret   = ""
+	OneDriveClientID     = ""
+	OneDriveClientSecret = ""
+	OAuthWorkerURL       = ""
 )
 
 var (
@@ -81,6 +83,7 @@ func (c OAuthAppConfig) Mode() string {
 type OAuthDefaults struct {
 	Baidu     OAuthAppConfig
 	Google    OAuthAppConfig
+	OneDrive  OAuthAppConfig
 	WorkerURL string
 }
 
@@ -119,6 +122,11 @@ func CurrentOAuthDefaults() OAuthDefaults {
 				ClientSecret: strings.TrimSpace(GoogleClientSecret),
 				WorkerURL:    strings.TrimSpace(OAuthWorkerURL),
 			},
+			OneDrive: OAuthAppConfig{
+				ClientID:     strings.TrimSpace(OneDriveClientID),
+				ClientSecret: strings.TrimSpace(OneDriveClientSecret),
+				WorkerURL:    strings.TrimSpace(OAuthWorkerURL),
+			},
 			WorkerURL: strings.TrimSpace(OAuthWorkerURL),
 		}
 	}
@@ -130,6 +138,9 @@ func CurrentOAuthDefaults() OAuthDefaults {
 	d.Google.ClientID = strings.TrimSpace(d.Google.ClientID)
 	d.Google.ClientSecret = strings.TrimSpace(d.Google.ClientSecret)
 	d.Google.WorkerURL = strings.TrimSpace(d.Google.WorkerURL)
+	d.OneDrive.ClientID = strings.TrimSpace(d.OneDrive.ClientID)
+	d.OneDrive.ClientSecret = strings.TrimSpace(d.OneDrive.ClientSecret)
+	d.OneDrive.WorkerURL = strings.TrimSpace(d.OneDrive.WorkerURL)
 
 	if d.WorkerURL != "" && ValidateWorkerURL(d.WorkerURL) == nil {
 		if d.Baidu.WorkerURL == "" {
@@ -137,6 +148,9 @@ func CurrentOAuthDefaults() OAuthDefaults {
 		}
 		if d.Google.WorkerURL == "" {
 			d.Google.WorkerURL = d.WorkerURL
+		}
+		if d.OneDrive.WorkerURL == "" {
+			d.OneDrive.WorkerURL = d.WorkerURL
 		}
 	}
 	return d
@@ -163,6 +177,7 @@ type AuthCapabilities struct {
 	WorkerHostMask       string             `json:"worker_host_mask,omitempty"`
 	Baidu                ProviderCapability `json:"baidu"`
 	Google               ProviderCapability `json:"google"`
+	OneDrive             ProviderCapability `json:"onedrive"`
 }
 
 // CurrentCapabilities 返回面向前端展示的脱敏能力声明（0 字节 secret 暴露）。
@@ -170,6 +185,7 @@ func CurrentCapabilities() AuthCapabilities {
 	d := CurrentOAuthDefaults()
 	baiduCap := buildProviderCapability("BaiduNetdisk", d.Baidu)
 	googleCap := buildProviderCapability("GoogleDrive", d.Google)
+	onedriveCap := buildProviderCapability("Onedrive", d.OneDrive)
 
 	topWorkerMask := ""
 	workerOK := false
@@ -182,14 +198,18 @@ func CurrentCapabilities() AuthCapabilities {
 	} else if googleCap.WorkerReady {
 		workerOK = true
 		topWorkerMask = googleCap.WorkerHostMask
+	} else if onedriveCap.WorkerReady {
+		workerOK = true
+		topWorkerMask = onedriveCap.WorkerHostMask
 	}
 
 	return AuthCapabilities{
-		PrivateOAuthInjected: baiduCap.PrivateOAuthReady || googleCap.PrivateOAuthReady,
+		PrivateOAuthInjected: baiduCap.PrivateOAuthReady || googleCap.PrivateOAuthReady || onedriveCap.PrivateOAuthReady,
 		WorkerConfigured:     workerOK,
 		WorkerHostMask:       vault.Redact(topWorkerMask),
 		Baidu:                baiduCap,
 		Google:               googleCap,
+		OneDrive:             onedriveCap,
 	}
 }
 
@@ -207,7 +227,7 @@ func buildProviderCapability(drvName string, cfg OAuthAppConfig) ProviderCapabil
 		} else if workerReady {
 			channel = "local_oauth"
 		}
-	case "GoogleDrive":
+	case "GoogleDrive", "Onedrive":
 		if ready {
 			channel = "local_oauth"
 		}

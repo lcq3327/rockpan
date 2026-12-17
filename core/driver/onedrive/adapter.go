@@ -5,14 +5,24 @@
 package onedrive
 
 import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	stdpath "path"
 	"strings"
+	"time"
 
 	// 触发上游 drivers/onedrive 的 init() 注册 "Onedrive" 驱动（零修改 third_party）。
 	_ "github.com/OpenListTeam/OpenList/v4/drivers/onedrive"
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/vault"
 )
 
 // DriverName 为上游 OpenList 注册的 OneDrive 驱动标准名称。
@@ -180,4 +190,133 @@ func toRockErr(op string, err error) error {
 		return errs.Wrap(errs.ErrPermission, DriverName, op, err)
 	}
 	return driver.DefaultMapUpstreamError(DriverName, op, err)
+}
+
+func normalizeOneDriveRegion(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "cn":
+		return "cn"
+	case "us":
+		return "us"
+	case "de":
+		return "de"
+	default:
+		return "global"
+	}
+}
+
+func oauthAuthorityHost(region string) string {
+	switch normalizeOneDriveRegion(region) {
+	case "cn":
+		return "https://login.chinacloudapi.cn"
+	case "us":
+		return "https://login.microsoftonline.us"
+	case "de":
+		return "https://login.microsoftonline.de"
+	default:
+		return "https://login.microsoftonline.com"
+	}
+}
+
+// GeneratePKCE 生成符合 RFC 7636 的 S256 PKCE verifier 与 challenge。
+func GeneratePKCE() (verifier string, challenge string, err error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", err
+	}
+	verifier = base64.RawURLEncoding.EncodeToString(buf)
+	sum := sha256.Sum256([]byte(verifier))
+	challenge = base64.RawURLEncoding.EncodeToString(sum[:])
+	return verifier, challenge, nil
+}
+
+// BuildAuthorizeURL 生成带 PKCE S256 与离线授权（offline_access）的 Microsoft OneDrive OAuth2 授权链接。
+func BuildAuthorizeURL(region, clientID, redirectURI, state, codeChallenge string) string {
+	q := url.Values{}
+	q.Set("client_id", strings.TrimSpace(clientID))
+	q.Set("response_type", "code")
+	q.Set("redirect_uri", strings.TrimSpace(redirectURI))
+	q.Set("response_mode", "query")
+	q.Set("scope", "offline_access Files.ReadWrite.All")
+	if state != "" {
+		q.Set("state", state)
+	}
+	if codeChallenge != "" {
+		q.Set("code_challenge", codeChallenge)
+		q.Set("code_challenge_method", "S256")
+	}
+	return oauthAuthorityHost(region) + "/common/oauth2/v2.0/authorize?" + q.Encode()
+}
+
+// OAuthTokens 承载 Microsoft Entra ID 本地 OAuth2 PKCE 换回的令牌结果。
+type OAuthTokens struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+}
+
+// ExchangeAuthCode 经指定账号代理将授权码换取 OneDrive OAuth2 refresh_token（支持 custom endpoint 覆盖供单测使用）。
+func ExchangeAuthCode(ctx context.Context, httpCli *http.Client, endpointOverride, proxyURL, region, clientID, clientSecret, code, redirectURI, codeVerifier string) (*OAuthTokens, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	rCtx := driver.WithAccountRoute(reqCtx, driver.AccountRoute{
+		DriverName: DriverName,
+		ProxyURL:   strings.TrimSpace(proxyURL),
+	})
+
+	if httpCli == nil {
+		httpCli = &http.Client{Transport: driver.NewPolicyTransport(nil)}
+	}
+	endpoint := strings.TrimSpace(endpointOverride)
+	if endpoint == "" {
+		endpoint = oauthAuthorityHost(region) + "/common/oauth2/v2.0/token"
+	}
+
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("client_id", strings.TrimSpace(clientID))
+	if strings.TrimSpace(clientSecret) != "" {
+		form.Set("client_secret", strings.TrimSpace(clientSecret))
+	}
+	form.Set("code", strings.TrimSpace(code))
+	form.Set("redirect_uri", strings.TrimSpace(redirectURI))
+	if strings.TrimSpace(codeVerifier) != "" {
+		form.Set("code_verifier", strings.TrimSpace(codeVerifier))
+	}
+
+	req, err := http.NewRequestWithContext(rCtx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, errs.Wrap(errs.ErrNetwork, DriverName, "oauth_exchange", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		return nil, errs.Wrap(errs.ErrNetwork, DriverName, "oauth_exchange", err)
+	}
+	defer resp.Body.Close()
+
+	var payload struct {
+		AccessToken      string `json:"access_token"`
+		RefreshToken     string `json:"refresh_token"`
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload); err != nil {
+		return nil, errs.Wrap(errs.ErrNetwork, DriverName, "oauth_exchange", err)
+	}
+	if payload.Error != "" || strings.TrimSpace(payload.RefreshToken) == "" {
+		return nil, errs.WrapWithDetail(
+			errs.ErrNeedRelogin,
+			DriverName,
+			"oauth_exchange",
+			"oauth_exchange_failed",
+			vault.Redact(fmt.Sprintf("OneDrive OAuth 换取令牌失败: %s (%s)", payload.Error, payload.ErrorDescription)),
+			nil,
+		)
+	}
+	return &OAuthTokens{
+		AccessToken:  strings.TrimSpace(payload.AccessToken),
+		RefreshToken: strings.TrimSpace(payload.RefreshToken),
+	}, nil
 }

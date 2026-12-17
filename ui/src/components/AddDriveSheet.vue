@@ -9,6 +9,7 @@ import {
   ChevronUp,
   Cloud,
   Copy,
+  Download,
   ExternalLink,
   FolderCheck,
   HardDrive,
@@ -16,7 +17,9 @@ import {
   Loader2,
   QrCode,
   RefreshCw,
-  Trash2
+  Smartphone,
+  Trash2,
+  Upload
 } from 'lucide-vue-next'
 import {
   api,
@@ -31,7 +34,7 @@ import { deleteOAuthApp, listOAuthApps, saveOAuthApp, type OAuthAppStatusDTO } f
 import RpSheet from './RpSheet.vue'
 import RpSwitch from './RpSwitch.vue'
 
-const OAUTH_APP_DRIVERS = new Set(['BaiduNetdisk', 'AliyundriveOpen', 'GoogleDrive'])
+const OAUTH_APP_DRIVERS = new Set(['BaiduNetdisk', 'AliyundriveOpen', 'GoogleDrive', 'Onedrive'])
 
 const props = withDefaults(
   defineProps<{
@@ -124,13 +127,13 @@ const pkPlatform = ref<'android' | 'web' | 'pc'>('android')
 let pollTimer: number | null = null
 let copyResetTimer: number | null = null
 
-const isDevMode = computed(
-  () => Boolean(props.developerMode || catalog.value?.developer_mode)
-)
 const isAndroidHost = computed(
   () => typeof window !== 'undefined' && Boolean(window.RockPanAndroid)
 )
 const isGoogleProvider = computed(() => selectedProvider.value?.driver === 'GoogleDrive')
+const isOneDriveProvider = computed(() => selectedProvider.value?.driver === 'Onedrive')
+const googleJsonInputRef = ref<HTMLInputElement | null>(null)
+const launchedInAppUrl = ref('')
 
 const isOAuthCapable = computed(() =>
   Boolean(selectedProvider.value && OAUTH_APP_DRIVERS.has(selectedProvider.value.driver))
@@ -148,12 +151,16 @@ const hasAnyOAuthReady = computed(() =>
 
 const needsOAuthBeforeConnect = computed(() => {
   if (!isOAuthCapable.value || hasAnyOAuthReady.value) return false
-  if (selectedProvider.value?.driver === 'BaiduNetdisk' && activeMethod.value === 'native_qr') {
+  if (
+    selectedProvider.value?.driver === 'BaiduNetdisk' &&
+    (activeMethod.value === 'native_qr' || activeMethod.value === 'android_webview_login')
+  ) {
     return false
   }
   return (
     activeMethod.value === 'native_qr' ||
     activeMethod.value === 'webview_scan' ||
+    activeMethod.value === 'android_webview_login' ||
     activeMethod.value === 'oauth_browser'
   )
 })
@@ -165,9 +172,7 @@ const isInAppQRMethod = computed(
 const visibleFallbackMethods = computed(() => {
   const prov = selectedProvider.value
   if (!prov) return []
-  return (prov.fallback_methods ?? []).filter(
-    (opt) => opt.method !== activeMethod.value && (isDevMode.value || opt.method !== 'manual_token')
-  )
+  return (prov.fallback_methods ?? []).filter((opt) => opt.method !== activeMethod.value)
 })
 
 const sheetTitle = computed(() => {
@@ -214,6 +219,7 @@ function resetProviderState() {
   form.smsCode = ''
   form.pastedCallback = ''
   form.rawDevPayload = ''
+  launchedInAppUrl.value = ''
   oauthForm.clientId = ''
   oauthForm.clientSecret = ''
   s3Form.endpoint = ''
@@ -311,6 +317,7 @@ async function selectProvider(prov: DriveConnectProviderDTO) {
   if (
     prov.primary_method === 'native_qr' ||
     prov.primary_method === 'webview_scan' ||
+    prov.primary_method === 'android_webview_login' ||
     prov.primary_method === 'oauth_browser'
   ) {
     await startPrimaryFlow()
@@ -327,6 +334,7 @@ async function switchMethod(method: DriveConnectMethodKey) {
   session.value = null
   statusError.value = ''
   copiedAuthLink.value = false
+  launchedInAppUrl.value = ''
   activeMethod.value = method
   form.smsCode = ''
   form.pastedCallback = ''
@@ -334,7 +342,12 @@ async function switchMethod(method: DriveConnectMethodKey) {
     showOAuthAppConfig.value = true
     return
   }
-  if (method === 'native_qr' || method === 'webview_scan' || method === 'oauth_browser') {
+  if (
+    method === 'native_qr' ||
+    method === 'webview_scan' ||
+    method === 'android_webview_login' ||
+    method === 'oauth_browser'
+  ) {
     await startPrimaryFlow()
   }
 }
@@ -423,6 +436,7 @@ async function startPrimaryFlow() {
       enable_backup: prov.supports_backup_driver ? form.enableBackup : undefined,
       auto_mount: true,
       profile: 'stream',
+      region: isOneDriveProvider.value ? odForm.region : undefined,
       open_browser: false
     })
     session.value = res
@@ -435,6 +449,16 @@ async function startPrimaryFlow() {
     }
     if (res.connect_id && (res.state === 'waiting' || res.state === 'scanned')) {
       startPolling(res.connect_id)
+      if (
+        activeMethod.value === 'android_webview_login' &&
+        res.auth_url &&
+        res.deliver_url &&
+        res.ipc_key &&
+        launchedInAppUrl.value !== res.connect_id
+      ) {
+        launchedInAppUrl.value = res.connect_id
+        launchInAppWebViewFromSession(res)
+      }
     }
   } catch (err) {
     statusError.value = err instanceof APIError ? err.message : '发起连接失败，请重试'
@@ -469,6 +493,7 @@ async function saveOAuthConfig() {
     if (
       activeMethod.value === 'native_qr' ||
       activeMethod.value === 'webview_scan' ||
+      activeMethod.value === 'android_webview_login' ||
       activeMethod.value === 'oauth_browser'
     ) {
       await startPrimaryFlow()
@@ -567,7 +592,12 @@ async function openAuthInBrowser() {
 }
 
 async function pollNowIfWaiting() {
-  if (!props.open || activeMethod.value !== 'oauth_browser') return
+  if (
+    !props.open ||
+    (activeMethod.value !== 'oauth_browser' && activeMethod.value !== 'android_webview_login')
+  ) {
+    return
+  }
   const cid = session.value?.connect_id
   const st = session.value?.state
   if (!cid || (st !== 'waiting' && st !== 'scanned')) return
@@ -581,6 +611,92 @@ async function pollNowIfWaiting() {
     }
   } catch {
     // 返回前台首拍网络抖动时保留定时器继续兜底
+  }
+}
+
+function launchInAppWebViewFromSession(s: DriveConnectSessionDTO | null = session.value) {
+  if (!s || !s.auth_url || !s.deliver_url || !s.ipc_key) return
+  const androidBridge = typeof window !== 'undefined' ? window.RockPanAndroid : undefined
+  if (typeof androidBridge?.openInAppLogin === 'function') {
+    const originsJson = JSON.stringify(s.capture_origins ?? [])
+    const ok = androidBridge.openInAppLogin(
+      s.driver,
+      `官方网页登录 — ${selectedProvider.value?.name || s.driver}`,
+      s.auth_url,
+      s.deliver_url,
+      s.ipc_key,
+      originsJson
+    )
+    if (ok) {
+      emit('notify', 'info', '已打开官方网页登录页面，完成后将自动返回并绑定')
+      return
+    }
+  }
+  statusError.value = '当前端不支持内置移动端网页容器，请切换其他连接方式或使用桌面端'
+}
+
+function handleSaveQRToGallery() {
+  const qr = session.value?.qr_data_url?.trim()
+  const drv = selectedProvider.value?.driver || 'drive'
+  if (!qr) return
+  const androidBridge = typeof window !== 'undefined' ? window.RockPanAndroid : undefined
+  if (typeof androidBridge?.saveQRImageToGallery !== 'function') {
+    emit('notify', 'info', '请长按上方二维码图片保存至相册')
+    return
+  }
+  try {
+    const raw = androidBridge.saveQRImageToGallery(qr, `rockpan-${drv}-qr.png`)
+    const parsed = JSON.parse(raw) as { ok?: boolean; display_path?: string; error?: string }
+    if (parsed.ok) {
+      emit('notify', 'success', `二维码已保存至 ${parsed.display_path || '相册'}，可打开官方 App 扫一扫`)
+    } else {
+      emit('notify', 'error', parsed.error || '保存二维码失败')
+    }
+  } catch {
+    emit('notify', 'error', '保存二维码失败，请长按图片保存')
+  }
+}
+
+function handleLaunchCloudApp() {
+  const drv = selectedProvider.value?.driver || ''
+  const androidBridge = typeof window !== 'undefined' ? window.RockPanAndroid : undefined
+  if (!drv || typeof androidBridge?.launchCloudApp !== 'function') return
+  const ok = androidBridge.launchCloudApp(drv)
+  if (!ok) {
+    emit('notify', 'info', `未检测到已安装的 ${selectedProvider.value?.name || '对应'} App，请手动打开并扫描相册二维码`)
+  }
+}
+
+function triggerGoogleJsonPicker() {
+  googleJsonInputRef.value?.click()
+}
+
+async function handleGoogleClientJsonPicked(ev: Event) {
+  const input = ev.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (!file) return
+  try {
+    const text = await file.text()
+    const raw = JSON.parse(text) as {
+      installed?: { client_id?: string; client_secret?: string }
+      web?: { client_id?: string; client_secret?: string }
+      client_id?: string
+      client_secret?: string
+    }
+    const block = raw.installed || raw.web || raw
+    const cid = (block.client_id || '').trim()
+    const csec = (block.client_secret || '').trim()
+    if (!cid || !csec) {
+      statusError.value = '该 JSON 文件缺少 client_id 或 client_secret，请确认下载的是 Google OAuth 客户端 JSON'
+      return
+    }
+    oauthForm.clientId = cid
+    oauthForm.clientSecret = csec
+    await saveOAuthConfig()
+  } catch {
+    statusError.value = '解析 Google OAuth JSON 文件失败，请检查文件是否完整'
+  } finally {
+    if (input) input.value = ''
   }
 }
 
@@ -787,18 +903,23 @@ async function submitOAuthPasted() {
 
 async function submitDeveloperImport() {
   const prov = selectedProvider.value
-  if (!prov || busy.value || !isDevMode.value) return
+  if (!prov || busy.value) return
   const raw = form.rawDevPayload.trim()
   if (!raw) {
-    statusError.value = '请输入有效的结构化连接参数'
+    statusError.value = '请输入网盘 Token、Cookie 或结构化 JSON 凭据'
     return
   }
-  let parsed: Record<string, unknown>
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    statusError.value = '格式无法解析，请确认花括号与字段引号完整'
-    return
+  let parsed: Record<string, unknown> | undefined
+  let pastedInput: string | undefined
+  if (raw.startsWith('{')) {
+    try {
+      parsed = JSON.parse(raw) as Record<string, unknown>
+    } catch {
+      statusError.value = 'JSON 格式无法解析，请确认花括号与字段引号完整，或直接粘贴纯 Token 文本'
+      return
+    }
+  } else {
+    pastedInput = raw
   }
   busy.value = true
   statusError.value = ''
@@ -809,9 +930,10 @@ async function submitDeveloperImport() {
       label: form.label.trim() || undefined,
       root_dir: form.rootDir.trim() || '/',
       proxy: form.proxy.trim() || undefined,
-      use_online_api: Boolean(parsed.use_online_api),
+      use_online_api: Boolean(parsed?.use_online_api),
       auto_mount: true,
       profile: 'stream',
+      pasted_input: pastedInput,
       addition: parsed
     })
     if (res.state === 'confirmed') {
@@ -1005,7 +1127,7 @@ onUnmounted(() => {
           </template>
         </p>
 
-        <div v-if="!needsOAuthBeforeConnect" class="add-drive__actions-center">
+        <div v-if="!needsOAuthBeforeConnect" class="add-drive__actions-center add-drive__actions-wrap">
           <button
             type="button"
             class="rp-btn rp-btn--secondary"
@@ -1015,12 +1137,66 @@ onUnmounted(() => {
             <RefreshCw :size="16" :stroke-width="1.5" />
             <span>刷新二维码</span>
           </button>
+          <button
+            v-if="isAndroidHost && session?.qr_data_url"
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="busy"
+            @click="handleSaveQRToGallery"
+          >
+            <Download :size="15" :stroke-width="1.5" />
+            <span>保存二维码到相册</span>
+          </button>
+          <button
+            v-if="isAndroidHost && session?.qr_data_url"
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="busy"
+            @click="handleLaunchCloudApp"
+          >
+            <Smartphone :size="15" :stroke-width="1.5" />
+            <span>打开 {{ selectedProvider.name }} App</span>
+          </button>
         </div>
       </div>
 
-      <!-- 主方式 B：应用内直连官方授权二维码与链接（Google 可选代理独立开关） -->
+      <!-- 主方式 A2：安卓应用内隔离官方 HTTPS 网页登录 -->
+      <div v-else-if="activeMethod === 'android_webview_login'" class="add-drive__panel">
+        <div v-if="needsOAuthBeforeConnect" class="add-drive__hint-card">
+          <p class="rp-hint">
+            请先在下方完成 {{ selectedProvider.name }} 授权凭据配置，再发起官方网页登录。
+          </p>
+        </div>
+        <div v-else class="add-drive__hint-card">
+          <p class="rp-hint">
+            {{ session ? '已准备应用内官方 HTTPS 安全登录页，点击下方按钮完成账号授权后将自动回传凭据。' : '正在准备官方安全登录会话，请稍候…' }}
+          </p>
+        </div>
+        <div v-if="!needsOAuthBeforeConnect" class="add-drive__actions-center add-drive__actions-wrap">
+          <button
+            type="button"
+            class="rp-btn rp-btn--primary"
+            :disabled="busy || !session"
+            @click="session && launchInAppWebViewFromSession(session)"
+          >
+            <ExternalLink :size="15" :stroke-width="1.5" />
+            <span>打开官方网页登录</span>
+          </button>
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="busy"
+            @click="startPrimaryFlow"
+          >
+            <RefreshCw :size="16" :stroke-width="1.5" />
+            <span>重新发起会话</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 主方式 B：应用内直连官方授权二维码与链接（官方 OAuth 可选代理独立开关） -->
       <div v-else-if="activeMethod === 'oauth_browser'" class="add-drive__panel">
-        <div class="add-drive__qr-box">
+        <div v-if="!isAndroidHost" class="add-drive__qr-box">
           <img
             v-if="session?.qr_data_url"
             :src="session.qr_data_url"
@@ -1049,15 +1225,29 @@ onUnmounted(() => {
         </p>
 
         <!-- 需求 4：Google 登录代理独立可选开关（默认直连，不强制代理） -->
+        <div v-if="isOneDriveProvider" class="add-drive__region-row">
+          <label class="rp-hint" for="add-drive-onedrive-region">OneDrive 版本 / 区域</label>
+          <select
+            id="add-drive-onedrive-region"
+            v-model="odForm.region"
+            class="rp-input"
+            @change="hasAnyOAuthReady && startPrimaryFlow()"
+          >
+            <option value="global">国际版 / 个人与微软账号（Global）</option>
+            <option value="cn">世纪互联中国版（China / 21Vianet）</option>
+            <option value="us">美国政府版（US Government）</option>
+            <option value="de">德国版（Germany）</option>
+          </select>
+        </div>
         <div v-if="selectedProvider.needs_proxy" class="add-drive__proxy-card">
           <div class="add-drive__optin-row add-drive__optin-row--compact">
             <div class="add-drive__optin-text">
-              <div class="add-drive__optin-title">使用代理登录 Google 网盘</div>
+              <div class="add-drive__optin-title">使用代理登录 {{ selectedProvider.name }}</div>
               <div class="rp-hint">
-                {{ form.useProxy ? '已开启代理通道，将通过指定代理完成授权与读写' : '默认直连模式；仅当前网络无法直连 Google 时开启' }}
+                {{ form.useProxy ? '已开启代理通道，将通过指定代理完成授权与读写' : `默认直连模式；仅当前网络无法直连 ${selectedProvider.name} 时开启` }}
               </div>
             </div>
-            <RpSwitch v-model="form.useProxy" label="使用代理登录 Google 网盘" />
+            <RpSwitch v-model="form.useProxy" :label="`使用代理登录 ${selectedProvider.name}`" />
           </div>
 
           <div v-if="form.useProxy" class="add-drive__proxy-inputs">
@@ -1452,14 +1642,16 @@ onUnmounted(() => {
       </div>
 
       <!-- 开发者模式专属方式 E：仅当 设置 -> 开发者模式 启用时才渲染 -->
-      <div v-else-if="activeMethod === 'manual_token' && isDevMode" class="add-drive__panel add-drive__panel--left">
-        <p class="rp-hint">仅开发者模式可用：导入结构化网盘凭据对象并立即加密落盘。</p>
+      <div v-else-if="activeMethod === 'manual_token'" class="add-drive__panel add-drive__panel--left">
+        <p class="rp-hint">
+          手动凭据兜底：可直接粘贴网盘 Token / Cookie 字符串，或完整凭据 JSON 对象（如 {"refresh_token": "..."}），保存后将立即加密存入本地保险库。
+        </p>
         <textarea
           v-model="form.rawDevPayload"
           rows="4"
           class="rp-input add-drive__textarea"
-          placeholder='{"refresh_token": "..."}'
-          aria-label="开发者凭据参数"
+          placeholder='请粘贴 Token、Cookie 字符串或 JSON 对象（例如 {"refresh_token": "..."} 或 BDUSS=...）'
+          aria-label="手动凭据 / Token 或 Cookie"
         />
         <button
           type="button"
@@ -1513,15 +1705,36 @@ onUnmounted(() => {
               <li>创建 <strong>Desktop app（桌面应用）</strong> 类型的 OAuth 2.0 客户端，天然放行本机回环回调。</li>
               <li>将生成的 Client ID 与 Client Secret 填入下方，之后直接点击「在浏览器中打开」选号登录即可。</li>
             </ol>
-            <button
-              type="button"
-              class="rp-btn rp-btn--secondary"
-              :disabled="openingBrowser"
-              @click="openExternalAuthURL('https://console.cloud.google.com/apis/credentials', '已在浏览器打开 Google Cloud 凭据控制台')"
-            >
-              <ExternalLink :size="15" :stroke-width="1.5" />
-              <span>前往 Google Cloud 凭据控制台</span>
-            </button>
+            <input
+              ref="googleJsonInputRef"
+              type="file"
+              accept="application/json,.json"
+              class="add-drive__hidden-input"
+              @change="handleGoogleClientJsonPicked"
+            />
+            <div class="add-drive__actions-wrap">
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary"
+                :disabled="busy"
+                @click="triggerGoogleJsonPicker"
+              >
+                <Upload :size="15" :stroke-width="1.5" />
+                <span>导入 client_secret_*.json 文件</span>
+              </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary"
+                :disabled="openingBrowser"
+                @click="openExternalAuthURL('https://console.cloud.google.com/apis/credentials', '已在浏览器打开 Google Cloud 凭据控制台')"
+              >
+                <ExternalLink :size="15" :stroke-width="1.5" />
+                <span>前往 Google Cloud 凭据控制台</span>
+              </button>
+            </div>
+            <p class="rp-hint">
+              若已在电脑端配置并登录 Google 网盘，也可在手机端通过「跨端安全备份 (.rpbak) / 设备配对同步」一键迁移凭据与账号，无需在手机重复操作。
+            </p>
           </div>
           <div class="add-drive__field">
             <label class="rp-label" for="add-oauth-client-id">Client ID</label>
@@ -2105,5 +2318,23 @@ onUnmounted(() => {
   to {
     transform: rotate(360deg);
   }
+}
+.add-drive__hidden-input {
+  display: none;
+}
+
+.add-drive__actions-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+}
+
+.add-drive__region-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-bottom: var(--space-3);
+  text-align: left;
 }
 </style>

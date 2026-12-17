@@ -4874,8 +4874,8 @@ func TestDriveConnectEngineAndNativeWebView2HttpOnlyCapture(t *testing.T) {
 		return capturedSpecs[len(capturedSpecs)-1]
 	}
 
-	// 1. Catalog 校验：五大主力盘 + 四大扩展盘，默认开发者模式关闭，不暴露 manual_token 且禁止调用。
-	catResp, catRaw := doAPI(http.MethodGet, "/api/drives/connect/catalog", nil)
+	// 1. Catalog 校验：桌面端五大主力盘 + 七大扩展盘；所有非 S3 网盘始终暴露位于末尾的手动备选（无需开启开发者模式），且支持直接通过 manual_token 或 developer-mode 偏好读写。
+	catResp, catRaw := doAPI(http.MethodGet, "/api/drives/connect/catalog?client=desktop", nil)
 	if catResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET catalog 失败: %d %s", catResp.StatusCode, string(catRaw))
 	}
@@ -4883,29 +4883,30 @@ func TestDriveConnectEngineAndNativeWebView2HttpOnlyCapture(t *testing.T) {
 	if err := json.Unmarshal(catRaw, &catOut); err != nil {
 		t.Fatalf("解析 catalog 失败: %v", err)
 	}
-	if len(catOut.Primary) != 5 || len(catOut.Extended) != 7 || catOut.DeveloperMode {
-		t.Fatalf("catalog 梯队或默认开发者模式异常: primary=%d extended=%d dev=%v", len(catOut.Primary), len(catOut.Extended), catOut.DeveloperMode)
+	if len(catOut.Primary) != 5 || len(catOut.Extended) != 7 || catOut.DeveloperMode || catOut.ClientPlatform != "desktop" {
+		t.Fatalf("catalog 梯队、平台或默认开发者模式异常: primary=%d extended=%d dev=%v plat=%s", len(catOut.Primary), len(catOut.Extended), catOut.DeveloperMode, catOut.ClientPlatform)
 	}
 	for _, p := range append(catOut.Primary, catOut.Extended...) {
-		for _, fb := range p.FallbackMethods {
-			if fb.Method == "manual_token" {
-				t.Fatalf("默认关闭开发者模式时不应暴露 manual_token: %s", p.Driver)
-			}
+		if p.Driver == "S3" {
+			continue
+		}
+		if len(p.FallbackMethods) == 0 || p.FallbackMethods[len(p.FallbackMethods)-1].Method != "manual_token" {
+			t.Fatalf("非 S3 网盘 %s 必须将 manual_token 作为末尾备选: %+v", p.Driver, p.FallbackMethods)
 		}
 	}
-	if mResp, _ := doAPI(http.MethodPost, "/api/drives/connect/start", map[string]any{
-		"driver":   "BaiduNetdisk",
-		"method":   "manual_token",
-		"addition": map[string]any{"refresh_token": "tok-should-reject"},
-	}); mResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("未开启开发者模式时 manual_token 应被拦截返回 403，实际=%d", mResp.StatusCode)
+	if mResp, mRaw := doAPI(http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     "BaiduNetdisk",
+		"method":     "manual_token",
+		"auto_mount": false,
+		"addition": map[string]any{
+			"auth_mode": "web_cookie",
+			"bduss":     "manual-bduss-fallback-test-value-01",
+		},
+	}); mResp.StatusCode != http.StatusOK {
+		t.Fatalf("默认状态也应允许使用 manual_token 作为备选接入，实际=%d %s", mResp.StatusCode, string(mRaw))
 	}
 	if dmResp, _ := doAPI(http.MethodPost, "/api/settings/developer-mode", map[string]any{"enabled": true}); dmResp.StatusCode != http.StatusOK {
 		t.Fatalf("开启开发者模式失败: %d", dmResp.StatusCode)
-	}
-	_, dmCatRaw := doAPI(http.MethodGet, "/api/drives/connect/catalog", nil)
-	if !strings.Contains(string(dmCatRaw), `"manual_token"`) {
-		t.Fatalf("开启开发者模式后 catalog 应包含 manual_token 选项: %s", string(dmCatRaw))
 	}
 	_, _ = doAPI(http.MethodPost, "/api/settings/developer-mode", map[string]any{"enabled": false})
 

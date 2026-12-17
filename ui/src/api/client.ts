@@ -559,6 +559,16 @@ export interface AndroidHostBridge {
   hapticTick?: () => void
   openKeepAliveSettings?: (intentAction: string, vendorComponent?: string) => boolean
   openExternalUrl?: (url: string) => boolean
+  openInAppLogin?: (
+    provider: string,
+    title: string,
+    targetUrl: string,
+    deliverUrl: string,
+    ipcKey: string,
+    captureOriginsJson: string
+  ) => boolean
+  saveQRImageToGallery?: (base64DataUrl: string, filename?: string) => string
+  launchCloudApp?: (driverName: string) => boolean
   openMediaStream?: (streamUrl: string, mimeType?: string, title?: string) => boolean
   saveExportBase64?: (filename: string, mimeType: string, base64Data: string) => string
   openStoragePermissionSettings?: () => boolean
@@ -1459,8 +1469,11 @@ export const api = {
       body: JSON.stringify({ enabled })
     })
   },
-  getDriveConnectCatalog(): Promise<DriveConnectCatalogResponse> {
-    return requestJSON('/api/drives/connect/catalog')
+  getDriveConnectCatalog(clientPlatform?: 'desktop' | 'android'): Promise<DriveConnectCatalogResponse> {
+    const plat =
+      clientPlatform ||
+      (typeof window !== 'undefined' && window.RockPanAndroid ? 'android' : 'desktop')
+    return requestJSON(`/api/drives/connect/catalog?client=${encodeURIComponent(plat)}`)
   },
   startDriveConnect(body: DriveConnectStartRequest): Promise<DriveConnectSessionDTO> {
     return requestJSON('/api/drives/connect/start', {
@@ -1940,6 +1953,7 @@ export interface ProxyDetectResponse {
 export type DriveConnectMethodKey =
   | 'native_qr'
   | 'webview_scan'
+  | 'android_webview_login'
   | 'oauth_browser'
   | 'sms'
   | 'password'
@@ -1970,6 +1984,7 @@ export interface DriveConnectProviderDTO {
 }
 
 export interface DriveConnectCatalogResponse {
+  client_platform?: 'desktop' | 'android'
   primary: DriveConnectProviderDTO[]
   extended: DriveConnectProviderDTO[]
   capabilities: AuthCapabilitiesResponse
@@ -1989,6 +2004,7 @@ export interface DriveConnectStartRequest {
   auto_mount?: boolean
   letter?: string
   profile?: string
+  region?: string
   yun139_type?: string
   phone?: string
   username?: string
@@ -1998,6 +2014,7 @@ export interface DriveConnectStartRequest {
   open_browser?: boolean
   use_proxy?: boolean
   headless_qr?: boolean
+  pasted_input?: string
   addition?: Record<string, unknown>
 }
 
@@ -2012,6 +2029,9 @@ export interface DriveConnectSessionDTO {
   qr_data_url?: string
   auth_url?: string
   redirect_uri?: string
+  deliver_url?: string
+  ipc_key?: string
+  capture_origins?: string[]
   proxy_url?: string
   proxy_auto_detected?: boolean
   used_private_oauth?: boolean

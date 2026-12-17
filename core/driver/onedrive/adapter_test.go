@@ -1,9 +1,14 @@
 package onedrive
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/OpenListTeam/OpenList/v4/rockpanfacade"
@@ -73,5 +78,33 @@ func TestToRockErrMapping(t *testing.T) {
 		if !errors.Is(got, tc.want) {
 			t.Fatalf("toRockErr(%v) = %v, want %v", tc.err, got, tc.want)
 		}
+	}
+}
+
+func TestOneDriveBuildAuthorizeURLAndExchangeAuthCode(t *testing.T) {
+	verifier, challenge, err := GeneratePKCE()
+	if err != nil || verifier == "" || challenge == "" {
+		t.Fatalf("GeneratePKCE 失败: %v", err)
+	}
+	authURL := BuildAuthorizeURL("cn", "od-cid-1", "http://127.0.0.1:9000/callback", "st-1", challenge)
+	if !strings.HasPrefix(authURL, "https://login.chinacloudapi.cn/common/oauth2/v2.0/authorize?") || !strings.Contains(authURL, "code_challenge_method=S256") {
+		t.Fatalf("BuildAuthorizeURL 异常: %s", authURL)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		if !strings.Contains(body, "code=auth-1") || !strings.Contains(body, "code_verifier="+verifier) {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"at_od","refresh_token":"rt_od"}`)
+	}))
+	defer srv.Close()
+
+	tok, err := ExchangeAuthCode(context.Background(), srv.Client(), srv.URL, "", "global", "od-cid-1", "od-sec-1", "auth-1", "http://127.0.0.1:9000/callback", verifier)
+	if err != nil || tok.AccessToken != "at_od" || tok.RefreshToken != "rt_od" {
+		t.Fatalf("ExchangeAuthCode 失败: tok=%+v err=%v", tok, err)
 	}
 }

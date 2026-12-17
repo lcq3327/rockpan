@@ -76,7 +76,7 @@ func TestOAuthAppHandlersVaultSealingMaskingAndPriority(t *testing.T) {
 	restoreEmpty := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{})
 	defer restoreEmpty()
 
-	// 1. 初始列表包含 BaiduNetdisk / AliyundriveOpen / GoogleDrive 且均未配置
+	// 1. 初始列表包含 BaiduNetdisk / AliyundriveOpen / GoogleDrive / Onedrive 且均未配置
 	c1, b1 := call(http.MethodGet, "/api/settings/oauth-apps", "")
 	if c1 != http.StatusOK {
 		t.Fatalf("GET /api/settings/oauth-apps 失败: %d %s", c1, string(b1))
@@ -85,8 +85,8 @@ func TestOAuthAppHandlersVaultSealingMaskingAndPriority(t *testing.T) {
 		Apps []OAuthAppStatusDTO `json:"apps"`
 	}
 	_ = json.Unmarshal(b1, &list1)
-	if len(list1.Apps) != 3 {
-		t.Fatalf("期望返回 3 个 OAuth 应用状态，实际=%d", len(list1.Apps))
+	if len(list1.Apps) != 4 {
+		t.Fatalf("期望返回 4 个 OAuth 应用状态，实际=%d", len(list1.Apps))
 	}
 	for _, item := range list1.Apps {
 		if item.Configured || item.BuiltIn {

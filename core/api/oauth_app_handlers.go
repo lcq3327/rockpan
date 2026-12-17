@@ -14,6 +14,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/aliyundrive"
 	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/gdrive"
+	"github.com/lcq3327/rockpan/core/driver/onedrive"
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/vault"
 )
@@ -84,6 +85,7 @@ var supportedOAuthAppDrivers = []string{
 	baidu.DriverName,
 	aliyundrive.DriverName,
 	gdrive.DriverName,
+	onedrive.DriverName,
 }
 
 func normalizeOAuthAppDriver(raw string) (string, bool) {
@@ -201,6 +203,8 @@ func (s *Server) resolveOAuthAppCredentials(ctx context.Context, drvName, reqCli
 		appCfg = defaults.Baidu
 	case gdrive.DriverName:
 		appCfg = defaults.Google
+	case onedrive.DriverName:
+		appCfg = defaults.OneDrive
 	default:
 		return resolvedOAuthApp{}
 	}
@@ -241,6 +245,8 @@ func (s *Server) buildOAuthAppStatusDTO(ctx context.Context, drvName string) OAu
 		builtInCap = &caps.Baidu
 	case gdrive.DriverName:
 		builtInCap = &caps.Google
+	case onedrive.DriverName:
+		builtInCap = &caps.OneDrive
 	}
 	if builtInCap != nil && builtInCap.PrivateOAuthReady {
 		dto.BuiltIn = true
@@ -288,7 +294,7 @@ func (s *Server) handleSaveOAuthApp(w http.ResponseWriter, r *http.Request) {
 
 	drv, ok := normalizeOAuthAppDriver(req.Driver)
 	if !ok {
-		writeJSONError(w, http.StatusBadRequest, "仅支持配置百度网盘、阿里云盘或谷歌云盘的 OAuth 应用凭据")
+		writeJSONError(w, http.StatusBadRequest, "仅支持配置百度网盘、阿里云盘、谷歌云盘或 OneDrive 的 OAuth 应用凭据")
 		return
 	}
 

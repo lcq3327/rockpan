@@ -12,7 +12,21 @@
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
+    <!-- Android 11+ 包可见性声明：允许从二维码面板快捷唤起官方网盘 App 扫相册识码 -->
+    <queries>
+        <package android:name="com.baidu.netdisk" />
+        <package android:name="com.cn21.ecloud" />
+        <package android:name="com.chinamobile.mcloud" />
+        <package android:name="com.sinovatech.unicom.ui" />
+        <package android:name="com.wo.pan" />
+        <package android:name="com.quark.browser" />
+        <package android:name="com.UCMobile" />
+        <package android:name="com.alicloud.databox" />
+        <package android:name="com.xunlei.downloadprovider" />
+    </queries>
 
     <application
         android:allowBackup="false"
@@ -44,6 +58,11 @@
                     android:scheme="rockpan" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".LoginWebViewActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
+            android:exported="false" />
 
         <service
             android:name=".service.CoreKeepAliveService"

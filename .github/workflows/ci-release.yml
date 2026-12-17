@@ -232,6 +232,8 @@ jobs:
           ROCKPAN_BAIDU_CLIENT_SECRET: ${{ secrets.ROCKPAN_BAIDU_CLIENT_SECRET }}
           ROCKPAN_GOOGLE_CLIENT_ID: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_ID }}
           ROCKPAN_GOOGLE_CLIENT_SECRET: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_SECRET }}
+          ROCKPAN_ONEDRIVE_CLIENT_ID: ${{ secrets.ROCKPAN_ONEDRIVE_CLIENT_ID }}
+          ROCKPAN_ONEDRIVE_CLIENT_SECRET: ${{ secrets.ROCKPAN_ONEDRIVE_CLIENT_SECRET }}
           ROCKPAN_OAUTH_WORKER_URL: ${{ secrets.ROCKPAN_OAUTH_WORKER_URL }}
         run: |
           pnpm --dir ui install --frozen-lockfile
@@ -296,6 +298,8 @@ jobs:
           ROCKPAN_BAIDU_CLIENT_SECRET: ${{ secrets.ROCKPAN_BAIDU_CLIENT_SECRET }}
           ROCKPAN_GOOGLE_CLIENT_ID: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_ID }}
           ROCKPAN_GOOGLE_CLIENT_SECRET: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_SECRET }}
+          ROCKPAN_ONEDRIVE_CLIENT_ID: ${{ secrets.ROCKPAN_ONEDRIVE_CLIENT_ID }}
+          ROCKPAN_ONEDRIVE_CLIENT_SECRET: ${{ secrets.ROCKPAN_ONEDRIVE_CLIENT_SECRET }}
           ROCKPAN_OAUTH_WORKER_URL: ${{ secrets.ROCKPAN_OAUTH_WORKER_URL }}
         run: |
           pnpm --dir ui install --frozen-lockfile
@@ -378,6 +382,8 @@ jobs:
           ROCKPAN_BAIDU_CLIENT_SECRET: ${{ secrets.ROCKPAN_BAIDU_CLIENT_SECRET }}
           ROCKPAN_GOOGLE_CLIENT_ID: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_ID }}
           ROCKPAN_GOOGLE_CLIENT_SECRET: ${{ secrets.ROCKPAN_GOOGLE_CLIENT_SECRET }}
+          ROCKPAN_ONEDRIVE_CLIENT_ID: ${{ secrets.ROCKPAN_ONEDRIVE_CLIENT_ID }}
+          ROCKPAN_ONEDRIVE_CLIENT_SECRET: ${{ secrets.ROCKPAN_ONEDRIVE_CLIENT_SECRET }}
           ROCKPAN_OAUTH_WORKER_URL: ${{ secrets.ROCKPAN_OAUTH_WORKER_URL }}
         run: |
           pnpm --dir ui install --frozen-lockfile

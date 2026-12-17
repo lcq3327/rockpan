@@ -37,6 +37,9 @@ func TestOAuthDefaultsUninjectedAndCapabilities(t *testing.T) {
 	if caps.Google.Mode != "manual" || caps.Google.RecommendedChannel != "manual" || caps.Google.OneClickSupported {
 		t.Fatalf("未注入态 Google 能力应降级为 manual: %+v", caps.Google)
 	}
+	if caps.OneDrive.Mode != "manual" || caps.OneDrive.RecommendedChannel != "manual" || caps.OneDrive.OneClickSupported {
+		t.Fatalf("未注入态 OneDrive 能力应降级为 manual: %+v", caps.OneDrive)
+	}
 }
 
 func TestOAuthDefaultsInjectedDirectAndZeroSecretLeak(t *testing.T) {

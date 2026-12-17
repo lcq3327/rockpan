@@ -146,9 +146,10 @@ func main() {
 			fatalf("加载私有 OAuth 构建配置失败: %v", err)
 		}
 		if oauthCfg.HasAny() {
-			fmt.Printf("🔐 已启用私有 OAuth 构建期注入 (baidu=%v, google=%v, worker=%v, source=%s)\n",
+			fmt.Printf("🔐 已启用私有 OAuth 构建期注入 (baidu=%v, google=%v, onedrive=%v, worker=%v, source=%s)\n",
 				oauthCfg.BaiduClientID != "" && (oauthCfg.BaiduClientValue != "" || oauthCfg.WorkerEndpoint != ""),
 				oauthCfg.GoogleClientID != "" && (oauthCfg.GoogleClientValue != "" || oauthCfg.WorkerEndpoint != ""),
+				oauthCfg.OneDriveClientID != "" && (oauthCfg.OneDriveClientValue != "" || oauthCfg.WorkerEndpoint != ""),
 				oauthCfg.WorkerEndpoint != "",
 				oauthCfg.SourceLabel(),
 			)
@@ -250,18 +251,21 @@ func main() {
 
 // OAuthBuildConfig 承载构建期注入的私有 OAuth 凭据（严禁回显或落盘至日志与 SBOM）。
 type OAuthBuildConfig struct {
-	BaiduClientID     string
-	BaiduClientValue  string
-	GoogleClientID    string
-	GoogleClientValue string
-	WorkerEndpoint    string
-	LoadedFrom        string
+	BaiduClientID       string
+	BaiduClientValue    string
+	GoogleClientID      string
+	GoogleClientValue   string
+	OneDriveClientID    string
+	OneDriveClientValue string
+	WorkerEndpoint      string
+	LoadedFrom          string
 }
 
 // HasAny 判断是否配置了任意私有 OAuth 注入参数。
 func (c OAuthBuildConfig) HasAny() bool {
 	return c.BaiduClientID != "" || c.BaiduClientValue != "" ||
 		c.GoogleClientID != "" || c.GoogleClientValue != "" ||
+		c.OneDriveClientID != "" || c.OneDriveClientValue != "" ||
 		c.WorkerEndpoint != ""
 }
 
@@ -320,12 +324,14 @@ func LoadOAuthBuildEnv(repoRoot, explicitPath string) (OAuthBuildConfig, error) 
 	}
 
 	cfg := OAuthBuildConfig{
-		BaiduClientID:     pick("ROCKPAN_BAIDU_CLIENT_ID"),
-		BaiduClientValue:  pick("ROCKPAN_BAIDU_" + "CLIENT_SECRET"),
-		GoogleClientID:    pick("ROCKPAN_GOOGLE_CLIENT_ID"),
-		GoogleClientValue: pick("ROCKPAN_GOOGLE_" + "CLIENT_SECRET"),
-		WorkerEndpoint:    pick("ROCKPAN_OAUTH_WORKER_URL"),
-		LoadedFrom:        loadedFrom,
+		BaiduClientID:       pick("ROCKPAN_BAIDU_CLIENT_ID"),
+		BaiduClientValue:    pick("ROCKPAN_BAIDU_" + "CLIENT_SECRET"),
+		GoogleClientID:      pick("ROCKPAN_GOOGLE_CLIENT_ID"),
+		GoogleClientValue:   pick("ROCKPAN_GOOGLE_" + "CLIENT_SECRET"),
+		OneDriveClientID:    pick("ROCKPAN_ONEDRIVE_CLIENT_ID"),
+		OneDriveClientValue: pick("ROCKPAN_ONEDRIVE_" + "CLIENT_SECRET"),
+		WorkerEndpoint:      pick("ROCKPAN_OAUTH_WORKER_URL"),
+		LoadedFrom:          loadedFrom,
 	}
 
 	if err := validateOAuthBuildConfig(cfg); err != nil {
@@ -370,6 +376,8 @@ func validateOAuthBuildConfig(cfg OAuthBuildConfig) error {
 		{"ROCKPAN_BAIDU_" + "CLIENT_SECRET", cfg.BaiduClientValue},
 		{"ROCKPAN_GOOGLE_CLIENT_ID", cfg.GoogleClientID},
 		{"ROCKPAN_GOOGLE_" + "CLIENT_SECRET", cfg.GoogleClientValue},
+		{"ROCKPAN_ONEDRIVE_CLIENT_ID", cfg.OneDriveClientID},
+		{"ROCKPAN_ONEDRIVE_" + "CLIENT_SECRET", cfg.OneDriveClientValue},
 		{"ROCKPAN_OAUTH_WORKER_URL", cfg.WorkerEndpoint},
 	}
 	for _, f := range fields {
@@ -415,6 +423,8 @@ func BuildReleaseLDFlags(ver, commit, builtUTC string, oauth OAuthBuildConfig) s
 		{authPkgBase + "BaiduClient" + "Secret", oauth.BaiduClientValue},
 		{authPkgBase + "GoogleClientID", oauth.GoogleClientID},
 		{authPkgBase + "GoogleClient" + "Secret", oauth.GoogleClientValue},
+		{authPkgBase + "OneDriveClientID", oauth.OneDriveClientID},
+		{authPkgBase + "OneDriveClient" + "Secret", oauth.OneDriveClientValue},
 		{authPkgBase + "OAuthWorkerURL", oauth.WorkerEndpoint},
 	}
 	for _, inj := range injections {
@@ -427,7 +437,7 @@ func BuildReleaseLDFlags(ver, commit, builtUTC string, oauth OAuthBuildConfig) s
 
 func redactBuildSecrets(text string, oauth OAuthBuildConfig) string {
 	res := text
-	for _, sec := range []string{oauth.BaiduClientValue, oauth.GoogleClientValue, oauth.BaiduClientID, oauth.GoogleClientID} {
+	for _, sec := range []string{oauth.BaiduClientValue, oauth.GoogleClientValue, oauth.OneDriveClientValue, oauth.BaiduClientID, oauth.GoogleClientID, oauth.OneDriveClientID} {
 		if sec != "" {
 			res = strings.ReplaceAll(res, sec, "***")
 		}

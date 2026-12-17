@@ -1,0 +1,518 @@
+package io.rockpan.app
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * 安卓端受控官方网页登录容器：
+ * 1. 仅放行指定网盘的官方 HTTPS 登录域名（严格拦截 oplist.org / extscreen.com 等第三方站点与非安全协议）；
+ * 2. 通过本机 CookieManager 与受限请求头采集登录后的会话凭据（支持 HttpOnly Cookie），经随机 X-RockPan-IPC 回传 Go 核心；
+ * 3. 退出或成功后仅精准清理本次第三方捕获域的 Cookie，绝不影响 127.0.0.1 主应用会话 Cookie。
+ */
+class LoginWebViewActivity : Activity() {
+
+    private lateinit var webView: WebView
+    private lateinit var hostLabel: TextView
+    private lateinit var progressBar: ProgressBar
+
+    private var provider: String = ""
+    private var targetUrl: String = ""
+    private var deliverUrl: String = ""
+    private var ipcKey: String = ""
+    private var captureOrigins: List<String> = emptyList()
+    @Volatile
+    private var pageUrlCache: String = ""
+
+    private val netPool = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val reqHeaders = ConcurrentHashMap<String, String>()
+    private val finishedSuccessfully = AtomicBoolean(false)
+    private val postingNow = AtomicBoolean(false)
+    private var lastCookieDigest: String = ""
+    private var pollTickCount: Int = 0
+
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || finishedSuccessfully.get()) {
+                return
+            }
+            pollTickCount++
+            inspectAndDeliverAsync(force = false, responseBody = "")
+            mainHandler.postDelayed(this, POLL_INTERVAL_MS)
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        provider = intent?.getStringExtra(EXTRA_PROVIDER)?.trim().orEmpty()
+        val displayTitle = intent?.getStringExtra(EXTRA_TITLE)?.trim().orEmpty()
+        targetUrl = intent?.getStringExtra(EXTRA_TARGET_URL)?.trim().orEmpty()
+        deliverUrl = intent?.getStringExtra(EXTRA_DELIVER_URL)?.trim().orEmpty()
+        ipcKey = intent?.getStringExtra(EXTRA_IPC_KEY)?.trim().orEmpty()
+        captureOrigins = intent?.getStringArrayExtra(EXTRA_CAPTURE_ORIGINS)
+            ?.map { it.trim() }
+            ?.filter { it.startsWith("https://", ignoreCase = true) }
+            .orEmpty()
+
+        if (!isAllowedOfficialHttpsUrl(targetUrl) || !isAllowedLoopbackDeliverUrl(deliverUrl) || ipcKey.isEmpty()) {
+            setResult(RESULT_CANCELED)
+            finish()
+            return
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.WHITE)
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(Color.parseColor("#F5F6F8"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val titleView = TextView(this).apply {
+            text = if (displayTitle.isNotEmpty()) displayTitle else "官方安全网页登录"
+            setTextColor(Color.parseColor("#111827"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+
+        hostLabel = TextView(this).apply {
+            text = Uri.parse(targetUrl).host ?: targetUrl
+            setTextColor(Color.parseColor("#4B5563"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+
+        titleCol.addView(titleView)
+        titleCol.addView(hostLabel)
+
+        val closeBtn = Button(this).apply {
+            text = "关闭"
+            setTextColor(Color.parseColor("#111827"))
+            setBackgroundColor(Color.parseColor("#E5E7EB"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(14), dp(4), dp(14), dp(4))
+            setOnClickListener {
+                setResult(RESULT_CANCELED)
+                finish()
+            }
+        }
+
+        header.addView(titleCol)
+        header.addView(closeBtn)
+
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = false
+            max = 100
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(3)
+            )
+        }
+
+        webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = false
+                allowFileAccess = false
+                allowContentAccess = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            }
+            addJavascriptInterface(CaptureJsBridge(), "RockPanCaptureBridge")
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    progressBar.progress = newProgress
+                    progressBar.visibility = if (newProgress in 1..99) android.view.View.VISIBLE else android.view.View.GONE
+                }
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return false
+                    return !isAllowedOfficialHttpsUrl(uri.toString())
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (!url.isNullOrBlank() && isAllowedOfficialHttpsUrl(url)) {
+                        pageUrlCache = url
+                    }
+                    val host = runCatching { Uri.parse(url).host }.getOrNull()
+                    if (!host.isNullOrBlank()) {
+                        hostLabel.text = host
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (!url.isNullOrBlank() && isAllowedOfficialHttpsUrl(url)) {
+                        pageUrlCache = url
+                    }
+                    injectSafeCaptureHooks()
+                    inspectAndDeliverAsync(force = false, responseBody = "")
+                }
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val reqUrl = request?.url?.toString() ?: return null
+                    if (isAllowedOfficialHttpsUrl(reqUrl)) {
+                        request.requestHeaders?.forEach { (k, v) ->
+                            val low = k.lowercase()
+                            if (low == "authorization" || low == "accesstoken" || low == "access_token") {
+                                if (v.isNotBlank()) {
+                                    reqHeaders[low] = v.trim()
+                                }
+                            }
+                        }
+                    }
+                    return null
+                }
+            }
+        }
+
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+        root.addView(header)
+        root.addView(progressBar)
+        root.addView(webView)
+        setContentView(root)
+
+        webView.loadUrl(targetUrl)
+        mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(pollRunnable)
+        clearCapturedOriginCookies()
+        if (this::webView.isInitialized) {
+            webView.removeJavascriptInterface("RockPanCaptureBridge")
+            webView.destroy()
+        }
+        netPool.shutdownNow()
+        super.onDestroy()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (this::webView.isInitialized && webView.canGoBack()) {
+            webView.goBack()
+            return
+        }
+        setResult(RESULT_CANCELED)
+        super.onBackPressed()
+    }
+
+    private fun dp(v: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            v.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+    }
+
+    private fun isAllowedOfficialHttpsUrl(raw: String?): Boolean {
+        val clean = raw?.trim() ?: return false
+        val uri = runCatching { Uri.parse(clean) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("https", ignoreCase = true)) {
+            return false
+        }
+        val host = uri.host?.lowercase()?.trim().orEmpty()
+        if (host.isEmpty()) return false
+        if (host == "oplist.org" || host.endsWith(".oplist.org") ||
+            host == "extscreen.com" || host.endsWith(".extscreen.com")
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private fun isAllowedLoopbackDeliverUrl(raw: String?): Boolean {
+        val clean = raw?.trim() ?: return false
+        val uri = runCatching { Uri.parse(clean) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase().orEmpty()
+        val path = uri.path.orEmpty()
+        return uri.scheme.equals("http", ignoreCase = true) &&
+            host == "127.0.0.1" &&
+            path.startsWith("/__scan_ipc/")
+    }
+
+    private fun injectSafeCaptureHooks() {
+        if (!this::webView.isInitialized || isFinishing || isDestroyed) return
+        val script = """
+            (function(){
+              if (window.__rockpanAndroidCap) return;
+              window.__rockpanAndroidCap = true;
+              function emitBody(text) {
+                try {
+                  if (typeof text !== 'string' || text.length < 16 || text.length > 131072) return;
+                  if (text.indexOf('refresh_token') >= 0 || text.indexOf('refreshToken') >= 0 ||
+                      text.indexOf('access_token') >= 0 || text.indexOf('accessToken') >= 0 ||
+                      text.indexOf('bizExt') >= 0 || text.indexOf('authorization') >= 0) {
+                    window.RockPanCaptureBridge && window.RockPanCaptureBridge.postCapture(text, '');
+                  }
+                } catch(_) {}
+              }
+              var origSetHdr = XMLHttpRequest.prototype.setRequestHeader;
+              XMLHttpRequest.prototype.setRequestHeader = function(k, v) {
+                try {
+                  var kl = String(k || '').toLowerCase();
+                  if (kl === 'authorization' || kl === 'accesstoken') {
+                    window.RockPanCaptureBridge && window.RockPanCaptureBridge.postCapture('', k + ':' + v);
+                  }
+                } catch(_) {}
+                return origSetHdr.apply(this, arguments);
+              };
+              var origOpen = XMLHttpRequest.prototype.open;
+              XMLHttpRequest.prototype.open = function() {
+                this.addEventListener('load', function() { emitBody(this.responseText); });
+                return origOpen.apply(this, arguments);
+              };
+              if (window.fetch) {
+                var origFetch = window.fetch;
+                window.fetch = function(input, init) {
+                  return origFetch.apply(this, arguments).then(function(resp) {
+                    try {
+                      if (resp && typeof resp.clone === 'function') {
+                        resp.clone().text().then(emitBody).catch(function(){});
+                      }
+                    } catch(_) {}
+                    return resp;
+                  });
+                };
+              }
+              try {
+                for (var i = 0; i < localStorage.length; i++) {
+                  var key = localStorage.key(i) || '';
+                  if (key === 'token' || key === 'access_token' || key === 'refresh_token') {
+                    emitBody(localStorage.getItem(key) || '');
+                  }
+                }
+              } catch(_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(script, null)
+    }
+
+    private fun collectCookiesSnapshot(currentPageUrl: String): Pair<JSONArray, String> {
+        val cm = CookieManager.getInstance()
+        val urlsToCheck = LinkedHashSet<String>()
+        urlsToCheck.add(targetUrl)
+        if (isAllowedOfficialHttpsUrl(currentPageUrl)) {
+            urlsToCheck.add(currentPageUrl)
+        }
+        urlsToCheck.addAll(captureOrigins)
+
+        val seenKeys = HashSet<String>()
+        val arr = JSONArray()
+        val digestBuilder = StringBuilder()
+
+        for (u in urlsToCheck) {
+            val rawCookie = cm.getCookie(u) ?: continue
+            val domain = runCatching { Uri.parse(u).host?.lowercase().orEmpty() }.getOrDefault("")
+            for (seg in rawCookie.split(';')) {
+                val idx = seg.indexOf('=')
+                if (idx <= 0) continue
+                val name = seg.substring(0, idx).trim()
+                val valStr = seg.substring(idx + 1).trim()
+                if (name.isEmpty() || valStr.isEmpty()) continue
+                val key = "$domain|$name"
+                if (seenKeys.add(key)) {
+                    arr.put(
+                        JSONObject()
+                            .put("name", name)
+                            .put("value", valStr)
+                            .put("domain", domain)
+                    )
+                    digestBuilder.append(key).append('=').append(valStr.length).append(';')
+                }
+            }
+        }
+        digestBuilder.append('|').append(reqHeaders.size)
+        return arr to digestBuilder.toString()
+    }
+
+    private fun inspectAndDeliverAsync(force: Boolean, responseBody: String) {
+        if (finishedSuccessfully.get()) return
+        val currentPageUrl = pageUrlCache.ifEmpty { targetUrl }
+        val (cookieArr, digest) = collectCookiesSnapshot(currentPageUrl)
+        if (!force && responseBody.isEmpty() && cookieArr.length() == 0 && reqHeaders.isEmpty()) {
+            return
+        }
+        if (!force && responseBody.isEmpty() && digest == lastCookieDigest && pollTickCount % 3 != 0) {
+            return
+        }
+        lastCookieDigest = digest
+
+        val payload = JSONObject()
+            .put("native_capture", true)
+            .put("capture_source", "android_webview_cookies")
+            .put("provider", provider)
+            .put("source_url", currentPageUrl)
+            .put("cookies", cookieArr)
+
+        if (reqHeaders.isNotEmpty()) {
+            val hdrObj = JSONObject()
+            reqHeaders.forEach { (k, v) -> hdrObj.put(k, v) }
+            payload.put("request_headers", hdrObj)
+        }
+        if (responseBody.isNotEmpty()) {
+            payload.put("response_body", responseBody)
+        }
+
+        if (!postingNow.compareAndSet(false, true)) {
+            return
+        }
+
+        netPool.execute {
+            try {
+                val conn = (URL(deliverUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 5000
+                    readTimeout = 8000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    setRequestProperty("X-RockPan-IPC", ipcKey)
+                }
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                    writer.write(payload.toString())
+                }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code == HttpURLConnection.HTTP_OK && finishedSuccessfully.compareAndSet(false, true)) {
+                    mainHandler.post {
+                        setResult(RESULT_OK, Intent().putExtra(EXTRA_PROVIDER, provider))
+                        finish()
+                    }
+                }
+            } catch (_: Exception) {
+                // 等待用户继续完成页面登录操作
+            } finally {
+                postingNow.set(false)
+            }
+        }
+    }
+
+    /**
+     * 安全隔离：仅删除第三方官方登录域的 Cookie，严禁调用 removeAllCookies 误清 127.0.0.1 主会话。
+     */
+    private fun clearCapturedOriginCookies() {
+        val cm = CookieManager.getInstance()
+        val origins = LinkedHashSet<String>()
+        if (targetUrl.startsWith("https://")) origins.add(targetUrl)
+        origins.addAll(captureOrigins)
+
+        for (origin in origins) {
+            val raw = cm.getCookie(origin) ?: continue
+            val host = runCatching { Uri.parse(origin).host?.lowercase().orEmpty() }.getOrDefault("")
+            val baseDomain = extractRegistrableDomain(host)
+            for (seg in raw.split(';')) {
+                val idx = seg.indexOf('=')
+                if (idx <= 0) continue
+                val name = seg.substring(0, idx).trim()
+                if (name.isEmpty()) continue
+                cm.setCookie(origin, "$name=; Max-Age=0; path=/")
+                if (baseDomain.isNotEmpty()) {
+                    cm.setCookie(origin, "$name=; Max-Age=0; path=/; domain=.$baseDomain")
+                }
+            }
+        }
+        cm.flush()
+    }
+
+    private fun extractRegistrableDomain(host: String): String {
+        val parts = host.split('.').filter { it.isNotBlank() }
+        if (parts.size < 2) return host
+        val tail2 = parts.takeLast(2).joinToString(".")
+        return if ((tail2 == "com.cn" || tail2 == "net.cn") && parts.size >= 3) {
+            parts.takeLast(3).joinToString(".")
+        } else {
+            tail2
+        }
+    }
+
+    inner class CaptureJsBridge {
+        @JavascriptInterface
+        fun postCapture(responseBody: String?, headerLine: String?) {
+            if (!headerLine.isNullOrBlank() && headerLine.contains(":")) {
+                val parts = headerLine.split(":", limit = 2)
+                val hk = parts[0].trim().lowercase()
+                val hv = parts[1].trim()
+                if (hk.isNotEmpty() && hv.isNotEmpty()) {
+                    reqHeaders[hk] = hv
+                }
+            }
+            inspectAndDeliverAsync(force = true, responseBody = responseBody?.trim().orEmpty())
+        }
+    }
+
+    companion object {
+        const val EXTRA_PROVIDER = "provider"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_TARGET_URL = "target_url"
+        const val EXTRA_DELIVER_URL = "deliver_url"
+        const val EXTRA_IPC_KEY = "ipc_key"
+        const val EXTRA_CAPTURE_ORIGINS = "capture_origins"
+        private const val POLL_INTERVAL_MS = 1200L
+    }
+}

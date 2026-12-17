@@ -1059,3 +1059,251 @@ func TestExtendedDriversConnectS3OneDriveAndPikPak(t *testing.T) {
 		t.Fatalf("PikPak 落库凭据安全清洗异常: %+v", pkMap)
 	}
 }
+
+func TestDualPlatformCatalogPriorityAndAndroidWebViewLogin(t *testing.T) {
+	baidu.Register()
+	yun139.Register()
+	wopan.Register()
+	cloud189.Register()
+	quarkuc.Register()
+	aliyundrive.Register()
+	thunder.Register()
+	gdrive.Register()
+	onedrive.Register()
+	pikpak.Register()
+	s3.Register()
+
+	restoreEmpty := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{})
+	defer restoreEmpty()
+
+	var helperSpawned atomic.Int32
+	srv, st, v := newS803TestServer(t, func(cfg *Config) {
+		cfg.SpawnHelperFn = func(_ LoginHelperSpec) error {
+			helperSpawned.Add(1)
+			return nil
+		}
+	})
+
+	// 1. 校验 desktop vs android 双端默认连接方式矩阵。
+	_, deskRaw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/catalog?client=desktop", nil)
+	_, andRaw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/catalog?client=android", nil)
+	var deskCat, andCat DriveConnectCatalogResponse
+	_ = json.Unmarshal(deskRaw, &deskCat)
+	_ = json.Unmarshal(andRaw, &andCat)
+
+	byDriver := func(cat DriveConnectCatalogResponse) map[string]DriveConnectProviderDTO {
+		m := make(map[string]DriveConnectProviderDTO)
+		for _, p := range append(cat.Primary, cat.Extended...) {
+			m[p.Driver] = p
+		}
+		return m
+	}
+	deskMap := byDriver(deskCat)
+	andMap := byDriver(andCat)
+
+	wantDesktopPrimary := map[string]string{
+		baidu.DriverName:           "native_qr",
+		cloud189.PrimaryDriverName: "native_qr",
+		yun139.DriverName:          "webview_scan",
+		wopan.DriverName:           "native_qr",
+		gdrive.DriverName:          "oauth_browser",
+		quarkuc.QuarkDriverName:    "native_qr",
+		quarkuc.UCDriverName:       "native_qr",
+		aliyundrive.DriverName:    "native_qr",
+		thunder.DriverName:        "webview_scan",
+		onedrive.DriverName:       "oauth_browser",
+		pikpak.DriverName:         "password",
+		s3.DriverName:             "s3_config",
+	}
+	for drv, want := range wantDesktopPrimary {
+		if deskMap[drv].PrimaryMethod != want {
+			t.Fatalf("desktop %s 默认方式期望 %s，实际=%s", drv, want, deskMap[drv].PrimaryMethod)
+		}
+	}
+
+	wantAndroidPrimary := map[string]string{
+		baidu.DriverName:           "android_webview_login",
+		cloud189.PrimaryDriverName: "sms",
+		yun139.DriverName:          "sms",
+		wopan.DriverName:           "sms",
+		gdrive.DriverName:          "oauth_browser",
+		quarkuc.QuarkDriverName:    "android_webview_login",
+		quarkuc.UCDriverName:       "android_webview_login",
+		aliyundrive.DriverName:    "android_webview_login",
+		thunder.DriverName:        "password",
+		onedrive.DriverName:       "oauth_browser",
+		pikpak.DriverName:         "password",
+		s3.DriverName:             "s3_config",
+	}
+	for drv, want := range wantAndroidPrimary {
+		p := andMap[drv]
+		if p.PrimaryMethod != want {
+			t.Fatalf("android %s 默认方式期望 %s，实际=%s", drv, want, p.PrimaryMethod)
+		}
+		if p.PrimaryMethod == "webview_scan" {
+			t.Fatalf("android %s 不得使用桌面端 webview_scan", drv)
+		}
+		for _, fb := range p.FallbackMethods {
+			if fb.Method == "webview_scan" {
+				t.Fatalf("android %s 备选不应出现 webview_scan", drv)
+			}
+		}
+	}
+
+	// 2. 启动安卓百度应用内隔离网页登录，不得派生桌面子进程且应返回 IPC 凭据通道。
+	startResp, startRaw := callS803API(t, srv, http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     baidu.DriverName,
+		"method":     "android_webview_login",
+		"label":      "手机百度盘",
+		"root_dir":   "/MobileBackup",
+		"auto_mount": false,
+	})
+	if startResp.StatusCode != http.StatusOK {
+		t.Fatalf("启动 android_webview_login 失败: %d %s", startResp.StatusCode, string(startRaw))
+	}
+	if helperSpawned.Load() != 0 {
+		t.Fatalf("android_webview_login 不应派生桌面 --login-helper 子进程")
+	}
+	var startDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(startRaw, &startDTO)
+	if startDTO.DeliverURL == "" || startDTO.IPCKey == "" || len(startDTO.CaptureOrigins) == 0 {
+		t.Fatalf("android_webview_login 缺少 IPC 回传信息: %+v", startDTO)
+	}
+
+	// 3. 回传百度 Web 登录 BDUSS/STOKEN Cookie，应按 web_cookie 模式加密封存入 Vault。
+	bdussSecret := "BAIDU_WEB_BDUSS_SECRET_LONG_1234567890"
+	stokenSecret := "BAIDU_WEB_STOKEN_SECRET_654321"
+	ipcPayload, _ := json.Marshal(map[string]any{
+		"native_capture": true,
+		"provider":       baidu.DriverName,
+		"source_url":     "https://pan.baidu.com/",
+		"cookies": []map[string]any{
+			{"name": "BDUSS", "value": bdussSecret, "domain": ".baidu.com", "http_only": true},
+			{"name": "STOKEN", "value": stokenSecret, "domain": "pan.baidu.com", "http_only": true},
+		},
+	})
+	ipcReq, _ := http.NewRequest(http.MethodPost, startDTO.DeliverURL, bytes.NewReader(ipcPayload))
+	ipcReq.Header.Set("Content-Type", "application/json")
+	ipcReq.Header.Set("X-RockPan-IPC", startDTO.IPCKey)
+	ipcResp, err := (&http.Client{}).Do(ipcReq)
+	if err != nil {
+		t.Fatalf("POST android IPC 失败: %v", err)
+	}
+	_ = ipcResp.Body.Close()
+	if ipcResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST android IPC 状态码异常: %d", ipcResp.StatusCode)
+	}
+
+	pollResp, pollRaw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/"+startDTO.ConnectID+"/status", nil)
+	if pollResp.StatusCode != http.StatusOK {
+		t.Fatalf("轮询 android_webview_login 状态失败: %d %s", pollResp.StatusCode, string(pollRaw))
+	}
+	if strings.Contains(string(pollRaw), bdussSecret) || strings.Contains(string(pollRaw), stokenSecret) {
+		t.Fatalf("状态接口不得泄漏 BDUSS/STOKEN 明文: %s", string(pollRaw))
+	}
+	var pollDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(pollRaw, &pollDTO)
+	if pollDTO.State != "confirmed" || pollDTO.AccountID == "" {
+		t.Fatalf("期望确认入库，实际=%+v", pollDTO)
+	}
+	ctx := context.Background()
+	cred, _ := st.GetCredential(ctx, pollDTO.AccountID)
+	plain, err := v.OpenCredential(pollDTO.AccountID, cred.Cipher, cred.Nonce)
+	if err != nil {
+		t.Fatalf("解封百度网页会话凭据失败: %v", err)
+	}
+	var addMap map[string]any
+	_ = json.Unmarshal(plain, &addMap)
+	if addMap["auth_mode"] != "web_cookie" || addMap["bduss"] != bdussSecret || addMap["root_folder_path"] != "/MobileBackup" {
+		t.Fatalf("百度 web_cookie 入库字段异常: %+v", addMap)
+	}
+
+	// 4. 配置百度内置 Worker 时，安卓端默认切换为 oauth_browser。
+	restoreWorker := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{
+		WorkerURL: "https://worker.example.workers.dev",
+		Baidu:     auth.OAuthAppConfig{ClientID: "BD_PUB_CID_999"},
+	})
+	defer restoreWorker()
+	_, andWorkerRaw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/catalog?client=android", nil)
+	var andWorkerCat DriveConnectCatalogResponse
+	_ = json.Unmarshal(andWorkerRaw, &andWorkerCat)
+	if byDriver(andWorkerCat)[baidu.DriverName].PrimaryMethod != "oauth_browser" {
+		t.Fatalf("注入 OAuth Worker 后安卓百度应默认优先 oauth_browser，实际=%s", byDriver(andWorkerCat)[baidu.DriverName].PrimaryMethod)
+	}
+}
+
+func TestOneDriveOAuthBrowserWorkerFlow(t *testing.T) {
+	onedrive.Register()
+	ctx := context.Background()
+
+	var sawProvider atomic.Value
+	workerSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/exchange" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sawProvider.Store(body["provider"])
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"od_wk_at_ok","refresh_token":"M.R3_BL2.worker_refresh_999","expires_in":3600}`)
+	}))
+	defer workerSrv.Close()
+
+	restore := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{
+		WorkerURL: workerSrv.URL,
+		OneDrive:  auth.OAuthAppConfig{ClientID: "OD_CLIENT_ID_2026"},
+	})
+	defer restore()
+
+	srv, st, v := newS803TestServer(t, func(cfg *Config) {
+		cfg.OAuthHTTPClient = workerSrv.Client()
+	})
+
+	startResp, startRaw := callS803API(t, srv, http.MethodPost, "/api/drives/connect/start", map[string]any{
+		"driver":     onedrive.DriverName,
+		"method":     "oauth_browser",
+		"region":     "cn",
+		"root_dir":   "/WorkOD",
+		"auto_mount": false,
+	})
+	if startResp.StatusCode != http.StatusOK {
+		t.Fatalf("启动 OneDrive oauth_browser 失败: %d %s", startResp.StatusCode, string(startRaw))
+	}
+	var startDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(startRaw, &startDTO)
+	if !strings.Contains(startDTO.AuthURL, "login.chinacloudapi.cn") || startDTO.RedirectURI == "" {
+		t.Fatalf("OneDrive CN 区域授权 URL 异常: %+v", startDTO)
+	}
+
+	uParsed, err := url.Parse(startDTO.AuthURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateVal := uParsed.Query().Get("state")
+	cbResp, err := http.Get(startDTO.RedirectURI + "?code=od_auth_code_123&state=" + url.QueryEscape(stateVal))
+	if err != nil {
+		t.Fatalf("模拟回调 OneDrive 监听失败: %v", err)
+	}
+	_ = cbResp.Body.Close()
+
+	pollResp, pollRaw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/"+startDTO.ConnectID+"/status", nil)
+	if pollResp.StatusCode != http.StatusOK {
+		t.Fatalf("轮询 OneDrive OAuth 状态失败: %d %s", pollResp.StatusCode, string(pollRaw))
+	}
+	var pollDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(pollRaw, &pollDTO)
+	if pollDTO.State != "confirmed" || pollDTO.AccountID == "" {
+		t.Fatalf("OneDrive OAuth 期望 confirmed，实际=%+v", pollDTO)
+	}
+	if gotProv, _ := sawProvider.Load().(string); gotProv != "onedrive:cn" {
+		t.Fatalf("Worker 期望收到 provider=onedrive:cn，实际=%q", gotProv)
+	}
+	cred, _ := st.GetCredential(ctx, pollDTO.AccountID)
+	plain, _ := v.OpenCredential(pollDTO.AccountID, cred.Cipher, cred.Nonce)
+	var addMap map[string]any
+	_ = json.Unmarshal(plain, &addMap)
+	if addMap["region"] != "cn" || addMap["use_online_api"] != true || addMap["root_folder_path"] != "/WorkOD" {
+		t.Fatalf("OneDrive Worker 授权入库异常: %+v", addMap)
+	}
+}

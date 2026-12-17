@@ -201,6 +201,11 @@ func (s *Server) handleScanLoginStart(w http.ResponseWriter, r *http.Request) {
 		"state":       sess.state,
 		"message":     sess.message,
 	}
+	if sess.mode == "android_webview_login" {
+		resp["deliver_url"] = s.BaseURL() + "/__scan_ipc/" + sess.id
+		resp["ipc_key"] = sess.ipcKey
+		resp["capture_origins"] = NativeCaptureOrigins(sess.driverName)
+	}
 	if sess.usedPrivate {
 		resp["used_private_oauth"] = true
 	}
@@ -259,6 +264,52 @@ func (s *Server) startScanSessionInternal(ctx context.Context, req scanStartRequ
 	}
 
 	switch {
+	case req.Mode == "android_webview_login":
+		switch drvName {
+		case baidu.DriverName,
+			yun139.DriverName,
+			wopan.DriverName,
+			cloud189.PrimaryDriverName,
+			quarkuc.QuarkDriverName,
+			quarkuc.UCDriverName,
+			aliyundrive.DriverName,
+			thunder.DriverName,
+			thunder.ExpertDriverName:
+		default:
+			sess.closeResources()
+			return nil, http.StatusBadRequest, fmt.Errorf("%s 请直接使用官方浏览器授权或账号表单登录", friendlyDriverTitle(drvName))
+		}
+		if drvName == aliyundrive.DriverName {
+			resolved := s.resolveOAuthAppCredentials(ctx, aliyundrive.DriverName, req.ClientID, req.ClientSec)
+			defer resolved.Wipe()
+			if !req.UseOnlineAPI && !resolved.HasDirect() {
+				sess.closeResources()
+				return nil, http.StatusBadRequest, fmt.Errorf("请先在面板中配置阿里云盘自建应用凭据后发起登录")
+			}
+			if resolved.HasDirect() && sess.clientID == "" {
+				sess.clientID = resolved.ClientID
+				sess.clientSecBuf = append([]byte(nil), resolved.ClientSecBuf...)
+			}
+		} else if drvName == baidu.DriverName {
+			resolved := s.resolveOAuthAppCredentials(ctx, baidu.DriverName, req.ClientID, req.ClientSec)
+			defer resolved.Wipe()
+			if resolved.HasDirect() && sess.clientID == "" {
+				sess.clientID = resolved.ClientID
+				sess.clientSecBuf = append([]byte(nil), resolved.ClientSecBuf...)
+			}
+		}
+		targetURL, _ := resolveEmbeddedLoginTarget(drvName)
+		if drvName == aliyundrive.DriverName {
+			targetURL = "https://www.alipan.com/"
+		}
+		if targetURL == "" {
+			sess.closeResources()
+			return nil, http.StatusBadRequest, fmt.Errorf("未找到 %s 的官方网页登录入口", friendlyDriverTitle(drvName))
+		}
+		sess.mode = "android_webview_login"
+		sess.authURL = targetURL
+		sess.message = fmt.Sprintf("请在打开的「%s」官方页面使用手机号、短信或账号登录，完成后将自动返回", friendlyDriverTitle(drvName))
+
 	case drvName == cloud189.PrimaryDriverName && (req.Mode == "" || req.Mode == "native_qr"):
 		sess.mode = "native_qr"
 		qrSess, qrErr := cloud189.StartQRLogin(ctx, s.cfg.C189QREndpoints)
