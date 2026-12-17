@@ -306,11 +306,8 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 	}
 
 	configureDesktopHost(st)
-	winTitle := "RockPan — 统一网盘挂载客户端"
-	if ver := strings.TrimSpace(version.Current().Version); ver != "" && ver != "dev" {
-		winTitle = fmt.Sprintf("RockPan %s — 统一网盘挂载客户端", ver)
-	}
-	return runDesktopWebView(winTitle, apiSrv.LaunchURL())
+	// 清空原生顶部标题栏文字，避免与侧栏品牌图标及版本号视觉重叠；系统托盘与应用内侧栏仍保留完整版本信息。
+	return runDesktopWebView("", apiSrv.LaunchURL())
 }
 
 func runSmokeVerify(apiSrv *api.Server) error {

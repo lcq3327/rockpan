@@ -24,8 +24,7 @@ import {
 import {
   APP_RELEASE_VERSION,
   type DriveEntityDTO,
-  type QuickAccessItemDTO,
-  type XferEngineSummary
+  type QuickAccessItemDTO
 } from '../api/client'
 import { p5Api, type UnionPoolDTO } from '../api/p5'
 import { driveNodeKey, type DriveTreeController } from '../composables/useDriveTree'
@@ -46,7 +45,6 @@ const props = withDefaults(
     location: WorkspaceLocation
     tree: DriveTreeController
     activeTransfersCount?: number
-    xferSummary?: XferEngineSummary | null
     collapsed?: boolean
     drawerMode?: boolean
     drawerOpen?: boolean
@@ -58,7 +56,6 @@ const props = withDefaults(
   }>(),
   {
     activeTransfersCount: 0,
-    xferSummary: null,
     collapsed: false,
     drawerMode: false,
     drawerOpen: false,
@@ -136,18 +133,6 @@ function driveTooltip(d: DriveEntityDTO): string {
     return `${base}（未挂载本地磁盘）`
   }
   return d.letter ? `${base} (${d.letter})` : base
-}
-
-function formatCompactRate(bps?: number): string {
-  if (!bps || bps <= 0) return '0 B/s'
-  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s']
-  let idx = 0
-  let val = bps
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024
-    idx++
-  }
-  return `${val.toFixed(idx <= 1 ? 0 : 1)} ${units[idx]}`
 }
 
 function handleRootClick() {
@@ -919,21 +904,6 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
           <Lock :size="15" :stroke-width="1.6" />
         </button>
       </div>
-
-      <button
-        type="button"
-        class="rp-sidebar__speed-pill rp-tabular"
-        title="点击查看实时传输详情"
-        :aria-label="!drawerMode && collapsed ? '查看实时传输详情' : undefined"
-        @click="handleNavClick('transfers')"
-      >
-        <template v-if="drawerMode || !collapsed">
-          <span>↓ {{ formatCompactRate(xferSummary?.total_download_bps) }}</span>
-          <span class="rp-sidebar__speed-sep">·</span>
-          <span>↑ {{ formatCompactRate(xferSummary?.total_upload_bps) }}</span>
-        </template>
-        <ArrowUpDown v-else :size="15" :stroke-width="1.6" />
-      </button>
     </footer>
   </aside>
 
@@ -1650,33 +1620,6 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
-}
-
-.rp-sidebar__speed-pill {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-2);
-  min-height: 2rem;
-  padding: 0 var(--space-2);
-  border: 1px solid var(--color-separator);
-  border-radius: var(--radius-xs);
-  background-color: var(--color-bg-tertiary);
-  color: var(--color-label-secondary);
-  font-family: var(--font-mono);
-  font-size: var(--text-caption);
-  font-weight: 600;
-  cursor: pointer;
-  margin-top: 0.125rem;
-}
-
-.rp-sidebar__speed-pill:hover {
-  color: var(--color-label-primary);
-  border-color: var(--color-separator-strong);
-}
-
-.rp-sidebar__speed-sep {
-  color: var(--color-label-group);
 }
 
 .rp-sidebar__util-row {

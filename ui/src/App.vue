@@ -57,6 +57,7 @@ import RpDropZone, {
 import RpInspector from './components/RpInspector.vue'
 import RpSheet from './components/RpSheet.vue'
 import RpSidebar, { type NavKey } from './components/RpSidebar.vue'
+import RpStatusBar from './components/RpStatusBar.vue'
 import RpStatusPill, { type PillToastItem } from './components/RpStatusPill.vue'
 import RpTabBar from './components/RpTabBar.vue'
 import type { InternalDragPayload } from './components/RpVirtualFileList.vue'
@@ -242,11 +243,15 @@ const displayCommit = computed(() => {
   return c && c !== 'unknown' ? c : ''
 })
 
+const mountedDrivesCount = computed(() => drives.value.filter((d) => d.mounted).length)
+
 watch(
-  displayVersion,
-  (ver) => {
+  [displayVersion, desktopBridgeReady],
+  ([ver]) => {
     if (typeof document !== 'undefined') {
-      document.title = `RockPan ${ver} — 统一网盘挂载客户端`
+      const hasDesktop =
+        desktopBridgeReady.value || Boolean((window as Window).RockPanDesktop)
+      document.title = hasDesktop ? '' : `RockPan ${ver} — 统一网盘挂载客户端`
     }
   },
   { immediate: true }
@@ -1027,17 +1032,17 @@ onUnmounted(() => {
     />
   </div>
 
-  <!-- 主界面：桌面可展开统一目录树侧栏 / 平板抽屉 / 手机底栏 -->
-  <div v-else class="rp-shell" :class="`rp-shell--${layoutMode}`">
-    <RpSidebar
-      v-if="layoutMode !== 'phone'"
-      :active="activeNav"
-      :drives="drives"
-      :location="workspaceLocation"
-      :tree="driveTree"
-      :active-transfers-count="activeTransfersCount"
-      :xfer-summary="xferSummary"
-      :collapsed="sidebarCollapsed"
+  <!-- 主界面：桌面/平板上下结构（上：侧栏+主工作区；下：全宽全局状态栏） / 手机底栏 -->
+  <div v-else class="rp-app-frame">
+    <div class="rp-shell" :class="`rp-shell--${layoutMode}`">
+      <RpSidebar
+        v-if="layoutMode !== 'phone'"
+        :active="activeNav"
+        :drives="drives"
+        :location="workspaceLocation"
+        :tree="driveTree"
+        :active-transfers-count="activeTransfersCount"
+        :collapsed="sidebarCollapsed"
       :drawer-mode="layoutMode === 'tablet'"
       :drawer-open="drawerOpen"
       :internal-drag="internalDragState"
@@ -1685,6 +1690,27 @@ onUnmounted(() => {
         @select="selectNav"
       />
     </div>
+    </div>
+
+    <RpStatusBar
+      v-if="layoutMode !== 'phone'"
+      :xfer-summary="xferSummary"
+      :active-transfers-count="activeTransfersCount"
+      :mounted-count="mountedDrivesCount"
+      :total-drives-count="drives.length"
+      :mount-backend="preflight?.backend || ''"
+      :probe-alerts-count="probeAlerts.length"
+      :has-mount-issue="Boolean(mountIssueHint?.need_fix)"
+      :desktop-bridge-ready="desktopBridgeReady"
+      :mini-mode="miniMode"
+      :vault-protected="vaultProtected"
+      @open-transfers="selectNav('transfers')"
+      @open-alerts="handleFixAlertedDrive"
+      @open-mount-fix="selectNav('settings')"
+      @open-drives="handleSelectRoot"
+      @toggle-mini-mode="toggleMiniMode(!miniMode)"
+      @lock-vault="handleLockVault"
+    />
 
     <AddDriveSheet
       v-if="addDriveOpen"
@@ -1791,10 +1817,20 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.rp-shell {
+.rp-app-frame {
   display: flex;
+  flex-direction: column;
   height: 100vh;
   width: 100vw;
+  overflow: hidden;
+  background-color: var(--color-bg-base);
+}
+
+.rp-shell {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
   overflow: hidden;
   background-color: var(--color-bg-base);
 }
@@ -1878,7 +1914,7 @@ onUnmounted(() => {
 .rp-floating-toast {
   position: fixed;
   right: var(--space-6);
-  bottom: var(--space-8);
+  bottom: var(--space-12);
   z-index: 60;
   pointer-events: auto;
 }

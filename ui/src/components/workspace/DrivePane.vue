@@ -2103,11 +2103,10 @@ onUnmounted(() => {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-2) var(--space-3);
-  padding: var(--space-1) var(--space-3);
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--color-separator);
-  background-color: var(--color-bg-tertiary);
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-1) var(--space-2) 0;
+  border-top: 1px solid var(--color-separator);
+  background-color: transparent;
   color: var(--color-label-secondary);
   font-size: var(--text-caption);
   flex-shrink: 0;

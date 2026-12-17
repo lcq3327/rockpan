@@ -1596,9 +1596,15 @@ async function main() {
       await page.locator('.rp-root__quick-tabs button', { hasText: '快捷收藏' }).first().click()
       await page.waitForTimeout(80)
 
-      // 1. 单盘文件工作区（常态）+ 地址栏收藏切换验证
+      // 1. 单盘文件工作区（常态）+ 全局底部状态栏 + 地址栏收藏切换验证
       await page.locator('aside .rp-sidebar__drive-btn', { hasText: '工作文档' }).first().click()
       await page.waitForTimeout(150)
+      if (!(await page.locator('.rp-statusbar').first().isVisible())) {
+        throw new Error(`[${theme}] 桌面底部全局状态栏 .rp-statusbar 未渲染`)
+      }
+      if ((await page.locator('aside .rp-sidebar__speed-pill').count()) > 0) {
+        throw new Error(`[${theme}] 侧栏左下方仍残留旧网速胶囊 .rp-sidebar__speed-pill`)
+      }
       const rDrives = await runAxeAudit(page, axeContent, `${theme} / drives`)
       if (rDrives.blocking.length > 0) failures.push(rDrives)
       const favAddBtn = page.locator('button[aria-label="收藏当前目录"]').first()

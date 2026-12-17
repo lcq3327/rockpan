@@ -4,9 +4,43 @@ package main
 
 import (
 	"errors"
+	"syscall"
+	"unsafe"
 
 	webview "github.com/webview/webview_go"
 )
+
+// hideWindowCaptionTextAndIcon 通过 uxtheme SetWindowThemeAttribute 隐藏原生顶栏标题与图标，
+// 同时完整保留原生窗口边框、拖拽与最小化/最大化/关闭按钮。
+func hideWindowCaptionTextAndIcon(hwnd unsafe.Pointer) {
+	if hwnd == nil {
+		return
+	}
+	uxtheme := syscall.NewLazyDLL("uxtheme.dll")
+	proc := uxtheme.NewProc("SetWindowThemeAttribute")
+	if err := proc.Find(); err != nil {
+		return
+	}
+	type wtaOptions struct {
+		Flags uint32
+		Mask  uint32
+	}
+	const (
+		wtaNonClient    = 1
+		wtncaNoCaption  = 0x00000001
+		wtncaNoDrawIcon = 0x00000002
+	)
+	opts := wtaOptions{
+		Flags: wtncaNoCaption | wtncaNoDrawIcon,
+		Mask:  wtncaNoCaption | wtncaNoDrawIcon,
+	}
+	_, _, _ = proc.Call(
+		uintptr(hwnd),
+		uintptr(wtaNonClient),
+		uintptr(unsafe.Pointer(&opts)),
+		unsafe.Sizeof(opts),
+	)
+}
 
 func runDesktopWebView(title, targetURL string) error {
 	w := webview.New(false)
@@ -16,6 +50,7 @@ func runDesktopWebView(title, targetURL string) error {
 	defer w.Destroy()
 	w.SetTitle(title)
 	w.SetSize(1240, 760, webview.HintNone)
+	hideWindowCaptionTextAndIcon(w.Window())
 
 	tray := attachDesktopTray(w)
 	defer tray.Close()
