@@ -12,6 +12,7 @@ import {
   Smartphone
 } from 'lucide-vue-next'
 import {
+  APP_RELEASE_VERSION,
   api,
   type PreflightItem,
   type PreflightResponse,
@@ -64,10 +65,30 @@ const localProbeBusy = ref(false)
 const fixableScript = computed(() => {
   const rep = effectivePreflight.value
   if (!rep) return ''
-  return rep.items
-    .filter((i) => (i.status === 'error' || i.status === 'warn') && i.fix_powershell)
-    .map((i) => i.fix_powershell)
-    .join('\n')
+  const seen = new Set<string>()
+  const clauses: string[] = []
+  let needsWebClientRestart = false
+  for (const item of rep.items) {
+    if ((item.status !== 'error' && item.status !== 'warn') || !item.fix_powershell) continue
+    for (const raw of item.fix_powershell.split(/[;\r\n]+/)) {
+      const clause = raw.trim()
+      if (!clause) continue
+      const lower = clause.toLowerCase()
+      if (lower.includes('webclient') || lower.includes('mrxdav')) {
+        needsWebClientRestart = true
+      }
+      if (lower.includes('restart-service') && lower.includes('webclient')) {
+        continue
+      }
+      if (seen.has(lower)) continue
+      seen.add(lower)
+      clauses.push(clause)
+    }
+  }
+  if (needsWebClientRestart) {
+    clauses.push('Restart-Service -Name WebClient -Force')
+  }
+  return clauses.join('; ')
 })
 
 function mapDot(s: PreflightItem['status']): 'ok' | 'degraded' | 'error' | 'idle' {
@@ -257,14 +278,14 @@ onBeforeUnmount(() => {
       title="客户端运行版本"
       :subtitle="
         appCommit && appCommit !== 'unknown'
-          ? `当前内核与界面版本 ${appVersion || 'v2.5.0'}（提交 ${appCommit}）`
-          : `当前内核与界面版本 ${appVersion || 'v2.5.0'}`
+          ? `当前内核与界面版本 ${appVersion || APP_RELEASE_VERSION}（提交 ${appCommit}）`
+          : `当前内核与界面版本 ${appVersion || APP_RELEASE_VERSION}`
       "
       status-dot="ok"
     >
       <template #trailing>
         <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
-          {{ appVersion || 'v2.5.0' }}
+          {{ appVersion || APP_RELEASE_VERSION }}
         </span>
       </template>
     </RpRow>
@@ -306,22 +327,6 @@ onBeforeUnmount(() => {
     :empty="!effectivePreflight || effectivePreflight.items.length === 0"
     empty-text="尚未获取到系统环境体检项"
   >
-    <RpRow
-      title="客户端运行版本"
-      :subtitle="
-        appCommit && appCommit !== 'unknown'
-          ? `当前内核与界面版本 ${appVersion || 'v2.5.0'}（提交 ${appCommit}）`
-          : `当前内核与界面版本 ${appVersion || 'v2.5.0'}`
-      "
-      status-dot="ok"
-    >
-      <template #trailing>
-        <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
-          {{ appVersion || 'v2.5.0' }}
-        </span>
-      </template>
-    </RpRow>
-
     <template v-if="effectivePreflight">
       <RpRow
         v-for="item in effectivePreflight.items"

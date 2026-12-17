@@ -33,6 +33,7 @@ var lanCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 const (
 	// DefaultListenAddr 默认仅绑定本机回环 8730 端口（D-007 / D-013）。
 	DefaultListenAddr = "127.0.0.1:8730"
+	mountCapPrefix    = "/dav/"
 	relayBufSize      = 1024 * 1024 // 1 MiB 流式拷贝缓冲池，禁止整文件读入内存
 )
 
@@ -125,17 +126,19 @@ func ValidateLANListenAddr(addr string) (normalizedAddr string, bindIP netip.Add
 
 // Server 承载本机鉴权 WebDAV Class 2 服务、302/Range 智能分流、动态局域网网关与 HMAC 签名直连流旁路。
 type Server struct {
-	cfg           Config
-	bindIP        netip.Addr
-	basicUser     string
-	basicKey      string
-	hmacKey       []byte
-	sourceContent []byte
-	sourceModTime time.Time
-	davFS         *davFS
-	davHandler    *webdav.Handler
-	httpSrv       *http.Server
-	ln            net.Listener
+	cfg             Config
+	bindIP          netip.Addr
+	basicUser       string
+	basicKey        string
+	mountCap        string
+	hmacKey         []byte
+	sourceContent   []byte
+	sourceModTime   time.Time
+	davFS           *davFS
+	davHandler      *webdav.Handler
+	tokenDAVHandler *webdav.Handler
+	httpSrv         *http.Server
+	ln              net.Listener
 
 	lanMu  sync.RWMutex
 	lanSrv *Server
@@ -190,6 +193,15 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
+	var mountCap string
+	if !cfg.AllowLAN {
+		capBytes := make([]byte, 16)
+		if _, err := rand.Read(capBytes); err != nil {
+			return nil, err
+		}
+		mountCap = hex.EncodeToString(capBytes)
+	}
+
 	var srcContent []byte
 	var srcMod time.Time
 	if cfg.AllowLAN {
@@ -198,19 +210,30 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	dfs := newDAVFS(cfg.VFS, cfg.AllowLAN, cfg.PropfindRetryBaseDelay)
+	lockSys := webdav.NewMemLS()
+	var tokenHandler *webdav.Handler
+	if mountCap != "" {
+		tokenHandler = &webdav.Handler{
+			Prefix:     mountCapPrefix + mountCap,
+			FileSystem: dfs,
+			LockSystem: lockSys,
+		}
+	}
 	s := &Server{
 		cfg:           cfg,
 		bindIP:        bindIP,
 		basicUser:     user,
 		basicKey:      key,
+		mountCap:      mountCap,
 		hmacKey:       hmacKey,
 		sourceContent: srcContent,
 		sourceModTime: srcMod,
 		davFS:         dfs,
 		davHandler: &webdav.Handler{
 			FileSystem: dfs,
-			LockSystem: webdav.NewMemLS(),
+			LockSystem: lockSys,
 		},
+		tokenDAVHandler: tokenHandler,
 	}
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
@@ -381,6 +404,14 @@ func (s *Server) Credentials() (user string, key string) {
 	return s.basicUser, s.basicKey
 }
 
+// MountToken 返回本机回环网关随机生成的路径能力令牌（供 Windows 回环挂载绕开 BasicAuthLevel=1 限制；局域网模式恒为空且绝不写入日志）。
+func (s *Server) MountToken() string {
+	if s == nil || s.cfg.AllowLAN {
+		return ""
+	}
+	return s.mountCap
+}
+
 // SignStreamURL 签发带有效期的 HMAC 本机直连流 URL（D-014：供外部播放器绕开 WebClient 4GB 限制直接拖拽 >4GB 视频）。
 func (s *Server) SignStreamURL(vfsPath string, ttl time.Duration) string {
 	if ttl <= 0 {
@@ -421,18 +452,43 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. BasicAuth 常量时间鉴权。
-	u, k, ok := r.BasicAuth()
-	userOK := subtle.ConstantTimeCompare([]byte(u), []byte(s.basicUser)) == 1
-	keyOK := subtle.ConstantTimeCompare([]byte(k), []byte(s.basicKey)) == 1
-	if !ok || !userOK || !keyOK {
-		w.Header().Set("WWW-Authenticate", `Basic realm="RockPan WebDAV"`)
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
+	// 2b. 本机回环专用 WebDAV 能力令牌路径与根 OPTIONS 探测（免触发 BasicAuth 401 以绕开 Win11 家庭版 BasicAuthLevel=1 拦截）。
+	useTokenHandler := false
+	effVFSPath := r.URL.Path
+	if !s.cfg.AllowLAN && s.mountCap != "" {
+		if r.Method == http.MethodOptions && (r.URL.Path == "/" || r.URL.Path == "") {
+			w.Header().Set("Allow", "OPTIONS, LOCK, PUT, MKCOL, GET, HEAD, POST, DELETE, PROPPATCH, PROPFIND, COPY, MOVE, UNLOCK")
+			w.Header().Set("DAV", "1, 2")
+			w.Header().Set("MS-Author-Via", "DAV")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, mountCapPrefix) && s.tokenDAVHandler != nil {
+			rest := strings.TrimPrefix(r.URL.Path, mountCapPrefix)
+			cand, subPath, _ := strings.Cut(rest, "/")
+			if subtle.ConstantTimeCompare([]byte(cand), []byte(s.mountCap)) != 1 {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+			useTokenHandler = true
+			effVFSPath = normalizeReqPath("/" + subPath)
+		}
+	}
+
+	// 3. BasicAuth 常量时间鉴权（能力令牌路径已在 Step 2b 完成常量时间鉴权与 Host 隔离）。
+	if !useTokenHandler {
+		u, k, ok := r.BasicAuth()
+		userOK := subtle.ConstantTimeCompare([]byte(u), []byte(s.basicUser)) == 1
+		keyOK := subtle.ConstantTimeCompare([]byte(k), []byte(s.basicKey)) == 1
+		if !ok || !userOK || !keyOK {
+			w.Header().Set("WWW-Authenticate", `Basic realm="RockPan WebDAV"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
 	}
 
 	// 3b. 局域网模式下根目录自动暴露 AGPL-3.0 §13 虚拟文件 /SOURCE-CODE.txt（严格只读）。
-	if s.cfg.AllowLAN && isSourceCodePath(r.URL.Path) {
+	if s.cfg.AllowLAN && isSourceCodePath(effVFSPath) {
 		switch r.Method {
 		case http.MethodPut, http.MethodDelete, http.MethodPost, "MKCOL", "MOVE":
 			http.Error(w, "Forbidden: SOURCE-CODE.txt is read-only", http.StatusForbidden)
@@ -457,7 +513,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
 		ifNoneMatch := strings.TrimSpace(r.Header.Get("If-None-Match"))
 		if ifMatch != "" || ifNoneMatch != "" {
-			ent, statErr := s.cfg.VFS.Stat(r.Context(), r.URL.Path)
+			ent, statErr := s.cfg.VFS.Stat(r.Context(), effVFSPath)
 			if statErr != nil && !errors.Is(statErr, errs.ErrNotFound) {
 				http.Error(w, statErr.Error(), errs.HTTPStatus(statErr))
 				return
@@ -491,7 +547,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "PROPFIND" && s.davFS != nil {
 		depth := strings.TrimSpace(r.Header.Get("Depth"))
 		if depth == "" || depth == "0" || depth == "1" || strings.EqualFold(depth, "infinity") {
-			cleanPath := normalizeReqPath(r.URL.Path)
+			cleanPath := normalizeReqPath(effVFSPath)
 			fi, statErr := s.davFS.statCoalesced(r.Context(), cleanPath)
 			if statErr != nil {
 				if errors.Is(statErr, errs.ErrRateLimited) {
@@ -524,17 +580,21 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 6. 文件 GET / HEAD 走条件缓存校验、智能 302 或流式 1MiB 缓冲 Range 中继；目录与其他 WebDAV 方法交由 DAV Class 2 处理器。
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		ent, err := s.cfg.VFS.Stat(r.Context(), r.URL.Path)
+		ent, err := s.cfg.VFS.Stat(r.Context(), effVFSPath)
 		if err != nil {
 			http.Error(w, err.Error(), errs.HTTPStatus(err))
 			return
 		}
 		if !ent.IsDir {
-			s.serveFileContent(w, r, r.URL.Path, ent)
+			s.serveFileContent(w, r, effVFSPath, ent)
 			return
 		}
 	}
 
+	if useTokenHandler && s.tokenDAVHandler != nil {
+		s.tokenDAVHandler.ServeHTTP(w, r)
+		return
+	}
 	s.davHandler.ServeHTTP(w, r)
 }
 

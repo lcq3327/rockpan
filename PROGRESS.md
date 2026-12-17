@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：P6（V2.6 方向 B+D）5 张卡片（`P6-00`～`P6-04`）✅ 全部完工并修复 CI 竞态发布 `v2.6.1`
-- 已完成卡片与里程碑：69 张卡片（M0-01～S8-05 + V2.3/P3/P4-M1～M3 + P5 全量 + `P6-00`～`P6-04`，发布基线 `v2.6.1`）
+- 阶段：P6（V2.6 方向 B+D）5 张卡片（`P6-00`～`P6-04`）✅ 全部完工并完成 Win11 26H1 挂盘根治与版本统一升级发布 `v2.6.2`
+- 已完成卡片与里程碑：69 张卡片（M0-01～S8-05 + V2.3/P3/P4-M1～M3 + P5 全量 + `P6-00`～`P6-04`，发布基线 `v2.6.2`）
 - 待开发卡片：0
 - 进行中：无
 - 阻塞：无
@@ -153,3 +153,7 @@
 ## v2.6.1 修复云端 CI 并发竞态（DeleteTask 复活 .part 与双引擎测试争抢） ✅ 2026-12-17
 - 已完成：在 `core/xfer/engine.go` 引入 `deletingTasks` 拦截集合与 `runningEntry.deleted` 标记，杜绝 `DeleteTask(ctx, id, true)` 取消协程后在删库间隙被 `pickAndExecuteOne` / `Resume` / 网络恢复协程回写 `queued` 并复活 `.part`；修复 `core/xfer/xfer_test.go` `TestMultiChunkSpeedTierConcurrencyAndFallback` 及时关闭共享 `store` 的临时第二引擎 `eng2`，新增 15 轮并发压测 `TestDeleteTaskWithDeleteTempNeverResurrectsPartFile` 并升版至 `v2.6.1`（Android `versionCode=261`）
 - 坑：① `DeleteTask` 清空 `manualPaused` / `netPausedTasks` 并取消 `running` 后若不标记 `deletingTasks`，兄弟 worker 在 `DeleteXferTask` 落库前会把 `wasPaused` 任务误判为可恢复 `queued` 重启下载并重建 `.part`；② 同库持久化重启校验临时创建的 `eng2` 必须先显式 `Close()` 再入队后续并发测试，否则双引擎共享 SQLite 会争抢同一任务的 `.part` 重命名导致 `no such file or directory`
+
+## v2.6.2 修复 Win11 家庭版 26H1 WebClient 挂盘故障、引入回环能力令牌与真 WinFsp 构建及版本统一治理 ✅ 2026-12-17
+- 已完成：在 `core/gw/server.go` 新增仅限回环的随机 128-bit WebDAV 能力令牌路径 `/dav/<token>/...` 与无状态 `OPTIONS /` 探测以彻底绕开 Win11 `BasicAuthLevel=1` 门槛；重构 `core/platform/windows/{manager,volume_label,winfsp_host_*}.go` 精准区分 WebClient 缺失/禁用/`MRxDAV`/代理冲突/未重启 7 类错误并补全 `Restart-Service -Name WebClient -Force` 去重脚本，同时以 `rawRemotes` 隔离令牌不回显 `RemoteUNC` 且真实校验 `-tags winfsp`（配合 `.github/workflows/ci-release.yml` 安装 WinFsp SDK 与 `tools/release --require-winfsp`）；收敛前端 `APP_RELEASE_VERSION` 单一真相源、清理 `SettingsDiagnosticsPanel.vue` 重复版本行与 `'v2.5.0'` 残留并全端升级发版 `v2.6.2`（`versionCode=262`）
+- 坑：① Windows `WebClient` 仅在服务启动时读取一次 `BasicAuthLevel` 等参数，运行中改注册表只跑 `Start-Service` 是空操作，所有修改脚本末尾必须合并去重一次 `Restart-Service -Name WebClient -Force`；② 桌面端因 WebView2 启用 `CGO_ENABLED=1`，`cgofuse` 会从纯 Go DLL 加载切入需 `fuse.h` 的 `host_cgo.go`，若未传入 `-tags winfsp` 即会静默回退 `winfsp_host_cgo_fallback.go`，不可仅凭本机存在 `winfsp-x64.dll` 误报 `WinFspInstalled=true`

@@ -21,7 +21,12 @@ import {
   Star,
   X
 } from 'lucide-vue-next'
-import type { DriveEntityDTO, QuickAccessItemDTO, XferEngineSummary } from '../api/client'
+import {
+  APP_RELEASE_VERSION,
+  type DriveEntityDTO,
+  type QuickAccessItemDTO,
+  type XferEngineSummary
+} from '../api/client'
 import { p5Api, type UnionPoolDTO } from '../api/p5'
 import { driveNodeKey, type DriveTreeController } from '../composables/useDriveTree'
 import { ROCKPAN_DRAG_MIME } from '../composables/useFileOperations'
@@ -60,7 +65,7 @@ const props = withDefaults(
     internalDrag: null,
     favorites: () => [],
     vaultProtected: false,
-    appVersion: 'v2.6.1',
+    appVersion: APP_RELEASE_VERSION,
     appCommit: ''
   }
 )

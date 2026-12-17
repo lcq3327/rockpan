@@ -142,6 +142,11 @@ func fillFuseStat(dst *fuse.Stat_t, src NativeAttr) {
 	}
 }
 
+// winfspCompiledIn 返回当前二进制是否已真正编入 WinFsp 运行后端。
+func winfspCompiledIn() bool {
+	return true
+}
+
 // startWinFspMount 在确认本机 winfsp-x64.dll 存在后启动 cgofuse.FileSystemHost 挂载本地盘符。
 func startWinFspMount(ctx context.Context, letter string, req platform.MountRequest) (func() error, error) {
 	// 安全红线：cgofuse 在缺少 winfsp DLL 时调用 Mount 会直接 ExitProcess，必须先由只读探测确认 DLL 存在！

@@ -237,3 +237,181 @@ func TestSSRFRedirectValidation(t *testing.T) {
 		t.Fatalf("合法公网 HTTPS CDN 直链不应被拦截: %v", err)
 	}
 }
+
+func TestGatewayLoopbackCapabilityTokenMountPathAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	v := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	fake := fakedriver.New("acc-cap", "139Yun", nil)
+
+	payload := []byte("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+	_ = fake.Put(ctx, "/", "sample.bin", bytes.NewReader(payload), int64(len(payload)), time.Now())
+
+	if err := v.Mount(store.Mount{
+		ID:        "m-cap",
+		AccountID: "acc-cap",
+		VFSPath:   "/yun139",
+		Profile:   "stream",
+	}, fake); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		VFS:        v,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	tok := srv.MountToken()
+	if len(tok) != 32 {
+		t.Fatalf("回环模式期望生成 32 位 hex 能力令牌，实际=%q", tok)
+	}
+
+	cli := &http.Client{Timeout: 10 * time.Second}
+	tokBase := srv.BaseURL() + "/dav/" + tok
+
+	// 1. 回环无鉴权 OPTIONS / 应放行并返回 DAV 头。
+	optReq, _ := http.NewRequest(http.MethodOptions, srv.BaseURL()+"/", nil)
+	optResp, err := cli.Do(optReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = optResp.Body.Close()
+	if optResp.StatusCode != http.StatusOK || !strings.Contains(optResp.Header.Get("DAV"), "2") || optResp.Header.Get("MS-Author-Via") != "DAV" {
+		t.Fatalf("OPTIONS / 探测响应异常: status=%d hdr=%v", optResp.StatusCode, optResp.Header)
+	}
+
+	// 2. 无 BasicAuth 访问 /dav/<tok>/yun139/ 完成 PROPFIND Depth:1、206 Range、PUT/LOCK/UNLOCK 与 MOVE。
+	pfReq, _ := http.NewRequest("PROPFIND", tokBase+"/yun139/", nil)
+	pfReq.Header.Set("Depth", "1")
+	pfResp, err := cli.Do(pfReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pfBody, _ := io.ReadAll(pfResp.Body)
+	_ = pfResp.Body.Close()
+	if pfResp.StatusCode != http.StatusMultiStatus {
+		t.Fatalf("能力令牌 PROPFIND 期望 207，实际=%d body=%s", pfResp.StatusCode, string(pfBody))
+	}
+	if !strings.Contains(string(pfBody), "/dav/"+tok+"/yun139/") {
+		t.Fatalf("PROPFIND <D:href> 未保留 /dav/<tok> 前缀: %s", string(pfBody))
+	}
+
+	rngReq, _ := http.NewRequest(http.MethodGet, tokBase+"/yun139/sample.bin", nil)
+	rngReq.Header.Set("Range", "bytes=10-35")
+	rngResp, err := cli.Do(rngReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rngBody, _ := io.ReadAll(rngResp.Body)
+	_ = rngResp.Body.Close()
+	if rngResp.StatusCode != http.StatusPartialContent || !bytes.Equal(rngBody, payload[10:36]) {
+		t.Fatalf("能力令牌 206 Range 异常: status=%d body=%q", rngResp.StatusCode, string(rngBody))
+	}
+
+	putReq, _ := http.NewRequest(http.MethodPut, tokBase+"/yun139/draft.txt", strings.NewReader("v1-draft"))
+	putResp, err := cli.Do(putReq)
+	if err != nil || putResp.StatusCode >= 300 {
+		t.Fatalf("能力令牌 PUT 失败: err=%v resp=%v", err, putResp)
+	}
+	_ = putResp.Body.Close()
+
+	lockXML := `<?xml version="1.0" encoding="utf-8" ?><D:lockinfo xmlns:D='DAV:'><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner><D:href>Win</D:href></D:owner></D:lockinfo>`
+	lockReq, _ := http.NewRequest("LOCK", tokBase+"/yun139/draft.txt", strings.NewReader(lockXML))
+	lockReq.Header.Set("Timeout", "Second-60")
+	lockResp, err := cli.Do(lockReq)
+	if err != nil || lockResp.StatusCode != http.StatusOK {
+		t.Fatalf("能力令牌 LOCK 失败: err=%v resp=%v", err, lockResp)
+	}
+	_ = lockResp.Body.Close()
+	lockTok := lockResp.Header.Get("Lock-Token")
+
+	unlockReq, _ := http.NewRequest("UNLOCK", tokBase+"/yun139/draft.txt", nil)
+	unlockReq.Header.Set("Lock-Token", lockTok)
+	unlockResp, err := cli.Do(unlockReq)
+	if err != nil || unlockResp.StatusCode >= 300 {
+		t.Fatalf("能力令牌 UNLOCK 失败: err=%v resp=%v", err, unlockResp)
+	}
+	_ = unlockResp.Body.Close()
+
+	moveReq, _ := http.NewRequest("MOVE", tokBase+"/yun139/draft.txt", nil)
+	moveReq.Header.Set("Destination", tokBase+"/yun139/final.txt")
+	moveResp, err := cli.Do(moveReq)
+	if err != nil || moveResp.StatusCode >= 300 {
+		t.Fatalf("能力令牌 MOVE 失败: err=%v resp=%v", err, moveResp)
+	}
+	_ = moveResp.Body.Close()
+
+	getMovedReq, _ := http.NewRequest(http.MethodGet, tokBase+"/yun139/final.txt", nil)
+	getMovedResp, err := cli.Do(getMovedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	movedBody, _ := io.ReadAll(getMovedResp.Body)
+	_ = getMovedResp.Body.Close()
+	if string(movedBody) != "v1-draft" {
+		t.Fatalf("能力令牌 MOVE 后读取内容异常: got=%q", string(movedBody))
+	}
+
+	// 3. 错误令牌返 403 且禁止带 WWW-Authenticate；非回环 Host 携正确令牌仍返 403；普通路径无鉴权仍返 401。
+	badTokResp, err := cli.Get(srv.BaseURL() + "/dav/badtoken000000000000000000000000/yun139/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badTokResp.Body.Close()
+	if badTokResp.StatusCode != http.StatusForbidden || badTokResp.Header.Get("WWW-Authenticate") != "" {
+		t.Fatalf("错误令牌期望 403 且无 Basic 质询，实际 status=%d auth=%q", badTokResp.StatusCode, badTokResp.Header.Get("WWW-Authenticate"))
+	}
+
+	rebindReq, _ := http.NewRequest(http.MethodGet, tokBase+"/yun139/sample.bin", nil)
+	rebindReq.Host = "evil.attacker.example:8730"
+	rebindResp, err := cli.Do(rebindReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rebindResp.Body.Close()
+	if rebindResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("非回环 Host 携令牌期望 403，实际=%d", rebindResp.StatusCode)
+	}
+
+	unauthResp, err := cli.Get(srv.BaseURL() + "/yun139/sample.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("普通路径无鉴权期望 401，实际=%d", unauthResp.StatusCode)
+	}
+
+	// 4. 局域网模式禁用能力令牌且 /dav/... 强制走 BasicAuth (401)。
+	lanSrv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		AllowLAN:   true,
+		BasicUser:  "lanuser",
+		BasicKey:   "StrongLANSecret2026!",
+		VFS:        v,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lanSrv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer lanSrv.Close(ctx)
+	if lanSrv.MountToken() != "" {
+		t.Fatalf("局域网模式禁止生成 MountToken，实际=%q", lanSrv.MountToken())
+	}
+	lanResp, err := cli.Get(lanSrv.BaseURL() + "/dav/" + tok + "/yun139/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = lanResp.Body.Close()
+	if lanResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("局域网模式 /dav/... 期望强制 BasicAuth 401，实际=%d", lanResp.StatusCode)
+	}
+}

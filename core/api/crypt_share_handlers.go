@@ -446,6 +446,7 @@ func (s *Server) activateTempShareMount(ctx context.Context, meta share.TempShar
 			VFSPath:          meta.VFSPath,
 			Username:         user,
 			AuthKey:          key,
+			MountToken:       s.cfg.Gateway.MountToken(),
 			ReadOnly:         true,
 			PreferredBackend: platform.BackendAuto,
 			VolumeName:       "RockPan-Share",

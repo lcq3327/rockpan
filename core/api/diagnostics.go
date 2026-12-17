@@ -142,6 +142,7 @@ func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
 		"ready":               preflightRep.Ready,
 		"backend":             preflightRep.Backend,
 		"winfsp_installed":    preflightRep.WinFspInstalled,
+		"winfsp_compiled":     preflightRep.WinFspCompiled,
 		"is_elevated":         preflightRep.IsElevated,
 		"items":               preflightRep.Items,
 		"gateway_addr":        gwAddr,

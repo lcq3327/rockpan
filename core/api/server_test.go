@@ -5398,3 +5398,32 @@ func TestVersionMetadataExposedInVaultAndPreflight(t *testing.T) {
 	}
 }
 
+func TestBuildMountIssueHintDeduplicatesRestartService(t *testing.T) {
+	hint := buildMountIssueHint(platform.PreflightReport{
+		OS:              "windows",
+		Ready:           false,
+		WinFspInstalled: false,
+		Items: []platform.PreflightItem{
+			{
+				Key:           "webclient_service",
+				Status:        platform.StatusErr,
+				FixPowerShell: `Set-Service -Name WebClient -StartupType Manual; Restart-Service -Name WebClient -Force`,
+			},
+			{
+				Key:           "mrxdav_driver",
+				Status:        platform.StatusErr,
+				FixPowerShell: `Set-Service -Name MRxDAV -StartupType Manual; Start-Service -Name MRxDAV; Restart-Service -Name WebClient -Force`,
+			},
+		},
+	})
+	if hint == nil || !hint.NeedFix {
+		t.Fatalf("expected non-nil NeedFix hint, got %+v", hint)
+	}
+	if cnt := strings.Count(hint.FixPowerShell, "Restart-Service -Name WebClient -Force"); cnt != 1 {
+		t.Fatalf("expected Restart-Service exactly once, got %d in %q", cnt, hint.FixPowerShell)
+	}
+	if !strings.HasSuffix(hint.FixPowerShell, "Restart-Service -Name WebClient -Force") {
+		t.Fatalf("expected Restart-Service at end of merged script, got %q", hint.FixPowerShell)
+	}
+}
+

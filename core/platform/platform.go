@@ -45,6 +45,7 @@ type PreflightReport struct {
 	Ready           bool            `json:"ready"`
 	Backend         string          `json:"backend"`
 	WinFspInstalled bool            `json:"winfsp_installed"`
+	WinFspCompiled  bool            `json:"winfsp_compiled,omitempty"`
 	FUSEReady       bool            `json:"fuse_ready,omitempty"`
 	IsElevated      bool            `json:"is_elevated"`
 	Items           []PreflightItem `json:"items"`
@@ -59,6 +60,7 @@ type MountRequest struct {
 	VFSPath          string // 例如 "/baidu" 或 "/"
 	Username         string
 	AuthKey          string
+	MountToken       string // 本机回环网关随机能力令牌（空串时回退 BasicAuth）
 	ReadOnly         bool
 	PreferredBackend string   // "auto"（默认）| "winfsp" | "fuse" | "webdav"
 	VolumeName       string   // 可选卷标名

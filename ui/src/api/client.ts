@@ -1,6 +1,6 @@
 // 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
 
-export const APP_RELEASE_VERSION = 'v2.6.1'
+export const APP_RELEASE_VERSION = 'v2.6.2'
 
 export interface PreflightItem {
   key: string
@@ -17,6 +17,7 @@ export interface PreflightResponse {
   ready: boolean
   backend: string
   winfsp_installed: boolean
+  winfsp_compiled?: boolean
   is_elevated: boolean
   items: PreflightItem[]
   gateway_addr: string

@@ -9,6 +9,11 @@ import (
 	"github.com/lcq3327/rockpan/core/platform"
 )
 
+// winfspCompiledIn 返回当前二进制是否已真正编入 WinFsp 运行后端（当前为 cgo 无 SDK 桩构建）。
+func winfspCompiledIn() bool {
+	return false
+}
+
 // startWinFspMount 在未启用 `-tags winfsp`（构建机无 WinFsp C SDK 头文件）的 cgo 构建下返回可识别错误，
 // 由 Manager.Mount 在 auto 模式下无缝回退至内置 DAV Class 2 + WNet 盘符后端。
 func startWinFspMount(_ context.Context, _ string, _ platform.MountRequest) (func() error, error) {

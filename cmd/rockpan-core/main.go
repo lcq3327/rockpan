@@ -486,6 +486,7 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 			VFSPath:    "/",
 			Username:   gwUser,
 			AuthKey:    gwKey,
+			MountToken: gwSrv.MountToken(),
 			ReadOnly:   cfg.MountRO,
 			VolumeName: "RockPan",
 			VFS:        vfsInst,

@@ -439,6 +439,40 @@ func (s *Server) inspectMountIssueHint(ctx context.Context) *MountIssueHintDTO {
 	return buildMountIssueHint(rep)
 }
 
+func mergePowerShellFixClauses(rawList []string) string {
+	seen := make(map[string]bool)
+	clauses := make([]string, 0, len(rawList)+1)
+	needsWebClientRestart := false
+	hasServiceRestart := false
+
+	const restartClause = "Restart-Service -Name WebClient -Force"
+
+	for _, raw := range rawList {
+		for _, part := range strings.Split(raw, ";") {
+			c := strings.TrimSpace(part)
+			if c == "" {
+				continue
+			}
+			lower := strings.ToLower(c)
+			if strings.Contains(lower, "restart-service") && strings.Contains(lower, "webclient") {
+				hasServiceRestart = true
+				continue
+			}
+			if strings.Contains(lower, "webclient") || strings.Contains(lower, "mrxdav") {
+				needsWebClientRestart = true
+			}
+			if !seen[lower] {
+				seen[lower] = true
+				clauses = append(clauses, c)
+			}
+		}
+	}
+	if needsWebClientRestart || hasServiceRestart {
+		clauses = append(clauses, restartClause)
+	}
+	return strings.Join(clauses, "; ")
+}
+
 func buildMountIssueHint(rep platform.PreflightReport) *MountIssueHintDTO {
 	if rep.WinFspInstalled || rep.Ready {
 		return nil
@@ -457,7 +491,7 @@ func buildMountIssueHint(rep platform.PreflightReport) *MountIssueHintDTO {
 		NeedFix:       true,
 		Title:         "本机盘符挂载环境需要一次性修复",
 		Summary:       "未检测到 WinFsp 且系统 WebClient 注册表或服务存在拦截项，请在管理员 PowerShell 运行修复命令或安装 WinFsp 后重试。",
-		FixPowerShell: strings.Join(cmds, "; "),
+		FixPowerShell: mergePowerShellFixClauses(cmds),
 		Items:         errItems,
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -90,6 +91,7 @@ func TestLiveDriveMountReadAndUnmount(t *testing.T) {
 	defer srv.Close(ctx)
 
 	user, key := srv.Credentials()
+	mountTok := srv.MountToken()
 	act, err := mgr.Mount(ctx, platform.MountRequest{
 		MountID:    "m-win",
 		Letter:     letter,
@@ -97,14 +99,19 @@ func TestLiveDriveMountReadAndUnmount(t *testing.T) {
 		VFSPath:    "/yun139",
 		Username:   user,
 		AuthKey:    key,
+		MountToken: mountTok,
 	})
 	if err != nil {
-		// 若宿主机 WebClient 服务尚未由管理员首次启动，记录原因并跳过硬挂接断言。
+		// 若宿主机 WebClient 服务尚未由管理员首次启动或被策略拦截，记录原因并跳过实机挂载断言。
 		t.Skipf("宿主机 WNet 盘符映射未唤醒 WebClient 服务（%v）", err)
 	}
 	defer func() {
 		_ = mgr.UnmountAll(ctx)
 	}()
+	if mountTok != "" && strings.Contains(act.RemoteUNC, mountTok) {
+		t.Fatalf("ActiveMount.RemoteUNC 绝不应包含能力令牌: %q", act.RemoteUNC)
+	}
+	_ = mgr.RenameVolume(ctx, act.Letter, "能力令牌测试盘")
 
 	t.Logf("已成功挂载盘符 %s -> %s", act.Letter, act.RemoteUNC)
 
@@ -275,5 +282,175 @@ func TestWinFspFS64BitLargeOffsetAndWriteOps(t *testing.T) {
 		if !errors.Is(mErr, errs.ErrNotSupported) {
 			t.Fatalf("未装 WinFsp 时显式指定 BackendWinFsp 应返回 ErrNotSupported，实际: %v", mErr)
 		}
+	}
+}
+
+func TestTokenWebDAVTargetsAndWNetDiagnosisBranches(t *testing.T) {
+	uncRoot, httpRoot, err := buildTokenWebDAVTargets("http://127.0.0.1:8730", "tok0123456789", "/")
+	if err != nil {
+		t.Fatalf("buildTokenWebDAVTargets(root) failed: %v", err)
+	}
+	if httpRoot != "http://127.0.0.1:8730/dav/tok0123456789/" || uncRoot != `\\127.0.0.1@8730\DavWWWRoot\dav\tok0123456789` {
+		t.Fatalf("unexpected root token targets: http=%q unc=%q", httpRoot, uncRoot)
+	}
+
+	uncSub, httpSub, err := buildTokenWebDAVTargets("http://127.0.0.1:8730", "tok0123456789", "/yun139")
+	if err != nil {
+		t.Fatalf("buildTokenWebDAVTargets(sub) failed: %v", err)
+	}
+	if httpSub != "http://127.0.0.1:8730/dav/tok0123456789/yun139" || uncSub != `\\127.0.0.1@8730\DavWWWRoot\dav\tok0123456789\yun139` {
+		t.Fatalf("unexpected sub token targets: http=%q unc=%q", httpSub, uncSub)
+	}
+
+	if hasLoopbackProxyConflict(false, "127.0.0.1:7890", "") {
+		t.Fatal("disabled proxy must not report conflict")
+	}
+	if hasLoopbackProxyConflict(true, "127.0.0.1:7890", "localhost;<local>") {
+		t.Fatal("proxy override with <local> must not report conflict")
+	}
+	if hasLoopbackProxyConflict(true, "127.0.0.1:7890", "127.0.0.1;10.*") {
+		t.Fatal("proxy override with 127.0.0.1 must not report conflict")
+	}
+	if !hasLoopbackProxyConflict(true, "127.0.0.1:7890", "*.internal") {
+		t.Fatal("expected loopback proxy conflict when neither <local> nor 127.0.0.1 is bypassed")
+	}
+
+	err67 := syscall.Errno(errorBadNetName)
+	err1203 := syscall.Errno(errorNoNetOrBadPath)
+	cases := []struct {
+		name     string
+		httpErr  error
+		uncErr   error
+		snap     wnetDiagSnapshot
+		wantIs   error
+		wantSub  string
+	}{
+		{
+			name:    "letter_in_use",
+			httpErr: syscall.Errno(errorAlreadyAssigned),
+			wantIs:  errs.ErrAlreadyExists,
+			wantSub: "已被占用",
+		},
+		{
+			name:    "webclient_missing",
+			httpErr: err1203,
+			uncErr:  err67,
+			snap:    wnetDiagSnapshot{WebClientExists: false},
+			wantIs:  errs.ErrNetwork,
+			wantSub: "未检测到 WebClient 服务",
+		},
+		{
+			name:    "webclient_disabled",
+			httpErr: err1203,
+			uncErr:  err67,
+			snap:    wnetDiagSnapshot{WebClientExists: true, WebClientStartType: 4},
+			wantIs:  errs.ErrNetwork,
+			wantSub: "Set-Service -Name WebClient -StartupType Manual",
+		},
+		{
+			name:    "mrxdav_disabled",
+			httpErr: err1203,
+			uncErr:  err67,
+			snap:    wnetDiagSnapshot{WebClientExists: true, WebClientStartType: 3, MRxDAVExists: true, MRxDAVStartType: 4},
+			wantIs:  errs.ErrNetwork,
+			wantSub: "MRxDAV",
+		},
+		{
+			name:    "webclient_stopped",
+			httpErr: err67,
+			uncErr:  err67,
+			snap:    wnetDiagSnapshot{WebClientExists: true, WebClientStartType: 3, WebClientRunning: false},
+			wantIs:  errs.ErrNetwork,
+			wantSub: "Start-Service -Name WebClient",
+		},
+		{
+			name:    "proxy_conflict",
+			httpErr: err67,
+			uncErr:  err67,
+			snap:    wnetDiagSnapshot{WebClientExists: true, WebClientRunning: true, ProxyLoopbackConflict: true, ProxyServer: "127.0.0.1:7890"},
+			wantIs:  errs.ErrNetwork,
+			wantSub: "系统代理",
+		},
+		{
+			name:    "basic_auth_level_without_cap_token",
+			httpErr: err67,
+			uncErr:  err67,
+			snap:    wnetDiagSnapshot{WebClientExists: true, WebClientRunning: true, BasicAuthOK: true, BasicAuthLevel: 1, UsedCapabilityToken: false},
+			wantIs:  errs.ErrNetwork,
+			wantSub: "Restart-Service -Name WebClient -Force",
+		},
+		{
+			name:    "running_with_cap_token_restart_or_winfsp",
+			httpErr: err1203,
+			uncErr:  err67,
+			snap:    wnetDiagSnapshot{WebClientExists: true, WebClientRunning: true, BasicAuthOK: true, BasicAuthLevel: 1, UsedCapabilityToken: true},
+			wantIs:  errs.ErrNetwork,
+			wantSub: "Restart-Service -Name WebClient -Force",
+		},
+	}
+
+	for _, tc := range cases {
+		got := diagnoseWNetError("R:", tc.httpErr, tc.uncErr, tc.snap)
+		if !errors.Is(got, tc.wantIs) {
+			t.Fatalf("%s: expected errors.Is(%v), got %v", tc.name, tc.wantIs, got)
+		}
+		if !strings.Contains(got.Error(), tc.wantSub) {
+			t.Fatalf("%s: expected error to contain %q, got %q", tc.name, tc.wantSub, got.Error())
+		}
+	}
+}
+
+func TestPreflightReportWinFspHonestyAndBasicAuthInfo(t *testing.T) {
+	// 1. 本机装有 DLL 但未带 -tags winfsp 编译时，WinFspInstalled 必须为 false，且给出诚实警告。
+	repStub := buildPreflightReport(false, true, `C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll`, false, preflightEnvSnapshot{
+		WebClientExists:    true,
+		WebClientRunning:   true,
+		WebClientStartType: 3,
+		BasicAuthOK:        true,
+		BasicAuthLevel:     1,
+	})
+	if repStub.WinFspInstalled || repStub.WinFspCompiled {
+		t.Fatalf("未编入 WinFsp 时绝不可宣称 WinFspInstalled=true: %+v", repStub)
+	}
+	if !repStub.Ready {
+		t.Fatalf("能力令牌已免除 BasicAuthLevel=2 硬门槛，WebClient 正常时应 Ready=true: %+v", repStub)
+	}
+	var foundBasic, foundWinFsp bool
+	for _, it := range repStub.Items {
+		if it.Key == "basic_auth_level" {
+			foundBasic = true
+			if it.Status != platform.StatusInfo || !strings.Contains(it.FixPowerShell, "Restart-Service -Name WebClient -Force") {
+				t.Fatalf("basic_auth_level 预期 StatusInfo 且含 Restart-Service，实际=%+v", it)
+			}
+		}
+		if it.Key == "winfsp_optional" {
+			foundWinFsp = true
+			if it.Status != platform.StatusWarn {
+				t.Fatalf("未编译 WinFsp 但检测到 DLL 时应 Warn，实际=%+v", it)
+			}
+		}
+	}
+	if !foundBasic || !foundWinFsp {
+		t.Fatalf("预检项缺少 basic_auth_level 或 winfsp_optional: %+v", repStub.Items)
+	}
+
+	// 2. 真实编入 WinFsp 且装有 DLL 时，即使系统缺失 WebClient，整体也应 Ready=true。
+	repWF := buildPreflightReport(false, true, `C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll`, true, preflightEnvSnapshot{
+		WebClientExists: false,
+	})
+	if !repWF.WinFspInstalled || !repWF.WinFspCompiled || !repWF.Ready || repWF.Backend != "winfsp+webdav" {
+		t.Fatalf("WinFsp 就绪报告异常: %+v", repWF)
+	}
+
+	// 3. 系统缺失 WebClient 且未编入 WinFsp 时，Ready=false。
+	repMiss := buildPreflightReport(false, false, "", false, preflightEnvSnapshot{
+		WebClientExists:       false,
+		MRxDAVExists:          true,
+		MRxDAVStartType:       4,
+		ProxyLoopbackConflict: true,
+		ProxyServer:           "127.0.0.1:7890",
+	})
+	if repMiss.Ready {
+		t.Fatalf("缺失 WebClient 与 WinFsp 时 Ready 必须为 false: %+v", repMiss)
 	}
 }

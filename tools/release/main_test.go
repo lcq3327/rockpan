@@ -293,7 +293,29 @@ func TestValidateSemverTagAndRepoVersion(t *testing.T) {
 	if err := ValidateRepoReleaseVersion(fakeRepo, "v2.5.0"); err != nil {
 		t.Fatalf("一致的版本号应通过校验: %v", err)
 	}
+	gotResolved, rErr := ResolveRepoReleaseVersion(fakeRepo)
+	if rErr != nil || gotResolved != "v2.5.0" {
+		t.Fatalf("ResolveRepoReleaseVersion 期望 v2.5.0，实际 got=%q err=%v", gotResolved, rErr)
+	}
 	if err := ValidateRepoReleaseVersion(fakeRepo, "v2.5.1"); err == nil {
 		t.Fatalf("UI/Android 版本不一致时必须报错拦截")
+	}
+
+	_ = os.WriteFile(filepath.Join(fakeRepo, "android", "app", "build.gradle.kts"), []byte("android {\n  defaultConfig {\n    versionCode = 251\n    versionName = \"2.5.0\"\n  }\n}\n"), 0o644)
+	if err := ValidateRepoReleaseVersion(fakeRepo, "v2.5.0"); err == nil {
+		t.Fatalf("Android versionCode 与 versionName 不匹配时必须报错拦截")
+	}
+
+	sdkDir := filepath.Join(t.TempDir(), "WinFsp", "inc", "fuse")
+	_ = os.MkdirAll(sdkDir, 0o755)
+	_ = os.WriteFile(filepath.Join(sdkDir, "fuse.h"), []byte("/* mock fuse.h */\n"), 0o644)
+	if gotInc := detectWinFspIncludeDirFrom(sdkDir, nil); gotInc != sdkDir {
+		t.Fatalf("CPATH 探测 fuse.h 失败: got=%q want=%q", gotInc, sdkDir)
+	}
+	if gotFallback := detectWinFspIncludeDirFrom(t.TempDir(), []string{sdkDir}); gotFallback != sdkDir {
+		t.Fatalf("候选目录探测 fuse.h 失败: got=%q want=%q", gotFallback, sdkDir)
+	}
+	if gotMiss := detectWinFspIncludeDirFrom(t.TempDir(), []string{t.TempDir()}); gotMiss != "" {
+		t.Fatalf("缺失 fuse.h 时应返回空串，实际=%q", gotMiss)
 	}
 }

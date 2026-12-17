@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -85,12 +86,13 @@ type BundleSpec struct {
 
 func main() {
 	var (
-		rootFlag       = flag.String("root", ".", "仓库根目录路径")
-		versionFlag    = flag.String("version", "v0.3.0", "发布版本号（如 v0.3.0）")
-		outDirFlag     = flag.String("out-dir", "dist", "合规发布包输出目录")
+		rootFlag           = flag.String("root", ".", "仓库根目录路径")
+		versionFlag        = flag.String("version", "", "发布版本号（缺省读取 ui/src/api/client.ts 中的 APP_RELEASE_VERSION）")
+		outDirFlag         = flag.String("out-dir", "dist", "合规发布包输出目录")
 		syncPatchFlag      = flag.Bool("sync-patch-summary", false, "从 third_party/openlist 生成/更新 patches/SUMMARY.md")
 		buildLocalFlag     = flag.Bool("build-local-bundles", false, "在本机编译并打包 Windows 桌面端与 Linux amd64/arm64 无头端全套合规包")
 		targetsFlag        = flag.String("targets", "all", "配合 --build-local-bundles 指定构建目标（all 或逗号分隔：windows,linux-amd64,linux-arm64）")
+		requireWinFspFlag  = flag.Bool("require-winfsp", false, "编译 Windows 桌面包时强制要求存在 WinFsp Developer SDK (fuse.h)")
 		buildAndroidSOFlag = flag.Bool("build-android-so", false, "编译 Android c-shared 动态库 librockpan.so 并注入版本与私有 OAuth 变量")
 		androidArchFlag    = flag.String("android-arch", "arm64", "Android 目标架构：arm64 | arm | amd64")
 		androidCCFlag      = flag.String("android-cc", "", "Android NDK clang 路径（缺省读取环境变量 CC）")
@@ -123,6 +125,18 @@ func main() {
 
 	if !*syncPatchFlag && !*buildLocalFlag && !*buildAndroidSOFlag && *pkgBinFlag == "" && !*publishGHFlag {
 		fatalf("请至少指定一项操作：--sync-patch-summary、--build-local-bundles、--build-android-so、--package-binary、--verify-zip 或 --publish-github")
+	}
+
+	releaseVer := strings.TrimSpace(*versionFlag)
+	if releaseVer == "" && (*pkgBinFlag != "" || *buildLocalFlag || *buildAndroidSOFlag || *publishGHFlag) {
+		releaseVer, err = ResolveRepoReleaseVersion(absRoot)
+		if err != nil {
+			if *publishGHFlag || !errors.Is(err, os.ErrNotExist) {
+				fatalf("自动解析仓库版本号失败，请显式传入 --version: %v", err)
+			}
+			// 仅当以合成/微型测试仓库运行非发布命令且缺少 ui/src/api/client.ts 时回退历史默认版本号，保持向后兼容。
+			releaseVer = "v0.3.0"
+		}
 	}
 
 	var oauthCfg OAuthBuildConfig
@@ -175,12 +189,12 @@ func main() {
 		if strings.TrimSpace(sbomSrc) == "" {
 			sbomSrc = *pkgBinFlag
 		}
-		zipName := fmt.Sprintf("RockPan-%s-%s.zip", *versionFlag, *platformFlag)
+		zipName := fmt.Sprintf("RockPan-%s-%s.zip", releaseVer, *platformFlag)
 		zipPath := filepath.Join(outDir, zipName)
 		spec := BundleSpec{
 			RepoRoot:     absRoot,
 			PlatformSlug: *platformFlag,
-			Version:      *versionFlag,
+			Version:      releaseVer,
 			GitCommit:    commit,
 			BuildTimeUTC: builtUTC,
 			Binaries:     bins,
@@ -197,7 +211,7 @@ func main() {
 	}
 
 	if *buildLocalFlag {
-		zips, err := buildStandardLocalBundles(absRoot, outDir, *versionFlag, commit, builtUTC, *targetsFlag, oauthCfg)
+		zips, err := buildStandardLocalBundles(absRoot, outDir, releaseVer, commit, builtUTC, *targetsFlag, *requireWinFspFlag, oauthCfg)
 		if err != nil {
 			fatalf("构建本地多平台合规包失败: %v", err)
 		}
@@ -205,7 +219,7 @@ func main() {
 	}
 
 	if *buildAndroidSOFlag {
-		soPath, err := buildAndroidSharedLib(absRoot, *androidArchFlag, *androidCCFlag, *androidOutFlag, *versionFlag, commit, builtUTC, oauthCfg)
+		soPath, err := buildAndroidSharedLib(absRoot, *androidArchFlag, *androidCCFlag, *androidOutFlag, releaseVer, commit, builtUTC, oauthCfg)
 		if err != nil {
 			fatalf("构建 Android librockpan.so 失败: %v", err)
 		}
@@ -228,7 +242,7 @@ func main() {
 	}
 
 	if *publishGHFlag {
-		if err := PublishGitHubRelease(absRoot, *versionFlag, *remoteFlag, *branchFlag, *forceTagFlag); err != nil {
+		if err := PublishGitHubRelease(absRoot, releaseVer, *remoteFlag, *branchFlag, *forceTagFlag); err != nil {
 			fatalf("触发 GitHub Release 失败: %v", err)
 		}
 	}
@@ -462,7 +476,33 @@ func parseBundleTargets(raw, hostGOOS string) (buildWindows bool, linuxArches []
 	return buildWindows, linuxArches, nil
 }
 
-func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC, targetsRaw string, oauth OAuthBuildConfig) ([]string, error) {
+func detectWinFspIncludeDir() string {
+	candidates := []string{
+		`C:\Program Files (x86)\WinFsp\inc\fuse`,
+		`C:\Program Files\WinFsp\inc\fuse`,
+	}
+	return detectWinFspIncludeDirFrom(os.Getenv("CPATH"), candidates)
+}
+
+func detectWinFspIncludeDirFrom(cpath string, extraCandidates []string) string {
+	dirs := make([]string, 0, len(extraCandidates)+2)
+	if strings.TrimSpace(cpath) != "" {
+		dirs = append(dirs, filepath.SplitList(cpath)...)
+	}
+	dirs = append(dirs, extraCandidates...)
+	for _, rawDir := range dirs {
+		d := strings.TrimSpace(rawDir)
+		if d == "" {
+			continue
+		}
+		if fi, err := os.Stat(filepath.Join(d, "fuse.h")); err == nil && !fi.IsDir() {
+			return d
+		}
+	}
+	return ""
+}
+
+func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC, targetsRaw string, requireWinFsp bool, oauth OAuthBuildConfig) ([]string, error) {
 	buildWindows, linuxArches, err := parseBundleTargets(targetsRaw, runtime.GOOS)
 	if err != nil {
 		return nil, err
@@ -481,8 +521,26 @@ func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC, targetsR
 
 	// 1. 构建 Windows 桌面端单文件 WebView2 包（仅含桌面 GUI RockPan.exe，不附带无头命令行组件）。
 	if buildWindows {
+		incDir := detectWinFspIncludeDir()
+		if incDir == "" && requireWinFsp {
+			return nil, errors.New("未检测到 WinFsp Developer SDK 头文件 (fuse.h)，已按 --require-winfsp 中止 Windows 构建")
+		}
+		winEnv := []string{"CGO_ENABLED=1"}
+		buildArgs := []string{"build", "-trimpath"}
+		if incDir != "" {
+			cpathVal := incDir
+			if prevCPATH := strings.TrimSpace(os.Getenv("CPATH")); prevCPATH != "" {
+				cpathVal = incDir + string(os.PathListSeparator) + prevCPATH
+			}
+			winEnv = append(winEnv, "CPATH="+cpathVal)
+			buildArgs = append(buildArgs, "-tags", "winfsp")
+			fmt.Printf("🧩 检测到 WinFsp SDK (%s)，已启用 -tags winfsp 编译 Windows 桌面包\n", incDir)
+		} else {
+			fmt.Println("⚠️ 未检测到 WinFsp Developer SDK (fuse.h)，将以纯 WebDAV 兼容模式编译 RockPan.exe")
+		}
 		winExe := filepath.Join(tmpBuild, "RockPan.exe")
-		if out, err := runCmd(repoRoot, []string{"CGO_ENABLED=1"}, goBin, "build", "-trimpath", "-ldflags", "-H=windowsgui "+baseLD, "-o", winExe, "./cmd/rockpan"); err != nil {
+		buildArgs = append(buildArgs, "-ldflags", "-H=windowsgui "+baseLD, "-o", winExe, "./cmd/rockpan")
+		if out, err := runCmd(repoRoot, winEnv, goBin, buildArgs...); err != nil {
 			return nil, fmt.Errorf("编译 Windows RockPan.exe 失败: %v\n%s", err, redactBuildSecrets(out, oauth))
 		}
 
@@ -1089,9 +1147,25 @@ func buildReadmeTxt(version, platformSlug string, binaries []string) string {
 
 var (
 	reSemverTag      = regexp.MustCompile(`^v\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$`)
+	reSemverCore     = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$`)
 	reUIReleaseVer   = regexp.MustCompile(`APP_RELEASE_VERSION\s*=\s*['"]([^'"]+)['"]`)
 	reAndroidVerName = regexp.MustCompile(`versionName\s*=\s*"([^"]+)"`)
+	reAndroidVerCode = regexp.MustCompile(`versionCode\s*=\s*(\d+)`)
 )
+
+// ResolveRepoReleaseVersion 从 ui/src/api/client.ts 读取当前声明的发布版本号。
+func ResolveRepoReleaseVersion(repoRoot string) (string, error) {
+	uiClientPath := filepath.Join(repoRoot, "ui", "src", "api", "client.ts")
+	raw, err := os.ReadFile(uiClientPath)
+	if err != nil {
+		return "", err
+	}
+	m := reUIReleaseVer.FindStringSubmatch(string(raw))
+	if len(m) < 2 {
+		return "", fmt.Errorf("无法在 %s 中解析 APP_RELEASE_VERSION", uiClientPath)
+	}
+	return strings.TrimSpace(m[1]), nil
+}
 
 // ValidateSemverTag 校验正式发布版本标签格式，并拒绝仅用于 CI 预构建的 -ci 后缀。
 func ValidateSemverTag(version string) error {
@@ -1105,7 +1179,7 @@ func ValidateSemverTag(version string) error {
 	return nil
 }
 
-// ValidateRepoReleaseVersion 校验仓库内 UI 与 Android 声明版本号与待发布标签一致。
+// ValidateRepoReleaseVersion 校验仓库内 UI 与 Android 声明版本号（含 versionCode）与待发布标签一致。
 func ValidateRepoReleaseVersion(repoRoot, version string) error {
 	v := strings.TrimSpace(version)
 	uiClientPath := filepath.Join(repoRoot, "ui", "src", "api", "client.ts")
@@ -1123,13 +1197,31 @@ func ValidateRepoReleaseVersion(repoRoot, version string) error {
 
 	gradlePath := filepath.Join(repoRoot, "android", "app", "build.gradle.kts")
 	if raw, err := os.ReadFile(gradlePath); err == nil {
-		m := reAndroidVerName.FindStringSubmatch(string(raw))
+		content := string(raw)
+		m := reAndroidVerName.FindStringSubmatch(content)
 		if len(m) < 2 {
 			return fmt.Errorf("无法在 %s 中解析 Android versionName", gradlePath)
 		}
 		androidTag := "v" + strings.TrimSpace(m[1])
 		if androidTag != v {
 			return fmt.Errorf("Android 版本号 (%s) 与待发布标签 (%s) 不一致，请先同步更新 %s", m[1], v, gradlePath)
+		}
+		if cm := reAndroidVerCode.FindStringSubmatch(content); len(cm) >= 2 {
+			codeVal, cErr := strconv.Atoi(cm[1])
+			if cErr != nil {
+				return fmt.Errorf("无法解析 Android versionCode=%q: %w", cm[1], cErr)
+			}
+			if sm := reSemverCore.FindStringSubmatch(v); len(sm) == 4 {
+				maj, _ := strconv.Atoi(sm[1])
+				min, _ := strconv.Atoi(sm[2])
+				pat, _ := strconv.Atoi(sm[3])
+				if min < 10 && pat < 10 {
+					wantCode := maj*100 + min*10 + pat
+					if codeVal != wantCode {
+						return fmt.Errorf("Android versionCode (%d) 与版本 %s 不匹配（期望 %d），请同步更新 %s", codeVal, v, wantCode, gradlePath)
+					}
+				}
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -1254,7 +1346,24 @@ func runCmd(dir string, envExtra []string, name string, args ...string) (string,
 	cmd := exec.Command(name, args...)
 	cmd.Dir = dir
 	if len(envExtra) > 0 {
-		cmd.Env = append(os.Environ(), envExtra...)
+		envMap := make(map[string]string, len(envExtra))
+		for _, kv := range envExtra {
+			if k, _, ok := strings.Cut(kv, "="); ok {
+				envMap[strings.ToUpper(k)] = kv
+			}
+		}
+		base := os.Environ()
+		merged := make([]string, 0, len(base)+len(envExtra))
+		for _, kv := range base {
+			if k, _, ok := strings.Cut(kv, "="); ok {
+				if _, override := envMap[strings.ToUpper(k)]; override {
+					continue
+				}
+			}
+			merged = append(merged, kv)
+		}
+		merged = append(merged, envExtra...)
+		cmd.Env = merged
 	}
 	var buf bytes.Buffer
 	cmd.Stdout = &buf

@@ -112,17 +112,19 @@ func (m *Manager) RenameVolume(ctx context.Context, rawLetter, newLabel string) 
 	}
 
 	var (
-		act    platform.ActiveMount
-		hasAct bool
+		act       platform.ActiveMount
+		hasAct    bool
+		rawRemote string
 	)
 	if m != nil {
 		m.mu.RLock()
 		act, hasAct = m.active[letter]
+		rawRemote = m.rawRemotes[letter]
 		m.mu.RUnlock()
 	}
 
 	ops := m.effectiveLabelOps()
-	keys := collectMountPoints2Keys(ops, letter, act, hasAct, "")
+	keys := collectMountPoints2Keys(ops, letter, act, hasAct, rawRemote)
 	if len(keys) == 0 {
 		return errs.WrapWithDetail(errs.ErrNotFound, "windows", "rename_volume", "not_mounted", fmt.Sprintf("盘符 %s 当前未挂载，无法修改实时显示名称", letter), nil)
 	}

@@ -15,6 +15,7 @@ import {
 } from 'lucide-vue-next'
 import {
   api,
+  APP_RELEASE_VERSION,
   type DriveConnectCatalogResponse,
   type DriveEntityDTO,
   type DriveFileEntryDTO,
@@ -85,7 +86,7 @@ const props = withDefaults(
   {
     mountIssueHint: null,
     loadingDrives: false,
-    appVersion: 'v2.6.1'
+    appVersion: APP_RELEASE_VERSION
   }
 )
 

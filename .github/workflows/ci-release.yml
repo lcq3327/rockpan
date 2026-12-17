@@ -40,6 +40,14 @@ jobs:
             echo "Version mismatch: ui APP_RELEASE_VERSION=${APP_VER} vs android versionName=v${ANDROID_VER}" >&2
             exit 1
           fi
+          ANDROID_CODE="$(grep -E 'versionCode[[:space:]]*=' android/app/build.gradle.kts | head -n1 | sed -E 's/.*=[[:space:]]*([0-9]+).*/\1/')"
+          if [[ "${APP_VER}" =~ ^v([0-9]+)\.([0-9])\.([0-9])$ ]]; then
+            EXP_CODE="${BASH_REMATCH[1]}${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
+            if [ "${ANDROID_CODE}" != "${EXP_CODE}" ]; then
+              echo "Version code mismatch: expected versionCode=${EXP_CODE} for ${APP_VER}, got ${ANDROID_CODE}" >&2
+              exit 1
+            fi
+          fi
 
           RELEASE_VER="${APP_VER}-ci"
           RELEASE_TAG=""
@@ -174,6 +182,49 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Install WinFsp Developer SDK (headers for -tags winfsp)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hdr = 'C:\Program Files (x86)\WinFsp\inc\fuse\fuse.h'
+          if (-not (Test-Path $hdr)) {
+            try {
+              choco install winfsp --yes --no-progress --install-arguments="ADDLOCAL=ALL"
+            } catch {
+              Write-Warning "choco install winfsp failed: $($_.Exception.Message)"
+            }
+            $global:LASTEXITCODE = 0
+          }
+          if (-not (Test-Path $hdr)) {
+            $ProgressPreference = 'SilentlyContinue'
+            $headers = @{ 'User-Agent' = 'RockPan-CI' }
+            if ($env:GITHUB_TOKEN) {
+              $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN"
+            }
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/winfsp/winfsp/releases/latest' -Headers $headers
+            $msi = $rel.assets | Where-Object { $_.name -match '^winfsp-.*\.msi$' -and $_.name -notmatch 'arm64' } | Select-Object -First 1
+            if (-not $msi) { throw 'Unable to locate WinFsp MSI release asset' }
+            $msiPath = Join-Path $env:RUNNER_TEMP $msi.name
+            Invoke-WebRequest -Uri $msi.browser_download_url -OutFile $msiPath
+            $proc = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msiPath`"", '/qn', '/norestart', 'ADDLOCAL=ALL') -Wait -PassThru
+            if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+              throw "msiexec failed with exit code $($proc.ExitCode)"
+            }
+          }
+          if (-not (Test-Path $hdr)) {
+            $alt = 'C:\Program Files\WinFsp\inc\fuse\fuse.h'
+            if (Test-Path $alt) {
+              $hdr = $alt
+            } else {
+              throw 'WinFsp Developer SDK header fuse.h not found after install'
+            }
+          }
+          $incDir = Split-Path -Parent $hdr
+          Write-Output "WinFsp fuse.h ready at $hdr"
+          "CPATH=$incDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Build UI & AGPL-3.0 Windows compliant bundle
         shell: pwsh
         env:
@@ -186,7 +237,7 @@ jobs:
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir ui run build
           $ver = "${{ needs.verify-gate.outputs.release_version }}"
-          go run ./tools/release --sync-patch-summary --build-local-bundles --targets windows --version $ver --out-dir dist
+          go run ./tools/release --sync-patch-summary --build-local-bundles --targets windows --require-winfsp --version $ver --out-dir dist
 
       - uses: actions/upload-artifact@v4
         with:

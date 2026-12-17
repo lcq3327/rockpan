@@ -60,6 +60,7 @@ type Manager struct {
 	mu         sync.RWMutex
 	active     map[string]platform.ActiveMount
 	unmountFns map[string]func() error
+	rawRemotes map[string]string
 	labelOps   *volumeLabelOps
 }
 
@@ -68,6 +69,7 @@ func New() *Manager {
 	return &Manager{
 		active:     make(map[string]platform.ActiveMount),
 		unmountFns: make(map[string]func() error),
+		rawRemotes: make(map[string]string),
 	}
 }
 
@@ -104,33 +106,84 @@ func hasRememberedNetworkDrive(letterChar byte) bool {
 // PreflightCheck 执行纯只读系统环境体检，绝不静默修改注册表或触发 UAC 弹窗。
 func (m *Manager) PreflightCheck(_ context.Context) (platform.PreflightReport, error) {
 	elevated := xwindows.GetCurrentProcessToken().IsElevated()
-	winfspOK, winfspPath := detectWinFsp()
-	svcRunning, svcStartType := queryWebClientService()
+	winfspDLL, winfspPath := detectWinFsp()
+	winfspCompiled := winfspCompiledIn()
+	snap := collectPreflightEnvSnapshot()
+	return buildPreflightReport(elevated, winfspDLL, winfspPath, winfspCompiled, snap), nil
+}
 
-	var (
-		basicAuthVal, basicAuthOK   = readRegDWORD(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\WebClient\Parameters`, "BasicAuthLevel")
-		sizeLimitVal, sizeLimitOK   = readRegDWORD(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\WebClient\Parameters`, "FileSizeLimitInBytes")
-		timeoutVal, timeoutOK       = readRegDWORD(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\WebClient\Parameters`, "SendReceiveTimeoutInSec")
-		linkedConnVal, linkedConnOK = readRegDWORD(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`, "EnableLinkedConnections")
-	)
+type preflightEnvSnapshot struct {
+	WebClientExists       bool
+	WebClientRunning      bool
+	WebClientStartType    uint64
+	MRxDAVExists          bool
+	MRxDAVStartType       uint64
+	BasicAuthLevel        uint64
+	BasicAuthOK           bool
+	FileSizeLimitInBytes  uint64
+	FileSizeLimitOK       bool
+	TimeoutSec            uint64
+	TimeoutOK             bool
+	LinkedConnections     uint64
+	LinkedConnectionsOK   bool
+	ProxyLoopbackConflict bool
+	ProxyServer           string
+}
+
+func collectPreflightEnvSnapshot() preflightEnvSnapshot {
+	wcExists, wcRunning, wcStartType := queryWebClientStatus()
+	mrxdavExists, mrxdavStart := queryMRxDAVStatus()
+	basicAuthVal, basicAuthOK := readRegDWORD(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\WebClient\Parameters`, "BasicAuthLevel")
+	sizeLimitVal, sizeLimitOK := readRegDWORD(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\WebClient\Parameters`, "FileSizeLimitInBytes")
+	timeoutVal, timeoutOK := readRegDWORD(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\WebClient\Parameters`, "SendReceiveTimeoutInSec")
 	if !timeoutOK {
 		timeoutVal, timeoutOK = readRegDWORD(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\WebClient\Parameters`, "TimeoutSeconds")
 	}
+	linkedConnVal, linkedConnOK := readRegDWORD(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`, "EnableLinkedConnections")
+	proxyConflict, proxyServer := querySystemLoopbackProxyConflict()
+	return preflightEnvSnapshot{
+		WebClientExists:       wcExists,
+		WebClientRunning:      wcRunning,
+		WebClientStartType:    wcStartType,
+		MRxDAVExists:          mrxdavExists,
+		MRxDAVStartType:       mrxdavStart,
+		BasicAuthLevel:        basicAuthVal,
+		BasicAuthOK:           basicAuthOK,
+		FileSizeLimitInBytes:  sizeLimitVal,
+		FileSizeLimitOK:       sizeLimitOK,
+		TimeoutSec:            timeoutVal,
+		TimeoutOK:             timeoutOK,
+		LinkedConnections:     linkedConnVal,
+		LinkedConnectionsOK:   linkedConnOK,
+		ProxyLoopbackConflict: proxyConflict,
+		ProxyServer:           proxyServer,
+	}
+}
 
-	items := make([]platform.PreflightItem, 0, 7)
+func buildPreflightReport(elevated, winfspDLL bool, winfspPath string, winfspCompiled bool, snap preflightEnvSnapshot) platform.PreflightReport {
+	winfspReady := winfspDLL && winfspCompiled
+	items := make([]platform.PreflightItem, 0, 8)
 	ready := true
 
-	// 1. WebClient 服务可用性（Windows 10/11 默认按需触发启动 Manual/Trigger，仅当 Disabled=4 时会阻断挂载）。
+	// 1. WebClient 服务可用性（区分缺失、已禁用 Disabled=4、按需触发与运行中）。
 	svcStatus := platform.StatusOK
 	svcCur := "按需触发就绪"
 	svcMsg := "Windows WebClient 服务可由盘符挂载自动唤醒"
-	if svcRunning {
-		svcCur = "运行中 (Running)"
-	} else if svcStartType == 4 {
+	svcFix := `Set-Service -Name WebClient -StartupType Manual; Restart-Service -Name WebClient -Force`
+	if !snap.WebClientExists {
+		svcStatus = platform.StatusErr
+		svcCur = "缺失或未安装"
+		svcMsg = "系统未检测到 WebClient 服务（Win11 精简镜像或组件缺失），请安装 WinFsp 驱动或执行系统文件修复后重试"
+		svcFix = `DISM /Online /Cleanup-Image /RestoreHealth; sfc /scannow`
+		ready = false
+	} else if snap.WebClientStartType == 4 {
 		svcStatus = platform.StatusErr
 		svcCur = "已禁用 (Disabled)"
 		svcMsg = "WebClient 服务已被禁用，无法映射本地盘符"
 		ready = false
+	} else if snap.WebClientRunning {
+		svcCur = "运行中 (Running)"
+		svcMsg = "Windows WebClient 服务已在运行，可执行本地盘符映射"
 	}
 	items = append(items, platform.PreflightItem{
 		Key:           "webclient_service",
@@ -139,41 +192,54 @@ func (m *Manager) PreflightCheck(_ context.Context) (platform.PreflightReport, e
 		Current:       svcCur,
 		Recommended:   "Manual 或 Automatic 且未禁用",
 		Message:       svcMsg,
-		FixPowerShell: `Set-Service -Name WebClient -StartupType Manual; Start-Service -Name WebClient`,
+		FixPowerShell: svcFix,
 	})
 
-	// 2. BasicAuthLevel >= 2（允许向 127.0.0.1 发送随机 BasicAuth 鉴权头）。
+	// 1b. MRxDAV 内核重定向驱动可用性（仅检测到且被禁用时报错）。
+	if snap.MRxDAVExists && snap.MRxDAVStartType == 4 {
+		ready = false
+		items = append(items, platform.PreflightItem{
+			Key:           "mrxdav_driver",
+			Title:         "WebDAV 重定向内核驱动 (MRxDAV)",
+			Status:        platform.StatusErr,
+			Current:       "已禁用 (Disabled)",
+			Recommended:   "Manual 或 Automatic",
+			Message:       "WebClient 底层依赖驱动 MRxDAV 已被禁用，将导致挂载失败（错误 67/1203）",
+			FixPowerShell: `Set-Service -Name MRxDAV -StartupType Manual; Start-Service -Name MRxDAV; Restart-Service -Name WebClient -Force`,
+		})
+	}
+
+	// 2. BasicAuthLevel（本机回环已默认采用无 BasicAuth 会话能力令牌，无需再将 < 2 视为阻断错误）。
 	baStatus := platform.StatusOK
-	baCur := fmt.Sprintf("%d", basicAuthVal)
+	baCur := fmt.Sprintf("%d", snap.BasicAuthLevel)
 	baMsg := "允许本机回环 BasicAuth 鉴权"
-	if !basicAuthOK || basicAuthVal < 2 {
-		baStatus = platform.StatusErr
-		if !basicAuthOK {
+	if !snap.BasicAuthOK || snap.BasicAuthLevel < 2 {
+		baStatus = platform.StatusInfo
+		if !snap.BasicAuthOK {
 			baCur = "未配置(默认 1)"
 		}
-		baMsg = "默认仅允许 HTTPS BasicAuth，会导致 127.0.0.1 盘符挂载报拒绝访问"
-		ready = false
+		baMsg = "RockPan 本机挂盘已使用随机能力令牌免改注册表直连；仅第三方 BasicAuth 工具访问时才需调整为 2 并重启 WebClient"
 	}
 	items = append(items, platform.PreflightItem{
 		Key:           "basic_auth_level",
 		Title:         "本机鉴权支持 (BasicAuthLevel)",
 		Status:        baStatus,
 		Current:       baCur,
-		Recommended:   "2",
+		Recommended:   "本机挂载已免改（第三方工具建议 2）",
 		Message:       baMsg,
-		FixPowerShell: `Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" -Name BasicAuthLevel -Value 2 -Type DWord`,
+		FixPowerShell: `Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" -Name BasicAuthLevel -Value 2 -Type DWord; Restart-Service -Name WebClient -Force`,
 	})
 
 	// 3. FileSizeLimitInBytes（默认 50MB -> 建议 4GB-1）。
 	szStatus := platform.StatusOK
-	szCur := fmt.Sprintf("%d bytes", sizeLimitVal)
+	szCur := fmt.Sprintf("%d bytes", snap.FileSizeLimitInBytes)
 	szMsg := "已解除默认 50MB 单文件限制（最高 4GiB-1；>4GiB 视频可用内置直连流播放）"
-	if !sizeLimitOK || sizeLimitVal < 0xFFFFFFFF {
+	if !snap.FileSizeLimitOK || snap.FileSizeLimitInBytes < 0xFFFFFFFF {
 		szStatus = platform.StatusWarn
-		if !sizeLimitOK {
+		if !snap.FileSizeLimitOK {
 			szCur = "未配置(默认 50MB)"
 		}
-		szMsg = "超过 50MB 的文件复制或播放会被资源管理器阻断，建议调至 4GiB-1"
+		szMsg = "超过 50MB 的文件复制或播放会被资源管理器阻断，建议调至 4GiB-1 并重启 WebClient"
 	}
 	items = append(items, platform.PreflightItem{
 		Key:           "file_size_limit",
@@ -182,19 +248,19 @@ func (m *Manager) PreflightCheck(_ context.Context) (platform.PreflightReport, e
 		Current:       szCur,
 		Recommended:   "4294967295 (0xFFFFFFFF)",
 		Message:       szMsg,
-		FixPowerShell: `Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" -Name FileSizeLimitInBytes -Value 0xFFFFFFFF -Type DWord`,
+		FixPowerShell: `Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" -Name FileSizeLimitInBytes -Value 0xFFFFFFFF -Type DWord; Restart-Service -Name WebClient -Force`,
 	})
 
 	// 4. SendReceiveTimeoutInSec >= 1800。
 	toStatus := platform.StatusOK
-	toCur := fmt.Sprintf("%d 秒", timeoutVal)
+	toCur := fmt.Sprintf("%d 秒", snap.TimeoutSec)
 	toMsg := "长耗时大文件上传不会因 60s 默认超时中断"
-	if !timeoutOK || timeoutVal < 1800 {
+	if !snap.TimeoutOK || snap.TimeoutSec < 1800 {
 		toStatus = platform.StatusWarn
-		if !timeoutOK {
+		if !snap.TimeoutOK {
 			toCur = "未配置(默认 60 秒)"
 		}
-		toMsg = "上传大文件耗时长于 60 秒时资源管理器可能误判断开"
+		toMsg = "上传大文件耗时长于 60 秒时资源管理器可能误判断开（修改后需重启 WebClient 生效）"
 	}
 	items = append(items, platform.PreflightItem{
 		Key:           "send_receive_timeout",
@@ -203,14 +269,26 @@ func (m *Manager) PreflightCheck(_ context.Context) (platform.PreflightReport, e
 		Current:       toCur,
 		Recommended:   "1800～3600 秒",
 		Message:       toMsg,
-		FixPowerShell: `Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" -Name SendReceiveTimeoutInSec -Value 3600 -Type DWord`,
+		FixPowerShell: `Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" -Name SendReceiveTimeoutInSec -Value 3600 -Type DWord; Restart-Service -Name WebClient -Force`,
 	})
+
+	// 4b. 系统代理回环拦截检查（ProxyEnable=1 且未绕过 <local> 或 127.0.0.1）。
+	if snap.ProxyLoopbackConflict {
+		items = append(items, platform.PreflightItem{
+			Key:         "system_proxy_loopback",
+			Title:       "系统代理回环例外 (ProxyOverride)",
+			Status:      platform.StatusWarn,
+			Current:     fmt.Sprintf("已开启代理 (%s) 且未放行本机", snap.ProxyServer),
+			Recommended: "例外列表包含 <local>;127.0.0.1;localhost",
+			Message:     "系统代理未跳过本机回环地址，可能阻断 WebClient 挂载 127.0.0.1；请在代理软件中启用“绕过局域网/本地地址”或安装 WinFsp",
+		})
+	}
 
 	// 5. EnableLinkedConnections 与管理员会话隔离检查。
 	lcStatus := platform.StatusOK
-	lcCur := fmt.Sprintf("%d", linkedConnVal)
+	lcCur := fmt.Sprintf("%d", snap.LinkedConnections)
 	lcMsg := "跨权限会话盘符共享已开启"
-	if !linkedConnOK || linkedConnVal != 1 {
+	if !snap.LinkedConnectionsOK || snap.LinkedConnections != 1 {
 		if elevated {
 			lcStatus = platform.StatusWarn
 			lcMsg = "当前以管理员权限运行且未开启 EnableLinkedConnections，挂载的盘符在普通资源管理器中可能不可见！请以普通用户权限启动 RockPan"
@@ -218,7 +296,7 @@ func (m *Manager) PreflightCheck(_ context.Context) (platform.PreflightReport, e
 			lcStatus = platform.StatusInfo
 			lcMsg = "当前以普通用户身份运行，资源管理器可直接看到盘符（管理员窗口不可见属正常现象）"
 		}
-		if !linkedConnOK {
+		if !snap.LinkedConnectionsOK {
 			lcCur = "未配置(0)"
 		}
 	}
@@ -232,32 +310,44 @@ func (m *Manager) PreflightCheck(_ context.Context) (platform.PreflightReport, e
 		FixPowerShell: `Set-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name EnableLinkedConnections -Value 1 -Type DWord`,
 	})
 
-	// 6. 可选 WinFsp 检测（切片 2 >4GB 原生盘符增强后端）。
+	// 6. 可选 WinFsp 检测（真实校验本机 DLL 与二进制是否编入 WinFsp 支持，绝不误报假支持）。
+	wfStatus := platform.StatusInfo
 	wfCur := "未安装（当前自动使用内置 WebDAV 后端）"
-	wfMsg := "未安装 WinFsp 时内置 WebDAV 零外部依赖即用；安装 WinFsp 后可突破 4GB 单文件上传限制"
+	wfMsg := "未安装 WinFsp 时内置 WebDAV 零外部依赖即用；安装 WinFsp 后可突破 4GB 单文件上传限制并脱离 WebClient 依赖"
+	wfFix := `winget install --id WinFsp.WinFsp -e`
 	activeBackend := "webdav-wnet"
-	if winfspOK {
+	switch {
+	case winfspReady:
+		wfStatus = platform.StatusOK
 		wfCur = "已就绪 (" + winfspPath + ")"
-		wfMsg = "已检测到 WinFsp，支持 64 位 >4GB 原生盘符读写"
+		wfMsg = "已检测到 WinFsp 且当前版本已启用原生编译支持，可进行 64 位 >4GB 原生盘符读写"
+		wfFix = ""
 		activeBackend = "winfsp+webdav"
+	case winfspDLL && !winfspCompiled:
+		wfStatus = platform.StatusWarn
+		wfCur = "已安装 DLL，但当前版本未编入 WinFsp 支持"
+		wfMsg = "本机存在 " + winfspPath + "，但当前桌面二进制构建未启用 -tags winfsp，已自动回退内置 WebDAV；请升级启用 WinFsp 的正式发布包"
+		wfFix = ""
 	}
 	items = append(items, platform.PreflightItem{
-		Key:         "winfsp_optional",
-		Title:       "WinFsp 用户态文件系统驱动（>4GB 增强后端）",
-		Status:      platform.StatusInfo,
-		Current:     wfCur,
-		Recommended: "可选安装（需要直传 >4GB 单文件时推荐安装）",
-		Message:     wfMsg,
+		Key:           "winfsp_optional",
+		Title:         "WinFsp 用户态文件系统驱动（>4GB 增强后端）",
+		Status:        wfStatus,
+		Current:       wfCur,
+		Recommended:   "推荐安装（脱离 WebClient 依赖并支持 >4GB 单文件）",
+		Message:       wfMsg,
+		FixPowerShell: wfFix,
 	})
 
 	return platform.PreflightReport{
 		OS:              "windows",
-		Ready:           ready || winfspOK,
+		Ready:           ready || winfspReady,
 		Backend:         activeBackend,
-		WinFspInstalled: winfspOK,
+		WinFspInstalled: winfspReady,
+		WinFspCompiled:  winfspCompiled,
 		IsElevated:      elevated,
 		Items:           items,
-	}, nil
+	}
 }
 
 // Mount 优先按策略尝试可插拔 WinFsp 64 位原生盘符后端（突破 WebClient 4GB 写入死限）；
@@ -273,10 +363,10 @@ func (m *Manager) Mount(ctx context.Context, req platform.MountRequest) (platfor
 		pref = platform.BackendAuto
 	}
 
-	// 1. 尝试 WinFsp 原生后端（显式要求 winfsp，或 auto 且本机已检测到 WinFsp 且提供了 VFS 实例）。
+	// 1. 尝试 WinFsp 原生后端（显式要求 winfsp，或 auto 且本机已检测到 WinFsp 且当前二进制已启用 WinFsp 支持）。
 	if pref == platform.BackendWinFsp || (pref == platform.BackendAuto && req.VFS != nil) {
 		winfspOK, _ := detectWinFsp()
-		if pref == platform.BackendWinFsp || winfspOK {
+		if pref == platform.BackendWinFsp || (winfspOK && winfspCompiledIn()) {
 			unmountFn, wfErr := startWinFspMount(ctx, letter, req)
 			if wfErr == nil {
 				act := platform.ActiveMount{
@@ -290,6 +380,7 @@ func (m *Manager) Mount(ctx context.Context, req platform.MountRequest) (platfor
 				m.mu.Lock()
 				m.active[letter] = act
 				m.unmountFns[letter] = unmountFn
+				delete(m.rawRemotes, letter)
 				m.mu.Unlock()
 				m.applyInitialVolumeLabel(ctx, letter, req.VolumeName, act, "")
 				return act, nil
@@ -301,7 +392,7 @@ func (m *Manager) Mount(ctx context.Context, req platform.MountRequest) (platfor
 		}
 	}
 
-	// 2. 默认/回退路径：内置鉴权 DAV Class 2 + Win32 WNetAddConnection2W。
+	// 2. 默认/回退路径：优先走回环会话能力令牌路径（免 BasicAuthLevel=2），失败时按需回退 BasicAuth。
 	uncTarget, httpTarget, err := buildWebDAVTargets(req.GatewayURL, req.VFSPath)
 	if err != nil {
 		return platform.ActiveMount{}, err
@@ -309,31 +400,82 @@ func (m *Manager) Mount(ctx context.Context, req platform.MountRequest) (platfor
 
 	_ = wnetDisconnect(letter)
 
-	err = wnetConnect(letter, httpTarget, req.Username, req.AuthKey)
-	usedRemote := httpTarget
-	if err != nil {
-		if uncErr := wnetConnect(letter, uncTarget, req.Username, req.AuthKey); uncErr == nil {
-			err = nil
-			usedRemote = uncTarget
+	var (
+		connectErr     error
+		firstHTTPErr   error
+		lastUNCErr     error
+		usedRawRemote  string
+		usedSafeRemote string
+		usedCapToken   bool
+	)
+
+	tok := strings.TrimSpace(req.MountToken)
+	if tok != "" {
+		if tokUNC, tokHTTP, tErr := buildTokenWebDAVTargets(req.GatewayURL, tok, req.VFSPath); tErr == nil {
+			usedCapToken = true
+			firstHTTPErr = wnetConnect(letter, tokHTTP, "", "")
+			if firstHTTPErr == nil {
+				usedRawRemote = tokHTTP
+				usedSafeRemote = httpTarget
+			} else {
+				lastUNCErr = wnetConnect(letter, tokUNC, "", "")
+				if lastUNCErr == nil {
+					usedRawRemote = tokUNC
+					usedSafeRemote = uncTarget
+				} else {
+					connectErr = lastUNCErr
+				}
+			}
 		}
 	}
-	if err != nil {
-		return platform.ActiveMount{}, mapWNetError(letter, err)
+
+	if usedRawRemote == "" && (tok == "" || (req.Username != "" && req.AuthKey != "")) {
+		bHTTPErr := wnetConnect(letter, httpTarget, req.Username, req.AuthKey)
+		if firstHTTPErr == nil {
+			firstHTTPErr = bHTTPErr
+		}
+		if bHTTPErr == nil {
+			connectErr = nil
+			usedRawRemote = httpTarget
+			usedSafeRemote = httpTarget
+		} else {
+			bUNCErr := wnetConnect(letter, uncTarget, req.Username, req.AuthKey)
+			lastUNCErr = bUNCErr
+			if bUNCErr == nil {
+				connectErr = nil
+				usedRawRemote = uncTarget
+				usedSafeRemote = uncTarget
+			} else {
+				connectErr = bUNCErr
+			}
+		}
+	}
+
+	if usedRawRemote == "" {
+		if connectErr == nil {
+			connectErr = firstHTTPErr
+		}
+		snap := collectWNetDiagSnapshot(usedCapToken)
+		return platform.ActiveMount{}, diagnoseWNetError(letter, firstHTTPErr, lastUNCErr, snap)
 	}
 
 	act := platform.ActiveMount{
 		MountID:   req.MountID,
 		Letter:    letter,
 		Backend:   platform.BackendWebDAV,
-		RemoteUNC: usedRemote,
+		RemoteUNC: usedSafeRemote,
 		VFSPath:   req.VFSPath,
 		MountedAt: time.Now().Unix(),
 	}
 	m.mu.Lock()
 	m.active[letter] = act
 	delete(m.unmountFns, letter)
+	if m.rawRemotes == nil {
+		m.rawRemotes = make(map[string]string)
+	}
+	m.rawRemotes[letter] = usedRawRemote
 	m.mu.Unlock()
-	m.applyInitialVolumeLabel(ctx, letter, req.VolumeName, act, uncTarget)
+	m.applyInitialVolumeLabel(ctx, letter, req.VolumeName, act, usedRawRemote)
 	return act, nil
 }
 
@@ -347,6 +489,7 @@ func (m *Manager) Unmount(_ context.Context, rawLetter string) error {
 	unmountFn := m.unmountFns[letter]
 	delete(m.unmountFns, letter)
 	delete(m.active, letter)
+	delete(m.rawRemotes, letter)
 	m.mu.Unlock()
 
 	if unmountFn != nil {
@@ -403,6 +546,32 @@ func buildWebDAVTargets(gatewayURL, vfsPath string) (uncPath string, httpURL str
 	} else {
 		httpURL = fmt.Sprintf("http://%s:%s%s", host, port, cleanHTTPSub)
 		uncPath = fmt.Sprintf(`\\%s@%s\DavWWWRoot\%s`, host, port, cleanSub)
+	}
+	return uncPath, httpURL, nil
+}
+
+func buildTokenWebDAVTargets(gatewayURL, mountToken, vfsPath string) (uncPath string, httpURL string, err error) {
+	tok := strings.Trim(strings.TrimSpace(mountToken), `/\`)
+	if tok == "" {
+		return "", "", errs.WrapWithDetail(errs.ErrNotSupported, "windows", "build_token_target", "empty_mount_token", "回环挂载能力令牌为空", nil)
+	}
+	u, parseErr := url.Parse(strings.TrimSpace(gatewayURL))
+	if parseErr != nil || u.Host == "" {
+		return "", "", errs.WrapWithDetail(errs.ErrNotSupported, "windows", "build_token_target", "invalid_gateway_url", "网关地址非法", parseErr)
+	}
+	host, port, splitErr := net.SplitHostPort(u.Host)
+	if splitErr != nil {
+		host = u.Hostname()
+		port = "80"
+	}
+	cleanSub := strings.Trim(strings.ReplaceAll(strings.TrimSpace(vfsPath), "/", `\`), `\`)
+	cleanHTTPSub := "/" + strings.Trim(strings.ReplaceAll(strings.TrimSpace(vfsPath), `\`, "/"), "/")
+	if cleanHTTPSub == "/" {
+		httpURL = fmt.Sprintf("http://%s:%s/dav/%s/", host, port, tok)
+		uncPath = fmt.Sprintf(`\\%s@%s\DavWWWRoot\dav\%s`, host, port, tok)
+	} else {
+		httpURL = fmt.Sprintf("http://%s:%s/dav/%s%s", host, port, tok, cleanHTTPSub)
+		uncPath = fmt.Sprintf(`\\%s@%s\DavWWWRoot\dav\%s\%s`, host, port, tok, cleanSub)
 	}
 	return uncPath, httpURL, nil
 }
@@ -473,18 +642,100 @@ func wnetDisconnect(letter string) error {
 	return nil
 }
 
-func mapWNetError(letter string, err error) error {
+type wnetDiagSnapshot struct {
+	WebClientExists       bool
+	WebClientRunning      bool
+	WebClientStartType    uint64
+	MRxDAVExists          bool
+	MRxDAVStartType       uint64
+	BasicAuthOK           bool
+	BasicAuthLevel        uint64
+	ProxyLoopbackConflict bool
+	ProxyServer           string
+	UsedCapabilityToken   bool
+}
+
+func collectWNetDiagSnapshot(usedCapToken bool) wnetDiagSnapshot {
+	snap := collectPreflightEnvSnapshot()
+	return wnetDiagSnapshot{
+		WebClientExists:       snap.WebClientExists,
+		WebClientRunning:      snap.WebClientRunning,
+		WebClientStartType:    snap.WebClientStartType,
+		MRxDAVExists:          snap.MRxDAVExists,
+		MRxDAVStartType:       snap.MRxDAVStartType,
+		BasicAuthOK:           snap.BasicAuthOK,
+		BasicAuthLevel:        snap.BasicAuthLevel,
+		ProxyLoopbackConflict: snap.ProxyLoopbackConflict,
+		ProxyServer:           snap.ProxyServer,
+		UsedCapabilityToken:   usedCapToken,
+	}
+}
+
+func isLetterInUseErrno(err error) bool {
 	var errno syscall.Errno
-	if ok := asErrno(err, &errno); ok {
-		code := uint32(errno)
-		switch code {
-		case errorAlreadyAssigned, errorDeviceAlreadyRemembered:
-			return errs.WrapWithDetail(errs.ErrAlreadyExists, "windows", "mount", "letter_in_use", fmt.Sprintf("盘符 %s 已被占用，请更换其他空闲盘符", letter), err)
-		case errorNoNetOrBadPath, errorBadNetName, errorWorkstationNotStarted:
-			return errs.WrapWithDetail(errs.ErrNetwork, "windows", "mount", "webclient_unavailable", "Windows WebClient 服务尚未就绪或未启动，请先在管理员终端执行 Start-Service WebClient", err)
+	if !asErrno(err, &errno) {
+		return false
+	}
+	code := uint32(errno)
+	return code == errorAlreadyAssigned || code == errorDeviceAlreadyRemembered
+}
+
+func isWebClientNetErrno(err error) bool {
+	var errno syscall.Errno
+	if !asErrno(err, &errno) {
+		return false
+	}
+	code := uint32(errno)
+	return code == errorNoNetOrBadPath || code == errorBadNetName || code == errorWorkstationNotStarted
+}
+
+func formatWNetErrPair(httpErr, uncErr error) string {
+	switch {
+	case httpErr != nil && uncErr != nil:
+		return fmt.Sprintf("http=%v, unc=%v", httpErr, uncErr)
+	case uncErr != nil:
+		return uncErr.Error()
+	case httpErr != nil:
+		return httpErr.Error()
+	default:
+		return "unknown error"
+	}
+}
+
+func diagnoseWNetError(letter string, httpErr, uncErr error, env wnetDiagSnapshot) error {
+	primaryErr := uncErr
+	if primaryErr == nil {
+		primaryErr = httpErr
+	}
+	if isLetterInUseErrno(httpErr) || isLetterInUseErrno(uncErr) {
+		cause := httpErr
+		if !isLetterInUseErrno(cause) {
+			cause = uncErr
+		}
+		return errs.WrapWithDetail(errs.ErrAlreadyExists, "windows", "mount", "letter_in_use", fmt.Sprintf("盘符 %s 已被占用，请更换其他空闲盘符", letter), cause)
+	}
+
+	if isWebClientNetErrno(httpErr) || isWebClientNetErrno(uncErr) {
+		detailErrs := formatWNetErrPair(httpErr, uncErr)
+		switch {
+		case !env.WebClientExists:
+			return errs.WrapWithDetail(errs.ErrNetwork, "windows", "mount", "webclient_missing", fmt.Sprintf("系统未检测到 WebClient 服务，无法挂载 WebDAV 盘符 %s（建议安装 WinFsp 驱动；详情: %s）", letter, detailErrs), primaryErr)
+		case env.WebClientStartType == 4:
+			return errs.WrapWithDetail(errs.ErrNetwork, "windows", "mount", "webclient_disabled", fmt.Sprintf("Windows WebClient 服务已被禁用，请在管理员终端执行: Set-Service -Name WebClient -StartupType Manual; Start-Service -Name WebClient（详情: %s）", detailErrs), primaryErr)
+		case env.MRxDAVExists && env.MRxDAVStartType == 4:
+			return errs.WrapWithDetail(errs.ErrNetwork, "windows", "mount", "mrxdav_disabled", fmt.Sprintf("WebClient 依赖驱动 MRxDAV 已被禁用，请在管理员终端执行: Set-Service -Name MRxDAV -StartupType Manual; Start-Service -Name MRxDAV; Restart-Service -Name WebClient -Force（详情: %s）", detailErrs), primaryErr)
+		case !env.WebClientRunning:
+			return errs.WrapWithDetail(errs.ErrNetwork, "windows", "mount", "webclient_stopped", fmt.Sprintf("Windows WebClient 服务未启动或按需唤醒失败，请在管理员终端执行: Set-Service -Name WebClient -StartupType Manual; Start-Service -Name WebClient（详情: %s）", detailErrs), primaryErr)
+		case env.ProxyLoopbackConflict:
+			return errs.WrapWithDetail(errs.ErrNetwork, "windows", "mount", "webclient_proxy_conflict", fmt.Sprintf("检测到系统代理 (%s) 未绕过本机 127.0.0.1，导致 WebClient 挂载 %s 失败；请在代理例外加入 127.0.0.1;localhost;<local> 或安装 WinFsp（详情: %s）", env.ProxyServer, letter, detailErrs), primaryErr)
+		case !env.UsedCapabilityToken && (!env.BasicAuthOK || env.BasicAuthLevel < 2):
+			return errs.WrapWithDetail(errs.ErrNetwork, "windows", "mount", "webclient_basic_auth", fmt.Sprintf("系统 BasicAuthLevel 为 %d（禁止 HTTP Basic 鉴权），请在管理员终端执行: Set-ItemProperty \"HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters\" -Name BasicAuthLevel -Value 2 -Type DWord; Restart-Service -Name WebClient -Force（详情: %s）", env.BasicAuthLevel, detailErrs), primaryErr)
+		default:
+			return errs.WrapWithDetail(errs.ErrNetwork, "windows", "mount", "webclient_restart_or_winfsp", fmt.Sprintf("WebClient 服务已在运行但挂载 %s 仍失败（常见原因：修改注册表后未重启 WebClient 或系统战略拦截）。请先在管理员终端执行 Restart-Service -Name WebClient -Force 后重试，或安装 WinFsp 彻底绕开 WebClient（详情: %s）", letter, detailErrs), primaryErr)
 		}
 	}
-	return errs.WrapWithDetail(errs.ErrNetwork, "windows", "mount", "wnet_failed", fmt.Sprintf("挂载盘符 %s 失败: %v", letter, err), err)
+
+	return errs.WrapWithDetail(errs.ErrNetwork, "windows", "mount", "wnet_failed", fmt.Sprintf("挂载盘符 %s 失败 (%s)", letter, formatWNetErrPair(httpErr, uncErr)), primaryErr)
 }
 
 func asErrno(err error, target *syscall.Errno) bool {
@@ -520,27 +771,78 @@ func readRegDWORD(root registry.Key, subKey, valueName string) (uint64, bool) {
 	return v, true
 }
 
-func queryWebClientService() (running bool, startType uint64) {
-	startVal, ok := readRegDWORD(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\WebClient`, "Start")
-	if !ok {
-		startVal = 3
+func readRegString(root registry.Key, subKey, valueName string) (string, bool) {
+	k, err := registry.OpenKey(root, subKey, registry.QUERY_VALUE)
+	if err != nil {
+		return "", false
 	}
+	defer k.Close()
+	v, _, err := k.GetStringValue(valueName)
+	if err != nil {
+		return "", false
+	}
+	return v, true
+}
+
+func queryWebClientStatus() (exists bool, running bool, startType uint64) {
+	startVal, hasReg := readRegDWORD(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\WebClient`, "Start")
+	if hasReg {
+		exists = true
+		startType = startVal
+	} else {
+		startType = 3
+	}
+
 	scm, err := xwindows.OpenSCManager(nil, nil, xwindows.SC_MANAGER_CONNECT)
 	if err != nil {
-		return false, startVal
+		return exists, false, startType
 	}
 	defer xwindows.CloseServiceHandle(scm)
 
 	svcName, _ := syscall.UTF16PtrFromString("WebClient")
 	svc, err := xwindows.OpenService(scm, svcName, xwindows.SERVICE_QUERY_STATUS)
 	if err != nil {
-		return false, startVal
+		if !hasReg {
+			return false, false, 4
+		}
+		return true, false, startType
 	}
 	defer xwindows.CloseServiceHandle(svc)
 
+	exists = true
 	var status xwindows.SERVICE_STATUS
 	if err := xwindows.QueryServiceStatus(svc, &status); err == nil {
 		running = status.CurrentState == xwindows.SERVICE_RUNNING
 	}
-	return running, startVal
+	return exists, running, startType
+}
+
+func queryMRxDAVStatus() (exists bool, startType uint64) {
+	startVal, ok := readRegDWORD(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\MRxDAV`, "Start")
+	if !ok {
+		return false, 0
+	}
+	return true, startVal
+}
+
+func hasLoopbackProxyConflict(enabled bool, proxyServer, proxyOverride string) bool {
+	if !enabled || strings.TrimSpace(proxyServer) == "" {
+		return false
+	}
+	lower := strings.ToLower(proxyOverride)
+	return !strings.Contains(lower, "<local>") && !strings.Contains(lower, "127.0.0.1")
+}
+
+func querySystemLoopbackProxyConflict() (conflict bool, proxyServer string) {
+	const internetSettingsPath = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+	proxyEnable, ok := readRegDWORD(registry.CURRENT_USER, internetSettingsPath, "ProxyEnable")
+	if !ok || proxyEnable != 1 {
+		return false, ""
+	}
+	proxyServer, _ = readRegString(registry.CURRENT_USER, internetSettingsPath, "ProxyServer")
+	proxyOverride, _ := readRegString(registry.CURRENT_USER, internetSettingsPath, "ProxyOverride")
+	if !hasLoopbackProxyConflict(true, proxyServer, proxyOverride) {
+		return false, strings.TrimSpace(proxyServer)
+	}
+	return true, strings.TrimSpace(proxyServer)
 }
