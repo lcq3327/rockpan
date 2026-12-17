@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：P6（V2.6 方向 B+D）5 张卡片（`P6-00`～`P6-04`）✅ 全部完工并完成 Win11 26H1 挂盘根治与版本统一升级发布 `v2.6.2`
-- 已完成卡片与里程碑：69 张卡片（M0-01～S8-05 + V2.3/P3/P4-M1～M3 + P5 全量 + `P6-00`～`P6-04`，发布基线 `v2.6.2`）
+- 阶段：V2.6.3 体验优化与发版门禁改造（6 项真机体验改进）✅ 全部完工并统一发布 `v2.6.3`
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2` 挂盘根治 + `v2.6.3` 真机体验优化（基线 `v2.6.3`）
 - 待开发卡片：0
 - 进行中：无
 - 阻塞：无
@@ -157,3 +157,8 @@
 ## v2.6.2 修复 Win11 家庭版 26H1 WebClient 挂盘故障、引入回环能力令牌与真 WinFsp 构建及版本统一治理 ✅ 2026-12-17
 - 已完成：在 `core/gw/server.go` 新增仅限回环的随机 128-bit WebDAV 能力令牌路径 `/dav/<token>/...` 与无状态 `OPTIONS /` 探测以彻底绕开 Win11 `BasicAuthLevel=1` 门槛；重构 `core/platform/windows/{manager,volume_label,winfsp_host_*}.go` 精准区分 WebClient 缺失/禁用/`MRxDAV`/代理冲突/未重启 7 类错误并补全 `Restart-Service -Name WebClient -Force` 去重脚本，同时以 `rawRemotes` 隔离令牌不回显 `RemoteUNC` 且真实校验 `-tags winfsp`（配合 `.github/workflows/ci-release.yml` 安装 WinFsp SDK 与 `tools/release --require-winfsp`）；收敛前端 `APP_RELEASE_VERSION` 单一真相源、清理 `SettingsDiagnosticsPanel.vue` 重复版本行与 `'v2.5.0'` 残留并全端升级发版 `v2.6.2`（`versionCode=262`）
 - 坑：① Windows `WebClient` 仅在服务启动时读取一次 `BasicAuthLevel` 等参数，运行中改注册表只跑 `Start-Service` 是空操作，所有修改脚本末尾必须合并去重一次 `Restart-Service -Name WebClient -Force`；② 桌面端因 WebView2 启用 `CGO_ENABLED=1`，`cgofuse` 会从纯 Go DLL 加载切入需 `fuse.h` 的 `host_cgo.go`，若未传入 `-tags winfsp` 即会静默回退 `winfsp_host_cgo_fallback.go`，不可仅凭本机存在 `winfsp-x64.dll` 误报 `WinFspInstalled=true`
+
+## v2.6.3 双端登录优先级、安卓隔离网页登录、桌面顶底栏重构与 CHANGELOG 硬门禁 ✅ 2026-12-17
+- 已完成：新增 `catalog?client=desktop|android` 动态登录顺序、解锁 `manual_token`、落地 `LoginWebViewActivity.kt`（`@Volatile pageUrlCache` 保线程安全）与 Google `client_secret_*.json` 导入/OneDrive Worker PKCE（`4fd36fd`）；清空桌面顶栏重叠文字与 Win32 图标并移入全宽底栏 `RpStatusBar.vue`（`50f4561`）；新增 `CHANGELOG.md` 及 `tools/release`/Hook/CI 硬校验与 Release Notes 拼接（`8c9213e`），全端升级 `v2.6.3`（`versionCode=263`）
+- 未完成：无（本地无 Android SDK，`build-android-apk` 由 GitHub Actions 编译签名）
+- 坑：① Vue 组件有可见文本时不可附加不包含可见文本的 `aria-label`，否则 `test:a11y` 报 `label-content-name-mismatch`（仅留 `title` 即可）；② Android 进程内多 `WebView` 共享 `CookieManager`，退场清理绝对不可 `removeAllCookies`，且 `@JavascriptInterface` 在后台线程回调时不可读取 `webView.url`；③ `.githooks/post-commit` 在 Windows 修改后须确保无 `\r` 且 PowerShell `[IO.File]` 需传绝对路径

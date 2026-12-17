@@ -10,6 +10,30 @@
 
 ---
 
+## [v2.6.3] - 2026-12-17
+
+- **关联模块提交**：Module 1 `4fd36fd`、Module 2 `50f4561`、Module 3 `8c9213e`
+- **影响范围**：双端连接引导与 OAuth 架构（`core/auth`、`core/driver/onedrive`、`core/api`、`deploy/oauth-worker`、`ui/src/api/client.ts`、`AddDriveSheet.vue`）、Android 原生 WebView 登录与相册/App 桥（`MainActivity.kt`、`LoginWebViewActivity.kt`、`AndroidManifest.xml`）、桌面窗口边框与全局底栏（`cmd/rockpan/{main,webview_windows}.go`、`ui/src/App.vue`、`RpSidebar.vue`、`RpStatusBar.vue`、`DrivePane.vue`）、发版与变更记录门禁（`CHANGELOG.md`、`tools/release`、`.githooks/post-commit`、`.github/workflows/ci-release.yml`）。
+
+### Added
+- **双端差异化默认登录优先级与全方式切换**：`GET /api/drives/connect/catalog?client=desktop|android` 按设备形态排序连接方式（桌面端默认扫码/网页授权，手机端默认浏览器 OAuth / 应用内隔离官方 HTTPS WebView 登录 / 短信密码，其次扫码与手动凭据），并解除 `manual_token` 的开发者模式锁定，全端支持粘贴 Token/Cookie 或 JSON 兜底及所有可用方式一键切换。
+- **安卓隔离官方网页登录与扫码辅助**：新增 `LoginWebViewActivity.kt` 在应用内隔离沙箱中加载网盘官方 HTTPS 登录页并在登录完成后自动捕获回传凭据；扫码页在安卓端新增「保存二维码到相册」与「打开对应网盘 App」快捷按钮。
+- **Google Drive & OneDrive 易用化改造**：
+  - 扩充 Cloudflare Worker 与构建期私有 OAuth 注入支持 OneDrive（含 `global`/`cn`/`us`/`de` 区域选择，Zero-Secret 源码策略）。
+  - 手机/桌面添盘界面支持直接选取导入 Google `client_secret_*.json` 自动填表，并提供 `.rpbak` 备份/设备配对跨端一键迁移引导，降低无电脑操作门槛。
+- **全宽底部全局状态栏**：新增 `RpStatusBar.vue`，将原侧栏左下角悬浮网速胶囊搬迁至桌面/平板窗口底部全宽状态栏，集中展示实时上下行速率、活跃任务数、健康预警、挂载环境诊断、已挂载盘数、驱动后端（WinFsp/WebDAV/FUSE）、迷你悬浮窗切换与保险箱锁（手机端保持底部 4 Tab 导航）。
+- **发版前变更记录硬门禁**：新增 `CHANGELOG.md` 并在 `tools/release`（`ValidateChangelogEntry` / `--check-changelog` / `--extract-changelog`）、`.githooks/post-commit` 与 GitHub Actions `ci-release.yml`（同时自动拼接 `CHANGELOG.md + patches/SUMMARY.md` 至 GitHub Release 正文）中强制拦截缺漏记录的发版。
+
+### Changed
+- **清理桌面顶边框重复标题**：桌面主窗口传入空标题并调用 Win32 `uxtheme!SetWindowThemeAttribute`（`WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON`），移除顶边框内与侧栏 `RockPan + 版本号` 重叠的标题文字与图标，完整保留原生窗口边框、系统托盘版本提示及常规浏览器标签页标题；同时将 `DrivePane.vue` 单栏状态条样式轻量化以适配分屏与全局底栏协同视觉。
+
+### 兼容性与回退指引
+- 数据与凭据格式完全兼容 `v2.6.2`，无需数据库迁移；若需快速回退至上一稳定版 `v2.6.2`（提交 `fe6a7ba`）：
+  - 源码回退：`git checkout v2.6.2`（或 `git revert --no-commit fe6a7ba..HEAD` 后重新提交）
+  - 产物回退：前往 `https://github.com/lcq3327/rockpan/releases/tag/v2.6.2` 下载对应平台归档包。
+
+---
+
 ## [v2.6.2] - 2026-12-17
 
 - **基线提交**：`fe6a7ba`
