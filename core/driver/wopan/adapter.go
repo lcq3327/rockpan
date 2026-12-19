@@ -27,7 +27,8 @@ func Register() {
 	driver.RegisterAdapter(Spec())
 }
 
-// SanitizeAddition 校验联通云盘令牌（上游要求 access_token >= 16 字符或提供 refresh_token）。
+// SanitizeAddition 校验联通云盘令牌（上游要求 access_token >= 16 字符或提供 refresh_token），
+// 并将空白或 "/" 的 root_folder_id 兜底为 "0"，使新账号入库与既有 Vault 账号打开时均能正常列出根目录。
 func SanitizeAddition(rawJSON string, _ bool) (string, error) {
 	m := make(map[string]any)
 	if strings.TrimSpace(rawJSON) != "" {
@@ -42,6 +43,13 @@ func SanitizeAddition(rawJSON string, _ bool) (string, error) {
 	}
 	if _, ok := m["sort_rule"]; !ok {
 		m["sort_rule"] = "name_asc"
+	}
+	rootID, _ := m["root_folder_id"].(string)
+	rootID = strings.TrimSpace(rootID)
+	if rootID == "" || rootID == "/" {
+		m["root_folder_id"] = "0"
+	} else {
+		m["root_folder_id"] = rootID
 	}
 	out, err := json.Marshal(m)
 	if err != nil {

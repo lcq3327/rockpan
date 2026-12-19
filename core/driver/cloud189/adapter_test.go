@@ -3,6 +3,7 @@ package cloud189
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/rockpanfacade"
 	"github.com/lcq3327/rockpan/core/driver/fakedriver"
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/guard"
@@ -150,5 +152,50 @@ func TestCloud189QRLoginLifecycle(t *testing.T) {
 	p2, err := sess.Poll(context.Background())
 	if err != nil || p2.State != "confirmed" || p2.Addition["access_token"] != "at-189-val" {
 		t.Fatalf("第 2 次轮询期望 confirmed 并返回令牌，实际=%+v err=%v", p2, err)
+	}
+}
+
+func TestCloud189BackupSanitizeDefaultRootFolderIDAndResolveRoot(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "missing", raw: `{"cookie":"COOKIE_LOGIN_USER=demo"}`, want: "-11"},
+		{name: "whitespace", raw: `{"cookie":"COOKIE_LOGIN_USER=demo","root_folder_id":"  "}`, want: "-11"},
+		{name: "slash", raw: `{"cookie":"COOKIE_LOGIN_USER=demo","root_folder_id":"/"}`, want: "-11"},
+		{name: "explicit", raw: `{"cookie":"COOKIE_LOGIN_USER=demo","root_folder_id":"  123456789  "}`, want: "123456789"},
+	}
+
+	var defaultClean string
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cleanJSON, err := SanitizeBackup(tc.raw, false)
+			if err != nil {
+				t.Fatalf("SanitizeBackup(%s) 失败: %v", tc.name, err)
+			}
+			var m map[string]any
+			if err := json.Unmarshal([]byte(cleanJSON), &m); err != nil {
+				t.Fatalf("解析清洗结果失败: %v", err)
+			}
+			if got, _ := m["root_folder_id"].(string); got != tc.want {
+				t.Fatalf("root_folder_id 期望 %q，实际 %q (raw=%s)", tc.want, got, cleanJSON)
+			}
+			if tc.name == "missing" {
+				defaultClean = cleanJSON
+			}
+		})
+	}
+
+	d, err := rockpanfacade.NewUninitDriver(BackupDriverName, "acc-189-backup", defaultClean)
+	if err != nil {
+		t.Fatalf("NewUninitDriver(%s) 失败: %v", BackupDriverName, err)
+	}
+	rootObj, err := rockpanfacade.ResolveRootObj(context.Background(), d)
+	if err != nil {
+		t.Fatalf("ResolveRootObj 失败: %v", err)
+	}
+	if rootObj.GetID() != "-11" {
+		t.Fatalf("189Cloud 根目录 ID 期望 %q，实际 %q", "-11", rootObj.GetID())
 	}
 }

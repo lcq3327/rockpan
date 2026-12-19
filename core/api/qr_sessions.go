@@ -352,7 +352,7 @@ func (s *Server) startScanSessionInternal(ctx context.Context, req scanStartRequ
 		sess.wopanQR = qrSess
 		sess.qrDataURL = qrSess.QRDataURL
 		sess.authURL = "https://pan.wo.cn/"
-		sess.message = "请打开手机「联通云盘 App」扫一扫上方二维码"
+		sess.message = "请打开手机最新版「联通云盘 App」→「我的」右上角扫一扫上方二维码"
 
 	case drvName == baidu.DriverName && (req.Mode == "device_qr" || req.Mode == "" || req.Mode == "native_qr"):
 		resolved := s.resolveOAuthAppCredentials(ctx, baidu.DriverName, req.ClientID, req.ClientSec)

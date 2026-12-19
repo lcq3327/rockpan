@@ -92,3 +92,48 @@ func TestWoPanSMSLoginFlow(t *testing.T) {
 		t.Fatalf("未获取到预期 access_token: %+v", add)
 	}
 }
+
+func TestWoPanSanitizeDefaultRootFolderIDAndResolveRoot(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "missing", raw: `{"refresh_token":"valid_refresh_token_1234"}`, want: "0"},
+		{name: "whitespace", raw: `{"refresh_token":"valid_refresh_token_1234","root_folder_id":"  "}`, want: "0"},
+		{name: "slash", raw: `{"refresh_token":"valid_refresh_token_1234","root_folder_id":"/"}`, want: "0"},
+		{name: "explicit", raw: `{"refresh_token":"valid_refresh_token_1234","root_folder_id":"  dir_abc_123  "}`, want: "dir_abc_123"},
+	}
+
+	var defaultClean string
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cleanJSON, err := SanitizeAddition(tc.raw, false)
+			if err != nil {
+				t.Fatalf("SanitizeAddition(%s) 失败: %v", tc.name, err)
+			}
+			var m map[string]any
+			if err := json.Unmarshal([]byte(cleanJSON), &m); err != nil {
+				t.Fatalf("解析清洗结果失败: %v", err)
+			}
+			if got, _ := m["root_folder_id"].(string); got != tc.want {
+				t.Fatalf("root_folder_id 期望 %q，实际 %q (raw=%s)", tc.want, got, cleanJSON)
+			}
+			if tc.name == "missing" {
+				defaultClean = cleanJSON
+			}
+		})
+	}
+
+	d, err := rockpanfacade.NewUninitDriver(DriverName, "acc-wopan-root", defaultClean)
+	if err != nil {
+		t.Fatalf("NewUninitDriver(%s) 失败: %v", DriverName, err)
+	}
+	rootObj, err := rockpanfacade.ResolveRootObj(context.Background(), d)
+	if err != nil {
+		t.Fatalf("ResolveRootObj 失败: %v", err)
+	}
+	if rootObj.GetID() != "0" {
+		t.Fatalf("WoPan 根目录 ID 期望 %q，实际 %q", "0", rootObj.GetID())
+	}
+}

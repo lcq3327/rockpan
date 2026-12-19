@@ -684,6 +684,12 @@ func TestBaiduZeroConfigPassportQRAndWoPanNativeQR(t *testing.T) {
 	defer bdMock.Close()
 
 	wpMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("X-YP-Client-Id"); got != "1001000021" {
+			t.Fatalf("WoPan 扫码 X-YP-Client-Id 期望 %q，实际 %q", "1001000021", got)
+		}
+		if got := r.Header.Get("client-id"); got != "1001000021" {
+			t.Fatalf("WoPan 扫码 client-id 期望 %q，实际 %q", "1001000021", got)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/QRCode/generate":
@@ -791,7 +797,7 @@ func TestBaiduZeroConfigPassportQRAndWoPanNativeQR(t *testing.T) {
 	wpPlain, _ := v.OpenCredential(wpSt2.AccountID, wpCred.Cipher, wpCred.Nonce)
 	var wpAdd map[string]any
 	_ = json.Unmarshal(wpPlain, &wpAdd)
-	if wpAdd["access_token"] != "wopan_api_access_12345678" || wpAdd["refresh_token"] != "wopan_api_refresh_87654321" {
+	if wpAdd["access_token"] != "wopan_api_access_12345678" || wpAdd["refresh_token"] != "wopan_api_refresh_87654321" || wpAdd["root_folder_id"] != "0" {
 		t.Fatalf("联通纯 Go 扫码加密入库凭据异常: %+v", wpAdd)
 	}
 }

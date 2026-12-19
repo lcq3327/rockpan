@@ -1031,7 +1031,7 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 
 	woPrimary := "native_qr"
 	woPrimaryLabel := "手机扫码登录"
-	woPrimaryHint := "应用内直出联通云盘二维码，打开手机「联通云盘 App」扫一扫免输密码直接挂载"
+	woPrimaryHint := "应用内直出联通云盘二维码，打开手机最新版「联通云盘 App」→「我的」右上角扫一扫免输密码直接挂载"
 	woFallbacks := []DriveConnectMethodOption{
 		{Method: "sms", Label: "短信验证码", Hint: "使用联通手机号与短信验证码登录"},
 	}

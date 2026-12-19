@@ -98,6 +98,13 @@ func SanitizeBackup(rawJSON string, _ bool) (string, error) {
 	if strings.TrimSpace(cookie) == "" && (strings.TrimSpace(user) == "" || strings.TrimSpace(pwd) == "") {
 		return "", errs.WrapWithDetail(errs.ErrNeedRelogin, BackupDriverName, "sanitize", "missing_credentials", "天翼备用驱动需提供账号密码或 Cookie", nil)
 	}
+	rootID, _ := m["root_folder_id"].(string)
+	rootID = strings.TrimSpace(rootID)
+	if rootID == "" || rootID == "/" {
+		m["root_folder_id"] = "-11"
+	} else {
+		m["root_folder_id"] = rootID
+	}
 	out, err := json.Marshal(m)
 	if err != nil {
 		return "", errs.Wrap(errs.ErrNetwork, BackupDriverName, "sanitize", err)

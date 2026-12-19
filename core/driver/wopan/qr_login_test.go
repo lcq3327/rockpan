@@ -17,11 +17,14 @@ func TestWoPanQRLoginFlowOffline(t *testing.T) {
 	sampleB64 := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\nfake-wopan-qr"))
 	var pollStep atomic.Int32
 	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("X-YP-Client-Id"); got != woPanQRClientID {
-			t.Fatalf("缺少或错误的 X-YP-Client-Id 请求头: %q", got)
+		if got := r.Header.Get("X-YP-Client-Id"); got != "1001000021" {
+			t.Fatalf("缺少或错误的 X-YP-Client-Id 请求头: 期望 %q，实际 %q", "1001000021", got)
 		}
-		if got := r.Header.Get("client-id"); got != woPanQRClientID {
-			t.Fatalf("缺少或错误的 client-id 请求头: %q", got)
+		if got := r.Header.Get("client-id"); got != "1001000021" {
+			t.Fatalf("缺少或错误的 client-id 请求头: 期望 %q，实际 %q", "1001000021", got)
+		}
+		if _, hasAT := r.Header["X-Yp-Access-Token"]; !hasAT {
+			t.Fatalf("缺少 X-YP-Access-Token 请求头")
 		}
 		if got := r.Header.Get("Origin"); got != woPanOrigin {
 			t.Fatalf("缺少或错误的 Origin 请求头: %q", got)

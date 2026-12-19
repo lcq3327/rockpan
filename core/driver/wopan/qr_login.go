@@ -19,7 +19,9 @@ import (
 const (
 	defaultQRGenerateURL = "https://panservice.mail.wo.cn/wohome/open/v1/QRCode/generate"
 	defaultQRQueryURL    = "https://panservice.mail.wo.cn/wohome/open/v1/QRCode/query"
-	woPanQRClientID      = "1001000035"
+	// 1001000021 为 pan.wo.cn 官方 Web/PC 端 clientId（与 wopan-sdk-go.DefaultClientID 一致）；
+	// 严禁误用移动端 App 自身的 1001000035，否则联通服务端将绑定移动端会话并导致手机 App 扫码确认冲突或闪退。
+	woPanQRClientID = "1001000021"
 	woPanOrigin          = "https://pan.wo.cn"
 	woPanReferer         = "https://pan.wo.cn/"
 	woPanWebUA           = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -237,7 +239,7 @@ func (s *QRSession) Poll(ctx context.Context) (QRPollResult, error) {
 	case 1:
 		return QRPollResult{
 			State:   "waiting",
-			Message: "请打开手机「联通云盘 App」扫一扫上方二维码",
+			Message: "请打开手机最新版「联通云盘 App」→「我的」右上角扫一扫上方二维码",
 		}, nil
 	case 2:
 		return QRPollResult{
@@ -284,6 +286,7 @@ func (s *QRSession) Close() {
 }
 
 func setWoPanQRHeaders(req *http.Request) {
+	req.Header.Set("X-YP-Access-Token", "")
 	req.Header.Set("X-YP-Client-Id", woPanQRClientID)
 	req.Header.Set("client-id", woPanQRClientID)
 	req.Header.Set("Origin", woPanOrigin)
