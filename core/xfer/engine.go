@@ -418,9 +418,19 @@ func (e *Engine) Pause(ctx context.Context, taskID string) error {
 	if waitDone != nil {
 		select {
 		case <-waitDone:
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(5 * time.Second):
 		case <-ctx.Done():
 		}
+	}
+	e.mu.Lock()
+	_, stillManual := e.manualPaused[taskID]
+	var del bool
+	if e.deletingTasks != nil {
+		_, del = e.deletingTasks[taskID]
+	}
+	e.mu.Unlock()
+	if !stillManual || del {
+		return nil
 	}
 	return e.st.UpdateXferStatus(ctx, taskID, "paused", "")
 }
@@ -449,7 +459,7 @@ func (e *Engine) Resume(ctx context.Context, taskID string) error {
 	if waitDone != nil {
 		select {
 		case <-waitDone:
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(5 * time.Second):
 		case <-ctx.Done():
 		}
 	}
@@ -813,89 +823,123 @@ func (e *Engine) pickAndExecuteOne() bool {
 	e.running[picked.ID] = entry
 	e.mu.Unlock()
 
-	updCtx, updCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = e.st.UpdateXferStatus(updCtx, picked.ID, "running", "")
-	updCancel()
-
-	if pickedMaxRetries < 1 {
-		pickedMaxRetries = 1
+	// 在将任务状态置为 running 前二次检查暂停/删除状态，避免与极速 Pause/Delete 交叉覆写。
+	e.mu.Lock()
+	prePaused := entry.paused
+	preDeleted := entry.deleted
+	if !preDeleted && e.deletingTasks != nil {
+		_, preDeleted = e.deletingTasks[picked.ID]
 	}
+	e.mu.Unlock()
+
 	var runErr error
-	for attempt := 1; attempt <= pickedMaxRetries; attempt++ {
-		switch picked.Direction {
-		case "download":
-			runErr = e.executeDownload(taskCtx, *picked, entry)
-		case DirectionCloudCopy, DirectionCloudMove:
-			runErr = e.executeCloudTransfer(taskCtx, *picked, entry)
-		default:
-			runErr = e.executeUpload(taskCtx, *picked, entry)
+	if preDeleted {
+		runErr = errTaskPaused
+	} else if prePaused {
+		runErr = errTaskPaused
+	} else {
+		updCtx, updCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = e.st.UpdateXferStatus(updCtx, picked.ID, "running", "")
+		updCancel()
+
+		if pickedMaxRetries < 1 {
+			pickedMaxRetries = 1
 		}
-		if runErr == nil ||
-			errors.Is(runErr, errTaskPaused) ||
-			errors.Is(runErr, errs.ErrQuotaExceeded) ||
-			errors.Is(runErr, errs.ErrPermission) ||
-			errors.Is(runErr, errs.ErrConflict) ||
-			errors.Is(runErr, errs.ErrNotFound) ||
-			errors.Is(runErr, errs.ErrIsDir) ||
-			errors.Is(runErr, errs.ErrNotDir) ||
-			errors.Is(runErr, errs.ErrNotSupported) ||
-			taskCtx.Err() != nil {
-			break
-		}
-		if attempt < pickedMaxRetries {
-			select {
-			case <-taskCtx.Done():
-			case <-e.stopCh:
-			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+		for attempt := 1; attempt <= pickedMaxRetries; attempt++ {
+			switch picked.Direction {
+			case "download":
+				runErr = e.executeDownload(taskCtx, *picked, entry)
+			case DirectionCloudCopy, DirectionCloudMove:
+				runErr = e.executeCloudTransfer(taskCtx, *picked, entry)
+			default:
+				runErr = e.executeUpload(taskCtx, *picked, entry)
+			}
+			if runErr == nil ||
+				errors.Is(runErr, errTaskPaused) ||
+				errors.Is(runErr, errs.ErrQuotaExceeded) ||
+				errors.Is(runErr, errs.ErrPermission) ||
+				errors.Is(runErr, errs.ErrConflict) ||
+				errors.Is(runErr, errs.ErrNotFound) ||
+				errors.Is(runErr, errs.ErrIsDir) ||
+				errors.Is(runErr, errs.ErrNotDir) ||
+				errors.Is(runErr, errs.ErrNotSupported) ||
+				taskCtx.Err() != nil {
+				break
+			}
+			if attempt < pickedMaxRetries {
+				select {
+				case <-taskCtx.Done():
+				case <-e.stopCh:
+				case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+				}
 			}
 		}
 	}
 
+	// 保持 entry 在 e.running 中且 doneCh 未关闭，直至最终数据库状态落盘完成，
+	// 确保 Pause/Resume/DeleteTask 返回时旧协程绝不可能再迟到覆写任务状态。
+	shouldWake := false
 	e.mu.Lock()
 	wasPaused := entry.paused
 	wasDeleted := entry.deleted
 	if !wasDeleted && e.deletingTasks != nil {
 		_, wasDeleted = e.deletingTasks[picked.ID]
 	}
-	_, stillNetPaused := e.netPausedTasks[picked.ID]
-	_, isManualPaused := e.manualPaused[picked.ID]
+	e.mu.Unlock()
+
+	if !wasDeleted {
+		finCtx, finCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// 若任务已被外部 Delete 删除，则忽略状态回写。
+		if _, getErr := e.st.GetXferTask(finCtx, picked.ID); !errors.Is(getErr, errs.ErrNotFound) {
+			if wasPaused || errors.Is(runErr, errTaskPaused) {
+				wifiBlocked := e.IsWifiOnlyBlocked()
+				e.mu.Lock()
+				stillDeleted := entry.deleted
+				if !stillDeleted && e.deletingTasks != nil {
+					_, stillDeleted = e.deletingTasks[picked.ID]
+				}
+				_, stillNetPaused := e.netPausedTasks[picked.ID]
+				_, isManualPaused := e.manualPaused[picked.ID]
+				e.mu.Unlock()
+				if !stillDeleted {
+					if !isManualPaused && !stillNetPaused && !wifiBlocked {
+						_ = e.st.UpdateXferStatus(finCtx, picked.ID, "queued", "")
+						shouldWake = true
+					} else {
+						_ = e.st.UpdateXferStatus(finCtx, picked.ID, "paused", "")
+					}
+				}
+			} else {
+				e.mu.Lock()
+				stillDeleted := entry.deleted
+				if !stillDeleted && e.deletingTasks != nil {
+					_, stillDeleted = e.deletingTasks[picked.ID]
+				}
+				if !stillDeleted && e.manualPaused != nil {
+					delete(e.manualPaused, picked.ID)
+				}
+				e.mu.Unlock()
+				if !stillDeleted {
+					if runErr != nil {
+						_ = e.st.UpdateXferStatus(finCtx, picked.ID, "failed", runErr.Error())
+					} else {
+						_ = e.st.UpdateXferStatus(finCtx, picked.ID, "done", "")
+					}
+				}
+			}
+		}
+		finCancel()
+	}
+
+	e.mu.Lock()
 	delete(e.running, picked.ID)
 	e.mu.Unlock()
 	close(entry.doneCh)
 	taskCancel()
 
-	// 任务正处于 Delete / DeleteTask 流程中：绝不回写队列状态或唤醒兄弟协程重建 .part 临时文件。
-	if wasDeleted {
-		return true
+	if shouldWake {
+		e.notifyWake()
 	}
-
-	finCtx, finCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer finCancel()
-
-	// 若任务已被外部 Delete 删除，则忽略状态回写。
-	if _, getErr := e.st.GetXferTask(finCtx, picked.ID); errors.Is(getErr, errs.ErrNotFound) {
-		return true
-	}
-
-	if wasPaused || errors.Is(runErr, errTaskPaused) {
-		if !isManualPaused && !stillNetPaused && !e.IsWifiOnlyBlocked() {
-			_ = e.st.UpdateXferStatus(finCtx, picked.ID, "queued", "")
-			e.notifyWake()
-			return true
-		}
-		_ = e.st.UpdateXferStatus(finCtx, picked.ID, "paused", "")
-		return true
-	}
-	e.mu.Lock()
-	if e.manualPaused != nil {
-		delete(e.manualPaused, picked.ID)
-	}
-	e.mu.Unlock()
-	if runErr != nil {
-		_ = e.st.UpdateXferStatus(finCtx, picked.ID, "failed", runErr.Error())
-		return true
-	}
-	_ = e.st.UpdateXferStatus(finCtx, picked.ID, "done", "")
 	return true
 }
 

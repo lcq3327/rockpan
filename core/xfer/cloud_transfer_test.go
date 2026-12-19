@@ -34,9 +34,9 @@ func (d *failingPutDriver) Put(ctx context.Context, parentPath, name string, r i
 
 type slowDownloadDriver struct {
 	*fakedriver.FakeDriver
-	delayPerChunk time.Duration
-	chunkStarted  chan struct{}
-	once          atomic.Bool
+	delayNanos   atomic.Int64
+	chunkStarted chan struct{}
+	once         atomic.Bool
 }
 
 func (d *slowDownloadDriver) ResolveLink(ctx context.Context, path string, h http.Header) (*driver.ResolvedLink, error) {
@@ -49,11 +49,11 @@ func (d *slowDownloadDriver) ResolveLink(ctx context.Context, path string, h htt
 		if d.chunkStarted != nil && d.once.CompareAndSwap(false, true) {
 			close(d.chunkStarted)
 		}
-		if d.delayPerChunk > 0 {
+		if delay := time.Duration(d.delayNanos.Load()); delay > 0 {
 			select {
 			case <-rCtx.Done():
 				return nil, rCtx.Err()
-			case <-time.After(d.delayPerChunk):
+			case <-time.After(delay):
 			}
 		}
 		return origOpen(rCtx, offset, length)
@@ -180,10 +180,10 @@ func TestCloudTransferLargeFileStagedPauseResumeAndCleanup(t *testing.T) {
 	ctx := context.Background()
 	srcBase := fakedriver.New("acc-src", "BaiduNetdisk", nil)
 	slowSrc := &slowDownloadDriver{
-		FakeDriver:    srcBase,
-		delayPerChunk: 80 * time.Millisecond,
-		chunkStarted:  make(chan struct{}),
+		FakeDriver:   srcBase,
+		chunkStarted: make(chan struct{}),
 	}
+	slowSrc.delayNanos.Store(int64(80 * time.Millisecond))
 	dstDrv := fakedriver.New("acc-dst", "Quark", nil)
 	st, v, eng, cloudStageDir := setupCloudTestEnv(t, slowSrc, dstDrv, 100*1024)
 
@@ -221,7 +221,7 @@ func TestCloudTransferLargeFileStagedPauseResumeAndCleanup(t *testing.T) {
 	waitForStatus(t, st, task.ID, "paused", 3*time.Second)
 
 	// 取消人工慢速并恢复任务，验证从断点完成并清理临时文件
-	slowSrc.delayPerChunk = 0
+	slowSrc.delayNanos.Store(0)
 	if err := eng.Resume(ctx, task.ID); err != nil {
 		t.Fatalf("Resume 失败: %v", err)
 	}
@@ -238,6 +238,72 @@ func TestCloudTransferLargeFileStagedPauseResumeAndCleanup(t *testing.T) {
 	}
 	if ents, err := os.ReadDir(cloudStageDir); err == nil && len(ents) > 0 {
 		t.Fatalf("完成后暂存目录应无残留: %+v", ents)
+	}
+}
+
+func TestPauseResumeRapidLoopNeverSticksPaused(t *testing.T) {
+	ctx := context.Background()
+	srcBase := fakedriver.New("acc-src", "BaiduNetdisk", nil)
+	slowSrc := &slowDownloadDriver{FakeDriver: srcBase}
+	dstDrv := fakedriver.New("acc-dst", "Quark", nil)
+	st, v, eng, cloudStageDir := setupCloudTestEnv(t, slowSrc, dstDrv, 100*1024)
+
+	const rounds = 12
+	payload := make([]byte, 320*1024)
+	for i := range payload {
+		payload[i] = byte((i*13 + 5) % 251)
+	}
+
+	for i := 0; i < rounds; i++ {
+		srcName := "rapid_" + string(rune('a'+i)) + ".bin"
+		if err := srcBase.Put(ctx, "/", srcName, bytes.NewReader(payload), int64(len(payload)), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		slowSrc.delayNanos.Store(int64(40 * time.Millisecond))
+
+		res, err := eng.EnqueueCloudBatch(ctx, CloudBatchOptions{
+			SrcPaths:       []string{"/src/" + srcName},
+			DstDir:         "/dst",
+			Move:           false,
+			ConflictPolicy: "rename",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		taskID := res.Tasks[0].ID
+
+		// 交替测试：偶数轮等待 Pause 返回后立即 Resume；奇数轮零间隔并发 Pause 与 Resume。
+		if i%2 == 0 {
+			time.Sleep(time.Duration(i%5) * 5 * time.Millisecond)
+			if err := eng.Pause(ctx, taskID); err != nil {
+				t.Fatalf("round %d Pause 失败: %v", i, err)
+			}
+			slowSrc.delayNanos.Store(0)
+			if err := eng.Resume(ctx, taskID); err != nil {
+				t.Fatalf("round %d Resume 失败: %v", i, err)
+			}
+		} else {
+			donePause := make(chan error, 1)
+			go func() {
+				donePause <- eng.Pause(ctx, taskID)
+			}()
+			time.Sleep(2 * time.Millisecond)
+			slowSrc.delayNanos.Store(0)
+			if err := eng.Resume(ctx, taskID); err != nil {
+				t.Fatalf("round %d 并发 Resume 失败: %v", i, err)
+			}
+			if pErr := <-donePause; pErr != nil {
+				t.Fatalf("round %d 并发 Pause 失败: %v", i, pErr)
+			}
+		}
+
+		waitForStatus(t, st, taskID, "done", 8*time.Second)
+		if got := readVFSAll(t, v, "/dst/"+srcName); !bytes.Equal(got, payload) {
+			t.Fatalf("round %d 目标文件内容不一致: len=%d", i, len(got))
+		}
+	}
+	if ents, err := os.ReadDir(cloudStageDir); err == nil && len(ents) > 0 {
+		t.Fatalf("全部压测完成后暂存目录不应有残留: %+v", ents)
 	}
 }
 
