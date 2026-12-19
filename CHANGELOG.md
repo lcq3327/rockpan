@@ -10,6 +10,26 @@
 
 ---
 
+## [v2.6.4] - 2026-12-20
+
+- **关联修复提交**：`558a0ad`（同时完整包含 `v2.6.3` 全部 6 项真机体验优化及 Cloudflare Worker 百度 OAuth 注入构建）。
+- **影响范围**：传输调度引擎（`core/xfer/engine.go`）、跨盘大文件暂停恢复测试（`core/xfer/cloud_transfer_test.go`）、发布版本元数据（`ui/src/api/client.ts`、`android/app/build.gradle.kts`、`ui/scripts/a11y-check.mjs`）。
+
+### Fixed
+- **根治传输任务暂停/恢复并发竞态（修复 `v2.6.3` Tag 发布流水线 `50007065651` 失败根因）**：
+  - `core/xfer/engine.go`：将 `entry` 从 `e.running` 移除与 `close(entry.doneCh)` 后移至 worker 最终 SQLite 状态落盘完成之后；在启动置 `running` 前、收尾决定目标状态前与 `Pause` 等待返回后均在 `e.mu` 下复查最新的 `manualPaused` / `netPausedTasks` / `deletingTasks` 状态，并将 `Pause` / `Resume` 等待 `doneCh` 超时统一放宽至 `5s`，彻底消除旧协程迟到将 `"queued"` 覆写回 `"paused"` 导致任务卡死的隐患。
+  - `core/xfer/cloud_transfer_test.go`：将 `slowDownloadDriver.delayNanos` 改为 `atomic.Int64` 消除测试数据竞态，并新增 12 轮串行与并发交错暂停/恢复压测 `TestPauseResumeRapidLoopNeverSticksPaused`。
+
+### Added
+- **正式发布 `v2.6.3` 累积改进 + Cloudflare Worker 私有 OAuth 构建**：本版为 `v2.6.2` 之后首个全平台正式 Release，统一携带 `v2.6.3` 的双端动态登录优先级、安卓隔离官方网页登录、Google/OneDrive 易用化改造、桌面顶底栏重构、`CHANGELOG.md` 硬门禁，以及仓库新配置的 `ROCKPAN_OAUTH_WORKER_URL`（`https://rock.5500.ltd`）+ `ROCKPAN_BAIDU_CLIENT_ID` 零私钥云端换码注入。
+
+### 兼容性与回退指引
+- 数据与凭据格式完全兼容 `v2.6.2` / `v2.6.3`，无需数据库迁移。
+- 源码回退：`git checkout v2.6.2`（前一已发布全绿正式 Release：`fe6a7ba`）；或仅回退本次修复提交：`git revert 558a0ad`。
+- 产物回退：前往 `https://github.com/lcq3327/rockpan/releases/tag/v2.6.2` 下载对应平台归档包。
+
+---
+
 ## [v2.6.3] - 2026-12-17
 
 - **关联模块提交**：Module 1 `4fd36fd`、Module 2 `50f4561`、Module 3 `8c9213e`

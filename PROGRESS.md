@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：V2.6.3 体验优化与发版门禁改造（6 项真机体验改进）✅ 全部完工并统一发布 `v2.6.3`
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2` 挂盘根治 + `v2.6.3` 真机体验优化（基线 `v2.6.3`）
+- 阶段：V2.6.4 传输暂停恢复竞态根治与全平台正式 Release 发版（携带 `v2.6.3` 全量优化 + 百度 Worker OAuth 注入）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2` 挂盘根治 + `v2.6.3` 体验优化 + `v2.6.4` 并发竞态修复（基线 `v2.6.4`）
 - 待开发卡片：0
 - 进行中：无
 - 阻塞：无
@@ -162,3 +162,7 @@
 - 已完成：新增 `catalog?client=desktop|android` 动态登录顺序、解锁 `manual_token`、落地 `LoginWebViewActivity.kt`（`@Volatile pageUrlCache` 保线程安全）与 Google `client_secret_*.json` 导入/OneDrive Worker PKCE（`4fd36fd`）；清空桌面顶栏重叠文字与 Win32 图标并移入全宽底栏 `RpStatusBar.vue`（`50f4561`）；新增 `CHANGELOG.md` 及 `tools/release`/Hook/CI 硬校验与 Release Notes 拼接（`8c9213e`），全端升级 `v2.6.3`（`versionCode=263`）
 - 未完成：无（本地无 Android SDK，`build-android-apk` 由 GitHub Actions 编译签名）
 - 坑：① Vue 组件有可见文本时不可附加不包含可见文本的 `aria-label`，否则 `test:a11y` 报 `label-content-name-mismatch`（仅留 `title` 即可）；② Android 进程内多 `WebView` 共享 `CookieManager`，退场清理绝对不可 `removeAllCookies`，且 `@JavascriptInterface` 在后台线程回调时不可读取 `webView.url`；③ `.githooks/post-commit` 在 Windows 修改后须确保无 `\r` 且 PowerShell `[IO.File]` 需传绝对路径
+
+## v2.6.4 根治传输暂停/恢复迟到覆写 paused 竞态并补发全平台正式 Release ✅ 2026-12-20
+- 已完成：定位 `v2.6.3` Tag 流水线 `50007065651` 失败根因并在 `core/xfer/engine.go` 将 `delete(e.running)`/`close(doneCh)` 后移至最终 DB 状态落盘后、补全 `e.mu` 二次复查与 5s 等待超时；`cloud_transfer_test.go` 改 `atomic.Int64` 并新增 12 轮极速压测 `TestPauseResumeRapidLoopNeverSticksPaused`（`558a0ad`，15 轮 `-race` 全绿）；全端升版 `v2.6.4`（Android `versionCode=264`）携带 `ROCKPAN_OAUTH_WORKER_URL` + `ROCKPAN_BAIDU_CLIENT_ID` 正式发版
+- 坑：worker 协程绝不能在最终 `UpdateXferStatus` 落盘前提前 `close(entry.doneCh)`，否则 `Pause` 返回后调用方立刻 `Resume` 写入 `queued`，迟到的旧 worker 仍会按旧 `isManualPaused=true` 快照将其覆写回 `paused` 导致任务永久卡死

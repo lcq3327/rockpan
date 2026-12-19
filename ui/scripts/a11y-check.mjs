@@ -193,7 +193,7 @@ function buildApiMockPayload(pathname, opts = {}) {
       unlocked: true,
       locked: false,
       updated_at: nowSec,
-      app_version: 'v2.6.3',
+      app_version: 'v2.6.4',
       git_commit: 'release-check'
     }
   }
@@ -288,7 +288,7 @@ function buildApiMockPayload(pathname, opts = {}) {
         gateway_addr: '127.0.0.1:8730',
         accounts_count: 2,
         active_mounts_count: 1,
-        app_version: 'v2.6.3',
+        app_version: 'v2.6.4',
         git_commit: 'release-check',
         items: [
           { key: 'android_saf_provider', title: '系统级 DocumentsProvider 存储入口', status: 'ok', current: 'content://io.rockpan.documents', recommended: '已启用', message: '已挂载网盘已注册至系统文件菜单' },
@@ -307,7 +307,7 @@ function buildApiMockPayload(pathname, opts = {}) {
       gateway_addr: '127.0.0.1:8730',
       accounts_count: 2,
       active_mounts_count: 1,
-      app_version: 'v2.6.3',
+      app_version: 'v2.6.4',
       git_commit: 'release-check',
       items: [
         { key: 'webclient_service', title: 'WebClient 系统服务', status: 'ok', current: 'Running', recommended: 'Running', message: '盘符挂载通道就绪' },
@@ -320,7 +320,7 @@ function buildApiMockPayload(pathname, opts = {}) {
   }
   if (pathname === '/api/settings/update') {
     return {
-      current_version: 'v2.6.3',
+      current_version: 'v2.6.4',
       git_commit: 'release-check',
       release_api_url: '',
       effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
@@ -1286,7 +1286,7 @@ async function attachMockApiRouter(page, opts = {}) {
         status: 200,
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify({
-          current_version: 'v2.6.3',
+          current_version: 'v2.6.4',
           git_commit: 'release-check',
           release_api_url: body.release_api_url || '',
           effective_url:
@@ -1302,7 +1302,7 @@ async function attachMockApiRouter(page, opts = {}) {
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify({
           status: 'update_available',
-          current_version: 'v2.6.3',
+          current_version: 'v2.6.4',
           latest_version: 'v2.7.0',
           has_update: true,
           release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.7.0',
@@ -1310,7 +1310,7 @@ async function attachMockApiRouter(page, opts = {}) {
           published_at: '2026-12-17T12:00:00Z',
           checked_at: quickNow,
           effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
-          message: '发现可用新版本 v2.7.0（当前 v2.6.3）'
+          message: '发现可用新版本 v2.7.0（当前 v2.6.4）'
         })
       })
       return
