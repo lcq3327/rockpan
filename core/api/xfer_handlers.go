@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	stdpath "path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -119,16 +121,31 @@ func (s *Server) handleCreateXferTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	direction := strings.TrimSpace(req.Direction)
+	localPath := strings.TrimSpace(req.LocalPath)
+	vfsPath := strings.TrimSpace(req.VFSPath)
+	if direction == "download" && localPath == "" && vfsPath != "" {
+		if effDir := s.resolveEffectiveDownloadDir(ctx); effDir != "" {
+			leaf := sanitizeLocalLeafName(stdpath.Base(normalizeBrowserVFSPath(vfsPath)))
+			if leaf != "" && leaf != "." && leaf != "/" {
+				localPath = filepath.Join(effDir, leaf)
+			}
+		}
+	}
+
 	task, err := s.cfg.Xfer.EnqueueWithOptions(ctx, xfer.EnqueueOptions{
 		AccountID:      strings.TrimSpace(req.AccountID),
-		Direction:      strings.TrimSpace(req.Direction),
-		LocalPath:      strings.TrimSpace(req.LocalPath),
-		VFSPath:        strings.TrimSpace(req.VFSPath),
+		Direction:      direction,
+		LocalPath:      localPath,
+		VFSPath:        vfsPath,
 		SequentialPlay: req.SequentialPlay,
 	})
 	if err != nil {
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
+	}
+	if direction == "download" && strings.TrimSpace(task.LocalPath) != "" {
+		s.recordLastDownloadDir(ctx, filepath.Dir(task.LocalPath))
 	}
 	tel := s.cfg.Xfer.TaskTelemetry(task.ID, task.DoneBytes, task.TotalBytes)
 	writeJSON(w, http.StatusOK, XferTaskDTO{

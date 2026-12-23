@@ -2,6 +2,12 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { FolderOpen, X } from 'lucide-vue-next'
 import { api, type AccountItem, type DriveEntityDTO, type MountItem } from '../../api/client'
+import {
+  downloadPathState,
+  loadDownloadPathSettings,
+  rememberLastDownloadDir,
+  resolveEffectiveDownloadDir
+} from '../../utils/downloadPath'
 import RpFileBrowserSheet, { type BrowserSelectedResult } from '../RpFileBrowserSheet.vue'
 import RpSheet from '../RpSheet.vue'
 import RpSwitch from '../RpSwitch.vue'
@@ -132,25 +138,31 @@ function shortLeafName(p: string): string {
 
 watch(
   () => props.open,
-  (isOpen) => {
+  async (isOpen) => {
     if (!isOpen) return
     const firstAcc = props.mounts[0]?.account_id || props.accounts[0]?.id || ''
     const rootVFS = mountRootForAccount(firstAcc)
     taskForm.accountId = firstAcc
     taskForm.direction = 'download'
-    taskForm.localPath = localStorage.getItem('rockpan_last_dl_dir') || ''
+    taskForm.localPath = resolveEffectiveDownloadDir()
     taskForm.vfsPath = rootVFS !== '/' ? rootVFS : '/'
     taskForm.sequentialPlay = false
     taskBatchPaths.value = []
     taskPickedDirMode.value = Boolean(taskForm.localPath)
+    await loadDownloadPathSettings()
+    if (props.open && taskForm.direction === 'download' && !taskForm.localPath.trim()) {
+      taskForm.localPath = resolveEffectiveDownloadDir()
+      taskPickedDirMode.value = Boolean(taskForm.localPath)
+    }
   }
 )
 
-function handleTaskDirectionChange() {
+async function handleTaskDirectionChange() {
   taskBatchPaths.value = []
   taskForm.sequentialPlay = false
   if (taskForm.direction === 'download') {
-    taskForm.localPath = localStorage.getItem('rockpan_last_dl_dir') || ''
+    await loadDownloadPathSettings()
+    taskForm.localPath = resolveEffectiveDownloadDir()
     taskForm.vfsPath = mountRootForAccount(taskForm.accountId)
     taskPickedDirMode.value = Boolean(taskForm.localPath)
   } else {
@@ -178,7 +190,7 @@ function openPicker(target: TaskPickerTarget) {
       pickerState.source = 'local'
       pickerState.mode = 'dir'
       pickerState.initialPath =
-        taskForm.localPath.trim() || localStorage.getItem('rockpan_last_dl_dir') || ''
+        taskForm.localPath.trim() || resolveEffectiveDownloadDir() || downloadPathState.last_download_dir || ''
       pickerState.title = '选择本地下载保存目录'
       pickerState.confirmLabel = '保存到此目录'
       break
@@ -216,7 +228,7 @@ function handlePickerConfirm(res: BrowserSelectedResult) {
     case 'task-dl-local-dir':
       taskForm.localPath = res.currentPath
       taskPickedDirMode.value = true
-      localStorage.setItem('rockpan_last_dl_dir', res.currentPath)
+      rememberLastDownloadDir(res.currentPath)
       break
     case 'task-up-local-multi':
       taskBatchPaths.value = res.paths
@@ -260,7 +272,7 @@ async function handleCreateTask() {
           vfs_paths: sources,
           target_local_dir: cleanLocal
         })
-        localStorage.setItem('rockpan_last_dl_dir', cleanLocal)
+        rememberLastDownloadDir(res.target_local_dir || cleanLocal)
         emit('close')
         emit('notify', 'success', `已批量加入 ${res.enqueued_count} 条断点下载任务`)
       } else {

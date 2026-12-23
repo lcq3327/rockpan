@@ -1,12 +1,19 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { Activity, Gauge, Play, Save } from 'lucide-vue-next'
+import { computed, onMounted, ref } from 'vue'
+import { Activity, FolderOpen, Gauge, History, Play, Save, Trash2 } from 'lucide-vue-next'
 import {
   api,
   type DetectedPlayerItem,
   type ExternalRPCPresetItem,
   type NetworkPolicyDTO
 } from '../../api/client'
+import {
+  downloadPathState,
+  loadDownloadPathSettings,
+  resolveEffectiveDownloadDir,
+  saveDownloadPathSettings
+} from '../../utils/downloadPath'
+import RpFileBrowserSheet, { type BrowserSelectedResult } from '../RpFileBrowserSheet.vue'
 import RpInsetList from '../RpInsetList.vue'
 import RpRow from '../RpRow.vue'
 import RpSwitch from '../RpSwitch.vue'
@@ -14,6 +21,33 @@ import RpSwitch from '../RpSwitch.vue'
 const emit = defineEmits<{
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
 }>()
+
+// 本地下载路径配置
+const dlDefaultDir = ref('')
+const dlUseLastDir = ref(false)
+const dlBusy = ref(false)
+const dlPickerOpen = ref(false)
+
+const dlEffectiveDir = computed(() =>
+  resolveEffectiveDownloadDir({
+    default_download_dir: dlDefaultDir.value,
+    use_last_download_dir: dlUseLastDir.value,
+    last_download_dir: downloadPathState.last_download_dir,
+    loaded: true
+  })
+)
+
+const dlUseLastSubtitle = computed(() => {
+  const last = downloadPathState.last_download_dir.trim()
+  if (dlUseLastDir.value) {
+    return last
+      ? `已启用 · 当前优先下载到上一次目录：${last}`
+      : '已启用 · 暂无上一次路径记录，当前回退使用默认下载路径'
+  }
+  return last
+    ? `未启用 · 当前固定使用默认下载路径（已记录上次路径：${last}）`
+    : '未启用 · 当前固定使用默认下载路径（为空则每次下载手动选择）'
+})
 
 // 外部下载器 RPC 与播放器配置
 const extEndpoint = ref('http://127.0.0.1:16800/jsonrpc')
@@ -209,12 +243,174 @@ async function handleTestExternalRPC() {
   }
 }
 
+async function loadDownloadPathConfig() {
+  const res = await loadDownloadPathSettings(true)
+  dlDefaultDir.value = res.default_download_dir || ''
+  dlUseLastDir.value = Boolean(res.use_last_download_dir)
+}
+
+async function handleSaveDownloadPath(override?: {
+  default_download_dir?: string
+  use_last_download_dir?: boolean
+  clear_last_download_dir?: boolean
+}) {
+  if (dlBusy.value) return
+  dlBusy.value = true
+  try {
+    const res = await saveDownloadPathSettings({
+      default_download_dir:
+        override?.default_download_dir !== undefined
+          ? override.default_download_dir
+          : dlDefaultDir.value.trim(),
+      use_last_download_dir:
+        override?.use_last_download_dir !== undefined
+          ? override.use_last_download_dir
+          : dlUseLastDir.value,
+      clear_last_download_dir: override?.clear_last_download_dir
+    })
+    dlDefaultDir.value = res.default_download_dir || ''
+    dlUseLastDir.value = Boolean(res.use_last_download_dir)
+    if (override?.clear_last_download_dir) {
+      emit('notify', 'info', '已清除上一次下载路径记录，后续将回退使用默认下载路径')
+    } else if (override?.use_last_download_dir !== undefined) {
+      emit(
+        'notify',
+        'success',
+        res.use_last_download_dir
+          ? res.last_download_dir
+            ? '已开启「下载到上一次路径」'
+            : '已开启「下载到上一次路径」（暂无记录时使用默认下载路径）'
+          : '已关闭「下载到上一次路径」，恢复使用默认下载路径'
+      )
+    } else if (!res.default_download_dir) {
+      emit('notify', 'info', '已清空默认下载路径，未启用上次路径时下载将弹出目录选择器')
+    } else {
+      emit('notify', 'success', `下载路径设置已保存：${res.default_download_dir}`)
+    }
+  } catch (err) {
+    dlUseLastDir.value = downloadPathState.use_last_download_dir
+    emit('notify', 'error', err instanceof Error ? err.message : '保存下载路径设置失败')
+  } finally {
+    dlBusy.value = false
+  }
+}
+
+async function handleToggleUseLastDir(nextVal: boolean) {
+  await handleSaveDownloadPath({ use_last_download_dir: nextVal })
+}
+
+async function handleDefaultDirPicked(res: BrowserSelectedResult) {
+  dlPickerOpen.value = false
+  const picked = (res.currentPath || res.paths[0] || '').trim()
+  if (!picked) return
+  dlDefaultDir.value = picked
+  await handleSaveDownloadPath({ default_download_dir: picked })
+}
+
+async function handleClearDefaultDir() {
+  dlDefaultDir.value = ''
+  await handleSaveDownloadPath({ default_download_dir: '' })
+}
+
+async function handleClearLastDir() {
+  await handleSaveDownloadPath({ clear_last_download_dir: true })
+}
+
 onMounted(() => {
-  void Promise.all([loadExternalBridgeSettings(), loadThrottleAndNetworkPolicy()])
+  void Promise.all([
+    loadDownloadPathConfig(),
+    loadExternalBridgeSettings(),
+    loadThrottleAndNetworkPolicy()
+  ])
 })
 </script>
 
 <template>
+  <RpInsetList
+    title="本地下载路径"
+    footer="启用「下载到上一次路径」后，常规下载与边下边播将优先使用最近一次所选保存目录；未启用或无历史记录时自动使用已保存的默认下载路径。若两者均为空，下载时将弹出目录选择器。右键「下载到指定目录…」可随时临时另存。"
+  >
+    <RpRow
+      title="下载到上一次路径"
+      :subtitle="dlUseLastSubtitle"
+      :status-dot="dlUseLastDir ? 'ok' : 'idle'"
+    >
+      <template #icon>
+        <History :size="18" :stroke-width="1.6" />
+      </template>
+      <template #trailing>
+        <RpSwitch
+          :model-value="dlUseLastDir"
+          :disabled="dlBusy"
+          label="下载到上一次路径"
+          @update:model-value="handleToggleUseLastDir"
+        />
+      </template>
+    </RpRow>
+
+    <div class="rp-pair-panel">
+      <div class="rp-pair-panel__field">
+        <label class="rp-label" for="set-default-download-dir">默认下载路径（固定目录）</label>
+        <div class="rp-dl-dir-row">
+          <input
+            id="set-default-download-dir"
+            v-model="dlDefaultDir"
+            class="rp-input rp-input--mono"
+            :disabled="dlBusy"
+            placeholder="留空则每次下载手动选择保存目录"
+          />
+          <button
+            type="button"
+            class="rp-btn rp-btn--secondary"
+            :disabled="dlBusy"
+            @click="dlPickerOpen = true"
+          >
+            <FolderOpen :size="15" :stroke-width="1.5" />
+            <span>选择目录</span>
+          </button>
+          <button
+            v-if="dlDefaultDir.trim()"
+            type="button"
+            class="rp-btn rp-btn--ghost"
+            :disabled="dlBusy"
+            @click="handleClearDefaultDir"
+          >
+            <span>清空</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="rp-dl-effective-card">
+        <span class="rp-dl-effective-card__label">当前生效下载目录</span>
+        <span class="rp-dl-effective-card__value">
+          {{ dlEffectiveDir || '每次下载时手动选择保存位置' }}
+        </span>
+      </div>
+
+      <div class="rp-pair-panel__actions">
+        <button
+          v-if="downloadPathState.last_download_dir.trim()"
+          type="button"
+          class="rp-btn rp-btn--ghost"
+          :disabled="dlBusy"
+          @click="handleClearLastDir"
+        >
+          <Trash2 :size="15" :stroke-width="1.5" />
+          <span>清除上次路径记录</span>
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary"
+          :disabled="dlBusy"
+          @click="handleSaveDownloadPath()"
+        >
+          <Save :size="15" :stroke-width="1.5" />
+          <span>保存下载路径设置</span>
+        </button>
+      </div>
+    </div>
+  </RpInsetList>
+
   <RpInsetList
     title="传输限速与仅 Wi-Fi 网络守卫"
     footer="全局令牌桶限速无需重启即可热生效（0 表示不限速）；在移动端或热点环境下开启「仅 Wi-Fi」可自动保护流量。"
@@ -433,6 +629,17 @@ onMounted(() => {
       </div>
     </div>
   </RpInsetList>
+
+  <RpFileBrowserSheet
+    :open="dlPickerOpen"
+    source="local"
+    mode="dir"
+    :initial-path="dlDefaultDir.trim() || downloadPathState.last_download_dir || ''"
+    title="选择固定默认下载路径"
+    confirm-label="设为默认下载目录"
+    @close="dlPickerOpen = false"
+    @confirm="handleDefaultDirPicked"
+  />
 </template>
 
 <style scoped>
@@ -520,5 +727,40 @@ onMounted(() => {
 
 .rp-ext-secret-row .rp-input {
   flex: 1;
+}
+
+.rp-dl-dir-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-dl-dir-row .rp-input {
+  flex: 1;
+  min-width: 12rem;
+}
+
+.rp-dl-effective-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+}
+
+.rp-dl-effective-card__label {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--color-label-secondary);
+}
+
+.rp-dl-effective-card__value {
+  font-family: var(--font-mono);
+  font-size: var(--text-footnote);
+  color: var(--color-label-primary);
+  word-break: break-all;
 }
 </style>

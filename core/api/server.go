@@ -550,6 +550,10 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleGetXferLimits(w, r)
 	case path == "/api/xfer/limits" && r.Method == http.MethodPost:
 		s.handleSetXferLimits(w, r)
+	case path == "/api/settings/download-path" && r.Method == http.MethodGet:
+		s.handleGetDownloadPathSettings(w, r)
+	case path == "/api/settings/download-path" && r.Method == http.MethodPost:
+		s.handleSaveDownloadPathSettings(w, r)
 	case path == "/api/xfer/network-policy" && r.Method == http.MethodGet:
 		s.handleGetNetworkPolicy(w, r)
 	case path == "/api/xfer/network-policy" && r.Method == http.MethodPost:

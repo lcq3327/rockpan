@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	stdpath "path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -844,6 +845,7 @@ func (s *Server) handleShareDirectLink(w http.ResponseWriter, r *http.Request) {
 			}
 			xferTask, enqErr := s.cfg.Xfer.Enqueue(ctx, accID, "download", localDst, stdpath.Join(vfsMountPath, strings.TrimPrefix(relPath, "/")))
 			if enqErr == nil {
+				s.recordLastDownloadDir(ctx, filepath.Dir(localDst))
 				resp["xfer_task"] = xferTask
 			}
 		}

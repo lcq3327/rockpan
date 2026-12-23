@@ -509,6 +509,15 @@ function buildApiMockPayload(pathname, opts = {}) {
   if (pathname === '/api/mobile/pair/peers') {
     return { peers: [] }
   }
+  if (pathname === '/api/settings/download-path') {
+    return {
+      default_download_dir: isAndroidMock ? '/storage/emulated/0/Download' : 'D:\\Downloads',
+      use_last_download_dir: true,
+      last_download_dir: isAndroidMock ? '/storage/emulated/0/Download/RockPan' : 'D:\\Downloads\\RockPan',
+      effective_dir: isAndroidMock ? '/storage/emulated/0/Download/RockPan' : 'D:\\Downloads\\RockPan',
+      updated_at: nowSec
+    }
+  }
   if (pathname === '/api/external/settings') {
     return {
       rpc_endpoint: 'http://127.0.0.1:16800/jsonrpc',
@@ -1935,6 +1944,9 @@ async function main() {
         if (tabKey === 'lan') {
           await page.locator('.rp-mobile-panel').first().waitFor({ state: 'visible', timeout: 5000 })
           await page.locator('.cs-panel').first().waitFor({ state: 'visible', timeout: 5000 })
+        }
+        if (tabKey === 'external') {
+          await page.locator('#set-default-download-dir').waitFor({ state: 'visible', timeout: 5000 })
         }
         await page.waitForTimeout(150)
         const rTab = await runAxeAudit(page, axeContent, `${theme} / settings:${tabKey}`)

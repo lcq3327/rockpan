@@ -432,13 +432,18 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 	var enqueued []store.XferTask
 	skippedDirs := 0
 	skippedConflicts := 0
+	resolvedLocalDir := ""
 
 	if direction == "download" {
 		if len(req.VFSPaths) == 0 {
 			writeJSONError(w, http.StatusBadRequest, "请至少勾选一个待下载的云端文件或目录")
 			return
 		}
-		cleanLocalDir, code, errMsg := validateAndCleanLocalPath(req.TargetLocalDir)
+		rawLocalDir := strings.TrimSpace(req.TargetLocalDir)
+		if rawLocalDir == "" {
+			rawLocalDir = s.resolveEffectiveDownloadDir(ctx)
+		}
+		cleanLocalDir, code, errMsg := validateAndCleanLocalPath(rawLocalDir)
 		if errMsg != "" {
 			writeJSONError(w, code, errMsg)
 			return
@@ -451,6 +456,7 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "目标本地保存路径不是文件夹")
 			return
 		}
+		resolvedLocalDir = cleanLocalDir
 
 		for _, rawVP := range req.VFSPaths {
 			if len(enqueued) >= maxBatchTasks {
@@ -651,12 +657,20 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	if direction == "download" && len(enqueued) > 0 && resolvedLocalDir != "" {
+		s.recordLastDownloadDir(ctx, resolvedLocalDir)
+	}
+
+	resp := map[string]any{
 		"tasks":             enqueued,
 		"enqueued_count":    len(enqueued),
 		"skipped_dirs":      skippedDirs,
 		"skipped_conflicts": skippedConflicts,
-	})
+	}
+	if resolvedLocalDir != "" {
+		resp["target_local_dir"] = resolvedLocalDir
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func hasDotDotSegment(raw string) bool {

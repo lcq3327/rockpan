@@ -12,6 +12,7 @@ import {
 } from '../api/client'
 import type { BrowserSelectedResult } from '../components/RpFileBrowserSheet.vue'
 import type { InternalDragPayload } from '../components/RpVirtualFileList.vue'
+import { rememberLastDownloadDir } from '../utils/downloadPath'
 import { parentRelPath } from './useWorkspaceNavigation'
 
 export interface CloudClipboardState {
@@ -602,6 +603,62 @@ export function useFileOperations(options: {
     return { uploads, dirsToCreate: Array.from(dirsToCreate) }
   }
 
+  async function enqueueDirectDownload(targets: DriveFileEntryDTO[], targetDir: string) {
+    const drv = options.activeDrive.value
+    const dir = targetDir.trim()
+    if (!drv || targets.length === 0 || !dir) return
+    let rootVFS = ''
+    try {
+      rootVFS = await resolveDriveVFSRoot(drv)
+    } catch (err) {
+      options.onNotify('error', err instanceof Error ? err.message : '解析路径失败')
+      return
+    }
+    rememberLastDownloadDir(dir)
+    try {
+      const vfsPaths = targets.map((t) => joinDriveVFSPath(rootVFS, t.path))
+      const batch = await api.createXferBatch({
+        account_id: drv.id,
+        direction: 'download',
+        vfs_paths: vfsPaths,
+        target_local_dir: dir
+      })
+      options.onNotify('success', `已加入下载队列（${batch.enqueued_count} 项），保存至：${batch.target_local_dir || dir}`)
+    } catch (err) {
+      options.onNotify('error', err instanceof Error ? err.message : '创建下载任务失败')
+    }
+  }
+
+  async function enqueueDirectStreamPlay(entry: DriveFileEntryDTO, targetDir: string) {
+    const drv = options.activeDrive.value
+    const dir = targetDir.trim()
+    if (!drv || !dir) return
+    let rootVFS = ''
+    try {
+      rootVFS = await resolveDriveVFSRoot(drv)
+    } catch (err) {
+      options.onNotify('error', err instanceof Error ? err.message : '解析路径失败')
+      return
+    }
+    const vfsPath = joinDriveVFSPath(rootVFS, entry.path)
+    rememberLastDownloadDir(dir)
+    const sep = dir.includes('\\') || /^[A-Za-z]:/.test(dir) ? '\\' : '/'
+    const localFile = dir.endsWith(sep) ? `${dir}${entry.name}` : `${dir}${sep}${entry.name}`
+    try {
+      await api.createXferTask({
+        account_id: drv.id,
+        direction: 'download',
+        local_path: localFile,
+        vfs_path: vfsPath,
+        sequential_play: true
+      })
+      options.onNotify('success', `已启动「${entry.name}」边下边播（缓存至 ${dir}），可在传输列表点击外部播放`)
+      options.onNavigateTransfers()
+    } catch (err) {
+      options.onNotify('error', err instanceof Error ? err.message : '启动边下边播失败')
+    }
+  }
+
   async function handlePickerConfirm(res: BrowserSelectedResult) {
     pickerState.open = false
     const drv = options.activeDrive.value
@@ -613,54 +670,17 @@ export function useFileOperations(options: {
           : []
     if (!drv || targets.length === 0) return
 
-    let rootVFS = ''
-    try {
-      rootVFS = await resolveDriveVFSRoot(drv)
-    } catch (err) {
-      options.onNotify('error', err instanceof Error ? err.message : '解析路径失败')
-      return
-    }
-
     if (pickerState.purpose === 'download') {
       const dir = res.currentPath || res.paths[0]
       if (!dir) return
-      localStorage.setItem('rockpan_last_dl_dir', dir)
-      try {
-        const vfsPaths = targets.map((t) => joinDriveVFSPath(rootVFS, t.path))
-        const batch = await api.createXferBatch({
-          account_id: drv.id,
-          direction: 'download',
-          vfs_paths: vfsPaths,
-          target_local_dir: dir
-        })
-        options.onNotify('success', `已加入下载队列（${batch.enqueued_count} 项），正在极速传输`)
-      } catch (err) {
-        options.onNotify('error', err instanceof Error ? err.message : '创建下载任务失败')
-      }
+      await enqueueDirectDownload(targets, dir)
       return
     }
 
     if (pickerState.purpose === 'stream_play') {
-      const entry = targets[0]
-      const vfsPath = joinDriveVFSPath(rootVFS, entry.path)
       const dir = res.currentPath || res.paths[0]
       if (!dir) return
-      localStorage.setItem('rockpan_last_dl_dir', dir)
-      const sep = dir.includes('\\') ? '\\' : '/'
-      const localFile = dir.endsWith(sep) ? `${dir}${entry.name}` : `${dir}${sep}${entry.name}`
-      try {
-        await api.createXferTask({
-          account_id: drv.id,
-          direction: 'download',
-          local_path: localFile,
-          vfs_path: vfsPath,
-          sequential_play: true
-        })
-        options.onNotify('success', `已启动「${entry.name}」边下边播，可在传输列表点击外部播放`)
-        options.onNavigateTransfers()
-      } catch (err) {
-        options.onNotify('error', err instanceof Error ? err.message : '启动边下边播失败')
-      }
+      await enqueueDirectStreamPlay(targets[0], dir)
       return
     }
 
@@ -909,6 +929,8 @@ export function useFileOperations(options: {
     executeBatchTransfer,
     executeUploadQueue,
     collectDroppedLocalFiles,
+    enqueueDirectDownload,
+    enqueueDirectStreamPlay,
     handlePickerConfirm,
     createFolder,
     createEmptyFile,

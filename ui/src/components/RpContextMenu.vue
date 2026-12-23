@@ -29,6 +29,7 @@ export type ContextMenuAction =
   | 'open'
   | 'preview'
   | 'download'
+  | 'download_to'
   | 'stream_play'
   | 'external_player'
   | 'push_aria2'
@@ -191,6 +192,7 @@ const menuItems = computed<MenuItemSpec[]>(() => {
   if (props.mode === 'multi') {
     const cnt = Math.max(2, props.selectedCount || 0)
     items.push({ action: 'download', label: `批量下载所选 (${cnt} 项)` })
+    items.push({ action: 'download_to', label: '下载到指定目录…' })
     items.push({ action: 'clear_selection', label: '取消全选', shortcut: 'Esc' })
     items.push({ divider: true })
     items.push({ action: 'copy_clipboard', label: `复制 (${cnt} 项)`, shortcut: 'Ctrl+C' })
@@ -231,6 +233,7 @@ const menuItems = computed<MenuItemSpec[]>(() => {
   if (ent.is_dir) {
     items.push({ action: 'open', label: '打开文件夹', shortcut: 'Enter' })
     items.push({ action: 'download', label: '批量下载当前层' })
+    items.push({ action: 'download_to', label: '下载到指定目录…' })
     items.push({ divider: true })
     items.push({ action: 'copy_clipboard', label: '复制', shortcut: 'Ctrl+C' })
     items.push({
@@ -285,6 +288,7 @@ const menuItems = computed<MenuItemSpec[]>(() => {
     items.push({ action: 'preview', label: '快速预览', shortcut: 'Space' })
   }
   items.push({ action: 'download', label: '下载到本地' })
+  items.push({ action: 'download_to', label: '下载到指定目录…' })
   if (ent.category === 'video' || ent.category === 'audio') {
     items.push({ action: 'stream_play', label: '边下边播' })
     items.push({ action: 'external_player', label: '用外部播放器播放' })
@@ -425,6 +429,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
             <FolderOpen v-if="item.action === 'open'" :size="15" :stroke-width="1.6" />
             <Eye v-else-if="item.action === 'preview'" :size="15" :stroke-width="1.6" />
             <Download v-else-if="item.action === 'download'" :size="15" :stroke-width="1.6" />
+            <FolderOpen v-else-if="item.action === 'download_to'" :size="15" :stroke-width="1.6" />
             <Radio v-else-if="item.action === 'stream_play'" :size="15" :stroke-width="1.6" />
             <Play v-else-if="item.action === 'external_player'" :size="15" :stroke-width="1.6" />
             <Send v-else-if="item.action === 'push_aria2'" :size="15" :stroke-width="1.6" />

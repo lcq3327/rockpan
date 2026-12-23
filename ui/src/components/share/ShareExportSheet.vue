@@ -2,6 +2,13 @@
 import { ref, watch } from 'vue'
 import { Copy, FolderOpen, Play, Send, ShieldAlert } from 'lucide-vue-next'
 import { api, type ExportBundle, type ShareNodeItem } from '../../api/client'
+import {
+  dirOfLocalPath,
+  joinLocalPath,
+  loadDownloadPathSettings,
+  rememberLastDownloadDir,
+  resolveEffectiveDownloadDir
+} from '../../utils/downloadPath'
 import RpFileBrowserSheet, { type BrowserSelectedResult } from '../RpFileBrowserSheet.vue'
 import RpSheet from '../RpSheet.vue'
 
@@ -29,7 +36,7 @@ const confirmToSRiskChecked = ref(false)
 const localSavePath = ref('')
 const showLocalDirPicker = ref(false)
 const submitting = ref(false)
-const lastSaveDir = ref(localStorage.getItem('rockpan_last_dl_dir') || '')
+const lastSaveDir = ref('')
 
 watch(
   () => props.optInOpen,
@@ -42,11 +49,12 @@ watch(
 
 watch(
   () => [props.exportOpen, props.activeShareNode?.fid],
-  ([open]) => {
+  async ([open]) => {
     if (!open || !props.activeShareNode) return
-    localSavePath.value = lastSaveDir.value
-      ? `${lastSaveDir.value.replace(/[\\/]+$/, '')}\\${props.activeShareNode.name}`
-      : ''
+    await loadDownloadPathSettings()
+    const effDir = resolveEffectiveDownloadDir()
+    lastSaveDir.value = effDir
+    localSavePath.value = effDir ? joinLocalPath(effDir, props.activeShareNode.name) : ''
   }
 )
 
@@ -54,11 +62,9 @@ function handlePickedSaveDir(res: BrowserSelectedResult) {
   showLocalDirPicker.value = false
   if (!res.currentPath) return
   lastSaveDir.value = res.currentPath
-  localStorage.setItem('rockpan_last_dl_dir', res.currentPath)
+  rememberLastDownloadDir(res.currentPath)
   const fileName = props.activeExport?.file_name || props.activeShareNode?.name || 'download.bin'
-  const cleanDir = res.currentPath.replace(/[\\/]+$/, '')
-  const sep = cleanDir.includes('\\') || /^[A-Za-z]:/.test(cleanDir) ? '\\' : '/'
-  localSavePath.value = `${cleanDir}${sep}${fileName}`
+  localSavePath.value = joinLocalPath(res.currentPath, fileName)
 }
 
 async function handleEnqueueShareDownload() {
@@ -66,14 +72,17 @@ async function handleEnqueueShareDownload() {
     emit('notify', 'warn', '请先选择或填写本地保存完整路径')
     return
   }
+  const targetFullPath = localSavePath.value.trim()
   submitting.value = true
   try {
     await api.resolveShareDirectLink({
       session_id: props.sessionId,
       account_id: props.accountId,
       fid: props.activeShareNode.fid,
-      enqueue_local_path: localSavePath.value.trim()
+      enqueue_local_path: targetFullPath
     })
+    const pickedDir = dirOfLocalPath(targetFullPath)
+    if (pickedDir) rememberLastDownloadDir(pickedDir)
     emit('closeExport')
     emit('notify', 'success', `已将「${props.activeShareNode.name}」加入断点续传下载队列`)
     emit('enqueued')

@@ -75,7 +75,7 @@ const SETTINGS_GROUPS: SettingsGroupSpec[] = [
   { key: 'security', label: '安全与保险箱', desc: '主密码双因子与云端防误删护栏', icon: ShieldCheck },
   { key: 'network', label: '网络与代理', desc: '全局代理与按网盘路由策略', icon: Globe },
   { key: 'lan', label: '跨端与局域网', desc: '私网共享、设备配对、离线缓存、相册备份与无头外链', icon: Wifi },
-  { key: 'external', label: '下载与播放', desc: 'Aria2 / Motrix 与外部播放器', icon: Download },
+  { key: 'external', label: '下载与播放', desc: '下载路径、限速、Aria2 / Motrix 与外部播放器', icon: Download },
   { key: 'diagnostics', label: '系统体检与诊断', desc: '挂载自检、探针巡检与诊断包', icon: Stethoscope },
   { key: 'advanced', label: '高级（开发者）', desc: '开发者模式与原始调试凭据入口', icon: Code2 }
 ]

@@ -430,6 +430,7 @@ export interface XferBatchResponse {
   tasks: XferTaskItem[]
   enqueued_count: number
   skipped_dirs: number
+  target_local_dir?: string
 }
 
 export interface CloudXferBatchResponse {
@@ -458,6 +459,14 @@ export interface ExternalRPCPresetItem {
   id: string
   label: string
   rpc_endpoint: string
+}
+
+export interface DownloadPathSettingsDTO {
+  default_download_dir: string
+  use_last_download_dir: boolean
+  last_download_dir: string
+  effective_dir: string
+  updated_at: number
 }
 
 export interface ExternalBridgeSettings {
@@ -1381,6 +1390,20 @@ export const api = {
   deletePairedPeer(id: string): Promise<{ ok: boolean }> {
     return requestJSON(`/api/mobile/pair/peers/${encodeURIComponent(id)}`, {
       method: 'DELETE'
+    })
+  },
+  getDownloadPathSettings(): Promise<DownloadPathSettingsDTO> {
+    return requestJSON('/api/settings/download-path')
+  },
+  saveDownloadPathSettings(body: {
+    default_download_dir?: string
+    use_last_download_dir?: boolean
+    last_download_dir?: string
+    clear_last_download_dir?: boolean
+  }): Promise<DownloadPathSettingsDTO> {
+    return requestJSON('/api/settings/download-path', {
+      method: 'POST',
+      body: JSON.stringify(body)
     })
   },
   getExternalSettings(): Promise<ExternalBridgeSettings> {

@@ -33,6 +33,11 @@ import {
   useFileOperations,
   type CloudClipboardState
 } from '../../composables/useFileOperations'
+import {
+  downloadPathState,
+  loadDownloadPathSettings,
+  resolveEffectiveDownloadDir
+} from '../../utils/downloadPath'
 import { useFileSelection } from '../../composables/useFileSelection'
 import {
   normalizeRelPath,
@@ -1124,10 +1129,34 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
   if (action === 'delete') return openDeleteForEntries(batchTargets)
 
   if (action === 'download') {
+    await loadDownloadPathSettings()
+    const effDir = resolveEffectiveDownloadDir()
+    if (effDir) {
+      await ops.enqueueDirectDownload(batchTargets, effDir)
+      return
+    }
     Object.assign(ops.pickerState, {
       purpose: 'download',
       source: 'local',
-      initialPath: localStorage.getItem('rockpan_last_dl_dir') || '',
+      initialPath: downloadPathState.last_download_dir || '',
+      title:
+        batchTargets.length > 1
+          ? `选择「${batchTargets.length} 个选中项」保存位置`
+          : `选择「${primary.name}」保存位置`,
+      confirmLabel: '开始下载到此目录',
+      targetEntry: primary,
+      targetEntries: batchTargets,
+      open: true
+    })
+    return
+  }
+
+  if (action === 'download_to') {
+    await loadDownloadPathSettings()
+    Object.assign(ops.pickerState, {
+      purpose: 'download',
+      source: 'local',
+      initialPath: resolveEffectiveDownloadDir() || downloadPathState.last_download_dir || '',
       title:
         batchTargets.length > 1
           ? `选择「${batchTargets.length} 个选中项」保存位置`
@@ -1141,10 +1170,16 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
   }
 
   if (action === 'stream_play') {
+    await loadDownloadPathSettings()
+    const effDir = resolveEffectiveDownloadDir()
+    if (effDir) {
+      await ops.enqueueDirectStreamPlay(primary, effDir)
+      return
+    }
     Object.assign(ops.pickerState, {
       purpose: 'stream_play',
       source: 'local',
-      initialPath: localStorage.getItem('rockpan_last_dl_dir') || '',
+      initialPath: downloadPathState.last_download_dir || '',
       title: `选择「${primary.name}」边下边播缓存目录`,
       confirmLabel: '启动边下边播',
       targetEntry: primary,
