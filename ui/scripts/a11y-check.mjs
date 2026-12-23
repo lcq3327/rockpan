@@ -1440,7 +1440,7 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       }, theme)
       await phonePage.waitForTimeout(160)
 
-      // 1. 手机端首页「全部网盘」+ 底部 RpTabBar（4 项）
+      // 1. 手机端首页「网盘」内嵌分组视图 + 底部 RpTabBar（4 项）
       await phonePage.locator('.rp-root__quick').first().waitFor({ state: 'visible', timeout: 5000 })
       const tabCount = await phonePage.locator('.rp-tabbar__item').count()
       if (tabCount !== 4) {
@@ -1449,20 +1449,24 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       if ((await phonePage.locator('.rp-mobile-nav .rp-version-pill').count()) > 0) {
         throw new Error(`[phone-${theme}] 手机端顶部导航栏不应再常驻版本号徽章`)
       }
+      if ((await phonePage.locator('.rp-dw__phone-switcher').count()) > 0) {
+        throw new Error(`[phone-${theme}] 手机端不应再渲染旧顶部胶囊切换条 .rp-dw__phone-switcher`)
+      }
+      if ((await phonePage.locator('.rp-dw__tools-bar').count()) > 0) {
+        throw new Error(`[phone-${theme}] 手机端不应再渲染顶部工具横条 .rp-dw__tools-bar`)
+      }
+      const firstIosRowText = await phonePage.locator('.rp-root__ios-row').first().innerText()
+      if (!firstIosRowText.includes('工作合并池')) {
+        throw new Error(`[phone-${theme}] 手机端首页「位置」首项应为多盘合并池，实际=${firstIosRowText}`)
+      }
       await assertNoHorizontalOverflow(phonePage, `phone-${theme} / unified-root`)
       const rRoot = await runAxeAudit(phonePage, axeContent, `phone-${theme} / unified-root`)
       if (rRoot.blocking.length > 0) failures.push(rRoot)
 
-      // 2. 手机端单盘文件工作区 + 离线下载/回收站抽屉无障碍与溢出校验
-      await phonePage.locator('.rp-dw__phone-pill', { hasText: '工作文档' }).first().click()
-      await phonePage.locator('.rp-vfl__row').first().waitFor({ state: 'visible', timeout: 5000 })
-      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / drives`)
-      const rDrives = await runAxeAudit(phonePage, axeContent, `phone-${theme} / drives`)
-      if (rDrives.blocking.length > 0) failures.push(rDrives)
-
-      await phonePage.locator('.rp-dw__tools-bar button', { hasText: '离线下载' }).first().click()
+      // 1b. 从手机端「实用工具」打开离线下载与回收站抽屉校验
+      await phonePage.locator('.rp-root__ios-tool', { hasText: '离线下载' }).first().click()
       await phonePage.locator('[role="dialog"][aria-label="统一离线下载中心"]').waitFor({ state: 'visible', timeout: 5000 })
-      await phonePage.waitForTimeout(150)
+      await phonePage.waitForTimeout(320)
       if (!(await phonePage.locator('.rp-sheet__grabber').first().isVisible())) {
         throw new Error(`[phone-${theme}] 手机端 Bottom Sheet 顶部抓手条未显示`)
       }
@@ -1472,18 +1476,60 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       await phonePage.evaluate(() => window.__rockpanHandleBack?.())
       await phonePage.locator('[role="dialog"][aria-label="统一离线下载中心"]').waitFor({ state: 'hidden', timeout: 5000 })
 
-      await phonePage.locator('.rp-dw__tools-bar button', { hasText: '回收站' }).first().click()
+      await phonePage.locator('.rp-root__ios-tool', { hasText: '回收站' }).first().click()
       await phonePage.locator('[role="dialog"][aria-label="双轨防误删回收站"]').waitFor({ state: 'visible', timeout: 5000 })
-      await phonePage.waitForTimeout(150)
+      await phonePage.waitForTimeout(320)
       await assertNoHorizontalOverflow(phonePage, `phone-${theme} / trash-center-sheet`)
       const rPhoneTrash = await runAxeAudit(phonePage, axeContent, `phone-${theme} / trash-center-sheet`)
       if (rPhoneTrash.blocking.length > 0) failures.push(rPhoneTrash)
       await phonePage.evaluate(() => window.__rockpanHandleBack?.())
       await phonePage.locator('[role="dialog"][aria-label="双轨防误删回收站"]').waitFor({ state: 'hidden', timeout: 5000 })
 
+      // 2. 推入式进入「工作文档」验证单行导航、无常驻复选框、底部操作表单与多选底栏
+      await phonePage.locator('.rp-root__ios-row', { hasText: '工作文档' }).locator('.rp-root__ios-row-main').first().click()
+      await phonePage.locator('.rp-dw__mobile-nav').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.locator('.rp-vfl__m-row').first().waitFor({ state: 'visible', timeout: 5000 })
+      if ((await phonePage.locator('.rp-vfl__checkbox').count()) > 0) {
+        throw new Error(`[phone-${theme}] 手机端列表态不应显示常驻复选框`)
+      }
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / drives`)
+      const rDrives = await runAxeAudit(phonePage, axeContent, `phone-${theme} / drives`)
+      if (rDrives.blocking.length > 0) failures.push(rDrives)
+
+      // 2b. 文件行 ··· 打开底部 Action Sheet 并验证返回关闭且不误进多选模式
+      await phonePage.locator('.rp-vfl__m-row button[aria-label="更多文件操作"]').first().click()
+      await phonePage.locator('.rp-as[role="dialog"]').waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(320)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / action-sheet`)
+      const rActionSheet = await runAxeAudit(phonePage, axeContent, `phone-${theme} / action-sheet`)
+      if (rActionSheet.blocking.length > 0) failures.push(rActionSheet)
+      await phonePage.evaluate(() => window.__rockpanHandleBack?.())
+      await phonePage.locator('.rp-as[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 })
+      if (!(await phonePage.locator('.rp-tabbar').first().isVisible())) {
+        throw new Error(`[phone-${theme}] 关闭单行操作表单后底部 TabBar 应保持可见`)
+      }
+
+      // 2c. 顶部 ··· -> 选择项目 -> 多选底栏替换 TabBar -> 返回键退出恢复 TabBar
+      await phonePage.locator('.rp-dw__mobile-nav button[aria-label="目录操作与排序"]').first().click()
+      await phonePage.locator('.rp-as[role="dialog"] button', { hasText: '选择项目' }).first().click()
+      await phonePage.locator('.rp-dw__mobile-selbar').waitFor({ state: 'visible', timeout: 5000 })
+      if ((await phonePage.locator('.rp-tabbar').count()) > 0) {
+        throw new Error(`[phone-${theme}] 多选模式下底部多选操作栏应替换 RpTabBar`)
+      }
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / selection-bar`)
+      const rSelBar = await runAxeAudit(phonePage, axeContent, `phone-${theme} / selection-bar`)
+      if (rSelBar.blocking.length > 0) failures.push(rSelBar)
+      await phonePage.evaluate(() => window.__rockpanHandleBack?.())
+      await phonePage.locator('.rp-dw__mobile-selbar').waitFor({ state: 'hidden', timeout: 5000 })
+      await phonePage.locator('.rp-tabbar').first().waitFor({ state: 'visible', timeout: 5000 })
+
+      // 2d. 返回根视图
+      await phonePage.locator('.rp-dw__m-back').first().click()
+      await phonePage.locator('.rp-root__quick').first().waitFor({ state: 'visible', timeout: 5000 })
+
       // 3. 手机端全屏安全 Markdown 预览 + 返回键协议关闭浮层验证（单次点击直接预览）
-      await phonePage.locator('.rp-dw__phone-pill', { hasText: '个人资料' }).first().click()
-      const mdRow = phonePage.locator('.rp-vfl__row', { hasText: '备份说明.md' }).first()
+      await phonePage.locator('.rp-root__ios-row', { hasText: '个人资料' }).locator('.rp-root__ios-row-main').first().click()
+      const mdRow = phonePage.locator('.rp-vfl__m-row', { hasText: '备份说明.md' }).first()
       await mdRow.waitFor({ state: 'visible', timeout: 5000 })
       await mdRow.click()
       await phonePage.locator('.rp-preview[role="dialog"]').waitFor({ state: 'visible', timeout: 5000 })
@@ -1593,7 +1639,7 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       if (!backFromSettings) {
         throw new Error(`[phone-${theme}] 设置页按返回键应回到网盘页`)
       }
-      await phonePage.locator('.rp-dw__phone-switcher').waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.locator('.rp-dw__mobile-nav').waitFor({ state: 'visible', timeout: 5000 })
       const backToRoot = await phonePage.evaluate(() => window.__rockpanHandleBack?.() === true)
       if (!backToRoot) {
         throw new Error(`[phone-${theme}] 单盘根目录按返回键应退回「全部网盘」根视图`)

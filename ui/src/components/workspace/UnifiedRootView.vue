@@ -1,17 +1,24 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
+  ChevronRight,
   Clock,
   Cloud,
+  CloudDownload,
   Copy,
+  Database,
   ExternalLink,
   File as FileIcon,
+  FileEdit,
   Folder,
   FolderOpen,
+  GitCompareArrows,
   HardDrive,
+  Layers,
   LayoutGrid,
   List,
   Lock,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   Settings,
@@ -21,8 +28,16 @@ import {
   Trash2,
   X
 } from 'lucide-vue-next'
-import { formatByteSize, type DriveEntityDTO, type QuickAccessItemDTO } from '../../api/client'
+import {
+  formatByteSize,
+  type DriveEntityDTO,
+  type QuickAccessItemDTO,
+  type SearchHitDTO
+} from '../../api/client'
 import { ROCKPAN_DRAG_MIME } from '../../composables/useFileOperations'
+import { triggerHaptic } from '../../utils/haptics'
+import GlobalSearchBar from '../GlobalSearchBar.vue'
+import RpActionSheet, { type ActionSheetItem } from '../RpActionSheet.vue'
 import type { InternalDragPayload } from '../RpVirtualFileList.vue'
 
 type RootFilter = 'all' | 'mounted' | 'share' | 'attention'
@@ -52,6 +67,13 @@ const emit = defineEmits<{
   openAddDrive: []
   openDriveSettings: [driveId: string]
   openDedupe: []
+  openOffline: []
+  openPools: []
+  openFolderDiff: []
+  openBatchRename: []
+  openTrash: []
+  searchJump: [hit: SearchHitDTO]
+  notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
   openQuickAccess: [item: QuickAccessItemDTO]
   removeFavorite: [item: QuickAccessItemDTO]
   removeRecent: [item: QuickAccessItemDTO]
@@ -98,6 +120,49 @@ const activeQuickItems = computed(() =>
 const visibleQuickItems = computed(() =>
   quickExpanded.value ? activeQuickItems.value : activeQuickItems.value.slice(0, 8)
 )
+const mobileVisibleQuickItems = computed(() =>
+  quickExpanded.value ? activeQuickItems.value : activeQuickItems.value.slice(0, 4)
+)
+const mobileScrolled = ref(false)
+const mobileMoreOpen = ref(false)
+
+function handleMobileScroll(ev: Event) {
+  const el = ev.target as HTMLElement | null
+  mobileScrolled.value = (el?.scrollTop ?? 0) > 32
+}
+
+const mobileMoreItems = computed<ActionSheetItem[]>(() => [
+  { id: 'add', label: '添加网盘', icon: Plus, group: 1 },
+  { id: 'refresh', label: '刷新网盘列表', icon: RefreshCw, group: 1 },
+  { id: 'pools', label: '多盘合并池与配额', icon: Database, group: 2 },
+  { id: 'dedupe', label: '重复文件清理', icon: Copy, group: 2 }
+])
+
+function handleMobileMoreSelect(item: ActionSheetItem) {
+  if (item.id === 'add') emit('openAddDrive')
+  else if (item.id === 'refresh') emit('reload')
+  else if (item.id === 'pools') emit('openPools')
+  else if (item.id === 'dedupe') emit('openDedupe')
+}
+
+function mobileDriveBadgeClass(d: DriveEntityDTO): string {
+  if (d.is_union_pool) return 'rp-root-ios__badge--indigo'
+  if (d.is_temp_share) return 'rp-root-ios__badge--orange'
+  if (isDriveUnavailable(d)) return 'rp-root-ios__badge--red'
+  return 'rp-root-ios__badge--blue'
+}
+
+function mobileDriveSubtext(d: DriveEntityDTO): string {
+  if (!d.is_temp_share && d.quota && d.quota.total > 0) {
+    return `${formatByteSize(d.quota.used)} / ${formatByteSize(d.quota.total)}`
+  }
+  return driveStatusLabel(d)
+}
+
+function handleMobileOpenDrive(driveId: string) {
+  triggerHaptic('light')
+  emit('openDrive', driveId)
+}
 
 const cardMenu = reactive<{
   open: boolean
@@ -301,7 +366,254 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 </script>
 
 <template>
-  <div class="rp-root">
+  <!-- 手机端原生质感内嵌分组首页 -->
+  <div v-if="layoutMode === 'phone'" class="rp-root-ios">
+    <header
+      class="rp-root-ios__nav"
+      :class="{ 'rp-root-ios__nav--scrolled': mobileScrolled }"
+    >
+      <div class="rp-root-ios__nav-left" aria-hidden="true" />
+      <span class="rp-root-ios__nav-title">网盘</span>
+      <div class="rp-root-ios__nav-right">
+        <button
+          type="button"
+          class="rp-root-ios__nav-btn"
+          aria-label="添加网盘"
+          @click="emit('openAddDrive')"
+        >
+          <Plus :size="21" :stroke-width="2" />
+        </button>
+        <button
+          type="button"
+          class="rp-root-ios__nav-btn"
+          aria-label="更多网盘操作"
+          @click="mobileMoreOpen = true"
+        >
+          <MoreHorizontal :size="21" :stroke-width="2" />
+        </button>
+      </div>
+    </header>
+
+    <div class="rp-root-ios__scroll" @scroll.passive="handleMobileScroll">
+      <h1 class="rp-root-ios__large-title">网盘</h1>
+
+      <div class="rp-root-ios__search">
+        <GlobalSearchBar
+          active-drive-id=""
+          active-drive-name=""
+          current-path="/"
+          filter-query=""
+          :mobile="true"
+          @jump="(h) => emit('searchJump', h)"
+          @notify="(t, m) => emit('notify', t, m)"
+        />
+      </div>
+
+      <!-- 分组 1：位置（顺序完全对齐后端接口：合并池 -> 常规网盘 -> 临时分享） -->
+      <section class="rp-root-ios__section" aria-label="网盘位置">
+        <div class="rp-root-ios__section-label">位置</div>
+        <div class="rp-root-ios__card">
+          <div
+            v-for="(drv, idx) in drives"
+            :key="drv.id"
+            class="rp-root__ios-row"
+            :class="{ 'rp-root__ios-row--last': idx === drives.length - 1 }"
+          >
+            <button
+              type="button"
+              class="rp-root__ios-row-main"
+              @click="handleMobileOpenDrive(drv.id)"
+            >
+              <span
+                class="rp-root-ios__badge"
+                :class="mobileDriveBadgeClass(drv)"
+                aria-hidden="true"
+              >
+                <Layers v-if="drv.is_union_pool" :size="16" :stroke-width="1.9" />
+                <Share2 v-else-if="drv.is_temp_share" :size="16" :stroke-width="1.9" />
+                <HardDrive v-else :size="16" :stroke-width="1.9" />
+              </span>
+              <span class="rp-root__ios-row-body">
+                <span
+                  class="rp-root__ios-row-name"
+                  :class="{ 'rp-root__ios-row-name--err': isDriveUnavailable(drv) }"
+                >
+                  {{ drv.name || drv.driver_title }}
+                </span>
+                <span class="rp-root__ios-row-sub rp-tabular">
+                  {{ mobileDriveSubtext(drv) }}
+                </span>
+              </span>
+              <span
+                class="rp-root-ios__dot"
+                :class="
+                  isDriveUnavailable(drv)
+                    ? 'rp-root-ios__dot--err'
+                    : drv.is_temp_share
+                      ? 'rp-root-ios__dot--warn'
+                      : 'rp-root-ios__dot--ok'
+                "
+                aria-hidden="true"
+              />
+              <ChevronRight :size="17" :stroke-width="2" class="rp-root-ios__chev" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              class="rp-root__ios-gear"
+              :aria-label="`设置 ${drv.name || drv.driver_title}`"
+              @click="emit('openDriveSettings', drv.id)"
+            >
+              <Settings :size="16" :stroke-width="1.7" />
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 分组 2：快捷访问（保持 .rp-root__quick 语义类名） -->
+      <section
+        v-if="favorites.length > 0 || recents.length > 0"
+        class="rp-root-ios__section rp-root__quick"
+        aria-label="快捷访问"
+      >
+        <div class="rp-root-ios__quick-head">
+          <div class="rp-root-ios__seg" role="group" aria-label="切换快捷访问分类">
+            <button
+              type="button"
+              class="rp-root-ios__seg-btn"
+              :class="{ 'rp-root-ios__seg-btn--active': quickTab === 'favorites' }"
+              :aria-pressed="quickTab === 'favorites'"
+              @click="quickTab = 'favorites'"
+            >
+              快捷收藏 ({{ favorites.length }})
+            </button>
+            <button
+              type="button"
+              class="rp-root-ios__seg-btn"
+              :class="{ 'rp-root-ios__seg-btn--active': quickTab === 'recents' }"
+              :aria-pressed="quickTab === 'recents'"
+              @click="quickTab = 'recents'"
+            >
+              最近访问 ({{ recents.length }})
+            </button>
+          </div>
+
+          <button
+            v-if="activeQuickItems.length > 4"
+            type="button"
+            class="rp-root-ios__text-btn"
+            @click="quickExpanded = !quickExpanded"
+          >
+            {{ quickExpanded ? '收起' : `全部 (${activeQuickItems.length})` }}
+          </button>
+        </div>
+
+        <div v-if="mobileVisibleQuickItems.length === 0" class="rp-root-ios__card rp-root-ios__empty-card">
+          {{ quickTab === 'favorites' ? '暂无收藏条目' : '暂无最近访问记录' }}
+        </div>
+
+        <div v-else class="rp-root-ios__card">
+          <div
+            v-for="(item, idx) in mobileVisibleQuickItems"
+            :key="`${item.drive_id}::${item.path}`"
+            class="rp-root__ios-row"
+            :class="{ 'rp-root__ios-row--last': idx === mobileVisibleQuickItems.length - 1 }"
+          >
+            <button
+              type="button"
+              class="rp-root__ios-row-main"
+              @click="emit('openQuickAccess', item)"
+            >
+              <span class="rp-root-ios__badge rp-root-ios__badge--gray" aria-hidden="true">
+                <Folder v-if="item.is_dir" :size="15" :stroke-width="1.9" />
+                <FileIcon v-else :size="15" :stroke-width="1.9" />
+              </span>
+              <span class="rp-root__ios-row-body">
+                <span class="rp-root__ios-row-name">{{ item.name }}</span>
+                <span class="rp-root__ios-row-sub">
+                  {{ item.drive_name || item.drive_title }} · {{ item.path }}
+                </span>
+              </span>
+              <ChevronRight :size="17" :stroke-width="2" class="rp-root-ios__chev" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 分组 3：实用工具 -->
+      <section class="rp-root-ios__section" aria-label="实用工具">
+        <div class="rp-root-ios__section-label">实用工具</div>
+        <div class="rp-root-ios__card">
+          <button type="button" class="rp-root__ios-tool" @click="emit('openOffline')">
+            <span class="rp-root-ios__badge rp-root-ios__badge--blue" aria-hidden="true">
+              <CloudDownload :size="16" :stroke-width="1.9" />
+            </span>
+            <span class="rp-root__ios-tool-label">离线下载</span>
+            <ChevronRight :size="17" :stroke-width="2" class="rp-root-ios__chev" aria-hidden="true" />
+          </button>
+          <button type="button" class="rp-root__ios-tool" @click="emit('openPools')">
+            <span class="rp-root-ios__badge rp-root-ios__badge--indigo" aria-hidden="true">
+              <Database :size="16" :stroke-width="1.9" />
+            </span>
+            <span class="rp-root__ios-tool-label">合并池与配额</span>
+            <ChevronRight :size="17" :stroke-width="2" class="rp-root-ios__chev" aria-hidden="true" />
+          </button>
+          <button type="button" class="rp-root__ios-tool" @click="emit('openFolderDiff')">
+            <span class="rp-root-ios__badge rp-root-ios__badge--green" aria-hidden="true">
+              <GitCompareArrows :size="16" :stroke-width="1.9" />
+            </span>
+            <span class="rp-root__ios-tool-label">目录对比</span>
+            <ChevronRight :size="17" :stroke-width="2" class="rp-root-ios__chev" aria-hidden="true" />
+          </button>
+          <button type="button" class="rp-root__ios-tool" @click="emit('openBatchRename')">
+            <span class="rp-root-ios__badge rp-root-ios__badge--orange" aria-hidden="true">
+              <FileEdit :size="16" :stroke-width="1.9" />
+            </span>
+            <span class="rp-root__ios-tool-label">批量重命名</span>
+            <ChevronRight :size="17" :stroke-width="2" class="rp-root-ios__chev" aria-hidden="true" />
+          </button>
+          <button type="button" class="rp-root__ios-tool" @click="emit('openDedupe')">
+            <span class="rp-root-ios__badge rp-root-ios__badge--gray" aria-hidden="true">
+              <Copy :size="16" :stroke-width="1.9" />
+            </span>
+            <span class="rp-root__ios-tool-label">重复清理</span>
+            <ChevronRight :size="17" :stroke-width="2" class="rp-root-ios__chev" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            class="rp-root__ios-tool rp-root__ios-tool--last"
+            @click="emit('openTrash')"
+          >
+            <span class="rp-root-ios__badge rp-root-ios__badge--red" aria-hidden="true">
+              <Trash2 :size="16" :stroke-width="1.9" />
+            </span>
+            <span class="rp-root__ios-tool-label">回收站</span>
+            <ChevronRight :size="17" :stroke-width="2" class="rp-root-ios__chev" aria-hidden="true" />
+          </button>
+        </div>
+      </section>
+
+      <p class="rp-root-ios__footer rp-tabular">
+        共 {{ drives.length }} 个网盘
+        <template v-if="stats.totalQuota > 0">
+          · 总已用 {{ formatByteSize(stats.usedQuota) }} / {{ formatByteSize(stats.totalQuota) }} ({{ stats.percent }}%)
+        </template>
+        <template v-else>
+          · 正常 {{ stats.onlineCount }} 个
+        </template>
+      </p>
+    </div>
+
+    <RpActionSheet
+      :open="mobileMoreOpen"
+      title="网盘操作"
+      :items="mobileMoreItems"
+      @close="mobileMoreOpen = false"
+      @select="handleMobileMoreSelect"
+    />
+  </div>
+
+  <div v-else class="rp-root">
     <!-- 顶部精简全盘总览条 -->
     <section
       class="rp-root__overview"
@@ -1642,6 +1954,380 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   .rp-root__list-col-quota,
   .rp-root__list-col-status {
     display: none;
+  }
+}
+
+.rp-root-ios {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-root-ios__nav {
+  display: grid;
+  grid-template-columns: 5.5rem 1fr 5.5rem;
+  align-items: center;
+  min-height: calc(2.75rem + var(--safe-top));
+  padding: var(--safe-top) max(var(--space-2), var(--safe-right)) 0
+    max(var(--space-2), var(--safe-left));
+  background-color: transparent;
+  border-bottom: 1px solid transparent;
+  flex-shrink: 0;
+  transition: background-color var(--dur-normal) var(--ease-sheet),
+    border-color var(--dur-normal) var(--ease-sheet);
+}
+
+.rp-root-ios__nav--scrolled {
+  background-color: var(--color-material-glass);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border-bottom-color: var(--color-separator);
+}
+
+.rp-root-ios__nav-title {
+  text-align: center;
+  font-size: var(--text-headline);
+  font-weight: 600;
+  color: var(--color-label-primary);
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-press);
+}
+
+.rp-root-ios__nav--scrolled .rp-root-ios__nav-title {
+  opacity: 1;
+}
+
+.rp-root-ios__nav-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.rp-root-ios__nav-btn {
+  width: 2.75rem;
+  height: 2.75rem;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--color-accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.rp-root-ios__nav-btn:active {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-root-ios__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 0 max(var(--space-4), var(--safe-right)) var(--space-8)
+    max(var(--space-4), var(--safe-left));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.rp-root-ios__large-title {
+  margin: 0;
+  padding: var(--space-1) 0 0;
+  font-size: var(--text-large-title);
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--color-label-primary);
+}
+
+.rp-root-ios__search {
+  width: 100%;
+}
+
+.rp-root-ios__section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rp-root-ios__section-label {
+  padding: 0 var(--space-3);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--color-label-group);
+}
+
+.rp-root-ios__card {
+  border-radius: var(--radius-lg);
+  background-color: var(--color-bg-tertiary);
+  overflow: hidden;
+  border: 1px solid var(--color-separator);
+}
+
+.rp-root-ios__empty-card {
+  padding: var(--space-4);
+  text-align: center;
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+}
+
+.rp-root__ios-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 3.375rem;
+}
+
+.rp-root__ios-row::after {
+  content: '';
+  position: absolute;
+  left: 3.5rem;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  background-color: var(--color-separator);
+  pointer-events: none;
+}
+
+.rp-root__ios-row--last::after {
+  display: none;
+}
+
+.rp-root__ios-row-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 3.375rem;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-root__ios-row-main:active {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-root__ios-row-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.0625rem;
+}
+
+.rp-root__ios-row-name {
+  font-size: var(--text-callout);
+  font-weight: 500;
+  color: var(--color-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-root__ios-row-name--err {
+  color: var(--color-red-text);
+}
+
+.rp-root__ios-row-sub {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-root__ios-gear {
+  width: 2.75rem;
+  height: 2.75rem;
+  margin-right: var(--space-1);
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--color-label-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.rp-root__ios-gear:active {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-root-ios__badge {
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: var(--radius-xs);
+  color: var(--color-accent-contrast);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.rp-root-ios__badge--blue {
+  background-color: var(--color-badge-blue);
+}
+
+.rp-root-ios__badge--indigo {
+  background-color: var(--color-badge-indigo);
+}
+
+.rp-root-ios__badge--green {
+  background-color: var(--color-badge-green);
+}
+
+.rp-root-ios__badge--orange {
+  background-color: var(--color-badge-orange);
+}
+
+.rp-root-ios__badge--red {
+  background-color: var(--color-badge-red);
+}
+
+.rp-root-ios__badge--gray {
+  background-color: var(--color-badge-gray);
+}
+
+.rp-root-ios__dot {
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+}
+
+.rp-root-ios__dot--ok {
+  background-color: var(--color-green);
+}
+
+.rp-root-ios__dot--warn {
+  background-color: var(--color-orange);
+}
+
+.rp-root-ios__dot--err {
+  background-color: var(--color-red);
+}
+
+.rp-root-ios__chev {
+  color: var(--color-label-tertiary);
+  flex-shrink: 0;
+}
+
+.rp-root-ios__quick-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rp-root-ios__seg {
+  display: inline-flex;
+  padding: 0.125rem;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-segment-bg);
+}
+
+.rp-root-ios__seg-btn {
+  min-height: 1.875rem;
+  padding: 0 var(--space-3);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-secondary);
+  font-family: inherit;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rp-root-ios__seg-btn--active {
+  background-color: var(--color-segment-active);
+  color: var(--color-label-primary);
+  box-shadow: var(--shadow-xs);
+}
+
+.rp-root-ios__text-btn {
+  min-height: 2rem;
+  padding: 0 var(--space-2);
+  border: none;
+  background: transparent;
+  color: var(--color-accent-text);
+  font-family: inherit;
+  font-size: var(--text-footnote);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.rp-root__ios-tool {
+  position: relative;
+  width: 100%;
+  min-height: 3.125rem;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-4);
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-root__ios-tool::after {
+  content: '';
+  position: absolute;
+  left: 3.5rem;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  background-color: var(--color-separator);
+  pointer-events: none;
+}
+
+.rp-root__ios-tool--last::after {
+  display: none;
+}
+
+.rp-root__ios-tool:active {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-root__ios-tool-label {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-callout);
+  font-weight: 500;
+  color: var(--color-label-primary);
+}
+
+.rp-root-ios__footer {
+  margin: 0;
+  padding: var(--space-1) var(--space-2) var(--space-4);
+  text-align: center;
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .rp-root-ios__nav--scrolled {
+    background-color: var(--color-material-solid);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rp-root-ios__nav,
+  .rp-root-ios__nav-title {
+    transition: none;
   }
 }
 </style>

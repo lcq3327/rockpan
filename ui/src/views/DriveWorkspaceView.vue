@@ -9,7 +9,6 @@ import {
   FileEdit,
   GitCompareArrows,
   HardDrive,
-  Plus,
   QrCode,
   Trash2
 } from 'lucide-vue-next'
@@ -95,6 +94,7 @@ const emit = defineEmits<{
   openAddDrive: [driver?: string]
   openDriveSettings: [driveId: string]
   openDedupe: []
+  mobileSelectionChange: [active: boolean]
   openDrawer: []
   reload: []
   poolCreated: [pool: UnionPoolDTO]
@@ -127,9 +127,6 @@ const splitEnabled = computed(() => props.tabs.splitEnabled.value)
 const canSplit = computed(() => props.tabs.canSplit.value)
 const effectiveFocusedPane = computed(() => props.tabs.effectiveFocusedPane.value)
 const focusedLocation = computed(() => props.tabs.focusedLocation.value)
-const activeDriveIdInFocused = computed(() =>
-  focusedLocation.value.kind === 'drive' ? focusedLocation.value.driveId : ''
-)
 
 const welcomePrimaryCards = computed<FallbackProviderCard[]>(() => {
   if (catalog.value?.primary?.length) {
@@ -154,17 +151,6 @@ const welcomeExtendedCards = computed<FallbackProviderCard[]>(() => {
   }
   return FALLBACK_EXTENDED_DRIVES
 })
-
-function isDriveUnavailable(d: DriveEntityDTO): boolean {
-  const st = (d.status || '').toLowerCase()
-  const disconnected =
-    st === 'need_relogin' ||
-    st === 'error' ||
-    st === 'disabled' ||
-    st === 'offline' ||
-    st === 'disconnected'
-  return !d.mounted || disconnected
-}
 
 async function loadWelcomeCatalog() {
   if (catalog.value) return
@@ -533,45 +519,12 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
   </section>
 
   <!-- 二、多标签页 + 可切换双栏分屏工作区 -->
-  <section v-else class="rp-dw" aria-label="网盘聚合工作区">
-    <!-- 手机端无侧边栏时的顶部快速切换条（包含全部网盘与各盘胶囊） -->
-    <div v-if="layoutMode === 'phone'" class="rp-dw__phone-switcher">
-      <div class="rp-dw__phone-pills">
-        <button
-          type="button"
-          class="rp-dw__phone-pill"
-          :class="{ 'rp-dw__phone-pill--active': focusedLocation.kind === 'root' }"
-          @click="tabs.navigateFocused({ kind: 'root' })"
-        >
-          <span>全部网盘</span>
-        </button>
-        <button
-          v-for="drv in drives"
-          :key="drv.id"
-          type="button"
-          class="rp-dw__phone-pill"
-          :class="{
-            'rp-dw__phone-pill--active': focusedLocation.kind === 'drive' && activeDriveIdInFocused === drv.id,
-            'rp-dw__phone-pill--unavailable': isDriveUnavailable(drv)
-          }"
-          @click="tabs.navigateFocused({ kind: 'drive', driveId: drv.id, path: '/' })"
-        >
-          <span>{{ drv.name || drv.driver_title }}</span>
-          <span v-if="drv.mounted && drv.letter" class="rp-dw__phone-letter rp-tabular">
-            {{ drv.letter }}
-          </span>
-        </button>
-      </div>
-      <button
-        type="button"
-        class="rp-dw__icon-btn"
-        aria-label="添加网盘"
-        @click="emit('openAddDrive')"
-      >
-        <Plus :size="17" :stroke-width="1.7" />
-      </button>
-    </div>
-
+  <section
+    v-else
+    class="rp-dw"
+    :class="{ 'rp-dw--phone': layoutMode === 'phone' }"
+    aria-label="网盘聚合工作区"
+  >
     <!-- 桌面 / 平板顶部多标签页与双栏切换栏 -->
     <WorkspaceTabBar
       v-if="layoutMode !== 'phone'"
@@ -592,8 +545,13 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
       @notify="(t, m) => emit('notify', t, m)"
     />
 
-    <!-- P5 协同工具条：批重命名 / 目录差异对比 / 离线下载 / 防误删回收站 / 多盘合并池 -->
-    <div class="rp-dw__tools-bar" role="toolbar" aria-label="P5 效率与协同工具">
+    <!-- P5 协同工具条（手机端收纳至首页「实用工具」与单盘更多菜单） -->
+    <div
+      v-if="layoutMode !== 'phone'"
+      class="rp-dw__tools-bar"
+      role="toolbar"
+      aria-label="P5 效率与协同工具"
+    >
       <button
         type="button"
         class="rp-btn rp-btn--subtle rp-btn--sm"
@@ -671,6 +629,12 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         @open-add-drive="emit('openAddDrive', $event)"
         @open-drive-settings="emit('openDriveSettings', $event)"
         @open-dedupe="emit('openDedupe')"
+        @open-offline="openOfflineDownloadTool"
+        @open-pools="showPoolsSheet = true"
+        @open-folder-diff="openFolderDiffTool"
+        @open-batch-rename="openBatchRenameTool"
+        @open-trash="showTrashSheet = true"
+        @mobile-selection-change="(v) => emit('mobileSelectionChange', v)"
         @open-drawer="emit('openDrawer')"
         @reload="emit('reload')"
         @select-file="emit('selectFile', $event)"
@@ -717,6 +681,12 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         @open-add-drive="emit('openAddDrive', $event)"
         @open-drive-settings="emit('openDriveSettings', $event)"
         @open-dedupe="emit('openDedupe')"
+        @open-offline="openOfflineDownloadTool"
+        @open-pools="showPoolsSheet = true"
+        @open-folder-diff="openFolderDiffTool"
+        @open-batch-rename="openBatchRenameTool"
+        @open-trash="showTrashSheet = true"
+        @mobile-selection-change="(v) => emit('mobileSelectionChange', v)"
         @open-drawer="emit('openDrawer')"
         @reload="emit('reload')"
         @select-file="emit('selectFile', $event)"
@@ -955,6 +925,10 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
   gap: var(--space-2);
 }
 
+.rp-dw--phone {
+  gap: 0;
+}
+
 .rp-dw__tools-bar {
   display: flex;
   flex-wrap: wrap;
@@ -974,72 +948,6 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: var(--space-3);
-}
-
-.rp-dw__phone-switcher {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.rp-dw__phone-pills {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  gap: var(--space-2);
-  overflow-x: auto;
-  padding: var(--space-1) 0;
-}
-
-.rp-dw__phone-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  min-height: 2.125rem;
-  padding: 0 var(--space-3);
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--color-separator);
-  background-color: var(--color-bg-tertiary);
-  color: var(--color-label-primary);
-  font-size: var(--text-footnote);
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.rp-dw__phone-pill--active {
-  background-color: var(--color-accent);
-  border-color: var(--color-accent);
-  color: var(--color-accent-contrast);
-}
-
-.rp-dw__phone-pill--unavailable {
-  color: var(--color-red-text);
-  border-color: var(--color-red);
-}
-
-.rp-dw__phone-pill--unavailable.rp-dw__phone-pill--active {
-  background-color: var(--color-red);
-  border-color: var(--color-red);
-  color: var(--color-accent-contrast);
-}
-
-.rp-dw__phone-letter {
-  opacity: 0.9;
-}
-
-.rp-dw__icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 2.125rem;
-  height: 2.125rem;
-  border: 1px solid var(--color-separator);
-  border-radius: var(--radius-xs);
-  background-color: var(--color-bg-tertiary);
-  color: var(--color-label-primary);
-  cursor: pointer;
-  flex-shrink: 0;
 }
 
 .rp-dw__sheet-desc {

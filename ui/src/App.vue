@@ -275,7 +275,15 @@ watch(
 
 const isWideDesktop = computed(() => viewportWidth.value >= 1180 && layoutMode.value === 'desktop')
 const isDriveWorkspace = computed(() => activeNav.value === 'drives' && drives.value.length > 0)
+const isPhoneDrivesWorkspace = computed(() => layoutMode.value === 'phone' && isDriveWorkspace.value)
+const mobileSelectionActive = ref(false)
 const showTabletToolbar = computed(() => layoutMode.value === 'tablet' && !isDriveWorkspace.value)
+
+watch(activeNav, (nav) => {
+  if (nav !== 'drives') {
+    mobileSelectionActive.value = false
+  }
+})
 
 watch(layoutMode, (nextMode) => {
   if (nextMode !== 'tablet') {
@@ -737,6 +745,7 @@ function clearUnlockedState() {
   driveTree.clearAll()
   quickAccess.clearLocal()
   vfsAllowDelete.value = false
+  mobileSelectionActive.value = false
   initialDefaultLocationApplied = false
   insp.closeInspector()
 }
@@ -1168,7 +1177,7 @@ onUnmounted(() => {
       </div>
 
       <header
-        v-if="layoutMode === 'phone'"
+        v-if="layoutMode === 'phone' && !isPhoneDrivesWorkspace"
         class="rp-mobile-nav"
         :class="{ 'rp-mobile-nav--compact': mainScrolled }"
       >
@@ -1194,15 +1203,21 @@ onUnmounted(() => {
         <main
           ref="mainEl"
           class="rp-main"
-          :class="{ 'rp-main--workspace': isDriveWorkspace && layoutMode !== 'phone' }"
+          :class="{
+            'rp-main--workspace': isDriveWorkspace && layoutMode !== 'phone',
+            'rp-main--phone-workspace': isPhoneDrivesWorkspace
+          }"
           @scroll.passive="handleMainScroll"
         >
           <div
             class="rp-container"
-            :class="{ 'rp-container--workspace': isDriveWorkspace }"
+            :class="{
+              'rp-container--workspace': isDriveWorkspace,
+              'rp-container--phone-workspace': isPhoneDrivesWorkspace
+            }"
           >
             <div
-              v-if="layoutMode === 'phone'"
+              v-if="layoutMode === 'phone' && !isPhoneDrivesWorkspace"
               class="rp-large-title-bar"
               :class="{ 'rp-large-title-bar--collapsed': mainScrolled }"
             >
@@ -1288,6 +1303,7 @@ onUnmounted(() => {
               @open-add-drive="openAddDrive"
               @open-drive-settings="openDriveSettings"
               @open-dedupe="selectNav('dedupe')"
+              @mobile-selection-change="(v) => (mobileSelectionActive = v)"
               @open-drawer="drawerOpen = true"
               @reload="loadAll"
               @pool-created="handlePoolCreated"
@@ -1747,7 +1763,7 @@ onUnmounted(() => {
       </div>
 
       <RpTabBar
-        v-if="layoutMode === 'phone'"
+        v-if="layoutMode === 'phone' && !(mobileSelectionActive && activeNav === 'drives')"
         :active="activeNav"
         :active-transfers-count="activeTransfersCount"
         @select="selectNav"
@@ -2105,6 +2121,13 @@ onUnmounted(() => {
     max(var(--space-3), var(--safe-left));
 }
 
+.rp-shell--phone .rp-main--phone-workspace {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
 .rp-container {
   max-width: 58rem;
   margin: 0 auto;
@@ -2115,6 +2138,17 @@ onUnmounted(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
+}
+
+.rp-container--phone-workspace {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+
+.rp-container--phone-workspace > .rp-probe-alert {
+  margin: var(--space-2) var(--space-3);
+  flex-shrink: 0;
 }
 
 .rp-insp-file-hero {

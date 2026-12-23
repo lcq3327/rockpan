@@ -20,11 +20,13 @@ const props = withDefaults(
     cryptEnabled?: boolean
     inCryptScope?: boolean
     compact?: boolean
+    mobile?: boolean
   }>(),
   {
     cryptEnabled: false,
     inCryptScope: false,
-    compact: false
+    compact: false,
+    mobile: false
   }
 )
 
@@ -71,9 +73,10 @@ const showPrivacyBanner = computed(() => {
 })
 
 const placeholderText = computed(() => {
-  if (!props.activeDriveId || scope.value === 'all') return '搜索全部已添加网盘 (Ctrl+F)'
-  if (scope.value === 'drive') return `搜索「${props.activeDriveName || '当前网盘'}」(Ctrl+F)`
-  return '筛选当前目录 (Ctrl+F)'
+  const hint = props.mobile ? '' : ' (Ctrl+F)'
+  if (!props.activeDriveId || scope.value === 'all') return `搜索全部已添加网盘${hint}`
+  if (scope.value === 'drive') return `搜索「${props.activeDriveName || '当前网盘'}」${hint}`
+  return `筛选当前目录${hint}`
 })
 
 watch(
@@ -375,7 +378,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="rootEl" class="rp-gsb" :class="{ 'rp-gsb--compact': compact }">
+  <div ref="rootEl" class="rp-gsb" :class="{ 'rp-gsb--compact': compact, 'rp-gsb--mobile': mobile }">
     <div class="rp-gsb__bar">
       <select v-model="scope" class="rp-select rp-gsb__scope" aria-label="搜索范围">
         <option value="all">全部网盘</option>
@@ -638,6 +641,61 @@ onUnmounted(() => {
 .rp-gsb--compact .rp-gsb__popover {
   width: min(30rem, 100%);
   right: 0;
+}
+
+.rp-gsb--mobile {
+  width: 100%;
+}
+
+.rp-gsb--mobile .rp-gsb__bar {
+  gap: var(--space-2);
+}
+
+.rp-gsb--mobile .rp-gsb__scope {
+  min-height: 2.375rem;
+  max-width: 6.25rem;
+  border-radius: var(--radius-md);
+  border-color: transparent;
+  background-color: var(--color-bg-subtle);
+  box-shadow: none;
+  font-size: var(--text-subheadline);
+  font-weight: 500;
+  color: var(--color-label-primary);
+  padding: 0 var(--space-2);
+}
+
+.rp-gsb--mobile .rp-gsb__input-wrap {
+  width: auto;
+  min-width: 0;
+  flex: 1;
+}
+
+.rp-gsb--mobile .rp-gsb__input {
+  min-height: 2.375rem;
+  border-radius: var(--radius-md);
+  border-color: transparent;
+  background-color: var(--color-bg-subtle);
+  box-shadow: none;
+  font-size: var(--text-callout);
+  padding: var(--space-1) 2.25rem var(--space-1) 2.125rem;
+}
+
+.rp-gsb--mobile .rp-gsb__input:focus-visible {
+  border-color: var(--color-focus);
+  outline: 2px solid var(--color-focus);
+  outline-offset: -1px;
+}
+
+.rp-gsb--mobile .rp-gsb__clear {
+  min-width: 2rem;
+  min-height: 2rem;
+}
+
+.rp-gsb--mobile .rp-gsb__popover {
+  left: 0;
+  right: 0;
+  width: 100%;
+  max-height: 60dvh;
 }
 
 @media (max-width: 767px) {

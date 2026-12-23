@@ -2,7 +2,10 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   Archive,
+  ArrowDown,
   Calendar,
+  Check,
+  Download,
   File,
   FileText,
   Film,
@@ -10,11 +13,14 @@ import {
   FolderOpen,
   Image,
   Lock,
+  MoreHorizontal,
   MoreVertical,
   Music,
-  RefreshCw
+  RefreshCw,
+  Trash2
 } from 'lucide-vue-next'
 import { formatByteSize, formatTimestampSec, type DriveFileEntryDTO } from '../api/client'
+import { triggerHaptic } from '../utils/haptics'
 import AlbumTimelinePanel from './AlbumTimelinePanel.vue'
 import { isAlbumImageEntry } from '../utils/mediaPrefs'
 import {
@@ -54,6 +60,11 @@ const props = withDefaults(
     currentPath?: string
     compact?: boolean
     listAriaLabel?: string
+    isPhone?: boolean
+    mobileSelectionMode?: boolean
+    canDelete?: boolean
+    footerSummary?: string
+    refreshing?: boolean
   }>(),
   {
     driveId: '',
@@ -70,7 +81,12 @@ const props = withDefaults(
     paneId: undefined,
     currentPath: '/',
     compact: false,
-    listAriaLabel: '文件列表'
+    listAriaLabel: '文件列表',
+    isPhone: false,
+    mobileSelectionMode: false,
+    canDelete: true,
+    footerSummary: '',
+    refreshing: false
   }
 )
 
@@ -97,6 +113,10 @@ const emit = defineEmits<{
   dropForbidden: [reason: string]
   retry: []
   clearFilter: []
+  quickDownload: [entry: DriveFileEntryDTO]
+  quickDelete: [entry: DriveFileEntryDTO]
+  pullRefresh: []
+  scrollCollapseChange: [collapsed: boolean]
 }>()
 
 const viewportEl = ref<HTMLElement | null>(null)
@@ -128,6 +148,57 @@ const activeDrag = ref<InternalDragPayload | null>(null)
 const effectiveDrag = computed(() => activeDrag.value ?? props.externalDrag ?? null)
 const hoverDropPath = ref('')
 const hoverDropForbidden = ref(false)
+
+const isMobileSelectionActive = computed(() =>
+  Boolean(props.isPhone && (props.mobileSelectionMode || props.selectedPaths.length > 0))
+)
+
+// 移动端左滑快捷操作状态
+const SWIPE_BTN_WIDTH = 72
+const swipedPath = ref('')
+const swipeOffset = ref(0)
+const swipeDragging = ref(false)
+const swipeMaxWidth = computed(() => (props.canDelete ? SWIPE_BTN_WIDTH * 2 : SWIPE_BTN_WIDTH))
+let swipeStartX = 0
+let swipeStartY = 0
+let swipeStartPath = ''
+let swipeBaseOffset = 0
+let swipeLocked: 'none' | 'h' | 'v' = 'none'
+let swipeWasOpen = false
+
+// 移动端下拉刷新状态
+const pullDistance = ref(0)
+const pullReady = ref(false)
+let pullActive = false
+let pullEngaged = false
+let pullStartX = 0
+let pullStartY = 0
+let lastCollapsed = false
+
+function closeSwipe() {
+  swipedPath.value = ''
+  swipeOffset.value = 0
+  swipeDragging.value = false
+  swipeLocked = 'none'
+}
+
+watch(isMobileSelectionActive, (active) => {
+  if (active) closeSwipe()
+})
+
+watch(
+  () => [props.driveId, props.currentPath] as const,
+  () => {
+    closeSwipe()
+    lastCollapsed = false
+    emit('scrollCollapseChange', false)
+  }
+)
+
+function toggleTimeline() {
+  if (!hasImagesInDir.value && !timelineActive.value) return
+  timelineActive.value = !timelineActive.value
+}
 
 // 虚拟滚动橡皮筋框选状态
 const marquee = ref({
@@ -200,20 +271,23 @@ const allSelected = computed(
 )
 const someSelected = computed(() => props.entries.some((e) => selectedSet.value.has(e.path)))
 
-const listRowHeight = computed(() => (props.isCoarsePointer ? 52 : 44))
-const gridRowHeight = 156
-const gridMinColWidth = 148
+const listRowHeight = computed(() => (props.isPhone ? 60 : props.isCoarsePointer ? 52 : 44))
+const gridRowHeight = computed(() => (props.isPhone ? 136 : 156))
+const gridMinColWidth = computed(() => (props.isPhone ? 104 : 148))
 const overscanRows = 4
-const bottomBlankHeight = 72
+const bottomBlankHeight = computed(() => (props.isPhone ? (props.footerSummary ? 88 : 56) : 72))
 
 const gridCols = computed(() => {
   if (props.viewMode !== 'grid' || isTimelineMode.value) return 1
   const usable = Math.max(280, viewportWidth.value - 16)
-  return Math.max(2, Math.floor((usable + 12) / (gridMinColWidth + 12)))
+  return Math.max(
+    props.isPhone ? 3 : 2,
+    Math.floor((usable + 12) / (gridMinColWidth.value + 12))
+  )
 })
 
 const rowHeight = computed(() =>
-  props.viewMode === 'grid' && !isTimelineMode.value ? gridRowHeight : listRowHeight.value
+  props.viewMode === 'grid' && !isTimelineMode.value ? gridRowHeight.value : listRowHeight.value
 )
 
 const totalRows = computed(() => {
@@ -221,7 +295,7 @@ const totalRows = computed(() => {
   return Math.ceil(props.entries.length / gridCols.value)
 })
 
-const totalCanvasHeight = computed(() => totalRows.value * rowHeight.value + bottomBlankHeight)
+const totalCanvasHeight = computed(() => totalRows.value * rowHeight.value + bottomBlankHeight.value)
 
 const startRow = computed(() => {
   if (totalRows.value === 0) return 0
@@ -268,11 +342,20 @@ function splitMiddleFilename(name: string): { head: string; tail: string } {
 }
 
 function handleScroll() {
+  if (swipedPath.value && swipeLocked !== 'h') {
+    closeSwipe()
+  }
   if (rafId !== null) return
   rafId = window.requestAnimationFrame(() => {
     rafId = null
     if (viewportEl.value) {
-      scrollTop.value = viewportEl.value.scrollTop
+      const top = viewportEl.value.scrollTop
+      scrollTop.value = top
+      const collapsed = top > 36
+      if (collapsed !== lastCollapsed) {
+        lastCollapsed = collapsed
+        emit('scrollCollapseChange', collapsed)
+      }
     }
   })
 }
@@ -288,6 +371,10 @@ function scrollToTop() {
     viewportEl.value.scrollTop = 0
   }
   scrollTop.value = 0
+  if (lastCollapsed) {
+    lastCollapsed = false
+    emit('scrollCollapseChange', false)
+  }
 }
 
 function focusIndex(idx: number) {
@@ -315,9 +402,13 @@ function handleItemClick(entry: DriveFileEntryDTO, idx: number, ev: MouseEvent) 
     suppressClick = false
     return
   }
+  if (props.isPhone && swipedPath.value) {
+    closeSwipe()
+    return
+  }
   focusedIndex.value = idx
-  if (props.isCoarsePointer && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
-    if (props.selectedPaths.length > 0) {
+  if ((props.isCoarsePointer || props.isPhone) && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+    if (isMobileSelectionActive.value || props.selectedPaths.length > 0) {
       emit('toggleItem', entry)
     } else {
       handleItemDblClick(entry)
@@ -329,6 +420,146 @@ function handleItemClick(entry: DriveFileEntryDTO, idx: number, ev: MouseEvent) 
     multi: ev.ctrlKey || ev.metaKey,
     range: ev.shiftKey
   })
+}
+
+function handleMobileRowTouchStart(entry: DriveFileEntryDTO, ev: TouchEvent) {
+  if (!props.isPhone || isMobileSelectionActive.value || ev.touches.length !== 1) return
+  const touch = ev.touches[0]
+  // 留出系统边缘侧滑返回安全区（左右各 24px）
+  if (touch.clientX < 24 || touch.clientX > window.innerWidth - 24) return
+  if (swipedPath.value && swipedPath.value !== entry.path) {
+    closeSwipe()
+  }
+  swipeStartX = touch.clientX
+  swipeStartY = touch.clientY
+  swipeStartPath = entry.path
+  swipeBaseOffset = swipedPath.value === entry.path ? -swipeMaxWidth.value : 0
+  swipeWasOpen = swipedPath.value === entry.path
+  swipeLocked = 'none'
+  swipeDragging.value = false
+}
+
+function handleMobileRowTouchMove(entry: DriveFileEntryDTO, ev: TouchEvent) {
+  if (!props.isPhone || swipeStartPath !== entry.path || ev.touches.length !== 1) return
+  const touch = ev.touches[0]
+  const dx = touch.clientX - swipeStartX
+  const dy = touch.clientY - swipeStartY
+  if (swipeLocked === 'none') {
+    if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      if (dx > 0 && !swipeWasOpen) {
+        swipeLocked = 'v'
+        return
+      }
+      swipeLocked = 'h'
+      swipeDragging.value = true
+      cancelLongPress()
+      swipedPath.value = entry.path
+    } else if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) {
+      swipeLocked = 'v'
+      return
+    } else {
+      return
+    }
+  }
+  if (swipeLocked === 'h') {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const raw = swipeBaseOffset + dx
+    swipeOffset.value = Math.max(-swipeMaxWidth.value - 12, Math.min(0, raw))
+  }
+}
+
+function handleMobileRowTouchEnd(entry: DriveFileEntryDTO) {
+  if (!props.isPhone || swipeStartPath !== entry.path) return
+  if (swipeLocked === 'h') {
+    suppressClick = true
+    const shouldOpen = -swipeOffset.value >= 48
+    swipeDragging.value = false
+    if (shouldOpen) {
+      if (!swipeWasOpen) triggerHaptic('light')
+      swipedPath.value = entry.path
+      swipeOffset.value = -swipeMaxWidth.value
+    } else {
+      closeSwipe()
+    }
+  }
+  swipeStartPath = ''
+  swipeLocked = 'none'
+}
+
+function handleQuickDownload(entry: DriveFileEntryDTO) {
+  triggerHaptic('light')
+  closeSwipe()
+  emit('quickDownload', entry)
+}
+
+function handleQuickDelete(entry: DriveFileEntryDTO) {
+  triggerHaptic('medium')
+  closeSwipe()
+  emit('quickDelete', entry)
+}
+
+function handleViewportTouchStart(ev: TouchEvent) {
+  if (!props.isPhone || props.refreshing || isTimelineMode.value || ev.touches.length !== 1) return
+  const vp = viewportEl.value
+  if (!vp || vp.scrollTop > 0 || swipedPath.value) return
+  const touch = ev.touches[0]
+  pullActive = true
+  pullEngaged = false
+  pullStartX = touch.clientX
+  pullStartY = touch.clientY
+}
+
+function handleViewportTouchMove(ev: TouchEvent) {
+  if (!pullActive || ev.touches.length !== 1) return
+  const vp = viewportEl.value
+  if (!vp || vp.scrollTop > 0 || swipeLocked === 'h') {
+    pullActive = false
+    pullEngaged = false
+    pullDistance.value = 0
+    pullReady.value = false
+    return
+  }
+  const touch = ev.touches[0]
+  const dx = touch.clientX - pullStartX
+  const dy = touch.clientY - pullStartY
+  if (!pullEngaged) {
+    if (dy > 16 && dy > Math.abs(dx) * 1.4) {
+      pullEngaged = true
+      cancelLongPress()
+    } else if (Math.abs(dx) > 12 || dy < -8) {
+      pullActive = false
+      return
+    } else {
+      return
+    }
+  }
+  ev.preventDefault()
+  const dist = Math.min(84, Math.max(0, (dy - 16) * 0.52))
+  pullDistance.value = dist
+  const nextReady = dist >= 56
+  if (nextReady && !pullReady.value) {
+    triggerHaptic('light')
+  }
+  pullReady.value = nextReady
+}
+
+function handleViewportTouchEnd() {
+  if (!pullActive) return
+  const shouldRefresh = pullEngaged && pullReady.value && !props.refreshing
+  pullActive = false
+  pullEngaged = false
+  pullDistance.value = 0
+  pullReady.value = false
+  if (shouldRefresh) {
+    emit('pullRefresh')
+  }
+}
+
+function mobileRowMeta(entry: DriveFileEntryDTO): string {
+  const timeText = entry.mod_time > 0 ? formatTimestampSec(entry.mod_time) : ''
+  const sizeText = entry.is_dir ? '文件夹' : formatByteSize(entry.size)
+  return timeText ? `${timeText} · ${sizeText}` : sizeText
 }
 
 function handleCheckboxToggle(entry: DriveFileEntryDTO, idx: number) {
@@ -422,8 +653,8 @@ function updateMarqueeSelection(curClientX: number, curClientY: number) {
       const c = i % cols
       const left = c * (colW + gapPx)
       const right = left + colW
-      const top = r * gridRowHeight + rowPadY
-      const bottom = (r + 1) * gridRowHeight - rowPadY
+      const top = r * gridRowHeight.value + rowPadY
+      const bottom = (r + 1) * gridRowHeight.value - rowPadY
       if (x1 < right && x2 > left && y1 < bottom && y2 > top) {
         hitPaths.push(props.entries[i].path)
       }
@@ -670,7 +901,7 @@ function handleFolderDrop(entry: DriveFileEntryDTO, ev: DragEvent) {
 
 function openMoreMenu(entry: DriveFileEntryDTO, ev: MouseEvent) {
   const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect()
-  if (!selectedSet.value.has(entry.path)) {
+  if (!props.isPhone && !selectedSet.value.has(entry.path)) {
     emit('select', { entry, multi: false, range: false })
   }
   emit('contextmenu', { entry, x: rect.right, y: rect.bottom })
@@ -690,8 +921,8 @@ function handlePointerDown(entry: DriveFileEntryDTO, ev: PointerEvent) {
   longPressTimer = window.setTimeout(() => {
     longPressTimer = null
     suppressClick = true
-    window.RockPanAndroid?.hapticTick?.()
-    if (!selectedSet.value.has(entry.path)) {
+    triggerHaptic('medium')
+    if (!props.isPhone && !selectedSet.value.has(entry.path)) {
       emit('select', { entry, multi: false, range: false })
     }
     emit('contextmenu', { entry, x: pressStart.x, y: pressStart.y })
@@ -741,14 +972,19 @@ function handleKeydown(ev: KeyboardEvent) {
   }
 }
 
-defineExpose({ scrollToTop })
+defineExpose({ scrollToTop, toggleTimeline, hasImagesInDir })
 
 let mountedActive = true
 const thumbUrlMap = ref<Record<string, string>>({})
 
+function shouldLoadThumbs(): boolean {
+  if (!props.driveId || isTimelineMode.value) return false
+  return props.viewMode === 'grid' || (Boolean(props.isPhone) && props.viewMode === 'list')
+}
+
 function thumbUrlFor(entry: DriveFileEntryDTO): string {
   const drvId = props.driveId || ''
-  if (!drvId || props.viewMode !== 'grid' || isTimelineMode.value || !isThumbCandidate(entry)) {
+  if (!shouldLoadThumbs() || !isThumbCandidate(entry)) {
     return ''
   }
   const key = thumbCacheKey(drvId, entry)
@@ -757,7 +993,8 @@ function thumbUrlFor(entry: DriveFileEntryDTO): string {
 
 function scheduleVisibleThumbnails() {
   const drvId = props.driveId || ''
-  if (!drvId || props.viewMode !== 'grid' || isTimelineMode.value) return
+  if (!shouldLoadThumbs()) return
+  const reqSize = props.isPhone && props.viewMode === 'list' ? 96 : 256
   for (const row of visibleRows.value) {
     for (const item of row.items) {
       if (!isThumbCandidate(item)) continue
@@ -769,7 +1006,7 @@ function scheduleVisibleThumbnails() {
         }
         continue
       }
-      void requestThumbURL(drvId, item, 256).then((url) => {
+      void requestThumbURL(drvId, item, reqSize).then((url) => {
         if (!mountedActive || !url) return
         if (thumbUrlMap.value[key] !== url) {
           thumbUrlMap.value = { ...thumbUrlMap.value, [key]: url }
@@ -780,7 +1017,7 @@ function scheduleVisibleThumbnails() {
 }
 
 watch(
-  [() => props.viewMode, () => props.driveId, isTimelineMode, visibleRows],
+  [() => props.viewMode, () => props.driveId, () => props.isPhone, isTimelineMode, visibleRows],
   () => scheduleVisibleThumbnails(),
   { immediate: true }
 )
@@ -809,7 +1046,8 @@ onUnmounted(() => {
     :class="{
       'rp-vfl--has-selection': selectedPaths.length > 0,
       'rp-vfl--touch': isCoarsePointer,
-      'rp-vfl--compact': compact
+      'rp-vfl--compact': compact,
+      'rp-vfl--phone': isPhone
     }"
   >
     <div v-if="errorMessage && entries.length === 0" class="rp-vfl__state">
@@ -849,7 +1087,7 @@ onUnmounted(() => {
 
     <template v-else>
       <div
-        v-if="entries.length > 0 || isTimelineMode"
+        v-if="(entries.length > 0 || isTimelineMode) && (!isPhone || isTimelineMode)"
         class="rp-vfl__header"
         :class="viewMode === 'list' && !isTimelineMode ? 'rp-vfl__header--list' : 'rp-vfl__header--grid'"
       >
@@ -930,7 +1168,36 @@ onUnmounted(() => {
         @keydown="handleKeydown"
         @mousedown="handleViewportMouseDown"
         @contextmenu="handleViewportContextMenu"
+        @touchstart.passive="handleViewportTouchStart"
+        @touchmove="handleViewportTouchMove"
+        @touchend="handleViewportTouchEnd"
+        @touchcancel="handleViewportTouchEnd"
       >
+        <div
+          v-if="isPhone && (pullDistance > 0 || refreshing)"
+          class="rp-vfl__ptr"
+          role="status"
+          aria-live="polite"
+          :style="{ height: `${refreshing ? 42 : pullDistance}px` }"
+        >
+          <RefreshCw
+            v-if="refreshing"
+            :size="16"
+            :stroke-width="1.8"
+            class="rp-vfl__spin"
+            aria-hidden="true"
+          />
+          <ArrowDown
+            v-else
+            :size="16"
+            :stroke-width="1.8"
+            class="rp-vfl__ptr-arrow"
+            :class="{ 'rp-vfl__ptr-arrow--ready': pullReady }"
+            aria-hidden="true"
+          />
+          <span>{{ refreshing ? '正在刷新…' : pullReady ? '松开刷新目录' : '下拉刷新' }}</span>
+        </div>
+
         <div
           ref="canvasEl"
           class="rp-vfl__canvas"
@@ -951,7 +1218,158 @@ onUnmounted(() => {
             class="rp-vfl__window"
             :style="{ transform: `translate3d(0, ${offsetY}px, 0)` }"
           >
-            <template v-if="viewMode === 'list'">
+            <template v-if="viewMode === 'list' && isPhone">
+              <div
+                v-for="row in visibleRows"
+                :key="row.rowIndex"
+                class="rp-vfl__m-row"
+                :class="{
+                  'rp-vfl__m-row--selected': selectedSet.has(row.items[0].path),
+                  'rp-vfl__m-row--last': row.rowIndex === entries.length - 1
+                }"
+                :style="{ height: `${listRowHeight}px` }"
+                :data-selected="selectedSet.has(row.items[0].path)"
+                :data-is-dir="row.items[0].is_dir ? 'true' : undefined"
+              >
+                <div
+                  v-if="swipedPath === row.items[0].path"
+                  class="rp-vfl__m-actions"
+                  :style="{ width: `${swipeMaxWidth}px` }"
+                >
+                  <button
+                    type="button"
+                    class="rp-vfl__m-act rp-vfl__m-act--download"
+                    @click.stop="handleQuickDownload(row.items[0])"
+                  >
+                    <Download :size="16" :stroke-width="1.8" aria-hidden="true" />
+                    <span>下载</span>
+                  </button>
+                  <button
+                    v-if="canDelete"
+                    type="button"
+                    class="rp-vfl__m-act rp-vfl__m-act--delete"
+                    @click.stop="handleQuickDelete(row.items[0])"
+                  >
+                    <Trash2 :size="16" :stroke-width="1.8" aria-hidden="true" />
+                    <span>删除</span>
+                  </button>
+                </div>
+
+                <div
+                  class="rp-vfl__m-row-fg"
+                  :class="{
+                    'rp-vfl__m-row-fg--dragging': swipeDragging && swipedPath === row.items[0].path,
+                    'rp-vfl__m-row-fg--selected': selectedSet.has(row.items[0].path),
+                    'rp-vfl__m-row-fg--cut': cutSet.has(row.items[0].path)
+                  }"
+                  :style="{
+                    transform:
+                      swipedPath === row.items[0].path
+                        ? `translate3d(${swipeOffset}px, 0, 0)`
+                        : 'translate3d(0, 0, 0)'
+                  }"
+                  @click="handleItemClick(row.items[0], row.rowIndex, $event)"
+                  @touchstart.passive="handleMobileRowTouchStart(row.items[0], $event)"
+                  @touchmove="handleMobileRowTouchMove(row.items[0], $event)"
+                  @touchend="handleMobileRowTouchEnd(row.items[0])"
+                  @touchcancel="handleMobileRowTouchEnd(row.items[0])"
+                  @pointerdown="handlePointerDown(row.items[0], $event)"
+                  @pointermove="handlePointerMove"
+                  @pointerup="cancelLongPress"
+                  @pointercancel="cancelLongPress"
+                >
+                  <span
+                    v-if="isMobileSelectionActive"
+                    class="rp-vfl__m-check"
+                    :class="{ 'rp-vfl__m-check--on': selectedSet.has(row.items[0].path) }"
+                    aria-hidden="true"
+                  >
+                    <Check v-if="selectedSet.has(row.items[0].path)" :size="13" :stroke-width="2.6" />
+                  </span>
+
+                  <div class="rp-vfl__m-thumb" aria-hidden="true">
+                    <img
+                      v-if="thumbUrlFor(row.items[0])"
+                      :src="thumbUrlFor(row.items[0])"
+                      alt=""
+                      class="rp-vfl__m-thumb-img"
+                      decoding="async"
+                    />
+                    <Folder
+                      v-else-if="row.items[0].is_dir"
+                      :size="22"
+                      :stroke-width="1.6"
+                      class="rp-vfl__glyph rp-vfl__glyph--folder"
+                    />
+                    <Film
+                      v-else-if="row.items[0].category === 'video'"
+                      :size="22"
+                      :stroke-width="1.6"
+                      class="rp-vfl__glyph rp-vfl__glyph--video"
+                    />
+                    <Music
+                      v-else-if="row.items[0].category === 'audio'"
+                      :size="22"
+                      :stroke-width="1.6"
+                      class="rp-vfl__glyph rp-vfl__glyph--audio"
+                    />
+                    <Image
+                      v-else-if="row.items[0].category === 'image'"
+                      :size="22"
+                      :stroke-width="1.6"
+                      class="rp-vfl__glyph rp-vfl__glyph--image"
+                    />
+                    <FileText
+                      v-else-if="row.items[0].category === 'doc'"
+                      :size="22"
+                      :stroke-width="1.6"
+                      class="rp-vfl__glyph rp-vfl__glyph--doc"
+                    />
+                    <Archive
+                      v-else-if="row.items[0].category === 'archive'"
+                      :size="22"
+                      :stroke-width="1.6"
+                      class="rp-vfl__glyph"
+                    />
+                    <File v-else :size="22" :stroke-width="1.6" class="rp-vfl__glyph" />
+                  </div>
+
+                  <div class="rp-vfl__m-body">
+                    <div class="rp-vfl__m-name" :title="row.items[0].name">
+                      <span class="rp-vfl__name-head">{{ splitMiddleFilename(row.items[0].name).head }}</span>
+                      <span
+                        v-if="splitMiddleFilename(row.items[0].name).tail"
+                        class="rp-vfl__name-tail"
+                      >
+                        {{ splitMiddleFilename(row.items[0].name).tail }}
+                      </span>
+                      <span
+                        v-if="row.items[0].in_crypt_scope"
+                        class="rp-vfl__crypt-badge"
+                        title="私密保险箱加密区域"
+                      >
+                        <Lock :size="12" :stroke-width="1.8" />
+                      </span>
+                    </div>
+                    <div class="rp-vfl__m-meta rp-tabular">
+                      {{ mobileRowMeta(row.items[0]) }}
+                    </div>
+                  </div>
+
+                  <button
+                    v-if="!isMobileSelectionActive"
+                    type="button"
+                    class="rp-vfl__m-more"
+                    aria-label="更多文件操作"
+                    @click.stop="openMoreMenu(row.items[0], $event)"
+                  >
+                    <MoreHorizontal :size="18" :stroke-width="1.7" />
+                  </button>
+                </div>
+              </div>
+            </template>
+
+            <template v-else-if="viewMode === 'list'">
               <div
                 v-for="row in visibleRows"
                 :key="row.rowIndex"
@@ -1089,6 +1507,7 @@ onUnmounted(() => {
                   :key="item.path"
                   class="rp-vfl__card"
                   :class="{
+                    'rp-vfl__card--phone': isPhone,
                     'rp-vfl__card--selected': selectedSet.has(item.path),
                     'rp-vfl__card--cut': cutSet.has(item.path),
                     'rp-vfl__card--drop-target':
@@ -1113,6 +1532,7 @@ onUnmounted(() => {
                   @pointercancel="cancelLongPress"
                 >
                   <label
+                    v-if="!isPhone || isMobileSelectionActive"
                     class="rp-vfl__card-check"
                     :class="{ 'rp-vfl__card-check--checked': selectedSet.has(item.path) }"
                     @click.stop
@@ -1129,6 +1549,7 @@ onUnmounted(() => {
                     />
                   </label>
                   <button
+                    v-if="!isMobileSelectionActive"
                     type="button"
                     class="rp-vfl__card-more"
                     aria-label="更多操作"
@@ -1200,6 +1621,14 @@ onUnmounted(() => {
                 </div>
               </div>
             </template>
+          </div>
+
+          <div
+            v-if="isPhone && footerSummary"
+            class="rp-vfl__m-footer rp-tabular"
+            :style="{ top: `${totalRows * rowHeight}px` }"
+          >
+            {{ footerSummary }}
           </div>
         </div>
       </div>
@@ -1738,6 +2167,247 @@ onUnmounted(() => {
   }
   .rp-vfl__size {
     width: 4.5rem;
+  }
+}
+
+.rp-vfl--phone {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  background-color: var(--color-bg-tertiary);
+}
+
+.rp-vfl--phone .rp-vfl__viewport {
+  padding: 0;
+  -webkit-overflow-scrolling: touch;
+}
+
+.rp-vfl__ptr {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  overflow: hidden;
+  font-size: var(--text-footnote);
+  font-weight: 500;
+  color: var(--color-label-secondary);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-vfl__ptr-arrow {
+  transition: transform var(--dur-fast) var(--ease-press);
+}
+
+.rp-vfl__ptr-arrow--ready {
+  transform: rotate(180deg);
+}
+
+.rp-vfl__spin {
+  animation: rp-vfl-spin 0.9s linear infinite;
+}
+
+@keyframes rp-vfl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.rp-vfl__m-row {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--color-bg-tertiary);
+}
+
+.rp-vfl__m-row::after {
+  content: '';
+  position: absolute;
+  left: 4.125rem;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  background-color: var(--color-separator);
+  pointer-events: none;
+}
+
+.rp-vfl__m-row--last::after,
+.rp-vfl__m-row--selected::after {
+  display: none;
+}
+
+.rp-vfl__m-actions {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: stretch;
+  z-index: 1;
+}
+
+.rp-vfl__m-act {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.1875rem;
+  border: none;
+  color: var(--color-accent-contrast);
+  font-family: inherit;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rp-vfl__m-act--download {
+  background-color: var(--color-accent);
+}
+
+.rp-vfl__m-act--delete {
+  background-color: var(--color-red);
+}
+
+.rp-vfl__m-row-fg {
+  position: relative;
+  z-index: 2;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-1) 0 var(--space-4);
+  background-color: var(--color-bg-tertiary);
+  transition: transform var(--dur-normal) var(--ease-sheet),
+    background-color var(--dur-fast) var(--ease-press);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: pan-y;
+}
+
+.rp-vfl__m-row-fg--dragging {
+  transition: none;
+}
+
+.rp-vfl__m-row-fg--selected {
+  background-color: var(--color-bg-active);
+}
+
+.rp-vfl__m-row-fg--cut {
+  opacity: 0.55;
+}
+
+.rp-vfl__m-check {
+  width: 1.375rem;
+  height: 1.375rem;
+  border-radius: var(--radius-pill);
+  border: 1.5px solid var(--color-separator-strong);
+  background-color: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--color-accent-contrast);
+}
+
+.rp-vfl__m-check--on {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent);
+}
+
+.rp-vfl__m-thumb {
+  width: 2.375rem;
+  height: 2.375rem;
+  border-radius: var(--radius-xs);
+  background-color: var(--color-bg-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.rp-vfl__m-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.rp-vfl__m-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.rp-vfl__m-name {
+  display: flex;
+  align-items: center;
+  font-size: var(--text-callout);
+  font-weight: 500;
+  color: var(--color-label-primary);
+  line-height: 1.25;
+}
+
+.rp-vfl__m-meta {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-vfl__m-more {
+  width: 2.75rem;
+  height: 2.75rem;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--color-label-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.rp-vfl__m-more:active {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-vfl__m-footer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  padding: var(--space-4) var(--space-4) var(--space-6);
+  text-align: center;
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+}
+
+.rp-vfl__card--phone {
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-1);
+  border: none;
+  background-color: transparent;
+}
+
+.rp-vfl__card--phone.rp-vfl__card--selected {
+  background-color: var(--color-bg-active);
+}
+
+.rp-vfl__card--phone .rp-vfl__card-name {
+  font-size: var(--text-caption);
+  line-height: 1.25;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rp-vfl__m-row-fg,
+  .rp-vfl__ptr-arrow {
+    transition: none;
   }
 }
 </style>

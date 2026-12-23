@@ -1,14 +1,40 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
+  ArrowUpDown,
+  Calendar,
   Cast,
+  CheckSquare,
+  ChevronLeft,
+  ClipboardPaste,
+  CloudDownload,
   Copy,
+  Database,
+  Download,
+  Edit3,
   ExternalLink,
+  Eye,
+  FileEdit,
+  FilePlus,
   FolderInput,
+  FolderOpen,
+  FolderPlus,
+  GitCompareArrows,
   HardDrive,
+  Info,
+  LayoutGrid,
+  Link2,
+  List,
   Lock,
+  MoreHorizontal,
+  Plus,
+  RefreshCw,
+  Scissors,
+  Send,
   Settings,
   ShieldAlert,
+  Star,
+  Trash2,
   Upload,
   Wrench
 } from 'lucide-vue-next'
@@ -50,6 +76,9 @@ const FilePreviewModal = defineAsyncComponent(() => import('../FilePreviewModal.
 const OpLogSheet = defineAsyncComponent(() => import('../OpLogSheet.vue'))
 const CryptMigrateModal = defineAsyncComponent(() => import('../CryptMigrateModal.vue'))
 const DlnaCastSheet = defineAsyncComponent(() => import('../DlnaCastSheet.vue'))
+import { triggerHaptic } from '../../utils/haptics'
+import GlobalSearchBar from '../GlobalSearchBar.vue'
+import RpActionSheet, { type ActionSheetItem } from '../RpActionSheet.vue'
 import RpContextMenu, { type ContextMenuAction } from '../RpContextMenu.vue'
 import RpFileBrowserSheet from '../RpFileBrowserSheet.vue'
 import RpVirtualFileList, { type InternalDragPayload } from '../RpVirtualFileList.vue'
@@ -98,6 +127,12 @@ const emit = defineEmits<{
   openAddDrive: [driver?: string]
   openDriveSettings: [driveId: string]
   openDedupe: []
+  openOffline: []
+  openPools: []
+  openFolderDiff: []
+  openBatchRename: []
+  openTrash: []
+  mobileSelectionChange: [active: boolean]
   openDrawer: []
   reload: []
   selectFile: [payload: { drive: DriveEntityDTO; entry: DriveFileEntryDTO } | null]
@@ -166,6 +201,12 @@ const ctxMenu = ref<{
   mode: 'entry',
   entry: null
 })
+
+// 手机端原生导航与底部操作表单状态
+const mobileSelectionMode = ref(false)
+const mobileSearchCollapsed = ref(false)
+const mobileActionSheet = ref<'none' | 'entry' | 'add' | 'more' | 'multi_more'>('none')
+const mobileActionTarget = ref<DriveFileEntryDTO | null>(null)
 
 // 新建 / 重命名 / 删除弹窗状态
 const showMkdirSheet = ref(false)
@@ -483,6 +524,398 @@ const ctxMenuIsFavorited = computed(() => {
   }
   return false
 })
+
+const isMobileDriveView = computed(
+  () => props.layoutMode === 'phone' && props.tab.location.kind === 'drive' && Boolean(activeDrive.value)
+)
+
+const mobileSelectionActive = computed(
+  () => isMobileDriveView.value && (mobileSelectionMode.value || sel.selectedPaths.value.length > 0)
+)
+
+watch(
+  mobileSelectionActive,
+  (active) => {
+    emit('mobileSelectionChange', active)
+  },
+  { immediate: true }
+)
+
+watch(
+  () => [activeDrive.value?.id ?? '', currentPath.value, props.tab.location.kind] as const,
+  () => {
+    mobileSelectionMode.value = false
+    mobileSearchCollapsed.value = false
+    mobileActionSheet.value = 'none'
+    mobileActionTarget.value = null
+  }
+)
+
+const mobileBackLabel = computed(() => {
+  const rel = currentPath.value
+  if (!rel || rel === '/') return '全部网盘'
+  const parent = parentRelPath(rel)
+  if (parent === '/') {
+    return activeDrive.value?.name || activeDrive.value?.driver_title || '网盘'
+  }
+  const parts = parent.split('/').filter(Boolean)
+  return parts[parts.length - 1] || '上级'
+})
+
+const mobileCurrentTitle = computed(() => {
+  const rel = currentPath.value
+  if (!rel || rel === '/') {
+    return activeDrive.value?.name || activeDrive.value?.driver_title || '网盘'
+  }
+  const parts = rel.split('/').filter(Boolean)
+  return parts[parts.length - 1] || activeDrive.value?.name || '网盘'
+})
+
+const mobileFooterSummary = computed(() => {
+  const countPart = `共 ${rawEntries.value.length} 项`
+  return activeDriveQuotaText.value ? `${countPart} · 已用 ${activeDriveQuotaText.value}` : countPart
+})
+
+function handleMobileBackClick() {
+  triggerHaptic('light')
+  if (currentPath.value === '/' || !props.canGoUp) {
+    emit('navigate', { kind: 'root' })
+  } else {
+    emit('goUp')
+  }
+}
+
+function exitMobileSelectionMode() {
+  mobileSelectionMode.value = false
+  sel.handleClearSelection()
+}
+
+function handleMobileToggleSelectAll() {
+  triggerHaptic('light')
+  if (sel.allVisibleSelected.value) {
+    sel.handleClearSelection()
+  } else {
+    sel.handleSelectAll()
+  }
+}
+
+function handleMobileListContextMenu(payload: { entry: DriveFileEntryDTO; x: number; y: number }) {
+  if (props.layoutMode === 'phone') {
+    mobileActionTarget.value = payload.entry
+    mobileActionSheet.value = 'entry'
+    return
+  }
+  ctxMenu.value = {
+    open: true,
+    x: payload.x,
+    y: payload.y,
+    mode: sel.selectedPaths.value.length > 1 ? 'multi' : 'entry',
+    entry: payload.entry
+  }
+}
+
+const mobileSheetTitle = computed(() => {
+  if (mobileActionSheet.value === 'entry') return mobileActionTarget.value?.name || '文件操作'
+  if (mobileActionSheet.value === 'add') return '新建与上传'
+  if (mobileActionSheet.value === 'more') return mobileCurrentTitle.value
+  if (mobileActionSheet.value === 'multi_more') return `已选 ${sel.selectedEntries.value.length} 项`
+  return ''
+})
+
+const mobileSheetSubtitle = computed(() => {
+  if (mobileActionSheet.value === 'entry' && mobileActionTarget.value) {
+    const ent = mobileActionTarget.value
+    return ent.is_dir ? '文件夹' : formatByteSize(ent.size)
+  }
+  return ''
+})
+
+const mobileSheetItems = computed<ActionSheetItem[]>(() => {
+  const mode = mobileActionSheet.value
+  const drv = activeDrive.value
+  if (!drv || mode === 'none') return []
+
+  if (mode === 'add') {
+    const items: ActionSheetItem[] = [
+      {
+        id: 'new_folder',
+        label: '新建文件夹',
+        icon: FolderPlus,
+        disabled: !canMkdir.value,
+        disabledReason: disabledReasonFor('mkdir'),
+        group: 1
+      },
+      {
+        id: 'new_file',
+        label: '新建空白文件',
+        icon: FilePlus,
+        disabled: !canCreateFile.value,
+        disabledReason: disabledReasonFor('create_file'),
+        group: 1
+      },
+      {
+        id: 'upload',
+        label: '上传本地文件…',
+        icon: Upload,
+        disabled: !canUpload.value,
+        disabledReason: disabledReasonFor('upload'),
+        group: 1
+      }
+    ]
+    if (ops.clipboard.value && ops.clipboard.value.paths.length > 0) {
+      items.push({
+        id: 'paste_clipboard',
+        label: `粘贴（${ops.clipboard.value.mode === 'cut' ? '移动' : '复制'} ${ops.clipboard.value.paths.length} 项）`,
+        icon: ClipboardPaste,
+        disabled: !canCopyHere.value,
+        disabledReason: disabledReasonFor('paste'),
+        group: 2
+      })
+    }
+    items.push({
+      id: 'offline',
+      label: '离线下载',
+      icon: CloudDownload,
+      group: 2
+    })
+    return items
+  }
+
+  if (mode === 'more') {
+    const orderSuffix = sortOrder.value === 'asc' ? '升序' : '降序'
+    const items: ActionSheetItem[] = [
+      { id: 'enter_select', label: '选择项目', icon: CheckSquare, group: 1 },
+      {
+        id: 'view_list',
+        label: '列表视图',
+        icon: List,
+        active: viewMode.value === 'list',
+        group: 2
+      },
+      {
+        id: 'view_grid',
+        label: '缩略图网格视图',
+        icon: LayoutGrid,
+        active: viewMode.value === 'grid',
+        group: 2
+      }
+    ]
+    if (virtualListRef.value?.hasImagesInDir) {
+      items.push({ id: 'toggle_timeline', label: '相册时间轴', icon: Calendar, group: 2 })
+    }
+    items.push(
+      {
+        id: 'sort_name',
+        label: `按名称排序${sortBy.value === 'name' ? `（${orderSuffix}）` : ''}`,
+        icon: ArrowUpDown,
+        active: sortBy.value === 'name',
+        group: 3
+      },
+      {
+        id: 'sort_size',
+        label: `按大小排序${sortBy.value === 'size' ? `（${orderSuffix}）` : ''}`,
+        icon: ArrowUpDown,
+        active: sortBy.value === 'size',
+        group: 3
+      },
+      {
+        id: 'sort_mtime',
+        label: `按修改时间排序${sortBy.value === 'mtime' ? `（${orderSuffix}）` : ''}`,
+        icon: ArrowUpDown,
+        active: sortBy.value === 'mtime',
+        group: 3
+      },
+      { id: 'batch_rename', label: '批量重命名', icon: FileEdit, group: 4 },
+      { id: 'folder_diff', label: '目录对比', icon: GitCompareArrows, group: 4 },
+      { id: 'offline', label: '离线下载', icon: CloudDownload, group: 4 },
+      { id: 'pools', label: '合并池与配额', icon: Database, group: 4 },
+      { id: 'trash', label: '回收站', icon: Trash2, group: 4 },
+      { id: 'refresh', label: '刷新当前目录', icon: RefreshCw, group: 5 }
+    )
+    if (!drv.is_union_pool && !drv.is_temp_share) {
+      items.push({
+        id: 'toggle_mount',
+        label: drv.mounted ? '卸载本地磁盘' : '挂载为本地磁盘',
+        icon: HardDrive,
+        group: 5
+      })
+    }
+    items.push({ id: 'drive_settings', label: '网盘设置', icon: Settings, group: 5 })
+    return items
+  }
+
+  if (mode === 'multi_more') {
+    const items: ActionSheetItem[] = [
+      { id: 'copy_clipboard', label: '复制所选', icon: Copy, group: 1 },
+      {
+        id: 'cut_clipboard',
+        label: '剪切所选',
+        icon: Scissors,
+        disabled: !canMove.value,
+        disabledReason: disabledReasonFor('move'),
+        group: 1
+      },
+      { id: 'copy_to', label: '跨盘复制到…', icon: FolderInput, group: 1 },
+      { id: 'download_to', label: '下载到指定目录…', icon: Download, group: 1 }
+    ]
+    if (cryptMigrateAction.value) {
+      items.push({
+        id: 'crypt_migrate',
+        label: cryptMigrateAction.value === 'encrypt_in' ? '移入加密保险箱' : '移出加密保险箱',
+        icon: Lock,
+        group: 2
+      })
+    }
+    items.push({ id: 'properties', label: '属性详情', icon: Info, group: 2 })
+    return items
+  }
+
+  const ent = mobileActionTarget.value
+  if (!ent) return []
+  const isFav = props.quickAccess.isFavorited(drv.id, ent.path)
+  const items: ActionSheetItem[] = [
+    {
+      id: ent.is_dir ? 'open' : 'preview',
+      label: ent.is_dir ? '打开文件夹' : '预览文件',
+      icon: ent.is_dir ? FolderOpen : Eye,
+      group: 1
+    },
+    { id: 'download', label: '下载', icon: Download, group: 1 },
+    { id: 'download_to', label: '下载到指定目录…', icon: Download, group: 1 },
+    {
+      id: 'rename',
+      label: '重命名',
+      icon: Edit3,
+      disabled: !canRename.value,
+      disabledReason: disabledReasonFor('rename'),
+      group: 2
+    },
+    {
+      id: 'move',
+      label: '移动到…',
+      icon: FolderInput,
+      disabled: !canMove.value,
+      disabledReason: disabledReasonFor('move'),
+      group: 2
+    },
+    { id: 'copy_to', label: '跨盘复制到…', icon: Copy, group: 2 },
+    { id: 'copy_clipboard', label: '复制', icon: Copy, group: 2 },
+    {
+      id: 'cut_clipboard',
+      label: '剪切',
+      icon: Scissors,
+      disabled: !canMove.value,
+      disabledReason: disabledReasonFor('move'),
+      group: 2
+    },
+    {
+      id: 'toggle_favorite',
+      label: isFav ? '取消快捷收藏' : '添加到快捷收藏',
+      icon: Star,
+      group: 3
+    },
+    { id: 'properties', label: '属性详情', icon: Info, group: 3 }
+  ]
+  if (!ent.is_dir) {
+    items.push(
+      { id: 'dlna_cast', label: '局域网投屏 / .m3u', icon: Cast, group: 3 },
+      { id: 'push_aria2', label: '推送到 Aria2 / Motrix', icon: Send, group: 3 },
+      { id: 'copy_link', label: '复制网关直链', icon: Link2, group: 3 }
+    )
+  }
+  items.push({
+    id: 'delete',
+    label: '安全删除',
+    icon: Trash2,
+    danger: true,
+    disabled: isHardReadOnly.value || !canDeleteEntry.value,
+    disabledReason: disabledReasonFor('delete'),
+    group: 4
+  })
+  return items
+})
+
+function handleMobileSheetSelect(item: ActionSheetItem) {
+  const mode = mobileActionSheet.value
+  const ent = mobileActionTarget.value
+  const drv = activeDrive.value
+  if (!drv) return
+
+  if (mode === 'add') {
+    if (item.id === 'offline') emit('openOffline')
+    else if (item.id === 'new_folder' || item.id === 'new_file' || item.id === 'upload' || item.id === 'paste_clipboard') {
+      void handleMenuAction(item.id, null)
+    }
+    return
+  }
+
+  if (mode === 'more') {
+    switch (item.id) {
+      case 'enter_select':
+        mobileSelectionMode.value = true
+        break
+      case 'view_list':
+        viewMode.value = 'list'
+        break
+      case 'view_grid':
+        viewMode.value = 'grid'
+        break
+      case 'toggle_timeline':
+        virtualListRef.value?.toggleTimeline()
+        break
+      case 'sort_name':
+      case 'sort_size':
+      case 'sort_mtime': {
+        const target = item.id.replace('sort_', '') as 'name' | 'size' | 'mtime'
+        if (sortBy.value === target) emit('toggleSortOrder')
+        else sortBy.value = target
+        break
+      }
+      case 'batch_rename':
+        emit('openBatchRename')
+        break
+      case 'folder_diff':
+        emit('openFolderDiff')
+        break
+      case 'offline':
+        emit('openOffline')
+        break
+      case 'pools':
+        emit('openPools')
+        break
+      case 'trash':
+        emit('openTrash')
+        break
+      case 'refresh':
+        handleRefresh()
+        break
+      case 'toggle_mount':
+        void ops.toggleMount(drv)
+        break
+      case 'drive_settings':
+        emit('openDriveSettings', drv.id)
+        break
+    }
+    return
+  }
+
+  if (mode === 'multi_more') {
+    if (item.id === 'crypt_migrate') {
+      openCryptMigrateModal()
+    } else {
+      void handleMenuAction(item.id as ContextMenuAction, sel.selectedEntries.value[0] ?? null)
+    }
+    return
+  }
+
+  if (mode === 'entry' && ent) {
+    if (item.id === 'dlna_cast') {
+      openDlnaCastSheet(ent)
+    } else {
+      void handleMenuAction(item.id as ContextMenuAction, ent)
+    }
+  }
+}
 
 function toggleFavoriteCurrentDir() {
   const drv = activeDrive.value
@@ -1101,12 +1534,38 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
   }
   if (action === 'properties') return openPropertiesForEntry(entry)
   if (action === 'copy_clipboard') {
+    if (props.layoutMode === 'phone' && sel.selectedEntries.value.length === 0 && entry) {
+      sharedClipboard.value = {
+        mode: 'copy',
+        driveId: drv.id,
+        paths: [entry.path],
+        names: [entry.name],
+        entries: drv.is_union_pool ? [entry] : undefined
+      }
+      emit('notify', 'info', `已复制「${entry.name}」`)
+      return
+    }
     if (sel.selectedEntries.value.length === 0 && entry) {
       sel.selectedPaths.value = [entry.path]
     }
     return copySelectionToClipboard()
   }
   if (action === 'cut_clipboard') {
+    if (props.layoutMode === 'phone' && sel.selectedEntries.value.length === 0 && entry) {
+      if (!canMove.value) {
+        emit('notify', 'warn', disabledReasonFor('move'))
+        return
+      }
+      sharedClipboard.value = {
+        mode: 'cut',
+        driveId: drv.id,
+        paths: [entry.path],
+        names: [entry.name],
+        entries: drv.is_union_pool ? [entry] : undefined
+      }
+      emit('notify', 'info', `已剪切「${entry.name}」`)
+      return
+    }
     if (sel.selectedEntries.value.length === 0 && entry) {
       sel.selectedPaths.value = [entry.path]
     }
@@ -1422,6 +1881,8 @@ function hasBlockingModalOpen(): boolean {
   return Boolean(
     previewOpen.value ||
       ctxMenu.value.open ||
+      mobileActionSheet.value !== 'none' ||
+      ops.conflictDialog.open ||
       ops.conflictDialog.open ||
       showMkdirSheet.value ||
       showNewFileSheet.value ||
@@ -1612,13 +2073,18 @@ function handlePaneAndroidBack(ev: Event) {
     ev.preventDefault()
     return
   }
+  if (mobileActionSheet.value !== 'none') {
+    mobileActionSheet.value = 'none'
+    ev.preventDefault()
+    return
+  }
   if (ctxMenu.value.open) {
     ctxMenu.value.open = false
     ev.preventDefault()
     return
   }
-  if (sel.selectedPaths.value.length > 0) {
-    sel.handleClearSelection()
+  if (mobileSelectionMode.value || sel.selectedPaths.value.length > 0) {
+    exitMobileSelectionMode()
     ev.preventDefault()
   }
 }
@@ -1629,6 +2095,7 @@ onMounted(() => {
   window.addEventListener('rockpan:dlna-cast', handleDlnaCastEvent)
 })
 onUnmounted(() => {
+  emit('mobileSelectionChange', false)
   window.removeEventListener('keydown', handlePaneKeydown)
   window.removeEventListener('rockpan:back', handlePaneAndroidBack)
   window.removeEventListener('rockpan:dlna-cast', handleDlnaCastEvent)
@@ -1640,7 +2107,8 @@ onUnmounted(() => {
     class="rp-pane"
     :class="{
       'rp-pane--split': isSplit,
-      'rp-pane--focused': isSplit && isFocused
+      'rp-pane--focused': isSplit && isFocused,
+      'rp-pane--phone': layoutMode === 'phone'
     }"
     :aria-label="paneAriaLabel"
     @mousedown.capture="emit('focusPane')"
@@ -1652,6 +2120,7 @@ onUnmounted(() => {
     @drop="handleWorkspaceDrop"
   >
     <WorkspaceTopBar
+      v-if="layoutMode !== 'phone'"
       ref="topBarRef"
       :layout-mode="layoutMode"
       :location="locationRef"
@@ -1698,6 +2167,13 @@ onUnmounted(() => {
       @open-add-drive="emit('openAddDrive')"
       @open-drive-settings="(id) => emit('openDriveSettings', id)"
       @open-dedupe="emit('openDedupe')"
+      @open-offline="emit('openOffline')"
+      @open-pools="emit('openPools')"
+      @open-folder-diff="emit('openFolderDiff')"
+      @open-batch-rename="emit('openBatchRename')"
+      @open-trash="emit('openTrash')"
+      @search-jump="handleSearchJump"
+      @notify="(t, m) => emit('notify', t, m)"
       @open-quick-access="jumpToQuickAccess"
       @remove-favorite="(it) => quickAccess.removeFavorite(it.drive_id, it.path)"
       @remove-recent="(it) => quickAccess.removeRecent(it.drive_id, it.path)"
@@ -1710,7 +2186,78 @@ onUnmounted(() => {
     />
 
     <template v-else>
+      <!-- 手机端单行推入式导航栏 + 可折叠圆角搜索栏 -->
+      <template v-if="layoutMode === 'phone'">
+        <header class="rp-dw__mobile-nav">
+          <template v-if="mobileSelectionActive">
+            <button
+              type="button"
+              class="rp-dw__m-text-btn"
+              @click="handleMobileToggleSelectAll"
+            >
+              {{ sel.allVisibleSelected.value ? '取消全选' : '全选' }}
+            </button>
+            <span class="rp-dw__m-title rp-tabular">已选 {{ sel.selectedEntries.value.length }} 项</span>
+            <button
+              type="button"
+              class="rp-dw__m-text-btn rp-dw__m-text-btn--strong"
+              @click="exitMobileSelectionMode"
+            >
+              完成
+            </button>
+          </template>
+          <template v-else>
+            <button
+              type="button"
+              class="rp-dw__m-back"
+              @click="handleMobileBackClick"
+            >
+              <ChevronLeft :size="20" :stroke-width="2.2" aria-hidden="true" />
+              <span class="rp-dw__m-back-label">{{ mobileBackLabel }}</span>
+            </button>
+            <span class="rp-dw__m-title">{{ mobileCurrentTitle }}</span>
+            <div class="rp-dw__m-actions">
+              <button
+                type="button"
+                class="rp-dw__m-icon-btn"
+                aria-label="新建或上传"
+                @click="mobileActionSheet = 'add'"
+              >
+                <Plus :size="21" :stroke-width="2" />
+              </button>
+              <button
+                type="button"
+                class="rp-dw__m-icon-btn"
+                aria-label="目录操作与排序"
+                @click="mobileActionSheet = 'more'"
+              >
+                <MoreHorizontal :size="21" :stroke-width="2" />
+              </button>
+            </div>
+          </template>
+        </header>
+
+        <div
+          v-show="!mobileSearchCollapsed && !mobileSelectionActive"
+          class="rp-dw__mobile-search"
+        >
+          <GlobalSearchBar
+            :active-drive-id="activeDrive.id"
+            :active-drive-name="activeDrive.name || activeDrive.driver_title"
+            :current-path="currentPath"
+            :filter-query="filterQuery"
+            :crypt-enabled="Boolean(activeDrive.crypt?.enabled)"
+            :in-crypt-scope="isCurrentPathInCryptScope"
+            :mobile="true"
+            @update:filter-query="filterQuery = $event"
+            @jump="handleSearchJump"
+            @notify="(t, m) => emit('notify', t, m)"
+          />
+        </div>
+      </template>
+
       <WorkspaceActionBar
+        v-if="layoutMode !== 'phone'"
         :total-count="filteredEntries.length"
         :selected-count="sel.selectedEntries.value.length"
         :selected-bytes="sel.selectedFileTotalBytes.value"
@@ -1797,6 +2344,11 @@ onUnmounted(() => {
         :error-message="filesError"
         :has-filter-query="Boolean(filterQuery.trim())"
         :is-coarse-pointer="isCoarsePointer || layoutMode !== 'desktop'"
+        :is-phone="layoutMode === 'phone'"
+        :mobile-selection-mode="mobileSelectionMode"
+        :can-delete="!isHardReadOnly && canDeleteEntry"
+        :footer-summary="mobileFooterSummary"
+        :refreshing="loadingFiles"
         @select="sel.handleEntrySelect"
         @select-set="sel.handleEntrySelectSet"
         @toggle-item="sel.handleToggleItem"
@@ -1804,16 +2356,11 @@ onUnmounted(() => {
         @clear-selection="sel.handleClearSelection"
         @open="handleEntryOpen"
         @preview="openPreviewForEntry"
-        @contextmenu="
-          (p) =>
-            (ctxMenu = {
-              open: true,
-              x: p.x,
-              y: p.y,
-              mode: sel.selectedPaths.value.length > 1 ? 'multi' : 'entry',
-              entry: p.entry
-            })
-        "
+        @contextmenu="handleMobileListContextMenu"
+        @quick-download="(ent) => handleMenuAction('download', ent)"
+        @quick-delete="(ent) => openDeleteForEntries([ent])"
+        @pull-refresh="handleRefresh"
+        @scroll-collapse-change="(c) => (mobileSearchCollapsed = c)"
         @blank-contextmenu="
           (p) => (ctxMenu = { open: true, x: p.x, y: p.y, mode: 'blank', entry: null })
         "
@@ -1835,7 +2382,11 @@ onUnmounted(() => {
         @clear-filter="filterQuery = ''"
       />
 
-      <footer class="rp-dw__statusbar" :aria-label="statusbarAriaLabel">
+      <footer
+        v-if="layoutMode !== 'phone'"
+        class="rp-dw__statusbar"
+        :aria-label="statusbarAriaLabel"
+      >
         <div class="rp-dw__status-left">
           <span class="rp-tabular">
             共 {{ rawEntries.length }} 项<template v-if="filterQuery.trim()">（已筛选 {{ filteredEntries.length }}）</template>
@@ -1958,7 +2509,61 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <nav
+        v-if="layoutMode === 'phone' && mobileSelectionActive"
+        class="rp-dw__mobile-selbar"
+        aria-label="多选批量操作栏"
+      >
+        <button
+          type="button"
+          class="rp-dw__sel-btn"
+          :disabled="sel.selectedEntries.value.length === 0"
+          @click="handleMenuAction('download', sel.selectedEntries.value[0])"
+        >
+          <Download :size="19" :stroke-width="1.75" aria-hidden="true" />
+          <span>下载</span>
+        </button>
+        <button
+          type="button"
+          class="rp-dw__sel-btn"
+          :disabled="sel.selectedEntries.value.length === 0"
+          @click="handleMenuAction(canMove ? 'move' : 'copy_to', sel.selectedEntries.value[0])"
+        >
+          <FolderInput :size="19" :stroke-width="1.75" aria-hidden="true" />
+          <span>{{ canMove ? '移动' : '复制' }}</span>
+        </button>
+        <button
+          type="button"
+          class="rp-dw__sel-btn"
+          :disabled="sel.selectedEntries.value.length === 0"
+          @click="mobileActionSheet = 'multi_more'"
+        >
+          <MoreHorizontal :size="19" :stroke-width="1.75" aria-hidden="true" />
+          <span>更多</span>
+        </button>
+        <button
+          type="button"
+          class="rp-dw__sel-btn rp-dw__sel-btn--danger"
+          :disabled="sel.selectedEntries.value.length === 0 || isHardReadOnly || !canDeleteEntry"
+          @click="openDeleteForEntries(sel.selectedEntries.value)"
+        >
+          <Trash2 :size="19" :stroke-width="1.75" aria-hidden="true" />
+          <span>删除</span>
+        </button>
+      </nav>
+
+      <RpActionSheet
+        v-if="layoutMode === 'phone'"
+        :open="mobileActionSheet !== 'none'"
+        :title="mobileSheetTitle"
+        :subtitle="mobileSheetSubtitle"
+        :items="mobileSheetItems"
+        @close="mobileActionSheet = 'none'"
+        @select="handleMobileSheetSelect"
+      />
+
       <RpContextMenu
+        v-if="layoutMode !== 'phone'"
         :open="ctxMenu.open"
         :x="ctxMenu.x"
         :y="ctxMenu.y"
@@ -2298,5 +2903,163 @@ onUnmounted(() => {
   margin: 0;
   font-size: var(--text-footnote);
   color: var(--color-label-secondary);
+}
+
+.rp-pane--phone {
+  gap: 0;
+  background-color: var(--color-bg-tertiary);
+}
+
+.rp-dw__mobile-nav {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-1);
+  min-height: calc(2.75rem + var(--safe-top));
+  padding: var(--safe-top) max(var(--space-2), var(--safe-right)) 0
+    max(var(--space-1), var(--safe-left));
+  background-color: var(--color-material-glass);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border-bottom: 1px solid var(--color-separator);
+  flex-shrink: 0;
+}
+
+.rp-dw__m-back {
+  justify-self: start;
+  max-width: 100%;
+  min-height: 2.75rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.0625rem;
+  padding: 0 var(--space-2) 0 var(--space-1);
+  border: none;
+  background: transparent;
+  color: var(--color-accent-text);
+  font-family: inherit;
+  font-size: var(--text-callout);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.rp-dw__m-back-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-dw__m-title {
+  justify-self: center;
+  max-width: 11rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-headline);
+  font-weight: 600;
+  color: var(--color-label-primary);
+  text-align: center;
+}
+
+.rp-dw__m-actions {
+  justify-self: end;
+  display: flex;
+  align-items: center;
+}
+
+.rp-dw__m-icon-btn {
+  width: 2.75rem;
+  height: 2.75rem;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--color-accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.rp-dw__m-icon-btn:active,
+.rp-dw__m-back:active,
+.rp-dw__m-text-btn:active {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-dw__m-text-btn {
+  min-height: 2.75rem;
+  padding: 0 var(--space-2);
+  border: none;
+  background: transparent;
+  color: var(--color-accent-text);
+  font-family: inherit;
+  font-size: var(--text-callout);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.rp-dw__m-text-btn:first-child {
+  justify-self: start;
+}
+
+.rp-dw__m-text-btn:last-child {
+  justify-self: end;
+}
+
+.rp-dw__m-text-btn--strong {
+  font-weight: 600;
+}
+
+.rp-dw__mobile-search {
+  padding: var(--space-2) max(var(--space-3), var(--safe-right)) var(--space-2)
+    max(var(--space-3), var(--safe-left));
+  background-color: var(--color-bg-tertiary);
+  border-bottom: 1px solid var(--color-separator);
+  flex-shrink: 0;
+}
+
+.rp-dw__mobile-selbar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  min-height: calc(3.5rem + var(--safe-bottom));
+  padding: var(--space-1) var(--safe-right) var(--safe-bottom) var(--safe-left);
+  background-color: var(--color-material-glass);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border-top: 1px solid var(--color-separator);
+  flex-shrink: 0;
+}
+
+.rp-dw__sel-btn {
+  min-height: 3rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.125rem;
+  border: none;
+  background: transparent;
+  color: var(--color-accent-text);
+  font-family: inherit;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rp-dw__sel-btn--danger {
+  color: var(--color-red-text);
+}
+
+.rp-dw__sel-btn:disabled {
+  color: var(--color-label-tertiary);
+  cursor: not-allowed;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .rp-dw__mobile-nav,
+  .rp-dw__mobile-selbar {
+    background-color: var(--color-material-solid);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
 }
 </style>
