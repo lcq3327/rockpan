@@ -3,15 +3,22 @@ package io.rockpan.app
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -74,7 +81,21 @@ class LoginWebViewActivity : Activity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
         super.onCreate(savedInstanceState)
+        actionBar?.hide()
+        val isDark =
+            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        configureEdgeToEdgeSystemBars()
+        applySystemBarAppearance(isDark)
+
+        val rootBg = if (isDark) Color.BLACK else Color.parseColor("#F2F2F7")
+        val headerBg = if (isDark) Color.parseColor("#1C1C1E") else Color.parseColor("#F9F9FB")
+        val titleColor = if (isDark) Color.WHITE else Color.BLACK
+        val subColor = if (isDark) Color.parseColor("#AEAEB2") else Color.parseColor("#48484A")
+        val accentTextColor = if (isDark) Color.parseColor("#409CFF") else Color.parseColor("#004699")
+        val dividerColor = if (isDark) Color.parseColor("#38383A") else Color.parseColor("#D1D1D6")
 
         provider = intent?.getStringExtra(EXTRA_PROVIDER)?.trim().orEmpty()
         val displayTitle = intent?.getStringExtra(EXTRA_TITLE)?.trim().orEmpty()
@@ -98,14 +119,14 @@ class LoginWebViewActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(rootBg)
         }
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            setBackgroundColor(Color.parseColor("#F5F6F8"))
+            setPadding(dp(16), dp(10), dp(8), dp(10))
+            setBackgroundColor(headerBg)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -119,7 +140,7 @@ class LoginWebViewActivity : Activity() {
 
         val titleView = TextView(this).apply {
             text = if (displayTitle.isNotEmpty()) displayTitle else "官方安全网页登录"
-            setTextColor(Color.parseColor("#111827"))
+            setTextColor(titleColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -127,7 +148,7 @@ class LoginWebViewActivity : Activity() {
 
         hostLabel = TextView(this).apply {
             text = Uri.parse(targetUrl).host ?: targetUrl
-            setTextColor(Color.parseColor("#4B5563"))
+            setTextColor(subColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -137,11 +158,15 @@ class LoginWebViewActivity : Activity() {
         titleCol.addView(hostLabel)
 
         val closeBtn = Button(this).apply {
-            text = "关闭"
-            setTextColor(Color.parseColor("#111827"))
-            setBackgroundColor(Color.parseColor("#E5E7EB"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(14), dp(4), dp(14), dp(4))
+            text = "取消"
+            isAllCaps = false
+            setTextColor(accentTextColor)
+            setBackgroundColor(Color.TRANSPARENT)
+            stateListAnimator = null
+            minHeight = dp(44)
+            minWidth = dp(44)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             setOnClickListener {
                 setResult(RESULT_CANCELED)
                 finish()
@@ -150,6 +175,14 @@ class LoginWebViewActivity : Activity() {
 
         header.addView(titleCol)
         header.addView(closeBtn)
+
+        val headerDivider = View(this).apply {
+            setBackgroundColor(dividerColor)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                1
+            )
+        }
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = false
@@ -234,12 +267,97 @@ class LoginWebViewActivity : Activity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
         root.addView(header)
+        root.addView(headerDivider)
         root.addView(progressBar)
         root.addView(webView)
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            applySystemBarInsets(root, header, insets)
+            insets
+        }
         setContentView(root)
+        root.requestApplyInsets()
 
         webView.loadUrl(targetUrl)
         mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun configureEdgeToEdgeSystemBars() {
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+        } else {
+            val decor = window.decorView
+            decor.systemUiVisibility = decor.systemUiVisibility or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBarAppearance(isDark: Boolean) {
+        val bgColor = if (isDark) Color.BLACK else Color.parseColor("#F2F2F7")
+        window.decorView.setBackgroundColor(bgColor)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val controller = window.insetsController ?: return
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            controller.setSystemBarsAppearance(if (isDark) 0 else mask, mask)
+            return
+        }
+        val decor = window.decorView
+        var flags = decor.systemUiVisibility
+        flags = if (isDark) {
+            var next = flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                next = next and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+            }
+            next
+        } else {
+            var next = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                next = next or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            }
+            next
+        }
+        decor.systemUiVisibility = flags
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBarInsets(root: LinearLayout, header: LinearLayout, insets: WindowInsets) {
+        val topPx: Int
+        val rightPx: Int
+        val bottomPx: Int
+        val leftPx: Int
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val combined = insets.getInsets(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            topPx = combined.top
+            rightPx = combined.right
+            bottomPx = combined.bottom
+            leftPx = combined.left
+        } else {
+            val cutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) insets.displayCutout else null
+            topPx = maxOf(insets.systemWindowInsetTop, cutout?.safeInsetTop ?: 0)
+            rightPx = maxOf(insets.systemWindowInsetRight, cutout?.safeInsetRight ?: 0)
+            bottomPx = maxOf(insets.systemWindowInsetBottom, cutout?.safeInsetBottom ?: 0)
+            leftPx = maxOf(insets.systemWindowInsetLeft, cutout?.safeInsetLeft ?: 0)
+        }
+        header.setPadding(dp(16), dp(10) + topPx, dp(8), dp(10))
+        root.setPadding(leftPx, 0, rightPx, bottomPx)
     }
 
     override fun onDestroy() {

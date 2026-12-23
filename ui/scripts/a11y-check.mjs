@@ -604,7 +604,15 @@ function buildApiMockPayload(pathname, opts = {}) {
           primary_method: 'native_qr',
           primary_label: '手机扫码直登',
           primary_hint: '手机扫码绑定',
-          fallback_methods: [],
+          fallback_methods: isAndroidMock
+            ? [
+                {
+                  method: 'manual_token',
+                  label: '手动凭据',
+                  hint: '粘贴 Token 或 Cookie 凭据'
+                }
+              ]
+            : [],
           needs_proxy: false,
           requires_online_opt_in: false,
           supports_root_dir: true,
@@ -1463,13 +1471,21 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       const rRoot = await runAxeAudit(phonePage, axeContent, `phone-${theme} / unified-root`)
       if (rRoot.blocking.length > 0) failures.push(rRoot)
 
-      // 1a. 手机端添加网盘向导（分组列表 + 扩展网盘 + S3 表单）
+      // 1a. 手机端添加网盘向导（分组列表 + 百度多方式分段 + 扩展网盘 S3 表单）
       await phonePage.locator('button[aria-label="添加网盘"]').first().click()
       await phonePage.locator('.add-drive__expand-btn').first().waitFor({ state: 'visible', timeout: 5000 })
       await phonePage.waitForTimeout(320)
       if (!(await phonePage.locator('.rp-sheet__grabber').first().isVisible())) {
         throw new Error(`[phone-${theme}] 手机端 AddDriveSheet 顶部抓手条未显示`)
       }
+      await phonePage.locator('.add-drive__card', { hasText: '百度网盘' }).first().click()
+      await phonePage.locator('.rp-seg--full').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(320)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / add-drive-baidu-seg`)
+      const rPhoneAddBaidu = await runAxeAudit(phonePage, axeContent, `phone-${theme} / add-drive-baidu-seg`)
+      if (rPhoneAddBaidu.blocking.length > 0) failures.push(rPhoneAddBaidu)
+      await phonePage.locator('.add-drive__back-btn').first().click()
+      await phonePage.locator('.add-drive__expand-btn').first().waitFor({ state: 'visible', timeout: 5000 })
       await phonePage.locator('.add-drive__expand-btn').first().click()
       await phonePage.locator('.add-drive__card', { hasText: 'S3 对象存储' }).first().click()
       await phonePage.locator('#add-s3-endpoint').waitFor({ state: 'visible', timeout: 5000 })
@@ -1479,6 +1495,26 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       if (rPhoneAddS3.blocking.length > 0) failures.push(rPhoneAddS3)
       await phonePage.evaluate(() => window.__rockpanHandleBack?.())
       await phonePage.locator('#add-s3-endpoint').waitFor({ state: 'hidden', timeout: 5000 })
+
+      // 1a-2. 手机端单盘设置抽屉（DriveSettingsSheet）
+      await phonePage.locator('.rp-root__ios-row', { hasText: '工作文档' }).locator('.rp-root__ios-gear').first().click()
+      await phonePage.locator('.rp-sheet__grabber').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(320)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / drive-settings-sheet`)
+      const rPhoneDriveSet = await runAxeAudit(phonePage, axeContent, `phone-${theme} / drive-settings-sheet`)
+      if (rPhoneDriveSet.blocking.length > 0) failures.push(rPhoneDriveSet)
+      await phonePage.evaluate(() => window.__rockpanHandleBack?.())
+      await phonePage.locator('.rp-sheet__grabber').waitFor({ state: 'hidden', timeout: 5000 })
+
+      // 1a-3. 手机端实用工具 -> 重复清理（DedupeCleanupView）
+      await phonePage.locator('.rp-root__ios-tool', { hasText: '重复清理' }).first().click()
+      await phonePage.locator('.rp-dedupe__group').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(220)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / dedupe`)
+      const rPhoneDedupe = await runAxeAudit(phonePage, axeContent, `phone-${theme} / dedupe`)
+      if (rPhoneDedupe.blocking.length > 0) failures.push(rPhoneDedupe)
+      await phonePage.evaluate(() => window.__rockpanHandleBack?.())
+      await phonePage.locator('.rp-root__quick').first().waitFor({ state: 'visible', timeout: 5000 })
 
       // 1b. 从手机端「实用工具」打开离线下载与回收站抽屉校验
       await phonePage.locator('.rp-root__ios-tool', { hasText: '离线下载' }).first().click()
@@ -1679,6 +1715,17 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       await phonePage.evaluate(() => window.__rockpanHandleBack?.())
       await phonePage.locator('.rp-set-ios__large-title').waitFor({ state: 'visible', timeout: 5000 })
 
+      for (const extraSec of ['security', 'network', 'external', 'advanced']) {
+        await phonePage.locator(`#settings-mobile-row-${extraSec}`).click()
+        await phonePage.locator('#settings-active-panel > *').first().waitFor({ state: 'visible', timeout: 5000 })
+        await phonePage.waitForTimeout(220)
+        await assertNoHorizontalOverflow(phonePage, `phone-${theme} / settings:${extraSec}`)
+        const rExtra = await runAxeAudit(phonePage, axeContent, `phone-${theme} / settings:${extraSec}`)
+        if (rExtra.blocking.length > 0) failures.push(rExtra)
+        await phonePage.evaluate(() => window.__rockpanHandleBack?.())
+        await phonePage.locator('.rp-set-ios__large-title').waitFor({ state: 'visible', timeout: 5000 })
+      }
+
       // 7. 返回键分级链路：设置 -> 网盘工作区(个人资料) -> 全部网盘根视图 -> 返回 false 允许二次按退出后台
       const backFromSettings = await phonePage.evaluate(() => window.__rockpanHandleBack?.() === true)
       if (!backFromSettings) {
@@ -1697,6 +1744,114 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
     }
   } finally {
     await phoneCtx.close().catch(() => {})
+  }
+}
+
+async function runTabletAudit(browser, baseUrl, axeContent, failures) {
+  const tabletCtx = await browser.newContext({
+    viewport: { width: 820, height: 1180 },
+    isMobile: false,
+    hasTouch: true
+  })
+  await tabletCtx.addInitScript(() => {
+    window.RockPanAndroid = {
+      hapticTick: () => {},
+      hapticFeedback: () => {},
+      setSystemBarAppearance: () => {},
+      getDeviceInfo: () =>
+        JSON.stringify({
+          manufacturer: 'Xiaomi',
+          brand: 'Redmi',
+          sdk_int: 34,
+          battery_unrestricted: true,
+          foreground_service: true,
+          notifications_granted: true,
+          storage_all_files_granted: true,
+          authority: 'io.rockpan.documents'
+        }),
+      openKeepAliveSettings: () => true,
+      openExternalUrl: () => true,
+      openMediaStream: () => true,
+      saveExportBase64: (name) => JSON.stringify({ ok: true, display_path: `Download/RockPan/${name}` }),
+      openStoragePermissionSettings: () => true,
+      requestNotificationPermission: () => true,
+      openSystemFilesApp: () => true
+    }
+  })
+
+  try {
+    const tabletPage = await tabletCtx.newPage()
+    await attachMockApiRouter(tabletPage, { os: 'android' })
+    await tabletPage.goto(baseUrl, { waitUntil: 'networkidle' })
+    await tabletPage.addScriptTag({ content: axeContent })
+
+    const themes = ['light', 'dark']
+    for (const theme of themes) {
+      await tabletPage.emulateMedia({ colorScheme: theme })
+      await tabletPage.evaluate((mode) => {
+        document.documentElement.setAttribute('data-theme', mode)
+      }, theme)
+      await tabletPage.waitForTimeout(180)
+
+      if ((await tabletPage.locator('.rp-shell--tablet').count()) !== 1) {
+        throw new Error(`[tablet-${theme}] 820x1180 平板视口应进入 .rp-shell--tablet 抽屉模式`)
+      }
+      if ((await tabletPage.locator('.rp-tabbar').count()) !== 0) {
+        throw new Error(`[tablet-${theme}] 安卓宿主宽屏平板不应锁定在手机底部 .rp-tabbar`)
+      }
+
+      // 1. 平板根视图「全部网盘」
+      await tabletPage.locator('.rp-root__quick').first().waitFor({ state: 'visible', timeout: 5000 })
+      await assertNoHorizontalOverflow(tabletPage, `tablet-${theme} / unified-root`)
+      const rRoot = await runAxeAudit(tabletPage, axeContent, `tablet-${theme} / unified-root`)
+      if (rRoot.blocking.length > 0) failures.push(rRoot)
+
+      // 2. 抽屉切入单盘「工作文档」
+      await tabletPage.locator('button[aria-label="打开网盘导航侧栏"]').first().click()
+      await tabletPage.locator('aside .rp-sidebar__drive-btn', { hasText: '工作文档' }).first().click()
+      await tabletPage.locator('.rp-vfl__row').first().waitFor({ state: 'visible', timeout: 5000 })
+      await tabletPage.waitForTimeout(180)
+      await assertNoHorizontalOverflow(tabletPage, `tablet-${theme} / drives`)
+      const rDrives = await runAxeAudit(tabletPage, axeContent, `tablet-${theme} / drives`)
+      if (rDrives.blocking.length > 0) failures.push(rDrives)
+
+      // 3. 抽屉切入「传输与备份」
+      await tabletPage.locator('button[aria-label="打开网盘导航侧栏"]').first().click()
+      await tabletPage.locator('aside .rp-sidebar__item[title="传输与备份"]').first().click()
+      await tabletPage.locator('.rp-toolbar').first().waitFor({ state: 'visible', timeout: 5000 })
+      await tabletPage.waitForTimeout(200)
+      await assertNoHorizontalOverflow(tabletPage, `tablet-${theme} / transfers`)
+      const rXfer = await runAxeAudit(tabletPage, axeContent, `tablet-${theme} / transfers`)
+      if (rXfer.blocking.length > 0) failures.push(rXfer)
+
+      // 4. 抽屉切入「分享解析」
+      await tabletPage.locator('button[aria-label="打开网盘导航侧栏"]').first().click()
+      await tabletPage.locator('aside .rp-sidebar__item[title="分享解析"]').first().click()
+      await tabletPage.locator('.rp-view__title').first().waitFor({ state: 'visible', timeout: 5000 })
+      await tabletPage.waitForTimeout(200)
+      await assertNoHorizontalOverflow(tabletPage, `tablet-${theme} / share`)
+      const rShare = await runAxeAudit(tabletPage, axeContent, `tablet-${theme} / share`)
+      if (rShare.blocking.length > 0) failures.push(rShare)
+
+      // 5. 抽屉切入「系统设置」
+      await tabletPage.locator('button[aria-label="打开网盘导航侧栏"]').first().click()
+      await tabletPage.locator('aside .rp-sidebar__item[title="系统设置"]').first().click()
+      await tabletPage.locator('#settings-tab-general').waitFor({ state: 'visible', timeout: 5000 })
+      if ((await tabletPage.locator('.rp-set-ios__large-title').count()) !== 0) {
+        throw new Error(`[tablet-${theme}] 平板设置页不应误渲染手机端大标题列表`)
+      }
+      await tabletPage.waitForTimeout(200)
+      await assertNoHorizontalOverflow(tabletPage, `tablet-${theme} / settings:general`)
+      const rSet = await runAxeAudit(tabletPage, axeContent, `tablet-${theme} / settings:general`)
+      if (rSet.blocking.length > 0) failures.push(rSet)
+
+      // 切回根视图供下一主题轮次复用
+      await tabletPage.locator('button[aria-label="打开网盘导航侧栏"]').first().click()
+      await tabletPage.locator('aside .rp-sidebar__root-btn').first().click()
+      await tabletPage.locator('.rp-root__quick').first().waitFor({ state: 'visible', timeout: 5000 })
+    }
+  } finally {
+    await tabletCtx.close().catch(() => {})
   }
 }
 
@@ -2136,6 +2291,7 @@ async function main() {
 
     await context.close().catch(() => {})
     await runPhoneAudit(browser, baseUrl, axeContent, failures)
+    await runTabletAudit(browser, baseUrl, axeContent, failures)
 
     if (failures.length > 0) {
       console.error('\n发现阻断性无障碍对比度/ARIA 违例 (serious / critical):')
@@ -2152,7 +2308,7 @@ async function main() {
       process.exitCode = 1
       return
     }
-    console.log('\n[a11y] 桌面端与手机端(390x844) Light/Dark 全视图、Android 权限/预览/返回键链路校验通过，0 serious/critical 违例')
+    console.log('\n[a11y] 桌面端(1280x840)、平板端(820x1180)与手机端(390x844) Light/Dark 全视图、Android 权限/预览/返回键链路校验通过，0 serious/critical 违例')
   } finally {
     if (browser) await browser.close().catch(() => {})
     await new Promise((r) => server.close(r))

@@ -9,7 +9,7 @@
 
 ## 当前状态
 
-- 阶段：V2.6.5 稳态收口、联通/百度根路径修复、13 盘契约测试、Windows CI 验签与文档补齐（方案 1）
+- 阶段：安卓端移动端 UI 四阶段重构（阶段 1～4）已完成本地开发与全三端验证（版本保持 `v2.6.5`，未推送/未打标签）
 - 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.6.5` 稳定性与工程护栏收敛（基线 `v2.6.5`）
 - 待开发卡片：0
 - 进行中：无
@@ -75,3 +75,8 @@
 - 已完成：合入联通扫码 `1001000021` 及 `WoPan`/`189Cloud` 备驱默认 `root_folder_id` 修复（`eb00793`，真机实测通过）；新增 `core/driver/all_drivers_contract_test.go` 覆盖全部 15 个适配规范并顺手捕获补齐 `BaiduNetdisk` 默认 `root_folder_path="/"`，同时在 `ci-release.yml` 为 `windows-latest` 补充 `-tags winfsp -race` 单测与解压 `--smoke-test`（`970f484`）；新建 `README.md`、校准 `docs/{DRIVERS,BUILD,OAUTH_SETUP}.md` 并归档 21 节历史进度至 `docs/progress-archive.md`（`70c514e`），清理本地 1.28 GiB 构建产物并升版 `v2.6.5`（`versionCode=265`）
 - 未完成：无（已进入稳定维护态）
 - 坑：① 上游 `BaiduNetdisk` 嵌入 `RootPath`（`DefaultRoot: "/"`）但 `Init()` 不回填空白 `RootFolderPath`，必须在 `baidu/adapter.go` 提前兜底；② `ResolveRootObj` 对 `139Yun`/`189CloudPC`/`Thunder`/`PikPak` 未显式设根时返回空串属上游原生约定（`139Yun`/`189CloudPC` 在 `Init()` 动态回填，`Thunder`/`PikPak` 原生空串代表根），契约测试应精准区分 `ID` 必填根、`Path` 根与原生空根
+
+## mobile-hig 移动端四阶段界面重构与全三端回归验收 ✅ 2026-12-24
+- 已完成：阶段 1～3 依次落地移动端语义令牌与沉浸式壳（`761db3b`）、内嵌分组网盘首页/推入式单行导航/左滑文件列表/`RpActionSheet`（`3c4caa0`）、二级推入设置与独立关于页/传输紧凑分段卡片/分享剪贴板卡片/分组添加向导（`7a8ccef`）；阶段 4 补齐 `MainActivity.kt` `onConfigurationChanged` 与 `O_MR1` 保护、`LoginWebViewActivity.kt` Edge-to-Edge/日夜自适应与安全区边距，并将 `ui/scripts/a11y-check.mjs` 扩展至桌面 `1280×840` + 平板 `820×1180` + 手机 `390×844` 全三端浅暗色回归（`tools/verify` 7 门全绿、`./cmd/...` + `./tools/...` `-race` 全绿、Linux `amd64` 交叉编译通过、Windows `--smoke-test` `EXIT=0`）
+- 未完成：本宿主机未安装 Android SDK / NDK / JDK / Gradle，无法本地编译 APK，待 CI（`.github/workflows/ci-release.yml` `build-android-apk`）或具备 SDK 环境构建签名验证
+- 坑：① API 26（`minSdk=26`）上 `View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR` 属 API 27（`O_MR1`）新增常量，旧版路径须按版本判断保护；② 移动端主按钮悬停态与警示文本在暗色/浅色半透明叠层下易跌破 `4.5:1`，须通过 `ui/design/tokens.json` 调整 `mobile.color.*`（`accent: #005EC4`、`accent-hover: #004EA3`、`orange-text: #8A3D00`）并经 `gen-tokens.mjs` 重新生成
