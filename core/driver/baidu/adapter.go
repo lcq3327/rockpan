@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	stdpath "path"
 	"strings"
 	"time"
 
@@ -89,6 +90,15 @@ func SanitizeAddition(rawJSON string, allowOnlineAPI bool) (string, error) {
 	if _, ok := m["use_dynamic_upload_api"]; !ok {
 		m["use_dynamic_upload_api"] = true
 	}
+
+	rootPath, _ := m["root_folder_path"].(string)
+	rootPath = strings.ReplaceAll(strings.TrimSpace(rootPath), "\\", "/")
+	if rootPath == "" || rootPath == "/" || rootPath == "." {
+		rootPath = "/"
+	} else {
+		rootPath = stdpath.Clean("/" + strings.TrimPrefix(rootPath, "/"))
+	}
+	m["root_folder_path"] = rootPath
 
 	if isWebSessionAddition(m) {
 		m["auth_mode"] = "web_cookie"

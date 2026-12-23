@@ -254,6 +254,38 @@ jobs:
           $ver = "${{ needs.verify-gate.outputs.release_version }}"
           go run ./tools/release --sync-patch-summary --build-local-bundles --targets windows --require-winfsp --version $ver --out-dir dist
 
+      - name: Run Windows WinFsp/WebDAV unit tests & desktop smoke check
+        shell: pwsh
+        env:
+          GOFLAGS: "-p=2"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go test -mod=readonly -tags winfsp -race -count=1 ./core/platform/windows/... ./core/gw/...
+          $zip = Get-ChildItem -Path 'dist\RockPan-*-windows-amd64.zip' | Select-Object -First 1
+          if (-not $zip) { throw 'Windows release zip not found under dist/' }
+          $extractDir = Join-Path $env:RUNNER_TEMP 'rockpan-win-smoke'
+          $dataDir = Join-Path $env:RUNNER_TEMP 'rockpan-win-smoke-data'
+          $outLog = Join-Path $env:RUNNER_TEMP 'rockpan-win-smoke-out.txt'
+          $errLog = Join-Path $env:RUNNER_TEMP 'rockpan-win-smoke-err.txt'
+          Remove-Item -Recurse -Force $extractDir, $dataDir, $outLog, $errLog -ErrorAction SilentlyContinue
+          try {
+            Expand-Archive -Path $zip.FullName -DestinationPath $extractDir -Force
+            $exe = Join-Path $extractDir 'RockPan.exe'
+            if (-not (Test-Path $exe)) { throw "RockPan.exe missing inside $($zip.Name)" }
+            $proc = Start-Process -FilePath $exe -ArgumentList @('--smoke-test', '--gw-addr', '127.0.0.1:0', '--data-dir', $dataDir) -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+            $stdout = if (Test-Path $outLog) { Get-Content -Raw $outLog } else { '' }
+            $stderr = if (Test-Path $errLog) { Get-Content -Raw $errLog } else { '' }
+            Write-Output "SMOKE_EXIT=$($proc.ExitCode)"
+            if ($stdout) { Write-Output $stdout.TrimEnd() }
+            if ($stderr) { Write-Output "STDERR:`n$($stderr.TrimEnd())" }
+            if ($proc.ExitCode -ne 0) { throw "RockPan.exe --smoke-test exited with code $($proc.ExitCode)" }
+            if ($stdout -notmatch 'RockPan SmokeOK' -or $stdout -notmatch 'GatewayReady=true') {
+              throw 'RockPan.exe --smoke-test output missing RockPan SmokeOK or GatewayReady=true'
+            }
+          } finally {
+            Remove-Item -Recurse -Force $extractDir, $dataDir, $outLog, $errLog -ErrorAction SilentlyContinue
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-windows-amd64

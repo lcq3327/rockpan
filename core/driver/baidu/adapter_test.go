@@ -38,10 +38,25 @@ func TestSanitizeForcesOfficialDownloadAPIAndDisablesOnlineAPI(t *testing.T) {
 		if got["use_online_api"] != false || got["api_url_address"] != "" {
 			t.Fatalf("未 opt-in 时应强制关闭 use_online_api 并清空地址，实际=%v", got)
 		}
+		if got["root_folder_path"] != "/" {
+			t.Fatalf("缺省 root_folder_path 应兜底为 \"/\"，实际=%v", got["root_folder_path"])
+		}
+	}
+
+	cleanedSub, err := SanitizeAddition(`{"root_folder_path":"docs/2026","client_id":"cid-demo","client_secret":"csec-demo","refresh_token":"rt-demo-value"}`, false)
+	if err != nil {
+		t.Fatalf("SanitizeAddition(subdir) 失败: %v", err)
+	}
+	var gotSub map[string]any
+	if err := json.Unmarshal([]byte(cleanedSub), &gotSub); err != nil {
+		t.Fatalf("解析清洗结果失败: %v", err)
+	}
+	if gotSub["root_folder_path"] != "/docs/2026" {
+		t.Fatalf("显式子目录应归一化为 \"/docs/2026\"，实际=%v", gotSub["root_folder_path"])
 	}
 
 	// 未开启 allowOnlineAPI 且缺少 client_id/client_secret 时应拒绝。
-	_, err := SanitizeAddition(`{"refresh_token":"rt-only"}`, false)
+	_, err = SanitizeAddition(`{"refresh_token":"rt-only"}`, false)
 	if !errors.Is(err, errs.ErrNeedRelogin) {
 		t.Fatalf("缺少自建 OAuth client_id/secret 时期望返回 ErrNeedRelogin，实际: %v", err)
 	}
