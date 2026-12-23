@@ -43,6 +43,7 @@ import { useInspector } from './composables/useInspector'
 import { useQuickAccess } from './composables/useQuickAccess'
 import { type WorkspaceLocation } from './composables/useWorkspaceNavigation'
 import { useWorkspaceTabs } from './composables/useWorkspaceTabs'
+import { syncAndroidSystemBars } from './utils/haptics'
 import { type AudioQueueItem, type UnionPoolDTO } from './api/p5'
 const AddDriveSheet = defineAsyncComponent(() => import('./components/AddDriveSheet.vue'))
 const AudioMiniBar = defineAsyncComponent(() => import('./components/AudioMiniBar.vue'))
@@ -197,6 +198,9 @@ const insp = useInspector({
   }
 })
 
+const darkMql: MediaQueryList | null =
+  typeof window !== 'undefined' ? window.matchMedia('(prefers-color-scheme: dark)') : null
+
 function applyTheme(mode: ThemeMode) {
   const root = document.documentElement
   if (mode === 'system') {
@@ -205,6 +209,14 @@ function applyTheme(mode: ThemeMode) {
     root.setAttribute('data-theme', mode)
   }
   localStorage.setItem('rockpan_theme', mode)
+  const effectiveDark = mode === 'dark' || (mode === 'system' && Boolean(darkMql?.matches))
+  syncAndroidSystemBars(effectiveDark)
+}
+
+function handleSystemDarkChange() {
+  if (theme.value === 'system') {
+    syncAndroidSystemBars(Boolean(darkMql?.matches))
+  }
 }
 
 watch(theme, (val) => applyTheme(val), { immediate: true })
@@ -937,6 +949,7 @@ onMounted(() => {
   window.__rockpanHandleBack = handleAndroidBack
   coarseMql = window.matchMedia('(pointer: coarse)')
   coarseMql.addEventListener?.('change', handleViewportUpdate)
+  darkMql?.addEventListener?.('change', handleSystemDarkChange)
   window.addEventListener('resize', handleViewportUpdate)
   window.addEventListener('paste', handleGlobalPaste)
   window.addEventListener('keydown', handleGlobalKeydown)
@@ -969,6 +982,7 @@ onUnmounted(() => {
     delete window.__rockpanHandleBack
   }
   coarseMql?.removeEventListener?.('change', handleViewportUpdate)
+  darkMql?.removeEventListener?.('change', handleSystemDarkChange)
   window.removeEventListener('resize', handleViewportUpdate)
   window.removeEventListener('paste', handleGlobalPaste)
   window.removeEventListener('keydown', handleGlobalKeydown)
@@ -1158,12 +1172,15 @@ onUnmounted(() => {
         class="rp-mobile-nav"
         :class="{ 'rp-mobile-nav--compact': mainScrolled }"
       >
-        <div class="rp-mobile-nav__left">
-          <span class="rp-version-pill rp-tabular" aria-label="当前版本">
-            RockPan {{ displayVersion }}
-          </span>
-          <span class="rp-mobile-nav__compact-title">{{ currentLargeTitle }}</span>
-        </div>
+        <span class="rp-mobile-nav__compact-title">{{ currentLargeTitle }}</span>
+      </header>
+
+      <div
+        v-if="layoutMode === 'phone' && pillToast && pillToast.message"
+        class="rp-mobile-toast"
+        role="status"
+        aria-live="polite"
+      >
         <RpStatusPill
           :toast="pillToast"
           :summary="xferSummary"
@@ -1171,7 +1188,7 @@ onUnmounted(() => {
           @open-transfers="selectNav('transfers')"
           @dismiss-toast="pillToast = null"
         />
-      </header>
+      </div>
 
       <div class="rp-workspace">
         <main
@@ -1732,7 +1749,6 @@ onUnmounted(() => {
       <RpTabBar
         v-if="layoutMode === 'phone'"
         :active="activeNav"
-        :drives-count="drives.length"
         :active-transfers-count="activeTransfersCount"
         @select="selectNav"
       />
@@ -1993,13 +2009,13 @@ onUnmounted(() => {
 .rp-mobile-nav {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  min-height: calc(3.25rem + var(--safe-top));
+  justify-content: center;
+  min-height: calc(2.75rem + var(--safe-top));
   padding: var(--safe-top) max(var(--space-4), var(--safe-right)) 0
     max(var(--space-4), var(--safe-left));
   background-color: transparent;
   border-bottom: 1px solid transparent;
+  flex-shrink: 0;
   transition: background-color var(--dur-normal) var(--ease-sheet),
     border-color var(--dur-normal) var(--ease-sheet);
 }
@@ -2007,15 +2023,18 @@ onUnmounted(() => {
 .rp-mobile-nav--compact {
   background-color: var(--color-material-glass);
   backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
   border-bottom-color: var(--color-separator);
 }
 
-.rp-mobile-nav__left {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  flex: 1;
+.rp-mobile-toast {
+  position: fixed;
+  top: calc(var(--safe-top) + var(--space-2));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  max-width: calc(100vw - var(--space-6));
+  pointer-events: auto;
 }
 
 .rp-version-pill {
@@ -2035,6 +2054,7 @@ onUnmounted(() => {
 .rp-mobile-nav__compact-title {
   font-size: var(--text-headline);
   font-weight: 600;
+  text-align: center;
   color: var(--color-label-primary);
   opacity: 0;
   transform: translateY(var(--space-1));
@@ -2052,6 +2072,7 @@ onUnmounted(() => {
 
 .rp-large-title-bar {
   margin-bottom: var(--space-3);
+  padding: var(--space-1) var(--space-1) 0;
   transition: opacity var(--dur-fast) var(--ease-press);
 }
 
@@ -2062,6 +2083,8 @@ onUnmounted(() => {
 .rp-large-title-bar__text {
   font-size: var(--text-large-title);
   font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
   color: var(--color-label-primary);
 }
 

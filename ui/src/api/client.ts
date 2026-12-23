@@ -566,6 +566,8 @@ export class APIError extends Error {
 
 export interface AndroidHostBridge {
   hapticTick?: () => void
+  hapticFeedback?: (kind: 'light' | 'medium' | 'confirm' | 'reject') => void
+  setSystemBarAppearance?: (isDark: boolean) => void
   openKeepAliveSettings?: (intentAction: string, vendorComponent?: string) => boolean
   openExternalUrl?: (url: string) => boolean
   openInAppLogin?: (

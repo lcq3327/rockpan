@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -23,8 +24,10 @@ import android.util.Base64
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
@@ -43,6 +46,7 @@ import io.rockpan.app.service.CoreKeepAliveService
 import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
@@ -63,10 +67,22 @@ class MainActivity : Activity() {
     private var savedSystemUiVisibility: Int = 0
     private var lastBackPressAtMs: Long = 0L
     private var backInvokedCallback: Any? = null
+    private var lastIsDarkTheme: Boolean = false
+    private var lastSafeTopDp: Float = 0f
+    private var lastSafeRightDp: Float = 0f
+    private var lastSafeBottomDp: Float = 0f
+    private var lastSafeLeftDp: Float = 0f
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
         super.onCreate(savedInstanceState)
+        actionBar?.hide()
+        lastIsDarkTheme =
+            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        configureEdgeToEdgeSystemBars()
+        applySystemBarAppearance(lastIsDarkTheme)
 
         startForegroundServiceCompat()
         maybeRequestInitialNotificationPermission()
@@ -76,6 +92,8 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
+            overScrollMode = View.OVER_SCROLL_NEVER
+            setBackgroundColor(if (lastIsDarkTheme) Color.BLACK else Color.parseColor("#F2F2F7"))
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -87,6 +105,11 @@ class MainActivity : Activity() {
             }
             addJavascriptInterface(AndroidJsBridge(), "RockPanAndroid")
             webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    injectSafeAreaInsetsToWeb()
+                }
+
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?
@@ -167,7 +190,12 @@ class MainActivity : Activity() {
         }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+        webView.setOnApplyWindowInsetsListener { _, insets ->
+            updateSafeAreaInsets(insets)
+            insets
+        }
         setContentView(webView)
+        webView.requestApplyInsets()
         registerPredictiveBackCallback()
 
         val pairDeepLink = extractPairDeepLink(intent)
@@ -417,8 +445,108 @@ class MainActivity : Activity() {
             webView.visibility = View.VISIBLE
         }
         setFullscreenSystemBars(false)
+        configureEdgeToEdgeSystemBars()
+        applySystemBarAppearance(lastIsDarkTheme)
         requestedOrientation = savedOrientation
         cb?.onCustomViewHidden()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun configureEdgeToEdgeSystemBars() {
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+        } else {
+            val decor = window.decorView
+            decor.systemUiVisibility = decor.systemUiVisibility or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBarAppearance(isDark: Boolean) {
+        lastIsDarkTheme = isDark
+        val bgColor = if (isDark) Color.BLACK else Color.parseColor("#F2F2F7")
+        window.decorView.setBackgroundColor(bgColor)
+        if (this::webView.isInitialized) {
+            webView.setBackgroundColor(bgColor)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val controller = window.insetsController ?: return
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            controller.setSystemBarsAppearance(if (isDark) 0 else mask, mask)
+            return
+        }
+        val decor = window.decorView
+        var flags = decor.systemUiVisibility
+        flags = if (isDark) {
+            flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv() and
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+        } else {
+            flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        }
+        decor.systemUiVisibility = flags
+    }
+
+    @Suppress("DEPRECATION")
+    private fun updateSafeAreaInsets(insets: WindowInsets) {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val topPx: Int
+        val rightPx: Int
+        val bottomPx: Int
+        val leftPx: Int
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val combined = insets.getInsets(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            topPx = combined.top
+            rightPx = combined.right
+            bottomPx = combined.bottom
+            leftPx = combined.left
+        } else {
+            val cutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) insets.displayCutout else null
+            topPx = maxOf(insets.systemWindowInsetTop, cutout?.safeInsetTop ?: 0)
+            rightPx = maxOf(insets.systemWindowInsetRight, cutout?.safeInsetRight ?: 0)
+            bottomPx = maxOf(insets.systemWindowInsetBottom, cutout?.safeInsetBottom ?: 0)
+            leftPx = maxOf(insets.systemWindowInsetLeft, cutout?.safeInsetLeft ?: 0)
+        }
+        lastSafeTopDp = topPx / density
+        lastSafeRightDp = rightPx / density
+        lastSafeBottomDp = bottomPx / density
+        lastSafeLeftDp = leftPx / density
+        injectSafeAreaInsetsToWeb()
+    }
+
+    private fun injectSafeAreaInsetsToWeb() {
+        if (!this::webView.isInitialized || isFinishing || isDestroyed) return
+        val js = String.format(
+            Locale.US,
+            "(function(){var s=document.documentElement.style;s.setProperty('--rp-android-safe-top','%.1fpx');s.setProperty('--rp-android-safe-right','%.1fpx');s.setProperty('--rp-android-safe-bottom','%.1fpx');s.setProperty('--rp-android-safe-left','%.1fpx');})();",
+            lastSafeTopDp,
+            lastSafeRightDp,
+            lastSafeBottomDp,
+            lastSafeLeftDp
+        )
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && this::webView.isInitialized) {
+                webView.evaluateJavascript(js, null)
+            }
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -577,8 +705,38 @@ class MainActivity : Activity() {
     inner class AndroidJsBridge {
         @JavascriptInterface
         fun hapticTick() {
+            hapticFeedback("light")
+        }
+
+        @JavascriptInterface
+        fun hapticFeedback(kind: String) {
+            val constant = when (kind.trim().lowercase(Locale.US)) {
+                "medium" -> HapticFeedbackConstants.CONTEXT_CLICK
+                "confirm" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    HapticFeedbackConstants.CONFIRM
+                } else {
+                    HapticFeedbackConstants.VIRTUAL_KEY
+                }
+                "reject" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    HapticFeedbackConstants.REJECT
+                } else {
+                    HapticFeedbackConstants.LONG_PRESS
+                }
+                else -> HapticFeedbackConstants.CLOCK_TICK
+            }
             runOnUiThread {
-                webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                if (!isFinishing && !isDestroyed && this@MainActivity::webView.isInitialized) {
+                    webView.performHapticFeedback(constant)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun setSystemBarAppearance(isDark: Boolean) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    applySystemBarAppearance(isDark)
+                }
             }
         }
 

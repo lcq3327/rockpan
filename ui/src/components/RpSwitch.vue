@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { triggerHaptic } from '../utils/haptics'
+
 const props = defineProps<{
   modelValue: boolean
   disabled?: boolean
@@ -11,6 +13,7 @@ const emit = defineEmits<{
 
 function onToggle() {
   if (props.disabled) return
+  triggerHaptic('light')
   emit('update:modelValue', !props.modelValue)
 }
 </script>

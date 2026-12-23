@@ -1403,6 +1403,8 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
   await phoneCtx.addInitScript(() => {
     window.RockPanAndroid = {
       hapticTick: () => {},
+      hapticFeedback: () => {},
+      setSystemBarAppearance: () => {},
       getDeviceInfo: () =>
         JSON.stringify({
           manufacturer: 'Xiaomi',
@@ -1444,6 +1446,9 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       if (tabCount !== 4) {
         throw new Error(`[phone-${theme}] 移动端 RpTabBar 应固定 4 项，实际为 ${tabCount}`)
       }
+      if ((await phonePage.locator('.rp-mobile-nav .rp-version-pill').count()) > 0) {
+        throw new Error(`[phone-${theme}] 手机端顶部导航栏不应再常驻版本号徽章`)
+      }
       await assertNoHorizontalOverflow(phonePage, `phone-${theme} / unified-root`)
       const rRoot = await runAxeAudit(phonePage, axeContent, `phone-${theme} / unified-root`)
       if (rRoot.blocking.length > 0) failures.push(rRoot)
@@ -1458,6 +1463,9 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       await phonePage.locator('.rp-dw__tools-bar button', { hasText: '离线下载' }).first().click()
       await phonePage.locator('[role="dialog"][aria-label="统一离线下载中心"]').waitFor({ state: 'visible', timeout: 5000 })
       await phonePage.waitForTimeout(150)
+      if (!(await phonePage.locator('.rp-sheet__grabber').first().isVisible())) {
+        throw new Error(`[phone-${theme}] 手机端 Bottom Sheet 顶部抓手条未显示`)
+      }
       await assertNoHorizontalOverflow(phonePage, `phone-${theme} / offline-download-sheet`)
       const rPhoneOffline = await runAxeAudit(phonePage, axeContent, `phone-${theme} / offline-download-sheet`)
       if (rPhoneOffline.blocking.length > 0) failures.push(rPhoneOffline)

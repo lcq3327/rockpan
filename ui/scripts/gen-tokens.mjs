@@ -34,6 +34,38 @@ for (const [k, v] of Object.entries(tokens.motion)) {
   staticVars.push(`  --${k}: ${v};`)
 }
 
+let mobileSection = ''
+if (tokens.mobile) {
+  const mobileLightVars = Object.entries(tokens.mobile.color?.light || {}).map(
+    ([k, v]) => `    --color-${k}: ${v};`
+  )
+  const mobileTypeVars = Object.entries(tokens.mobile.typography || {}).map(([k, v]) => {
+    const prefix = k.startsWith('font-') ? '--' : '--text-'
+    return `    ${prefix}${k}: ${v};`
+  })
+  const mobileDarkVars = Object.entries(tokens.mobile.color?.dark || {}).map(
+    ([k, v]) => `    --color-${k}: ${v};`
+  )
+  mobileSection = `
+@media (max-width: 767px) {
+  :root,
+  :root[data-theme="light"] {
+${[...mobileLightVars, ...mobileTypeVars].join('\n')}
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+${mobileDarkVars.join('\n')}
+    }
+  }
+
+  :root[data-theme="dark"] {
+${mobileDarkVars.join('\n')}
+  }
+}
+`
+}
+
 const css = `/* 由 scripts/gen-tokens.mjs 从 design/tokens.json 自动生成，请勿手工修改 */
 :root,
 :root[data-theme="light"] {
@@ -50,7 +82,7 @@ ${emitThemeVars('dark')}
 :root[data-theme="dark"] {
 ${emitThemeVars('dark')}
 }
-
+${mobileSection}
 @media (prefers-reduced-motion: reduce) {
   :root {
     --dur-fast: 0ms;
