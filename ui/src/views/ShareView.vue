@@ -123,7 +123,7 @@ const targetDriveOptions = computed<SaveTargetOption[]>(() => {
   const seenAccount = new Set<string>()
 
   for (const drv of props.drives ?? []) {
-    if (drv.is_temp_share || !drv.id || seenAccount.has(drv.id)) continue
+    if (drv.is_temp_share || drv.is_union_pool || !drv.id || seenAccount.has(drv.id)) continue
     seenAccount.add(drv.id)
     result.push({
       accountId: drv.id,

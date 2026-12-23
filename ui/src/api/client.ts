@@ -1583,6 +1583,49 @@ export const api = {
     const qs = q.toString()
     return requestJSON(`/api/drives/${encodeURIComponent(id)}/files${qs ? '?' + qs : ''}`)
   },
+  getDefaultLocation(): Promise<WorkspaceDefaultLocationDTO> {
+    return requestJSON('/api/settings/default-location')
+  },
+  saveDefaultLocation(body: WorkspaceDefaultLocationDTO): Promise<WorkspaceDefaultLocationDTO> {
+    return requestJSON('/api/settings/default-location', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  driveMkdir(
+    id: string,
+    parentPath: string,
+    name: string
+  ): Promise<{ ok: boolean; path: string; name: string; pool_id?: string; target_account_id?: string }> {
+    return requestJSON(`/api/drives/${encodeURIComponent(id)}/mkdir`, {
+      method: 'POST',
+      body: JSON.stringify({ parent_path: parentPath, name })
+    })
+  },
+  driveCreateFile(
+    id: string,
+    body: { parent_path: string; name: string; on_conflict?: ConflictPolicy }
+  ): Promise<{
+    ok: boolean
+    path: string
+    name: string
+    skipped?: boolean
+    conflict_action?: string
+    pool_id?: string
+    target_account_id?: string
+  }> {
+    return requestJSON(`/api/drives/${encodeURIComponent(id)}/create-file`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  resolveDriveWriteTarget(
+    id: string,
+    dir: string
+  ): Promise<{ ok: boolean; pool_id?: string; target_account_id: string; target_vfs_dir: string }> {
+    const q = new URLSearchParams({ dir: dir || '/' })
+    return requestJSON(`/api/drives/${encodeURIComponent(id)}/write-target?${q.toString()}`)
+  },
   uploadDriveFile(
     id: string,
     params: { dir: string; file: File; onConflict?: ConflictPolicy }
@@ -2136,6 +2179,13 @@ export interface DriveEntryStatDTO {
   permissions: DrivePermissionsDTO
 }
 
+export interface WorkspaceDefaultLocationDTO {
+  kind: 'root' | 'drive'
+  drive_id?: string
+  path?: string
+  updated_at?: number
+}
+
 export interface DriveEntityDTO {
   id: string
   name: string
@@ -2145,6 +2195,10 @@ export interface DriveEntityDTO {
   status: string
   status_msg?: string
   is_temp_share: boolean
+  is_union_pool?: boolean
+  union_member_count?: number
+  union_write_policy?: string
+  union_read_policy?: string
   expires_at?: number
   letter: string
   mounted: boolean
@@ -2166,6 +2220,7 @@ export interface DriveEntityDTO {
 
 export interface ListDrivesResponse {
   drives: DriveEntityDTO[]
+  default_location?: WorkspaceDefaultLocationDTO
   free_letters: string[]
   profiles: ProfileSpecItem[]
   mount_issue_hint?: MountIssueHintDTO | null
@@ -2207,6 +2262,9 @@ export interface DriveFileEntryDTO {
   category: BrowserMediaCategory
   hash?: string
   in_crypt_scope: boolean
+  source_drive_id?: string
+  source_path?: string
+  source_count?: number
 }
 
 export interface DriveFilesResponse {

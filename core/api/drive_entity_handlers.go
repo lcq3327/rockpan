@@ -91,6 +91,10 @@ type DriveEntityDTO struct {
 	Status            string              `json:"status"`
 	StatusMsg         string              `json:"status_msg,omitempty"`
 	IsTempShare       bool                `json:"is_temp_share"`
+	IsUnionPool       bool                `json:"is_union_pool,omitempty"`
+	UnionMemberCount  int                 `json:"union_member_count,omitempty"`
+	UnionWritePolicy  string              `json:"union_write_policy,omitempty"`
+	UnionReadPolicy   string              `json:"union_read_policy,omitempty"`
 	ExpiresAt         int64               `json:"expires_at,omitempty"`
 	Letter            string              `json:"letter"`
 	Mounted           bool                `json:"mounted"`
@@ -118,8 +122,11 @@ type DriveFileEntryDTO struct {
 	ModTime      int64  `json:"mod_time"`
 	IsDir        bool   `json:"is_dir"`
 	Category     string `json:"category"`
-	Hash         string `json:"hash,omitempty"`
-	InCryptScope bool   `json:"in_crypt_scope"`
+	Hash          string `json:"hash,omitempty"`
+	InCryptScope  bool   `json:"in_crypt_scope"`
+	SourceDriveID string `json:"source_drive_id,omitempty"`
+	SourcePath    string `json:"source_path,omitempty"`
+	SourceCount   int    `json:"source_count,omitempty"`
 }
 
 func (s *Server) routeDrivesAPI(w http.ResponseWriter, r *http.Request) {
@@ -170,6 +177,21 @@ func (s *Server) routeDrivesAPI(w http.ResponseWriter, r *http.Request) {
 	case "files":
 		if r.Method == http.MethodGet {
 			s.handleListDriveFiles(w, r, driveID)
+			return
+		}
+	case "mkdir":
+		if r.Method == http.MethodPost {
+			s.handleDriveMkdir(w, r, driveID)
+			return
+		}
+	case "create-file":
+		if r.Method == http.MethodPost {
+			s.handleDriveCreateFile(w, r, driveID)
+			return
+		}
+	case "write-target":
+		if r.Method == http.MethodGet {
+			s.handleDriveWriteTarget(w, r, driveID)
 			return
 		}
 	case "upload":
@@ -647,12 +669,25 @@ func (s *Server) handleListDrives(w http.ResponseWriter, r *http.Request) {
 	probeMap := s.buildDriveProbeMap(ctx)
 	hint := s.inspectMountIssueHint(ctx)
 
-	drives := make([]DriveEntityDTO, 0, len(accs)+2)
+	regularDrives := make([]DriveEntityDTO, 0, len(accs))
+	accDriveMap := make(map[string]DriveEntityDTO, len(accs))
 	for _, acc := range accs {
-		drives = append(drives, s.buildAccountDriveDTO(ctx, acc, mounts, probeMap, hint))
+		dto := s.buildAccountDriveDTO(ctx, acc, mounts, probeMap, hint)
+		regularDrives = append(regularDrives, dto)
+		accDriveMap[acc.ID] = dto
+	}
+
+	pools, _ := s.cfg.Store.ListUnionPools(ctx)
+	unionDrives := make([]DriveEntityDTO, 0, len(pools))
+	for _, p := range pools {
+		if !p.Enabled {
+			continue
+		}
+		unionDrives = append(unionDrives, s.buildUnionPoolDriveDTO(ctx, p, accDriveMap))
 	}
 
 	tempShares, _ := s.loadAndSweepTempShareMounts(ctx)
+	tempDrives := make([]DriveEntityDTO, 0, len(tempShares))
 	for _, ts := range tempShares {
 		title := strings.TrimSpace(ts.Title)
 		if title == "" {
@@ -664,7 +699,7 @@ func (s *Server) handleListDrives(w http.ResponseWriter, r *http.Request) {
 			Letter:  ts.Letter,
 		}
 		tsMounted, tsLetter := s.resolveActiveMountState(pseudoMount)
-		drives = append(drives, DriveEntityDTO{
+		tempDrives = append(tempDrives, DriveEntityDTO{
 			ID:                ts.ID,
 			Name:              title,
 			VolumeName:        title,
@@ -687,6 +722,13 @@ func (s *Server) handleListDrives(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	drives := make([]DriveEntityDTO, 0, len(unionDrives)+len(regularDrives)+len(tempDrives))
+	drives = append(drives, unionDrives...)
+	drives = append(drives, regularDrives...)
+	drives = append(drives, tempDrives...)
+
+	defaultLoc := s.resolveValidWorkspaceDefaultLocation(ctx, drives)
+
 	var freeLetters []string
 	if s.cfg.Platform != nil {
 		freeLetters, _ = s.cfg.Platform.AvailableDriveLetters()
@@ -694,6 +736,7 @@ func (s *Server) handleListDrives(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"drives":                 drives,
+		"default_location":       defaultLoc,
 		"free_letters":           freeLetters,
 		"profiles":               vfs.AllProfiles(),
 		"mount_issue_hint":       hint,
@@ -744,6 +787,14 @@ func (s *Server) handleMountDrive(w http.ResponseWriter, r *http.Request, driveI
 				return
 			}
 		}
+	}
+
+	if _, isUnion, pErr := s.tryGetUnionPool(ctx, driveID); pErr != nil {
+		writeJSONError(w, errs.HTTPStatus(pErr), pErr.Error())
+		return
+	} else if isUnion {
+		writeJSONError(w, http.StatusBadRequest, "多盘合并池为软件内聚合虚拟网盘，无需单独挂载本地盘符")
+		return
 	}
 
 	acc, tempMeta, err := s.resolveDriveTarget(ctx, driveID)
@@ -1168,6 +1219,14 @@ func (s *Server) handleDeleteDrive(w http.ResponseWriter, r *http.Request, drive
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
+	if _, isUnion, pErr := s.tryGetUnionPool(ctx, driveID); pErr != nil {
+		writeJSONError(w, errs.HTTPStatus(pErr), pErr.Error())
+		return
+	} else if isUnion {
+		s.handleDeleteUnionPool(w, r, driveID)
+		return
+	}
+
 	acc, tempMeta, err := s.resolveDriveTarget(ctx, driveID)
 	if err != nil {
 		writeAPIStatusError(w, err)
@@ -1196,6 +1255,7 @@ func (s *Server) handleDeleteDrive(w http.ResponseWriter, r *http.Request, drive
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.clearWorkspaceDefaultLocationIfDrive(ctx, tempMeta.ID)
 		s.RecordAuditEvent(tempMeta.AccountID, tempMeta.Provider, "drive_delete", tempMeta.VFSPath, time.Since(start), nil, "temp_share")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": tempMeta.ID, "is_temp_share": true})
 		return
@@ -1222,6 +1282,7 @@ func (s *Server) handleDeleteDrive(w http.ResponseWriter, r *http.Request, drive
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
+	s.clearWorkspaceDefaultLocationIfDrive(ctx, acc.ID)
 	if s.probeSched != nil {
 		s.probeSched.ResetAccount(acc.ID)
 	}
@@ -1302,6 +1363,14 @@ func (s *Server) handleListDriveFiles(w http.ResponseWriter, r *http.Request, dr
 	}
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	lowerQ := strings.ToLower(query)
+
+	if pool, isUnion, pErr := s.tryGetUnionPool(ctx, driveID); pErr != nil {
+		writeJSONError(w, errs.HTTPStatus(pErr), pErr.Error())
+		return
+	} else if isUnion {
+		s.handleListUnionDriveFiles(w, r, *pool, relDir, sortBy, order, query)
+		return
+	}
 
 	binding, _, scopePrefix, err := s.ensureDriveVFSBinding(ctx, driveID)
 	if err != nil {
@@ -1444,6 +1513,14 @@ func (s *Server) handleUploadDriveFile(w http.ResponseWriter, r *http.Request, d
 	start := time.Now()
 	metaCtx, metaCancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
 	defer metaCancel()
+
+	if _, isUnion, pErr := s.tryGetUnionPool(metaCtx, driveID); pErr != nil {
+		writeJSONError(w, errs.HTTPStatus(pErr), pErr.Error())
+		return
+	} else if isUnion {
+		s.handleUploadUnionFile(w, r, driveID)
+		return
+	}
 
 	binding, isTempShare, _, err := s.ensureDriveVFSBinding(metaCtx, driveID)
 	if err != nil {
@@ -1698,12 +1775,11 @@ func (s *Server) handlePreviewDriveFile(w http.ResponseWriter, r *http.Request, 
 	metaCtx, metaCancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
 	defer metaCancel()
 
-	binding, _, _, err := s.ensureDriveVFSBinding(metaCtx, driveID)
+	_, fullVFSPath, err := s.resolveDriveReadFileVFS(metaCtx, driveID, relPath)
 	if err != nil {
 		writeAPIStatusError(w, err)
 		return
 	}
-	fullVFSPath := joinDriveVFSPath(binding.Mount.VFSPath, relPath)
 
 	ent, err := s.cfg.VFS.Stat(metaCtx, fullVFSPath)
 	if err != nil {
@@ -1849,12 +1925,11 @@ func (s *Server) handleDriveStreamURL(w http.ResponseWriter, r *http.Request, dr
 	metaCtx, metaCancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
 	defer metaCancel()
 
-	binding, _, _, err := s.ensureDriveVFSBinding(metaCtx, driveID)
+	_, fullVFSPath, err := s.resolveDriveReadFileVFS(metaCtx, driveID, relPath)
 	if err != nil {
 		writeAPIStatusError(w, err)
 		return
 	}
-	fullVFSPath := joinDriveVFSPath(binding.Mount.VFSPath, relPath)
 
 	ent, err := s.cfg.VFS.Stat(metaCtx, fullVFSPath)
 	if err != nil {

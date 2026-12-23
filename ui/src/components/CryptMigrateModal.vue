@@ -32,11 +32,11 @@ const errMsg = ref('')
 
 const candidateDrives = computed(() => {
   if (props.direction === 'encrypt_in') {
-    const enabled = props.drives.filter((d) => !d.is_temp_share && !d.read_only && d.crypt?.enabled)
+    const enabled = props.drives.filter((d) => !d.is_temp_share && !d.is_union_pool && !d.read_only && d.crypt?.enabled)
     return enabled.length > 0 ? enabled : [props.sourceDrive]
   }
   const writable = props.drives.filter((d) => {
-    if (d.is_temp_share || d.read_only) return false
+    if (d.is_temp_share || d.is_union_pool || d.read_only) return false
     if (d.crypt?.enabled && !(d.crypt.scope_prefix || '').trim()) return false
     return true
   })

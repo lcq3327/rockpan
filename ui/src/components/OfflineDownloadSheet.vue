@@ -60,7 +60,7 @@ const errorMsg = ref('')
 let pollTimer: number | null = null
 
 const writableDrives = computed(() =>
-  (props.drives ?? []).filter((d) => !d.is_temp_share && !d.read_only)
+  (props.drives ?? []).filter((d) => !d.is_temp_share && !d.is_union_pool && !d.read_only)
 )
 
 const selectedDrive = computed<DriveEntityDTO | null>(

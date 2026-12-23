@@ -93,6 +93,42 @@ function buildApiMockPayload(pathname, opts = {}) {
   const nowSec = Math.floor(Date.now() / 1000)
   const drives = [
     {
+      id: 'union-demo-1',
+      name: '工作合并池',
+      volume_name: '工作合并池',
+      driver: 'UnionPool',
+      driver_title: '多盘合并池',
+      status: 'ok',
+      status_msg: '',
+      is_temp_share: false,
+      is_union_pool: true,
+      union_member_count: 2,
+      union_write_policy: 'most_free',
+      union_read_policy: 'all_merge',
+      letter: '',
+      mounted: true,
+      auto_mount: true,
+      read_only: false,
+      profile: 'stream',
+      link_mode: 'auto',
+      effective_link_mode: 'auto',
+      proxy: '',
+      proxy_mode: 'direct',
+      quota: { total: 3298534883328, used: 536870912000 },
+      crypt: { enabled: false, encrypt_names: false, scope_prefix: '', has_passphrase: false },
+      permissions: {
+        can_mkdir: true,
+        can_create_file: true,
+        can_rename: true,
+        can_move: true,
+        can_copy: true,
+        can_delete: false,
+        can_upload: true,
+        delete_gate_enabled: false
+      },
+      updated_at: nowSec
+    },
+    {
       id: 'acc-baidu-1',
       name: '工作文档',
       volume_name: '百度网盘 - WORK',
@@ -211,6 +247,28 @@ function buildApiMockPayload(pathname, opts = {}) {
   if (pathname.startsWith('/api/drives/') && pathname.endsWith('/files')) {
     const segs = pathname.split('/').filter(Boolean)
     const driveId = segs[2] || 'acc-baidu-1'
+    if (driveId === 'union-demo-1') {
+      return {
+        drive_id: 'union-demo-1',
+        path: '/',
+        parent_path: '',
+        sort_by: 'name',
+        order: 'asc',
+        query: '',
+        mounted: true,
+        letter: '',
+        read_only: false,
+        allow_delete: false,
+        crypt_enabled: false,
+        crypt_scope_prefix: '',
+        breadcrumbs: [{ label: '/', path: '/' }],
+        entries: [
+          { name: '跨盘融合目录', path: '/跨盘融合目录', size: 0, mod_time: nowSec, is_dir: true, category: 'dir', in_crypt_scope: false, source_drive_id: 'acc-baidu-1', source_path: '/跨盘融合目录', source_count: 2 },
+          { name: '示例合集.mkv', path: '/示例合集.mkv', size: 1073741824, mod_time: nowSec - 600, is_dir: false, category: 'video', in_crypt_scope: false, source_drive_id: 'acc-baidu-1', source_path: '/视频/示例合集.mkv', source_count: 1 }
+        ],
+        member_errors: []
+      }
+    }
     if (driveId === 'acc-quark-1') {
       return {
         drive_id: 'acc-quark-1',
@@ -1591,8 +1649,22 @@ async function main() {
       if (!(await page.locator('.rp-root__quick').first().isVisible())) {
         throw new Error(`[${theme}] 聚合首页快速访问面板未展示`)
       }
+      if ((await page.locator('aside .rp-sidebar__pool-row').count()) > 0) {
+        throw new Error(`[${theme}] 侧栏不应再渲染独立的旧 .rp-sidebar__pool-row 合并池子区`)
+      }
+      const firstDriveText = await page.locator('aside .rp-sidebar__drive-btn').first().innerText()
+      if (!firstDriveText.includes('工作合并池')) {
+        throw new Error(`[${theme}] 多盘合并池未置顶显示在所有已连接网盘上方，实际首项: ${firstDriveText}`)
+      }
       const rRoot = await runAxeAudit(page, axeContent, `${theme} / unified-root`)
       if (rRoot.blocking.length > 0) failures.push(rRoot)
+
+      await page.locator('aside .rp-sidebar__drive-btn', { hasText: '工作合并池' }).first().click()
+      await page.locator('.rp-vfl__row', { hasText: '示例合集.mkv' }).first().waitFor({ state: 'visible', timeout: 5000 })
+      const rUnionDrive = await runAxeAudit(page, axeContent, `${theme} / union-virtual-drive`)
+      if (rUnionDrive.blocking.length > 0) failures.push(rUnionDrive)
+      await page.locator('aside .rp-sidebar__root-btn').first().click()
+      await page.waitForTimeout(120)
 
       await page.locator('.rp-root__quick-tabs button', { hasText: '最近访问' }).first().click()
       await page.waitForTimeout(120)

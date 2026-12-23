@@ -58,7 +58,7 @@ const submitting = ref(false)
 const errMsg = ref('')
 
 const writableDrives = computed(() =>
-  drives.value.filter((d) => !d.read_only && !d.is_temp_share)
+  drives.value.filter((d) => !d.read_only && !d.is_temp_share && !d.is_union_pool)
 )
 
 const archiveStem = computed(() => {

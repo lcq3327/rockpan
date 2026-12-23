@@ -20,6 +20,7 @@ export interface CloudClipboardState {
   driveId: string
   paths: string[]
   names: string[]
+  entries?: DriveFileEntryDTO[]
 }
 
 export interface DroppedUploadItem {
@@ -189,9 +190,52 @@ export function useFileOperations(options: {
     return internalDrag.value
   }
 
+  async function resolveEntryVFSContext(
+    drv: DriveEntityDTO,
+    entry: DriveFileEntryDTO
+  ): Promise<{ accountId: string; vfsPath: string }> {
+    if (drv.is_union_pool) {
+      if (!entry.source_drive_id || !entry.source_path) {
+        throw new Error('未能定位合并池条目的来源网盘，请刷新目录后重试')
+      }
+      const srcDrv =
+        options.drives.value.find((d) => d.id === entry.source_drive_id) ??
+        ({ id: entry.source_drive_id, is_temp_share: false } as DriveEntityDTO)
+      const rootVFS = await resolveDriveVFSRoot(srcDrv)
+      return {
+        accountId: entry.source_drive_id,
+        vfsPath: joinDriveVFSPath(rootVFS, entry.source_path)
+      }
+    }
+    const rootVFS = await resolveDriveVFSRoot(drv)
+    return {
+      accountId: drv.id,
+      vfsPath: joinDriveVFSPath(rootVFS, entry.path)
+    }
+  }
+
+  async function resolveUnionEntryByPath(
+    unionDrive: DriveEntityDTO,
+    relPath: string,
+    hints?: DriveFileEntryDTO[]
+  ): Promise<DriveFileEntryDTO | null> {
+    const norm = relPath.startsWith('/') ? relPath : `/${relPath}`
+    const hinted = hints?.find((e) => (e.path.startsWith('/') ? e.path : `/${e.path}`) === norm)
+    if (hinted?.source_drive_id && hinted?.source_path) {
+      return hinted
+    }
+    try {
+      const res = await api.listDriveFiles(unionDrive.id, { path: parentRelPath(norm) })
+      return res.entries.find((e) => (e.path.startsWith('/') ? e.path : `/${e.path}`) === norm) ?? null
+    } catch {
+      return null
+    }
+  }
+
   async function executeBatchTransfer(opts: {
     sourceDriveId: string
     paths: string[]
+    sourceEntries?: DriveFileEntryDTO[]
     targetDrive: DriveEntityDTO
     targetRelDir: string
     mode: 'move' | 'copy'
@@ -235,9 +279,14 @@ export function useFileOperations(options: {
     let srcRootVFS = ''
     let dstDirVFS = ''
     try {
-      srcRootVFS = await resolveDriveVFSRoot(srcDrv)
+      if (!srcDrv.is_union_pool) {
+        srcRootVFS = await resolveDriveVFSRoot(srcDrv)
+      }
       if (opts.explicitDstVFS) {
         dstDirVFS = opts.explicitDstVFS
+      } else if (opts.targetDrive.is_union_pool) {
+        const wt = await api.resolveDriveWriteTarget(opts.targetDrive.id, opts.targetRelDir || '/')
+        dstDirVFS = wt.target_vfs_dir
       } else {
         const dstRootVFS = await resolveDriveVFSRoot(opts.targetDrive)
         dstDirVFS = joinDriveVFSPath(dstRootVFS, opts.targetRelDir || '/')
@@ -247,12 +296,31 @@ export function useFileOperations(options: {
       return
     }
 
-    // 跨网盘复制/移动统一切入后台异步迁移队列，避免大文件或海量目录操作阻塞界面。
-    if (srcDrv.id !== opts.targetDrive.id) {
+    // 跨网盘或涉及多盘合并池的复制/移动统一切入后台异步迁移队列，避免大文件或海量目录操作阻塞界面。
+    if (srcDrv.id !== opts.targetDrive.id || srcDrv.is_union_pool || opts.targetDrive.is_union_pool) {
       const srcVFSPaths: string[] = []
       for (const relPath of opts.paths) {
         const normSrcRel = relPath.startsWith('/') ? relPath : `/${relPath}`
-        const srcVFS = joinDriveVFSPath(srcRootVFS, normSrcRel)
+        let srcVFS = ''
+        if (srcDrv.is_union_pool) {
+          const ent = await resolveUnionEntryByPath(srcDrv, normSrcRel, opts.sourceEntries)
+          if (!ent) {
+            options.onNotify('error', `未能定位合并池条目「${leafNameOf(normSrcRel)}」的来源网盘`)
+            return
+          }
+          if (opts.mode === 'move' && ent.is_dir && (ent.source_count ?? 1) > 1) {
+            options.onNotify('warn', `「${ent.name}」为跨盘融合目录，请逐个移动其中文件或先在来源网盘操作`)
+            return
+          }
+          try {
+            srcVFS = (await resolveEntryVFSContext(srcDrv, ent)).vfsPath
+          } catch (err) {
+            options.onNotify('error', err instanceof Error ? err.message : '解析合并池源路径失败')
+            return
+          }
+        } else {
+          srcVFS = joinDriveVFSPath(srcRootVFS, normSrcRel)
+        }
         if (dstDirVFS === srcVFS || dstDirVFS.startsWith(`${srcVFS}/`)) {
           options.onNotify(
             'error',
@@ -482,8 +550,22 @@ export function useFileOperations(options: {
 
   async function ensureDirectoriesExist(drv: DriveEntityDTO, relDirs: string[]) {
     if (relDirs.length === 0) return
-    const rootVFS = await resolveDriveVFSRoot(drv)
     const sorted = [...relDirs].sort((a, b) => a.length - b.length)
+    if (drv.is_union_pool) {
+      for (const dirRel of sorted) {
+        const segs = dirRel.split('/').filter(Boolean)
+        const leaf = segs[segs.length - 1]
+        if (!leaf) continue
+        const parentRel = segs.length > 1 ? `/${segs.slice(0, -1).join('/')}` : '/'
+        try {
+          await api.driveMkdir(drv.id, parentRel, leaf)
+        } catch {
+          // 已存在时忽略
+        }
+      }
+      return
+    }
+    const rootVFS = await resolveDriveVFSRoot(drv)
     for (const dirRel of sorted) {
       const segs = dirRel.split('/').filter(Boolean)
       const leaf = segs[segs.length - 1]
@@ -607,18 +689,19 @@ export function useFileOperations(options: {
     const drv = options.activeDrive.value
     const dir = targetDir.trim()
     if (!drv || targets.length === 0 || !dir) return
-    let rootVFS = ''
+    const vfsPaths: string[] = []
     try {
-      rootVFS = await resolveDriveVFSRoot(drv)
+      for (const t of targets) {
+        vfsPaths.push((await resolveEntryVFSContext(drv, t)).vfsPath)
+      }
     } catch (err) {
       options.onNotify('error', err instanceof Error ? err.message : '解析路径失败')
       return
     }
     rememberLastDownloadDir(dir)
     try {
-      const vfsPaths = targets.map((t) => joinDriveVFSPath(rootVFS, t.path))
       const batch = await api.createXferBatch({
-        account_id: drv.id,
+        account_id: drv.is_union_pool ? '' : drv.id,
         direction: 'download',
         vfs_paths: vfsPaths,
         target_local_dir: dir
@@ -633,23 +716,22 @@ export function useFileOperations(options: {
     const drv = options.activeDrive.value
     const dir = targetDir.trim()
     if (!drv || !dir) return
-    let rootVFS = ''
+    let ctxInfo: { accountId: string; vfsPath: string }
     try {
-      rootVFS = await resolveDriveVFSRoot(drv)
+      ctxInfo = await resolveEntryVFSContext(drv, entry)
     } catch (err) {
       options.onNotify('error', err instanceof Error ? err.message : '解析路径失败')
       return
     }
-    const vfsPath = joinDriveVFSPath(rootVFS, entry.path)
     rememberLastDownloadDir(dir)
     const sep = dir.includes('\\') || /^[A-Za-z]:/.test(dir) ? '\\' : '/'
     const localFile = dir.endsWith(sep) ? `${dir}${entry.name}` : `${dir}${sep}${entry.name}`
     try {
       await api.createXferTask({
-        account_id: drv.id,
+        account_id: ctxInfo.accountId,
         direction: 'download',
         local_path: localFile,
-        vfs_path: vfsPath,
+        vfs_path: ctxInfo.vfsPath,
         sequential_play: true
       })
       options.onNotify('success', `已启动「${entry.name}」边下边播（缓存至 ${dir}），可在传输列表点击外部播放`)
@@ -706,6 +788,7 @@ export function useFileOperations(options: {
       await executeBatchTransfer({
         sourceDriveId: drv.id,
         paths: targets.map((t) => t.path),
+        sourceEntries: targets,
         targetDrive: matchedTargetDrive,
         targetRelDir: matchedRelDir,
         explicitDstVFS: dstDir,
@@ -720,9 +803,13 @@ export function useFileOperations(options: {
     if (!drv || !trimmed || opBusy.value) return false
     opBusy.value = true
     try {
-      const rootVFS = await resolveDriveVFSRoot(drv)
-      const parentVFS = joinDriveVFSPath(rootVFS, options.currentPath.value)
-      await api.vfsMkdir(parentVFS, trimmed)
+      if (drv.is_union_pool) {
+        await api.driveMkdir(drv.id, options.currentPath.value, trimmed)
+      } else {
+        const rootVFS = await resolveDriveVFSRoot(drv)
+        const parentVFS = joinDriveVFSPath(rootVFS, options.currentPath.value)
+        await api.vfsMkdir(parentVFS, trimmed)
+      }
       options.onNotify('success', `已创建文件夹「${trimmed}」`)
       options.onTreeMutated(drv.id, options.currentPath.value)
       await options.onRefreshDirectory(options.currentPath.value, false)
@@ -745,9 +832,40 @@ export function useFileOperations(options: {
     }
     opBusy.value = true
     try {
-      const rootVFS = await resolveDriveVFSRoot(drv)
       const relTarget =
         options.currentPath.value === '/' ? `/${trimmed}` : `${options.currentPath.value}/${trimmed}`
+      if (drv.is_union_pool) {
+        try {
+          await api.driveCreateFile(drv.id, { parent_path: options.currentPath.value, name: trimmed })
+          options.onNotify('success', `已新建空白文件「${trimmed}」`)
+          await options.onRefreshDirectory(options.currentPath.value, false)
+          return true
+        } catch (err) {
+          if (err instanceof APIError && err.status === 409) {
+            const conflictPath =
+              typeof err.details?.conflict_path === 'string' ? err.details.conflict_path : relTarget
+            const suggested =
+              typeof err.details?.suggested_name === 'string'
+                ? err.details.suggested_name
+                : `${trimmed} (1)`
+            const choice = await promptConflictDecision(conflictPath, suggested)
+            if (choice.action === 'cancel') return false
+            const res = await api.driveCreateFile(drv.id, {
+              parent_path: options.currentPath.value,
+              name: trimmed,
+              on_conflict: choice.action
+            })
+            options.onNotify(
+              res.skipped ? 'info' : 'success',
+              res.skipped ? '已跳过同名文件' : '已新建空白文件'
+            )
+            await options.onRefreshDirectory(options.currentPath.value, false)
+            return true
+          }
+          throw err
+        }
+      }
+      const rootVFS = await resolveDriveVFSRoot(drv)
       const targetVFS = joinDriveVFSPath(rootVFS, relTarget)
       try {
         await api.createVFSFile({ path: targetVFS })
@@ -792,10 +910,13 @@ export function useFileOperations(options: {
     const drv = options.activeDrive.value
     const nextName = nextNameRaw.trim()
     if (!drv || !entry || !nextName || opBusy.value) return false
+    if (drv.is_union_pool && entry.is_dir && (entry.source_count ?? 1) > 1) {
+      options.onNotify('warn', `「${entry.name}」为跨盘融合目录，暂不支持在合并池直接重命名`)
+      return false
+    }
     opBusy.value = true
     try {
-      const rootVFS = await resolveDriveVFSRoot(drv)
-      const targetVFS = joinDriveVFSPath(rootVFS, entry.path)
+      const { vfsPath: targetVFS } = await resolveEntryVFSContext(drv, entry)
       await api.vfsRename(targetVFS, nextName)
       options.onNotify('success', `已重命名为「${nextName}」`)
       if (entry.is_dir) {
@@ -830,10 +951,13 @@ export function useFileOperations(options: {
     let deleted = 0
     let lastErr = ''
     try {
-      const rootVFS = await resolveDriveVFSRoot(drv)
       for (const ent of items) {
+        if (drv.is_union_pool && ent.is_dir && (ent.source_count ?? 1) > 1) {
+          lastErr = `「${ent.name}」为跨盘融合目录，请先进入该目录或前往来源网盘删除`
+          continue
+        }
         try {
-          const targetVFS = joinDriveVFSPath(rootVFS, ent.path)
+          const { vfsPath: targetVFS } = await resolveEntryVFSContext(drv, ent)
           await api.vfsDelete(targetVFS, ent.name)
           deleted += 1
         } catch (err) {
@@ -922,6 +1046,7 @@ export function useFileOperations(options: {
     mountHintDetail,
     activeCutPaths,
     resolveDriveVFSRoot,
+    resolveEntryVFSContext,
     isInternalDragEvent,
     parseInternalDragPayload,
     promptConflictDecision,

@@ -29,7 +29,6 @@ import {
 import type { DriveTreeController } from '../../composables/useDriveTree'
 import type { QuickAccessController } from '../../composables/useQuickAccess'
 import {
-  joinDriveVFSPath,
   useFileOperations,
   type CloudClipboardState
 } from '../../composables/useFileOperations'
@@ -787,7 +786,8 @@ function copySelectionToClipboard() {
     mode: 'copy',
     driveId: drv.id,
     paths: sel.selectedEntries.value.map((e) => e.path),
-    names: sel.selectedEntries.value.map((e) => e.name)
+    names: sel.selectedEntries.value.map((e) => e.name),
+    entries: drv.is_union_pool ? [...sel.selectedEntries.value] : undefined
   }
   emit('notify', 'info', `已复制 ${sharedClipboard.value.paths.length} 个项目（Ctrl+V 可粘贴）`)
 }
@@ -803,7 +803,8 @@ function cutSelectionToClipboard() {
     mode: 'cut',
     driveId: drv.id,
     paths: sel.selectedEntries.value.map((e) => e.path),
-    names: sel.selectedEntries.value.map((e) => e.name)
+    names: sel.selectedEntries.value.map((e) => e.name),
+    entries: drv.is_union_pool ? [...sel.selectedEntries.value] : undefined
   }
   emit('notify', 'info', `已剪切 ${sharedClipboard.value.paths.length} 个项目（Ctrl+V 移动至目标位置）`)
 }
@@ -819,6 +820,7 @@ async function pasteClipboardToDir(targetRelDir: string) {
   await ops.executeBatchTransfer({
     sourceDriveId: cb.driveId,
     paths: cb.paths,
+    sourceEntries: cb.entries,
     targetDrive: drv,
     targetRelDir,
     mode: cb.mode === 'cut' ? 'move' : 'copy',
@@ -1189,11 +1191,56 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
     return
   }
 
-  let rootVFS = ''
+  if (action === 'move') {
+    if (!canMove.value) {
+      emit('notify', 'warn', disabledReasonFor('move'))
+      return
+    }
+    let initMovePath = '/'
+    if (!drv.is_union_pool) {
+      try {
+        initMovePath = await ops.resolveDriveVFSRoot(drv)
+      } catch (err) {
+        emit('notify', 'error', err instanceof Error ? err.message : '无法解析云端路径')
+        return
+      }
+    }
+    Object.assign(ops.pickerState, {
+      purpose: 'move',
+      source: 'vfs',
+      initialPath: initMovePath,
+      title:
+        batchTargets.length > 1
+          ? `将 ${batchTargets.length} 项移动到…`
+          : `将「${primary.name}」移动到…`,
+      confirmLabel: '移动到此处',
+      targetEntry: primary,
+      targetEntries: batchTargets,
+      open: true
+    })
+    return
+  }
+
+  if (action === 'copy_to') {
+    Object.assign(ops.pickerState, {
+      purpose: 'copy_to',
+      source: 'vfs',
+      initialPath: '/',
+      title:
+        batchTargets.length > 1
+          ? `将 ${batchTargets.length} 项跨盘复制到…`
+          : `将「${primary.name}」跨盘复制到…`,
+      confirmLabel: '复制到此网盘目录',
+      targetEntry: primary,
+      targetEntries: batchTargets,
+      open: true
+    })
+    return
+  }
+
   let vfsPath = ''
   try {
-    rootVFS = await ops.resolveDriveVFSRoot(drv)
-    vfsPath = joinDriveVFSPath(rootVFS, primary.path)
+    vfsPath = (await ops.resolveEntryVFSContext(drv, primary)).vfsPath
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '无法解析云端路径')
     return
@@ -1238,43 +1285,6 @@ async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntry
       emit('notify', 'info', `网关地址：${fullUrl}`)
     }
     return
-  }
-
-  if (action === 'move') {
-    if (!canMove.value) {
-      emit('notify', 'warn', disabledReasonFor('move'))
-      return
-    }
-    Object.assign(ops.pickerState, {
-      purpose: 'move',
-      source: 'vfs',
-      initialPath: rootVFS,
-      title:
-        batchTargets.length > 1
-          ? `将 ${batchTargets.length} 项移动到…`
-          : `将「${primary.name}」移动到…`,
-      confirmLabel: '移动到此处',
-      targetEntry: primary,
-      targetEntries: batchTargets,
-      open: true
-    })
-    return
-  }
-
-  if (action === 'copy_to') {
-    Object.assign(ops.pickerState, {
-      purpose: 'copy_to',
-      source: 'vfs',
-      initialPath: '/',
-      title:
-        batchTargets.length > 1
-          ? `将 ${batchTargets.length} 项跨盘复制到…`
-          : `将「${primary.name}」跨盘复制到…`,
-      confirmLabel: '复制到此网盘目录',
-      targetEntry: primary,
-      targetEntries: batchTargets,
-      open: true
-    })
   }
 }
 
@@ -1856,7 +1866,7 @@ onUnmounted(() => {
             <span>投屏 / .m3u</span>
           </button>
           <button
-            v-if="effectiveMountHint?.need_fix && !activeDrive.mounted"
+            v-if="!activeDrive.is_union_pool && effectiveMountHint?.need_fix && !activeDrive.mounted"
             type="button"
             class="rp-dw__status-btn rp-dw__status-btn--warn"
             @click="ops.showMountHintSheet.value = true"
@@ -1865,6 +1875,7 @@ onUnmounted(() => {
             <span>修复挂载</span>
           </button>
           <button
+            v-if="!activeDrive.is_union_pool"
             type="button"
             class="rp-dw__status-btn"
             :class="activeDrive.mounted ? 'rp-dw__status-btn--mounted' : 'rp-dw__status-btn--primary'"
@@ -1884,7 +1895,7 @@ onUnmounted(() => {
             </span>
           </button>
           <button
-            v-if="layoutMode === 'desktop' && activeDrive.mounted"
+            v-if="layoutMode === 'desktop' && activeDrive.mounted && !activeDrive.is_union_pool"
             type="button"
             class="rp-dw__status-icon-btn"
             aria-label="在系统文件管理器打开盘符"

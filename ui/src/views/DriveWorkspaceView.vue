@@ -24,6 +24,7 @@ import {
   type QuickAccessItemDTO,
   type TempShareMountItem
 } from '../api/client'
+import type { UnionPoolDTO } from '../api/p5'
 import type { DriveTreeController } from '../composables/useDriveTree'
 import type { CloudClipboardState } from '../composables/useFileOperations'
 import type { QuickAccessController } from '../composables/useQuickAccess'
@@ -96,6 +97,7 @@ const emit = defineEmits<{
   openDedupe: []
   openDrawer: []
   reload: []
+  poolCreated: [pool: UnionPoolDTO]
   selectFile: [payload: { drive: DriveEntityDTO; entry: DriveFileEntryDTO } | null]
   openProperties: [payload: { drive: DriveEntityDTO; entry: DriveFileEntryDTO }]
   'update:clipboard': [payload: CloudClipboardState | null]
@@ -345,7 +347,7 @@ function openOfflineDownloadTool() {
     offlineInitAccountId.value = loc.driveId
     offlineInitTargetDir.value = loc.path || '/'
   } else {
-    const firstWritable = props.drives.find((d) => !d.is_temp_share && !d.read_only)
+    const firstWritable = props.drives.find((d) => !d.is_temp_share && !d.is_union_pool && !d.read_only)
     offlineInitAccountId.value = firstWritable?.id ?? ''
     offlineInitTargetDir.value = '/'
   }
@@ -781,6 +783,12 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         <StoragePoolsView
           :drives="drives"
           @pools-changed="emit('reload')"
+          @pool-created="
+            (p) => {
+              showPoolsSheet = false
+              emit('poolCreated', p)
+            }
+          "
           @notify="(t, m) => emit('notify', t, m)"
         />
       </RpSheet>

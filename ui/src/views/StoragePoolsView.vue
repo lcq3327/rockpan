@@ -84,6 +84,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   poolsChanged: []
+  poolCreated: [pool: UnionPoolDTO]
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
 }>()
 
@@ -100,7 +101,7 @@ const resolvedDrives = computed(() =>
   props.drives.length > 0 ? props.drives : fallbackDrives.value
 )
 const regularDrives = computed(() =>
-  resolvedDrives.value.filter((d) => !d.is_temp_share)
+  resolvedDrives.value.filter((d) => !d.is_temp_share && !d.is_union_pool)
 )
 const driveMap = computed(() => {
   const map = new Map<string, DriveEntityDTO>()
@@ -424,6 +425,7 @@ async function submitCreatePool() {
     createFormOpen.value = false
     resetCreateForm()
     emit('poolsChanged')
+    emit('poolCreated', created)
     pushFeedback('success', `已创建合并池「${created.name}」`)
     await selectPoolForPreview(created.id, '/')
   } catch (err) {

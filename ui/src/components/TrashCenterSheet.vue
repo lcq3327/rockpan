@@ -56,7 +56,7 @@ const effectiveAllowDelete = computed(() =>
   typeof props.allowDelete === 'boolean' ? props.allowDelete : serverAllowDelete.value
 )
 
-const writableDrives = computed(() => (props.drives ?? []).filter((d) => !d.is_temp_share))
+const writableDrives = computed(() => (props.drives ?? []).filter((d) => !d.is_temp_share && !d.is_union_pool))
 
 const softCount = computed(() => items.value.filter((it) => it.track === 'vfs_soft').length)
 const nativeCount = computed(() => items.value.filter((it) => it.track === 'driver_native').length)

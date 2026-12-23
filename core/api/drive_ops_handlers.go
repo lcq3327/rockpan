@@ -371,6 +371,14 @@ func (s *Server) handleStatDriveEntry(w http.ResponseWriter, r *http.Request, dr
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
+	if pool, isUnion, pErr := s.tryGetUnionPool(ctx, driveID); pErr != nil {
+		writeJSONError(w, errs.HTTPStatus(pErr), pErr.Error())
+		return
+	} else if isUnion {
+		s.handleStatUnionDriveEntry(w, r, *pool, relPath, deep)
+		return
+	}
+
 	accPtr, tempMeta, err := s.resolveDriveTarget(ctx, driveID)
 	if err != nil {
 		writeAPIStatusError(w, err)
@@ -464,6 +472,14 @@ func (s *Server) handleRenameDriveVolume(w http.ResponseWriter, r *http.Request,
 	cleanedVol, err := ValidateVolumeName(req.VolumeName)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if _, isUnion, pErr := s.tryGetUnionPool(ctx, driveID); pErr != nil {
+		writeJSONError(w, errs.HTTPStatus(pErr), pErr.Error())
+		return
+	} else if isUnion {
+		writeJSONError(w, http.StatusBadRequest, "多盘合并池请在「合并池与配额」中修改名称")
 		return
 	}
 

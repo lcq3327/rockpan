@@ -28,6 +28,7 @@ import (
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/guard"
 	"github.com/lcq3327/rockpan/core/store"
+	"github.com/lcq3327/rockpan/core/vfs"
 )
 
 const (
@@ -286,6 +287,14 @@ func (s *Server) handleListDriveSubtitles(w http.ResponseWriter, r *http.Request
 	metaCtx, cancel := context.WithTimeout(r.Context(), vfsBrowserListTimeout)
 	defer cancel()
 
+	if pool, isUnion, pErr := s.tryGetUnionPool(metaCtx, driveID); pErr != nil {
+		writeJSONError(w, errs.HTTPStatus(pErr), pErr.Error())
+		return
+	} else if isUnion {
+		s.handleListUnionDriveSubtitles(w, r, *pool, relPath)
+		return
+	}
+
 	binding, _, _, err := s.ensureDriveVFSBinding(metaCtx, driveID)
 	if err != nil {
 		writeAPIStatusError(w, err)
@@ -363,12 +372,11 @@ func (s *Server) handleServeDriveSubtitle(w http.ResponseWriter, r *http.Request
 	metaCtx, metaCancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
 	defer metaCancel()
 
-	binding, _, _, err := s.ensureDriveVFSBinding(metaCtx, driveID)
+	_, fullVFSPath, err := s.resolveDriveReadFileVFS(metaCtx, driveID, relPath)
 	if err != nil {
 		writeAPIStatusError(w, err)
 		return
 	}
-	fullVFSPath := joinDriveVFSPath(binding.Mount.VFSPath, relPath)
 
 	ent, err := s.cfg.VFS.Stat(metaCtx, fullVFSPath)
 	if err != nil {
@@ -666,17 +674,51 @@ func (s *Server) handleSaveDriveTextFile(w http.ResponseWriter, r *http.Request,
 	metaCtx, cancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
 	defer cancel()
 
-	binding, _, _, err := s.ensureDriveVFSBinding(metaCtx, driveID)
-	if err != nil {
-		writeAPIStatusError(w, err)
+	var (
+		binding     vfs.MountBinding
+		fullVFSPath string
+	)
+	if pool, isUnion, pErr := s.tryGetUnionPool(metaCtx, driveID); pErr != nil {
+		writeJSONError(w, errs.HTTPStatus(pErr), pErr.Error())
 		return
+	} else if isUnion {
+		_, ub, uFull, _, _, rErr := s.resolveUnionPoolEntryVFS(metaCtx, pool.ID, relPath)
+		if rErr == nil {
+			binding = ub
+			fullVFSPath = uFull
+		} else if errors.Is(rErr, errs.ErrNotFound) {
+			target, fullTargetDir, stCode, errCode, errMsg := s.selectUnionWriteTargetForDir(metaCtx, *pool, stdpath.Dir(relPath))
+			if stCode != 0 {
+				writeJSONErrorWithCode(w, stCode, errCode, errMsg)
+				return
+			}
+			var ok bool
+			binding, ok = s.findMountBindingByVFSPath(target.Binding.MountVFSPath)
+			if !ok {
+				binding, _, _, err = s.ensureDriveVFSBinding(metaCtx, target.Binding.AccountID)
+				if err != nil {
+					writeAPIStatusError(w, err)
+					return
+				}
+			}
+			fullVFSPath = stdpath.Join(fullTargetDir, stdpath.Base(relPath))
+		} else {
+			writeAPIStatusError(w, rErr)
+			return
+		}
+	} else {
+		binding, _, _, err = s.ensureDriveVFSBinding(metaCtx, driveID)
+		if err != nil {
+			writeAPIStatusError(w, err)
+			return
+		}
+		fullVFSPath = joinDriveVFSPath(binding.Mount.VFSPath, relPath)
 	}
 	if status, code, msg := s.checkVFSBindingPermission(metaCtx, binding, "create_file"); status != 0 {
 		writeJSONErrorWithCode(w, status, code, msg)
 		return
 	}
 
-	fullVFSPath := joinDriveVFSPath(binding.Mount.VFSPath, relPath)
 	curEnt, statErr := s.cfg.VFS.Stat(metaCtx, fullVFSPath)
 	if statErr == nil {
 		if curEnt.IsDir {
@@ -897,12 +939,11 @@ func (s *Server) handleDriveThumbnail(w http.ResponseWriter, r *http.Request, dr
 	metaCtx, metaCancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
 	defer metaCancel()
 
-	binding, _, _, err := s.ensureDriveVFSBinding(metaCtx, driveID)
+	_, fullVFSPath, err := s.resolveDriveReadFileVFS(metaCtx, driveID, relPath)
 	if err != nil {
 		writeAPIStatusError(w, err)
 		return
 	}
-	fullVFSPath := joinDriveVFSPath(binding.Mount.VFSPath, relPath)
 
 	ent, err := s.cfg.VFS.Stat(metaCtx, fullVFSPath)
 	if err != nil {

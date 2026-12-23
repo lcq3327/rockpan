@@ -536,6 +536,7 @@ func (s *Server) buildMigrationExportPayload(ctx context.Context) (vault.Migrati
 		xfer.PrefXferLimits,
 		xfer.PrefXferWifiOnly,
 		PrefDownloadPathSettings,
+		PrefWorkspaceDefaultLocation,
 		prefVFSAllowDelete,
 		prefShareDirectOptIn,
 		prefDeveloperMode,

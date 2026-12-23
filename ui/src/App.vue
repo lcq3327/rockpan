@@ -43,11 +43,12 @@ import { useInspector } from './composables/useInspector'
 import { useQuickAccess } from './composables/useQuickAccess'
 import { type WorkspaceLocation } from './composables/useWorkspaceNavigation'
 import { useWorkspaceTabs } from './composables/useWorkspaceTabs'
-import { type AudioQueueItem } from './api/p5'
+import { type AudioQueueItem, type UnionPoolDTO } from './api/p5'
 const AddDriveSheet = defineAsyncComponent(() => import('./components/AddDriveSheet.vue'))
 const AudioMiniBar = defineAsyncComponent(() => import('./components/AudioMiniBar.vue'))
 const CommandPaletteModal = defineAsyncComponent(() => import('./components/CommandPaletteModal.vue'))
 const DriveSettingsSheet = defineAsyncComponent(() => import('./components/DriveSettingsSheet.vue'))
+const StoragePoolsView = defineAsyncComponent(() => import('./views/StoragePoolsView.vue'))
 import type { TreeDropTargetPayload } from './components/DriveTreeNode.vue'
 import RpBanner from './components/RpBanner.vue'
 import RpDropZone, {
@@ -114,6 +115,9 @@ const addDriveOpen = ref(false)
 const addDriveInitialDriver = ref('')
 const driveSettingsOpen = ref(false)
 const settingsDriveId = ref('')
+const storagePoolsOpen = ref(false)
+const storagePoolsInitialId = ref('')
+let initialDefaultLocationApplied = false
 const developerMode = ref(false)
 const commandPaletteOpen = ref(false)
 const audioMiniQueue = ref<AudioQueueItem[]>([])
@@ -441,9 +445,29 @@ function openAddDrive(driver = '') {
   addDriveOpen.value = true
 }
 
+function openStoragePools(poolId = '') {
+  storagePoolsInitialId.value = poolId
+  storagePoolsOpen.value = true
+}
+
 function openDriveSettings(driveId: string) {
+  const target = drives.value.find((d) => d.id === driveId)
+  if (target?.is_union_pool) {
+    openStoragePools(driveId)
+    return
+  }
   settingsDriveId.value = driveId
   driveSettingsOpen.value = true
+}
+
+async function handlePoolCreated(pool: UnionPoolDTO) {
+  storagePoolsOpen.value = false
+  await loadAll()
+  if (pool.enabled && drives.value.some((d) => d.id === pool.id)) {
+    void driveTree.invalidatePath(pool.id)
+    navigateWorkspace({ kind: 'drive', driveId: pool.id, path: '/' })
+    showBanner('success', `已创建合并池「${pool.name}」并设为默认打开目录`)
+  }
 }
 
 async function handleDriveAdded(payload: {
@@ -701,6 +725,7 @@ function clearUnlockedState() {
   driveTree.clearAll()
   quickAccess.clearLocal()
   vfsAllowDelete.value = false
+  initialDefaultLocationApplied = false
   insp.closeInspector()
 }
 
@@ -767,6 +792,26 @@ async function loadAll() {
     vfsAllowDelete.value = Boolean(vfsSetRes.allow_delete)
 
     workspaceTabs.reconcileDrives(drives.value)
+
+    if (!initialDefaultLocationApplied) {
+      initialDefaultLocationApplied = true
+      const defLoc = drvRes.default_location
+      const curTab = workspaceTabs.focusedTab.value
+      if (
+        defLoc?.kind === 'drive' &&
+        defLoc.drive_id &&
+        drives.value.some((d) => d.id === defLoc.drive_id) &&
+        workspaceTabs.tabs.value.length === 1 &&
+        curTab.location.kind === 'root' &&
+        !workspaceTabs.canGoBack(curTab.id)
+      ) {
+        workspaceTabs.setInitialLocation({
+          kind: 'drive',
+          driveId: defLoc.drive_id,
+          path: defLoc.path || '/'
+        })
+      }
+    }
 
     void quickAccess.refresh()
     void loadProbesSummary()
@@ -1057,6 +1102,7 @@ onUnmounted(() => {
       @select-quick-access="handleSelectQuickAccess"
       @remove-favorite="(it) => quickAccess.removeFavorite(it.drive_id, it.path)"
       @add-drive="openAddDrive()"
+      @open-storage-pools="openStoragePools('')"
       @toggle-collapse="sidebarCollapsed = !sidebarCollapsed"
       @close-drawer="drawerOpen = false"
       @lock-vault="handleLockVault"
@@ -1227,6 +1273,7 @@ onUnmounted(() => {
               @open-dedupe="selectNav('dedupe')"
               @open-drawer="drawerOpen = true"
               @reload="loadAll"
+              @pool-created="handlePoolCreated"
               @select-file="insp.handleSelectFile"
               @open-properties="insp.handleOpenProperties"
               @update:clipboard="(v) => (workspaceClipboard = v)"
@@ -1746,6 +1793,23 @@ onUnmounted(() => {
       @open-quick-access="handleSelectQuickAccess"
       @notify="showBanner"
     />
+
+    <Teleport to="body">
+      <RpSheet
+        v-if="storagePoolsOpen"
+        :open="storagePoolsOpen"
+        title="多盘合并池与配额总览"
+        @close="storagePoolsOpen = false"
+      >
+        <StoragePoolsView
+          :drives="drives"
+          :initial-pool-id="storagePoolsInitialId"
+          @pools-changed="loadAll"
+          @pool-created="handlePoolCreated"
+          @notify="showBanner"
+        />
+      </RpSheet>
+    </Teleport>
 
     <AudioMiniBar
       v-if="audioMiniQueue.length > 0"

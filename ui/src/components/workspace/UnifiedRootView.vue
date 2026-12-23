@@ -151,7 +151,7 @@ const stats = computed(() => {
     const unavail = isDriveUnavailable(d)
     if (!unavail) onlineCount += 1
     if (unavail) attentionCount += 1
-    if (!d.is_temp_share && d.quota && d.quota.total > 0) {
+    if (!d.is_temp_share && !d.is_union_pool && d.quota && d.quota.total > 0) {
       totalQuota += d.quota.total
       usedQuota += Math.max(0, Math.min(d.quota.used, d.quota.total))
     }
@@ -615,7 +615,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
           </button>
 
           <button
-            v-if="!drv.is_temp_share"
+            v-if="!drv.is_temp_share && !drv.is_union_pool"
             type="button"
             class="rp-root__act-btn"
             :disabled="isMountBusy(drv.id)"
@@ -632,7 +632,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
           </button>
 
           <button
-            v-if="layoutMode === 'desktop' && drv.mounted"
+            v-if="layoutMode === 'desktop' && drv.mounted && !drv.is_union_pool"
             type="button"
             class="rp-root__act-btn"
             aria-label="在系统文件管理器打开"
@@ -720,7 +720,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
               浏览
             </button>
             <button
-              v-if="!drv.is_temp_share"
+              v-if="!drv.is_temp_share && !drv.is_union_pool"
               type="button"
               class="rp-root__act-btn"
               :disabled="isMountBusy(drv.id)"
@@ -771,7 +771,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
             <span>打开网盘目录</span>
           </button>
           <button
-            v-if="!cardMenu.drive.is_temp_share"
+            v-if="!cardMenu.drive.is_temp_share && !cardMenu.drive.is_union_pool"
             type="button"
             role="menuitem"
             class="rp-root__menu-item"
@@ -787,7 +787,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
             <span>{{ cardMenu.drive.mounted ? '断开本地盘符' : '挂载为本地磁盘' }}</span>
           </button>
           <button
-            v-if="layoutMode === 'desktop' && cardMenu.drive.mounted"
+            v-if="layoutMode === 'desktop' && cardMenu.drive.mounted && !cardMenu.drive.is_union_pool"
             type="button"
             role="menuitem"
             class="rp-root__menu-item"

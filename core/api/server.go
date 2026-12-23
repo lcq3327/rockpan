@@ -554,6 +554,10 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleGetDownloadPathSettings(w, r)
 	case path == "/api/settings/download-path" && r.Method == http.MethodPost:
 		s.handleSaveDownloadPathSettings(w, r)
+	case path == "/api/settings/default-location" && r.Method == http.MethodGet:
+		s.handleGetWorkspaceDefaultLocation(w, r)
+	case path == "/api/settings/default-location" && r.Method == http.MethodPost:
+		s.handleSaveWorkspaceDefaultLocation(w, r)
 	case path == "/api/xfer/network-policy" && r.Method == http.MethodGet:
 		s.handleGetNetworkPolicy(w, r)
 	case path == "/api/xfer/network-policy" && r.Method == http.MethodPost:

@@ -446,6 +446,14 @@ func (s *Server) handleCreateUnionPool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if created.Enabled {
+		_, _ = s.saveWorkspaceDefaultLocation(ctx, WorkspaceDefaultLocationDTO{
+			Kind:    "drive",
+			DriveID: created.ID,
+			Path:    "/",
+		})
+	}
+
 	dto, err := toUnionPoolDTO(created)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -522,6 +530,10 @@ func (s *Server) handlePatchUnionPool(w http.ResponseWriter, r *http.Request, po
 		return
 	}
 
+	if !updated.Enabled {
+		s.clearWorkspaceDefaultLocationIfDrive(ctx, updated.ID)
+	}
+
 	dto, err := toUnionPoolDTO(updated)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -543,6 +555,7 @@ func (s *Server) handleDeleteUnionPool(w http.ResponseWriter, r *http.Request, p
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
+	s.clearWorkspaceDefaultLocationIfDrive(ctx, poolID)
 	s.deleteUnionRRCounter(poolID)
 	s.RecordAuditEvent("", "unions", "union_delete", poolID, 0, nil, "")
 	writeJSON(w, http.StatusOK, map[string]any{

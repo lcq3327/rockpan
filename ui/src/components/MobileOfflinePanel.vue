@@ -84,7 +84,7 @@ const availableDrives = computed<DriveEntityDTO[]>(() =>
 )
 
 const writableDrives = computed<DriveEntityDTO[]>(() =>
-  availableDrives.value.filter((d) => !d.is_temp_share && !d.read_only)
+  availableDrives.value.filter((d) => !d.is_temp_share && !d.is_union_pool && !d.read_only)
 )
 
 const cacheUsagePct = computed(() => {

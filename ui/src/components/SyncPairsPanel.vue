@@ -111,7 +111,7 @@ const showResolvedConflicts = ref(false)
 const resolvingConflictId = ref('')
 
 const selectableDrives = computed(() =>
-  drives.value.filter((d) => !d.is_temp_share)
+  drives.value.filter((d) => !d.is_temp_share && !d.is_union_pool)
 )
 
 const selectedDrive = computed(() =>

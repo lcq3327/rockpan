@@ -75,7 +75,7 @@ const pickerOpen = ref(false)
 const accountOptions = computed<SelectableAccountOption[]>(() => {
   if (props.drives && props.drives.length > 0) {
     return props.drives
-      .filter((d) => !d.is_temp_share)
+      .filter((d) => !d.is_temp_share && !d.is_union_pool)
       .map((d) => ({
         id: d.id,
         label: d.volume_name || d.name || d.id,

@@ -117,8 +117,9 @@ const catalog = computed<CommandEntry[]>(() => {
 
   for (const d of props.drives) {
     const name = d.name || d.driver_title || d.driver
-    const mountTag =
-      d.mounted && d.letter
+    const mountTag = d.is_union_pool
+      ? `虚拟合并池 · ${d.union_member_count ?? 0} 盘`
+      : d.mounted && d.letter
         ? `盘符 ${d.letter}`
         : d.is_temp_share
           ? '临时只读分享'
@@ -128,7 +129,7 @@ const catalog = computed<CommandEntry[]>(() => {
       group: 'drives',
       title: name,
       subtitle: `${d.driver_title || d.driver} · ${mountTag}`,
-      badge: d.mounted && d.letter ? d.letter : d.driver_title || undefined,
+      badge: d.is_union_pool ? '合并池' : d.mounted && d.letter ? d.letter : d.driver_title || undefined,
       iconKind: 'drive',
       keywords: [
         name,

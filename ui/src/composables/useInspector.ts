@@ -41,7 +41,7 @@ export function useInspector(options: {
   const inspectedTaskDriveName = computed(() => {
     const t = inspectedTask.value
     if (!t) return ''
-    const drv = options.drives.value.find((d) => !d.is_temp_share && d.id === t.account_id)
+    const drv = options.drives.value.find((d) => !d.is_temp_share && !d.is_union_pool && d.id === t.account_id)
     if (drv) return drv.name || drv.driver_title || '我的网盘'
     const acc = options.accounts.value.find((a) => a.id === t.account_id)
     return acc?.label || acc?.driver || '我的网盘'

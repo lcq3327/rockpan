@@ -184,6 +184,18 @@ func (s *Server) buildQuickAccessDriveMetaMap(ctx context.Context) map[string]qu
 			}
 		}
 	}
+	if pools, pErr := s.cfg.Store.ListUnionPools(ctx); pErr == nil {
+		for _, p := range pools {
+			if !p.Enabled {
+				continue
+			}
+			meta[p.ID] = quickAccessDriveMeta{
+				Name:    p.Name,
+				Title:   "多盘合并池",
+				Mounted: true,
+			}
+		}
+	}
 	tempShares, _ := s.loadAndSweepTempShareMounts(ctx)
 	for _, ts := range tempShares {
 		title := strings.TrimSpace(ts.Title)
@@ -272,6 +284,9 @@ func (s *Server) handleGetQuickAccess(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) resolveQuickAccessRootName(ctx context.Context, driveID string) (string, error) {
+	if pool, ok, pErr := s.tryGetUnionPool(ctx, driveID); pErr == nil && ok && pool.Enabled {
+		return pool.Name, nil
+	}
 	acc, tempMeta, err := s.resolveDriveTarget(ctx, driveID)
 	if err != nil {
 		return "", err

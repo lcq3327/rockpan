@@ -147,7 +147,7 @@ function readableDriveName(accId?: string, vfsPath?: string): string {
     if (m) matchedAccId = m.account_id
   }
   if (matchedAccId) {
-    const drv = props.drives?.find((d) => !d.is_temp_share && d.id === matchedAccId)
+    const drv = props.drives?.find((d) => !d.is_temp_share && !d.is_union_pool && d.id === matchedAccId)
     if (drv) return drv.name || drv.driver_title || '我的网盘'
     const acc = props.accounts.find((a) => a.id === matchedAccId)
     if (acc) return acc.label || acc.driver

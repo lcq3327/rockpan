@@ -164,7 +164,7 @@ watch(
     const validIds = new Set(list.map((d) => d.id))
     const preserved = selectedDriveIds.value.filter((id) => validIds.has(id))
     if (!hasTouchedDrives.value) {
-      selectedDriveIds.value = list.filter((d) => !d.is_temp_share).map((d) => d.id)
+      selectedDriveIds.value = list.filter((d) => !d.is_temp_share && !d.is_union_pool).map((d) => d.id)
     } else {
       selectedDriveIds.value = preserved
     }
@@ -237,7 +237,7 @@ function toggleDriveSelection(driveId: string) {
 
 function selectAllRegularDrives() {
   hasTouchedDrives.value = true
-  selectedDriveIds.value = props.drives.filter((d) => !d.is_temp_share).map((d) => d.id)
+  selectedDriveIds.value = props.drives.filter((d) => !d.is_temp_share && !d.is_union_pool).map((d) => d.id)
 }
 
 function pruneSelectionAgainstScan(nextScan: DedupeScanDTO | null) {

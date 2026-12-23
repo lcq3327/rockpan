@@ -469,6 +469,16 @@ export function useWorkspaceTabs(options: {
     focusedPane.value = 'left'
   }
 
+  function setInitialLocation(loc: WorkspaceLocation) {
+    const target = focusedTab.value
+    if (!target) return
+    const norm = cloneLocation(loc)
+    target.location = norm
+    target.historyStack = [cloneLocation(norm)]
+    target.historyIndex = 0
+    target.filterQuery = ''
+  }
+
   return {
     tabs,
     leftTabId,
@@ -505,7 +515,8 @@ export function useWorkspaceTabs(options: {
     toggleSplit,
     swapPanes,
     reconcileDrives,
-    resetAll
+    resetAll,
+    setInitialLocation
   }
 }
 
