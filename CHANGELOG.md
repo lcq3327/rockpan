@@ -10,6 +10,29 @@
 
 ---
 
+## [v2.6.5] - 2026-12-23
+
+- **关联提交**：`eb00793`（联通扫码与默认根 ID 修复，已真机实测通过）、`970f484`（13 盘统一契约测试、百度默认根路径兜底与 Windows CI 验证）、`70c514e`（新增 `README.md`、校准文档与归档 `PROGRESS.md`）。
+- **影响范围**：联通/天翼备用/百度驱动适配（`core/driver/{wopan,cloud189,baidu}`）、连接向导提示文案（`core/api/{qr_sessions,drive_connect_handlers}.go`）、全驱动契约测试（`core/driver/all_drivers_contract_test.go`）、CI 流水线（`.github/workflows/ci-release.yml`）、项目与用户文档（`README.md`、`docs/{DRIVERS,BUILD,OAUTH_SETUP,progress-archive}.md`、`PROGRESS.md`）。
+
+### Fixed
+- **修复联通云盘扫码后手机 App 闪退与挂载空目录（`eb00793`）**：
+  - 将 `core/driver/wopan/qr_login.go` 的 `woPanQRClientID` 修正为 `pan.wo.cn` 官方 Web/PC 端 `"1001000021"` 并补充 `X-YP-Access-Token` 请求头，同步更新向导扫码提示。
+  - 在 `core/driver/wopan/adapter.go` 将空白或 `"/"` 的 `root_folder_id` 兜底归一化为 `"0"`；在 `core/driver/cloud189/adapter.go` 的 `SanitizeBackup` 中将 `189Cloud` 备用驱动默认 `root_folder_id` 兜底归一化为 `"-11"`（保留 `189CloudPC` 家庭云原逻辑）。
+- **补齐百度网盘默认 `root_folder_path = "/"` 兜底（`970f484`）**：由 13 盘统一契约测试发现上游 `BaiduNetdisk` 的 `Init()` 不会回填空白 `RootFolderPath`，已在 `core/driver/baidu/adapter.go` 对缺省/空白路径统一归一化为 `"/"`（并对显式子目录做 `stdpath.Clean("/" + ...)` 规范化，OAuth 与 `web_cookie` 双模式通用）。
+
+### Added
+- **全 13 盘（15 个适配规范）统一驱动契约回归测试（`970f484`）**：新增 `core/driver/all_drivers_contract_test.go`，统一校验 `LookupAdapter`、`DefaultLinkPolicy`、`FallbackDomains`、非法 JSON/空对象拦截、安全硬锁（`download_api="official"`、`use_online_api=false`、`skip_verification=false`、`tls_insecure_skip_verify=false`、`enable_direct_upload=false`）、默认根目录与 `ResolveRootObj` 及错误映射。
+- **补齐 Windows CI 真实测试与冒烟验签（`970f484`）**：`.github/workflows/ci-release.yml` 的 `build-windows-desktop` job 新增 `-tags winfsp -race` 定向单测（`./core/platform/windows/... ./core/gw/...`）以及解压发布包执行 `RockPan.exe --smoke-test`（核验 `EXIT=0`、`RockPan SmokeOK` 与 `GatewayReady=true`）。
+- **项目门面文档补齐（`70c514e`）**：新增根目录 `README.md`；校准 `docs/DRIVERS.md`（同步真实 `DefaultLinkPolicy`、双端登录优先级与安全兜底）、`docs/BUILD.md` 与 `docs/OAUTH_SETUP.md`（补齐 OneDrive 与 GitHub Actions Secrets 自动注入），并将 `PROGRESS.md` 早期 21 节记录归档至 `docs/progress-archive.md`。
+
+### 兼容性与回退指引
+- 数据与凭据格式完全兼容 `v2.6.4`，无需数据库迁移；旧联通/百度账号重启或重新挂载时将自动通过 `SanitizeAddition` 补齐默认根目录。
+- 源码回退：`git checkout v2.6.4`（上一稳定发布基线 `0812084`）。
+- 产物回退：前往 `https://github.com/lcq3327/rockpan/releases/tag/v2.6.4` 下载对应平台归档包。
+
+---
+
 ## [v2.6.4] - 2026-12-20
 
 - **关联修复提交**：`558a0ad`（同时完整包含 `v2.6.3` 全部 6 项真机体验优化及 Cloudflare Worker 百度 OAuth 注入构建）。

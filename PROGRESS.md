@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：V2.6.4 传输暂停恢复竞态根治与全平台正式 Release 发版（携带 `v2.6.3` 全量优化 + 百度 Worker OAuth 注入）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2` 挂盘根治 + `v2.6.3` 体验优化 + `v2.6.4` 并发竞态修复（基线 `v2.6.4`）
+- 阶段：V2.6.5 稳态收口、联通/百度根路径修复、13 盘契约测试、Windows CI 验签与文档补齐（方案 1）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.6.5` 稳定性与工程护栏收敛（基线 `v2.6.5`）
 - 待开发卡片：0
 - 进行中：无
 - 阻塞：无
@@ -70,3 +70,8 @@
 ## v2.6.4 根治传输暂停/恢复迟到覆写 paused 竞态并补发全平台正式 Release ✅ 2026-12-20
 - 已完成：定位 `v2.6.3` Tag 流水线 `50007065651` 失败根因并在 `core/xfer/engine.go` 将 `delete(e.running)`/`close(doneCh)` 后移至最终 DB 状态落盘后、补全 `e.mu` 二次复查与 5s 等待超时；`cloud_transfer_test.go` 改 `atomic.Int64` 并新增 12 轮极速压测 `TestPauseResumeRapidLoopNeverSticksPaused`（`558a0ad`，15 轮 `-race` 全绿）；全端升版 `v2.6.4`（Android `versionCode=264`）携带 `ROCKPAN_OAUTH_WORKER_URL` + `ROCKPAN_BAIDU_CLIENT_ID` 正式发版
 - 坑：worker 协程绝不能在最终 `UpdateXferStatus` 落盘前提前 `close(entry.doneCh)`，否则 `Pause` 返回后调用方立刻 `Resume` 写入 `queued`，迟到的旧 worker 仍会按旧 `isManualPaused=true` 快照将其覆写回 `paused` 导致任务永久卡死
+
+## v2.6.5 稳态收口（联通/天翼/百度根路径修复、13 盘契约测试、Windows CI 护栏与文档补齐） ✅ 2026-12-23
+- 已完成：合入联通扫码 `1001000021` 及 `WoPan`/`189Cloud` 备驱默认 `root_folder_id` 修复（`eb00793`，真机实测通过）；新增 `core/driver/all_drivers_contract_test.go` 覆盖全部 15 个适配规范并顺手捕获补齐 `BaiduNetdisk` 默认 `root_folder_path="/"`，同时在 `ci-release.yml` 为 `windows-latest` 补充 `-tags winfsp -race` 单测与解压 `--smoke-test`（`970f484`）；新建 `README.md`、校准 `docs/{DRIVERS,BUILD,OAUTH_SETUP}.md` 并归档 21 节历史进度至 `docs/progress-archive.md`（`70c514e`），清理本地 1.28 GiB 构建产物并升版 `v2.6.5`（`versionCode=265`）
+- 未完成：无（已进入稳定维护态）
+- 坑：① 上游 `BaiduNetdisk` 嵌入 `RootPath`（`DefaultRoot: "/"`）但 `Init()` 不回填空白 `RootFolderPath`，必须在 `baidu/adapter.go` 提前兜底；② `ResolveRootObj` 对 `139Yun`/`189CloudPC`/`Thunder`/`PikPak` 未显式设根时返回空串属上游原生约定（`139Yun`/`189CloudPC` 在 `Init()` 动态回填，`Thunder`/`PikPak` 原生空串代表根），契约测试应精准区分 `ID` 必填根、`Path` 根与原生空根
