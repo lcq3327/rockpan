@@ -25,15 +25,15 @@ pnpm --dir ui run build
 
 ## 2. Windows 桌面单文件版（`RockPan.exe`）
 
-**附加前置**：MinGW-w64 `gcc`（`webview_go` 需要 `CGO_ENABLED=1`）、Windows 10 1803+ 自带 Edge WebView2 Runtime（可选安装 WinFsp 以解锁 >4GB 原生盘符直写）。
+**附加前置**：MinGW-w64 `gcc`（`webview_go` 需要 `CGO_ENABLED=1`）、Windows 10 1803+ 自带 Edge WebView2 Runtime。推荐安装 WinFsp Developer SDK（含 `inc/fuse/fuse.h`）并通过 `-tags winfsp` 启用原生 64 位盘符直写；未传 `-tags winfsp` 且开启 `CGO_ENABLED=1` 时会回退为 WebDAV 兼容模式。
 
 ```powershell
-$VERSION = "v0.3.0"
+$VERSION = "v2.6.5"
 $COMMIT  = (git rev-parse --short=12 HEAD)
 $BUILT   = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 
 $env:CGO_ENABLED = "1"
-go build -trimpath `
+go build -tags winfsp -trimpath `
   -ldflags "-s -w -H=windowsgui -X github.com/lcq3327/rockpan/core/version.Version=$VERSION -X github.com/lcq3327/rockpan/core/version.Commit=$COMMIT -X github.com/lcq3327/rockpan/core/version.BuildTime=$BUILT" `
   -o build/RockPan.exe ./cmd/rockpan
 
@@ -48,7 +48,7 @@ go build -trimpath `
 ### 3.1 纯静态交叉编译（无需 cgo，任意系统一条命令）
 
 ```bash
-VERSION=v0.3.0
+VERSION=v2.6.5
 COMMIT=$(git rev-parse --short=12 HEAD)
 BUILT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
@@ -112,11 +112,14 @@ cd android && gradle assembleRelease
 发布给任何用户的二进制归档都必须通过 `tools/release` 自动附带 `LICENSE`、`NOTICE`、`THIRD-PARTY-NOTICES.md`、`SOURCE.txt`、`README.txt`、`sbom.json` 与 `SHA256SUMS.txt`：
 
 ```powershell
-# 同步 patches/SUMMARY.md 并在 dist/ 生成并校验合规发布包（Windows 仅打包 RockPan.exe，不含 rockpan-cli.exe；Linux 含 rockpan-core + rockpan-cli）
-go run ./tools/release --sync-patch-summary --build-local-bundles --version v2.5.0 --out-dir dist
+# 校验 CHANGELOG.md 包含当前待发布版本的非空变更记录
+go run ./tools/release --check-changelog --version v2.6.5
 
-# 按平台筛选构建（如仅构建 Windows 桌面端或 Linux arm64 无头端）
-go run ./tools/release --sync-patch-summary --build-local-bundles --targets windows --version v2.5.0 --out-dir dist
+# 同步 patches/SUMMARY.md 并在 dist/ 生成并校验合规发布包（Windows 仅打包 RockPan.exe，不含 rockpan-cli.exe；Linux 含 rockpan-core + rockpan-cli）
+go run ./tools/release --sync-patch-summary --build-local-bundles --version v2.6.5 --out-dir dist
+
+# 按平台筛选构建（如仅构建 Windows 桌面端；加 --require-winfsp 强制校验存在 fuse.h）
+go run ./tools/release --sync-patch-summary --build-local-bundles --targets windows --require-winfsp --version v2.6.5 --out-dir dist
 
 # 运行跨平台七项门禁验收
 go run ./tools/verify
@@ -130,9 +133,10 @@ go run ./tools/verify
    ```bash
    git config --local core.hooksPath .githooks
    ```
-2. **本地版本更新即自动发版**：当在 `main` 分支提交升级 `ui/src/api/client.ts`（`APP_RELEASE_VERSION`）与 `android/app/build.gradle.kts`（`versionName`/`versionCode`）的 commit 时，`post-commit` 会自动校验版本一致性、创建对应 `vX.Y.Z` 附注标签并将 `main` 与标签原子推送至 `origin`，直接触发 GitHub Release 全平台构建与发布。
-3. **手动补推或按需发版**（如离线提交后补推，或首次发布已有版本）：
+2. **发版前变更记录硬门禁**：自 `v2.6.3` 起，`tools/release`（`ValidateChangelogEntry`）、`.githooks/post-commit` 与 `ci-release.yml` 均强制校验根目录 `CHANGELOG.md` 已包含目标版本节（`## [vX.Y.Z]`），缺漏将直接阻断自动打标与 Release 发布。同时 `ci-release.yml` 的 `publish-release` 会通过 `--extract-changelog` 自动拼接 `CHANGELOG.md` 对应节与 `patches/SUMMARY.md` 作为 GitHub Release Notes；`build-windows-desktop` 会在 `windows-latest` 上安装 WinFsp SDK，实跑 `-tags winfsp -race` 单测与解压后 `RockPan.exe --smoke-test`。
+3. **本地版本更新即自动发版**：当在 `main` 分支提交升级 `ui/src/api/client.ts`（`APP_RELEASE_VERSION`）、`android/app/build.gradle.kts`（`versionName`/`versionCode`）与 `CHANGELOG.md` 的 commit 时，`post-commit` 会自动校验一致性、创建对应 `vX.Y.Z` 附注标签并将 `main` 与标签原子推送至 `origin`，直接触发 GitHub Release 全平台构建与发布。
+4. **手动补推或按需发版**（如离线提交后补推，或首次发布已有版本）：
    ```bash
-   go run ./tools/release --publish-github --version v2.5.0
+   go run ./tools/release --publish-github --version v2.6.5
    ```
    > `.github/workflows/ci-release.yml` 同时支持在仅推送包含未发布版本号的 `main` 提交或推送 `v*` 标签时自动完成 `publish-release`。
