@@ -1463,6 +1463,23 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       const rRoot = await runAxeAudit(phonePage, axeContent, `phone-${theme} / unified-root`)
       if (rRoot.blocking.length > 0) failures.push(rRoot)
 
+      // 1a. 手机端添加网盘向导（分组列表 + 扩展网盘 + S3 表单）
+      await phonePage.locator('button[aria-label="添加网盘"]').first().click()
+      await phonePage.locator('.add-drive__expand-btn').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(320)
+      if (!(await phonePage.locator('.rp-sheet__grabber').first().isVisible())) {
+        throw new Error(`[phone-${theme}] 手机端 AddDriveSheet 顶部抓手条未显示`)
+      }
+      await phonePage.locator('.add-drive__expand-btn').first().click()
+      await phonePage.locator('.add-drive__card', { hasText: 'S3 对象存储' }).first().click()
+      await phonePage.locator('#add-s3-endpoint').waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(320)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / add-drive-s3`)
+      const rPhoneAddS3 = await runAxeAudit(phonePage, axeContent, `phone-${theme} / add-drive-s3`)
+      if (rPhoneAddS3.blocking.length > 0) failures.push(rPhoneAddS3)
+      await phonePage.evaluate(() => window.__rockpanHandleBack?.())
+      await phonePage.locator('#add-s3-endpoint').waitFor({ state: 'hidden', timeout: 5000 })
+
       // 1b. 从手机端「实用工具」打开离线下载与回收站抽屉校验
       await phonePage.locator('.rp-root__ios-tool', { hasText: '离线下载' }).first().click()
       await phonePage.locator('[role="dialog"][aria-label="统一离线下载中心"]').waitFor({ state: 'visible', timeout: 5000 })
@@ -1548,6 +1565,12 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       await phonePage.locator('.rp-tabbar__item', { hasText: '传输' }).first().click()
       await phonePage.locator('button[aria-controls="transfers-policy-panel"]').first().waitFor({ state: 'visible', timeout: 5000 })
       await phonePage.waitForTimeout(220)
+      if ((await phonePage.locator('.rp-xfer-kpi').count()) < 4) {
+        throw new Error(`[phone-${theme}] 手机端传输页应展示 4 格紧凑 KPI 卡片`)
+      }
+      if (!(await phonePage.locator('.rp-seg--full').first().isVisible())) {
+        throw new Error(`[phone-${theme}] 手机端传输页分段控制应为全宽模式`)
+      }
       await assertNoHorizontalOverflow(phonePage, `phone-${theme} / transfers`)
       const rXfer = await runAxeAudit(phonePage, axeContent, `phone-${theme} / transfers`)
       if (rXfer.blocking.length > 0) failures.push(rXfer)
@@ -1594,45 +1617,67 @@ async function runPhoneAudit(browser, baseUrl, axeContent, failures) {
       const rPhoneRules = await runAxeAudit(phonePage, axeContent, `phone-${theme} / transfers-auto-rules`)
       if (rPhoneRules.blocking.length > 0) failures.push(rPhoneRules)
 
-      // 5. 手机端分享解析
+      // 5. 手机端分享解析（剪贴板智能识别卡片 + 单列分组表单）
       await phonePage.locator('.rp-tabbar__item', { hasText: '分享' }).first().click()
-      await phonePage.locator('.rp-view__title').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.locator('.rp-share-clip').first().waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.locator('#sh-raw').waitFor({ state: 'visible', timeout: 5000 })
       await phonePage.waitForTimeout(220)
       await assertNoHorizontalOverflow(phonePage, `phone-${theme} / share`)
       const rShare = await runAxeAudit(phonePage, axeContent, `phone-${theme} / share`)
       if (rShare.blocking.length > 0) failures.push(rShare)
 
-      // 6. 手机端设置（常规更新卡片 + Android 权限与系统文件入口）
+      // 6. 手机端设置（二级推入分组列表 + 独立关于与更新页 + Android 诊断入口）
       await phonePage.locator('.rp-tabbar__item', { hasText: '设置' }).first().click()
-      await phonePage.locator('#settings-tab-general').waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.locator('.rp-set-ios__large-title').waitFor({ state: 'visible', timeout: 5000 })
+      if ((await phonePage.locator('#settings-tab-general').count()) > 0) {
+        throw new Error(`[phone-${theme}] 手机端设置首页不应再渲染桌面横向 tab #settings-tab-general`)
+      }
+      await phonePage.locator('#settings-mobile-row-about').waitFor({ state: 'visible', timeout: 5000 })
+      await phonePage.waitForTimeout(220)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / settings:root`)
+      const rSetRoot = await runAxeAudit(phonePage, axeContent, `phone-${theme} / settings:root`)
+      if (rSetRoot.blocking.length > 0) failures.push(rSetRoot)
+
+      await phonePage.locator('#settings-mobile-row-general').click()
+      await phonePage.locator('.rp-set-ios__back').waitFor({ state: 'visible', timeout: 5000 })
       await phonePage.waitForTimeout(220)
       await assertNoHorizontalOverflow(phonePage, `phone-${theme} / settings:general`)
       const rSetGen = await runAxeAudit(phonePage, axeContent, `phone-${theme} / settings:general`)
       if (rSetGen.blocking.length > 0) failures.push(rSetGen)
+      await phonePage.evaluate(() => window.__rockpanHandleBack?.())
+      await phonePage.locator('.rp-set-ios__large-title').waitFor({ state: 'visible', timeout: 5000 })
 
+      await phonePage.locator('#settings-mobile-row-about').click()
+      await phonePage.locator('button', { hasText: '更新源配置' }).first().waitFor({ state: 'visible', timeout: 5000 })
       await phonePage.locator('button', { hasText: '更新源配置' }).first().click()
       await phonePage.locator('button', { hasText: '检查更新' }).first().click()
       await phonePage.locator('.rp-update-banner').first().waitFor({ state: 'visible', timeout: 5000 })
       await phonePage.waitForTimeout(220)
-      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / settings:general-update`)
-      const rSetUpd = await runAxeAudit(phonePage, axeContent, `phone-${theme} / settings:general-update`)
+      await assertNoHorizontalOverflow(phonePage, `phone-${theme} / settings:about-update`)
+      const rSetUpd = await runAxeAudit(phonePage, axeContent, `phone-${theme} / settings:about-update`)
       if (rSetUpd.blocking.length > 0) failures.push(rSetUpd)
       await phonePage.locator('button', { hasText: '收起配置' }).first().click()
+      await phonePage.evaluate(() => window.__rockpanHandleBack?.())
+      await phonePage.locator('.rp-set-ios__large-title').waitFor({ state: 'visible', timeout: 5000 })
 
-      await phonePage.locator('#settings-tab-lan').click()
+      await phonePage.locator('#settings-mobile-row-lan').click()
       await phonePage.locator('.rp-mobile-panel').first().waitFor({ state: 'visible', timeout: 5000 })
       await phonePage.locator('.cs-panel').first().waitFor({ state: 'visible', timeout: 5000 })
       await phonePage.waitForTimeout(220)
       await assertNoHorizontalOverflow(phonePage, `phone-${theme} / settings:lan`)
       const rPhoneLan = await runAxeAudit(phonePage, axeContent, `phone-${theme} / settings:lan`)
       if (rPhoneLan.blocking.length > 0) failures.push(rPhoneLan)
+      await phonePage.evaluate(() => window.__rockpanHandleBack?.())
+      await phonePage.locator('.rp-set-ios__large-title').waitFor({ state: 'visible', timeout: 5000 })
 
-      await phonePage.locator('#settings-tab-diagnostics').click()
+      await phonePage.locator('#settings-mobile-row-diagnostics').click()
       await phonePage.locator('button', { hasText: '打开系统文件' }).first().waitFor({ state: 'visible', timeout: 5000 })
       await phonePage.waitForTimeout(220)
       await assertNoHorizontalOverflow(phonePage, `phone-${theme} / settings:diagnostics`)
       const rDiag = await runAxeAudit(phonePage, axeContent, `phone-${theme} / settings:diagnostics`)
       if (rDiag.blocking.length > 0) failures.push(rDiag)
+      await phonePage.evaluate(() => window.__rockpanHandleBack?.())
+      await phonePage.locator('.rp-set-ios__large-title').waitFor({ state: 'visible', timeout: 5000 })
 
       // 7. 返回键分级链路：设置 -> 网盘工作区(个人资料) -> 全部网盘根视图 -> 返回 false 允许二次按退出后台
       const backFromSettings = await phonePage.evaluate(() => window.__rockpanHandleBack?.() === true)

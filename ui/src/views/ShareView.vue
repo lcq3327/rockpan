@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
+  ClipboardPaste,
   Download,
   FileText,
   Folder,
@@ -9,7 +10,8 @@ import {
   QrCode,
   RefreshCw,
   Send,
-  Share2
+  Share2,
+  X
 } from 'lucide-vue-next'
 import {
   api,
@@ -21,6 +23,7 @@ import {
   type ShareNodeItem,
   type TempShareMountItem
 } from '../api/client'
+import { triggerHaptic } from '../utils/haptics'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpSwitch from '../components/RpSwitch.vue'
 import ShareExportSheet from '../components/share/ShareExportSheet.vue'
@@ -34,19 +37,25 @@ interface SaveTargetOption {
   supportsShare: boolean
 }
 
-const props = defineProps<{
-  drives?: DriveEntityDTO[]
-  accounts: AccountItem[]
-  mounts: MountItem[]
-  freeLetters: string[]
-  incomingShare?: {
-    seq: number
-    rawText: string
-    passcode: string
-    displayName?: string
-    source: 'paste' | 'drop'
-  } | null
-}>()
+const props = withDefaults(
+  defineProps<{
+    drives?: DriveEntityDTO[]
+    accounts: AccountItem[]
+    mounts: MountItem[]
+    freeLetters: string[]
+    layoutMode?: 'desktop' | 'tablet' | 'phone'
+    incomingShare?: {
+      seq: number
+      rawText: string
+      passcode: string
+      displayName?: string
+      source: 'paste' | 'drop'
+    } | null
+  }>(),
+  {
+    layoutMode: 'desktop'
+  }
+)
 
 const emit = defineEmits<{
   reload: []
@@ -215,6 +224,25 @@ onMounted(async () => {
 
 function triggerPickQRImage() {
   qrFileInputEl.value?.click()
+}
+
+async function handlePasteClipboardAndParse() {
+  triggerHaptic('light')
+  let text = ''
+  try {
+    text = (await navigator.clipboard?.readText?.()) || ''
+  } catch {
+    text = ''
+  }
+  const trimmed = text.trim()
+  if (trimmed) {
+    shareForm.rawText = trimmed
+    await handleParseShare()
+    return
+  }
+  const input = document.getElementById('sh-raw') as HTMLInputElement | null
+  input?.focus()
+  emit('notify', 'info', '剪贴板为空或读取受限，请在下方输入框长按粘贴分享链接')
 }
 
 async function handleQRFilePicked(ev: Event) {
@@ -527,7 +555,48 @@ function formatBytes(bytes: number): string {
 
 <template>
   <div class="rp-view">
-    <header class="rp-view__header">
+    <section v-if="layoutMode === 'phone'" class="rp-share-clip" aria-label="剪贴板智能识别">
+      <div class="rp-share-clip__head">
+        <span class="rp-share-clip__badge" aria-hidden="true">
+          <ClipboardPaste :size="18" :stroke-width="1.9" />
+        </span>
+        <div class="rp-share-clip__body">
+          <div class="rp-share-clip__title">剪贴板智能识别</div>
+          <div class="rp-share-clip__desc">一键读取复制的网盘分享链接或口令并自动解析文件树</div>
+        </div>
+        <button
+          type="button"
+          class="rp-share-clip__refresh"
+          aria-label="刷新分享配置"
+          :disabled="loadingSettings || busy"
+          @click="loadShareSettings"
+        >
+          <RefreshCw :size="17" :stroke-width="1.7" />
+        </button>
+      </div>
+      <div class="rp-share-clip__actions">
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary"
+          :disabled="busy"
+          @click="handlePasteClipboardAndParse"
+        >
+          <ClipboardPaste :size="16" :stroke-width="1.6" />
+          <span>读取剪贴板并解析</span>
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--secondary"
+          :disabled="busy"
+          @click="triggerPickQRImage"
+        >
+          <QrCode :size="16" :stroke-width="1.6" />
+          <span>识别二维码图片</span>
+        </button>
+      </div>
+    </section>
+
+    <header v-else class="rp-view__header">
       <div>
         <h1 class="rp-view__title">分享解析</h1>
         <p class="rp-view__subtitle">
@@ -564,14 +633,25 @@ function formatBytes(bytes: number): string {
       <div class="rp-form-grid">
         <div class="rp-form-grid__full">
           <label class="rp-label" for="sh-raw">
-            分享链接或口令文本（也可随时按 Ctrl+V 粘贴或拖入分享二维码截图）
+            {{ layoutMode === 'phone' ? '分享链接或口令文本' : '分享链接或口令文本（也可随时按 Ctrl+V 粘贴或拖入分享二维码截图）' }}
           </label>
-          <input
-            id="sh-raw"
-            v-model="shareForm.rawText"
-            class="rp-input"
-            placeholder="例如：https://pan.quark.cn/s/xxxxxx 提取码：abcd"
-          />
+          <div class="rp-share-input-wrap">
+            <input
+              id="sh-raw"
+              v-model="shareForm.rawText"
+              class="rp-input rp-share-input"
+              placeholder="例如：https://pan.quark.cn/s/xxxxxx 提取码：abcd"
+            />
+            <button
+              v-if="shareForm.rawText"
+              type="button"
+              class="rp-share-clear"
+              aria-label="清空分享链接"
+              @click="shareForm.rawText = ''"
+            >
+              <X :size="15" :stroke-width="1.8" />
+            </button>
+          </div>
         </div>
 
         <div>
@@ -955,5 +1035,137 @@ function formatBytes(bytes: number): string {
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
   border: 0;
+}
+
+.rp-share-clip {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  margin-bottom: var(--space-4);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+}
+
+.rp-share-clip__head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.rp-share-clip__badge {
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-badge-blue);
+  color: var(--color-accent-contrast);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.rp-share-clip__body {
+  flex: 1;
+  min-width: 0;
+}
+
+.rp-share-clip__title {
+  font-size: var(--text-headline);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-share-clip__desc {
+  margin-top: 0.125rem;
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-share-clip__refresh {
+  width: 2.5rem;
+  height: 2.5rem;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--color-accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.rp-share-clip__actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.rp-share-clip__actions .rp-btn {
+  width: 100%;
+  min-height: 2.75rem;
+  justify-content: center;
+}
+
+.rp-share-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.rp-share-input {
+  padding-right: 2.5rem;
+}
+
+.rp-share-clear {
+  position: absolute;
+  right: var(--space-1);
+  width: 2rem;
+  height: 2rem;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--color-label-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+@media (max-width: 767px) {
+  .rp-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .rp-card {
+    border-radius: var(--radius-lg);
+    box-shadow: none;
+    margin-bottom: var(--space-4);
+  }
+
+  .rp-card__actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .rp-card__actions .rp-btn,
+  .rp-select--compact {
+    width: 100%;
+    min-width: 0;
+    min-height: 2.75rem;
+    justify-content: center;
+  }
+
+  .rp-share-node {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-2);
+  }
+
+  .rp-share-node__actions {
+    justify-content: flex-start;
+  }
 }
 </style>

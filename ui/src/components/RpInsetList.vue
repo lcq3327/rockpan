@@ -98,4 +98,29 @@ defineProps<{
   font-size: var(--text-footnote);
   color: var(--color-label-secondary);
 }
+
+@media (max-width: 767px) {
+  .rp-list-group {
+    margin-bottom: var(--space-4);
+  }
+
+  .rp-list-group__header {
+    padding: 0 var(--space-3) var(--space-2);
+  }
+
+  .rp-list-group__title {
+    font-size: var(--text-footnote);
+    color: var(--color-label-group);
+  }
+
+  .rp-list-group__card {
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--color-separator);
+    box-shadow: none;
+  }
+
+  .rp-list-group__footer {
+    margin: var(--space-2) var(--space-3) 0;
+  }
+}
 </style>

@@ -43,13 +43,19 @@ const OfflineDownloadSheet = defineAsyncComponent(
   () => import('../components/OfflineDownloadSheet.vue')
 )
 
-const props = defineProps<{
-  drives?: DriveEntityDTO[]
-  accounts: AccountItem[]
-  mounts: MountItem[]
-  selectedTaskId?: string | null
-  refreshTick?: number
-}>()
+const props = withDefaults(
+  defineProps<{
+    drives?: DriveEntityDTO[]
+    accounts: AccountItem[]
+    mounts: MountItem[]
+    selectedTaskId?: string | null
+    refreshTick?: number
+    layoutMode?: 'desktop' | 'tablet' | 'phone'
+  }>(),
+  {
+    layoutMode: 'desktop'
+  }
+)
 
 const emit = defineEmits<{
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
@@ -594,7 +600,26 @@ function taskSummaryLine(t: XferTaskItem): string {
 
 <template>
   <div class="rp-view">
-    <header class="rp-view__header">
+    <div v-if="layoutMode === 'phone'" class="rp-xfer-mobile-actions">
+      <button type="button" class="rp-btn rp-btn--secondary rp-btn--sm" @click="showOfflineSheet = true">
+        <CloudDownload :size="15" :stroke-width="1.6" />
+        <span>{{ activeOfflineCount > 0 ? `离线下载 (${activeOfflineCount})` : '离线下载' }}</span>
+      </button>
+      <button type="button" class="rp-btn rp-btn--secondary rp-btn--sm" @click="showTaskSheet = true">
+        <Plus :size="15" :stroke-width="1.6" />
+        <span>新建传输</span>
+      </button>
+      <button
+        type="button"
+        class="rp-btn rp-btn--primary rp-btn--sm"
+        @click="backupPanelRef?.openNewBackup()"
+      >
+        <FolderSync :size="15" :stroke-width="1.6" />
+        <span>新建同步 / 备份</span>
+      </button>
+    </div>
+
+    <header v-else class="rp-view__header">
       <div>
         <h1 class="rp-view__title">断点续传与跨盘自动同步</h1>
         <p class="rp-view__subtitle">
@@ -645,6 +670,7 @@ function taskSummaryLine(t: XferTaskItem): string {
       <RpSegmented
         :model-value="activeSegment"
         :options="segmentOptions"
+        :full-width="layoutMode === 'phone'"
         aria-label="筛选传输或自动备份视图"
         @update:model-value="(val) => (activeSegment = val as TransferSegment)"
       />
@@ -761,6 +787,17 @@ function taskSummaryLine(t: XferTaskItem): string {
               :class="{ 'rp-task-item__meta--err': t.status === 'failed' }"
             >
               {{ taskSummaryLine(t) }}
+            </div>
+            <div
+              v-if="layoutMode === 'phone' && t.status !== 'done'"
+              class="rp-task-item__bar"
+              aria-hidden="true"
+            >
+              <div
+                class="rp-task-item__bar-fill"
+                :class="`rp-task-item__bar-fill--${t.status}`"
+                :style="{ width: `${progressPercent(t)}%` }"
+              />
             </div>
           </div>
         </button>
@@ -1181,6 +1218,83 @@ function taskSummaryLine(t: XferTaskItem): string {
   .rp-task-item,
   .rp-task-item__del {
     transition: none;
+  }
+}
+
+.rp-xfer-mobile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.rp-task-item__bar {
+  margin-top: var(--space-1);
+  width: 100%;
+  height: 0.1875rem;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-ring-track);
+  overflow: hidden;
+}
+
+.rp-task-item__bar-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  transition: width var(--dur-normal) var(--ease-sheet);
+}
+
+.rp-task-item__bar-fill--paused {
+  background-color: var(--color-orange);
+}
+
+.rp-task-item__bar-fill--failed {
+  background-color: var(--color-red);
+}
+
+@media (max-width: 767px) {
+  .rp-xfer-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+    margin-bottom: var(--space-3);
+  }
+
+  .rp-xfer-kpi {
+    padding: var(--space-2) var(--space-3);
+    box-shadow: none;
+  }
+
+  .rp-section-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-2);
+    margin-bottom: var(--space-3);
+  }
+
+  .rp-section-bar__btns {
+    justify-content: flex-end;
+  }
+
+  .rp-task-item {
+    min-height: 3.75rem;
+    padding: var(--space-2);
+    gap: var(--space-1);
+  }
+
+  .rp-task-item__lead {
+    width: 2rem;
+    height: 2rem;
+  }
+
+  .rp-task-item__actions {
+    gap: 0;
+  }
+
+  .rp-task-item__del,
+  .rp-task-item__tool {
+    min-width: 2.375rem;
+    min-height: 2.5rem;
   }
 }
 </style>

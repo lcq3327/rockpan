@@ -275,7 +275,9 @@ watch(
 
 const isWideDesktop = computed(() => viewportWidth.value >= 1180 && layoutMode.value === 'desktop')
 const isDriveWorkspace = computed(() => activeNav.value === 'drives' && drives.value.length > 0)
-const isPhoneDrivesWorkspace = computed(() => layoutMode.value === 'phone' && isDriveWorkspace.value)
+const hasOwnPhoneHeader = computed(
+  () => layoutMode.value === 'phone' && (isDriveWorkspace.value || activeNav.value === 'settings')
+)
 const mobileSelectionActive = ref(false)
 const showTabletToolbar = computed(() => layoutMode.value === 'tablet' && !isDriveWorkspace.value)
 
@@ -1177,7 +1179,7 @@ onUnmounted(() => {
       </div>
 
       <header
-        v-if="layoutMode === 'phone' && !isPhoneDrivesWorkspace"
+        v-if="layoutMode === 'phone' && !hasOwnPhoneHeader"
         class="rp-mobile-nav"
         :class="{ 'rp-mobile-nav--compact': mainScrolled }"
       >
@@ -1205,7 +1207,7 @@ onUnmounted(() => {
           class="rp-main"
           :class="{
             'rp-main--workspace': isDriveWorkspace && layoutMode !== 'phone',
-            'rp-main--phone-workspace': isPhoneDrivesWorkspace
+            'rp-main--phone-workspace': hasOwnPhoneHeader
           }"
           @scroll.passive="handleMainScroll"
         >
@@ -1213,11 +1215,11 @@ onUnmounted(() => {
             class="rp-container"
             :class="{
               'rp-container--workspace': isDriveWorkspace,
-              'rp-container--phone-workspace': isPhoneDrivesWorkspace
+              'rp-container--phone-workspace': hasOwnPhoneHeader
             }"
           >
             <div
-              v-if="layoutMode === 'phone' && !isPhoneDrivesWorkspace"
+              v-if="layoutMode === 'phone' && !hasOwnPhoneHeader"
               class="rp-large-title-bar"
               :class="{ 'rp-large-title-bar--collapsed': mainScrolled }"
             >
@@ -1322,6 +1324,7 @@ onUnmounted(() => {
               :mounts="mounts"
               :selected-task-id="insp.inspectedTask.value?.id ?? null"
               :refresh-tick="xferRefreshTick"
+              :layout-mode="layoutMode"
               @notify="showBanner"
               @active-count="(n) => (activeTransfersCount = n)"
               @telemetry="handleTelemetryUpdate"
@@ -1335,6 +1338,7 @@ onUnmounted(() => {
               :mounts="mounts"
               :free-letters="freeLetters"
               :incoming-share="incomingShare"
+              :layout-mode="layoutMode"
               @consume-incoming-share="handleConsumeIncomingShare"
               @open-temp-drive="handleOpenTempDrive"
               @reload="loadAll"
@@ -1365,6 +1369,7 @@ onUnmounted(() => {
               :initial-group-tick="settingsInitialGroupTick"
               :app-version="displayVersion"
               :app-commit="displayCommit"
+              :layout-mode="layoutMode"
               @update:developer-mode="(v) => (developerMode = v)"
               @toggle-minimize-to-tray="toggleMinimizeToTray"
               @refresh-preflight="loadAll"
@@ -1796,6 +1801,7 @@ onUnmounted(() => {
       :open="addDriveOpen"
       :initial-driver="addDriveInitialDriver"
       :developer-mode="developerMode"
+      :layout-mode="layoutMode"
       @close="addDriveOpen = false"
       @connected="handleDriveAdded"
       @notify="showBanner"

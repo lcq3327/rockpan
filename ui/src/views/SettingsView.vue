@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, ref, watch, type Component } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
 import {
+  ChevronLeft,
+  ChevronRight,
   Code2,
   Download,
   ExternalLink,
   Globe,
+  Info,
   Palette,
   RefreshCw,
   ShieldCheck,
@@ -24,6 +27,7 @@ import {
   type VaultStatusResponse
 } from '../api/client'
 import { p5Api, type MediaPrefsDTO } from '../api/p5'
+import { triggerHaptic } from '../utils/haptics'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpRow from '../components/RpRow.vue'
 import RpSwitch from '../components/RpSwitch.vue'
@@ -80,22 +84,28 @@ const SETTINGS_GROUPS: SettingsGroupSpec[] = [
   { key: 'advanced', label: '高级（开发者）', desc: '开发者模式与原始调试凭据入口', icon: Code2 }
 ]
 
-const props = defineProps<{
-  theme: ThemeMode
-  gatewayAddr: string
-  vaultStatus?: VaultStatusResponse | null
-  preflight?: PreflightResponse | null
-  preflightLoading?: boolean
-  probeSummary?: ProbesSummaryResponse | null
-  probeRunning?: boolean
-  desktopBridgeReady?: boolean
-  minimizeToTray?: boolean
-  developerMode?: boolean
-  initialGroup?: SettingsGroupKey
-  initialGroupTick?: number
-  appVersion?: string
-  appCommit?: string
-}>()
+const props = withDefaults(
+  defineProps<{
+    theme: ThemeMode
+    gatewayAddr: string
+    vaultStatus?: VaultStatusResponse | null
+    preflight?: PreflightResponse | null
+    preflightLoading?: boolean
+    probeSummary?: ProbesSummaryResponse | null
+    probeRunning?: boolean
+    desktopBridgeReady?: boolean
+    minimizeToTray?: boolean
+    developerMode?: boolean
+    initialGroup?: SettingsGroupKey
+    initialGroupTick?: number
+    appVersion?: string
+    appCommit?: string
+    layoutMode?: 'desktop' | 'tablet' | 'phone'
+  }>(),
+  {
+    layoutMode: 'desktop'
+  }
+)
 
 const emit = defineEmits<{
   'update:theme': [mode: ThemeMode]
@@ -107,9 +117,72 @@ const emit = defineEmits<{
   runProbes: []
 }>()
 
+type MobileSettingsSection = SettingsGroupKey | 'about'
+
 const activeGroup = ref<SettingsGroupKey>(props.initialGroup ?? 'general')
+const mobileSubpage = ref<MobileSettingsSection | null>(null)
+const mobileRootScrolled = ref(false)
 const lanPanelRef = ref<InstanceType<typeof SettingsLanPanelType> | null>(null)
 const pendingPairURI = ref('')
+
+const mobileSubpageTitle = computed(() => {
+  if (mobileSubpage.value === 'about') return '关于 RockPan'
+  return SETTINGS_GROUPS.find((g) => g.key === mobileSubpage.value)?.label || '设置'
+})
+
+const mobileThemeSummary = computed(() => {
+  if (props.theme === 'light') return '浅色'
+  if (props.theme === 'dark') return '暗色'
+  return '跟随系统'
+})
+
+const mobileSecuritySummary = computed(() =>
+  props.vaultStatus?.has_master_password ? '主密码已启用' : '未设主密码'
+)
+
+const mobileDiagSummary = computed(() =>
+  props.probeSummary?.alert_count ? `${props.probeSummary.alert_count} 项预警` : '状态正常'
+)
+
+function openMobileSection(section: MobileSettingsSection) {
+  triggerHaptic('light')
+  if (section !== 'about') {
+    activeGroup.value = section
+  }
+  mobileSubpage.value = section
+}
+
+function closeMobileSection() {
+  triggerHaptic('light')
+  mobileSubpage.value = null
+}
+
+function handleMobileRootScroll(ev: Event) {
+  const el = ev.target as HTMLElement | null
+  mobileRootScrolled.value = (el?.scrollTop ?? 0) > 32
+}
+
+function handleSettingsAndroidBack(ev: Event) {
+  if (trashSheetOpen.value) {
+    trashSheetOpen.value = false
+    ev.preventDefault()
+    return
+  }
+  if (props.layoutMode === 'phone' && mobileSubpage.value !== null) {
+    mobileSubpage.value = null
+    triggerHaptic('light')
+    ev.preventDefault()
+  }
+}
+
+watch(
+  () => props.layoutMode,
+  (mode) => {
+    if (mode !== 'phone') {
+      mobileSubpage.value = null
+    }
+  }
+)
 
 const updateInfo = ref<UpdateSettingsDTO | null>(null)
 const updateResult = ref<UpdateCheckResultDTO | null>(null)
@@ -252,9 +325,12 @@ async function handleSaveUpdateConfig() {
 
 watch(
   [() => props.initialGroup, () => props.initialGroupTick],
-  ([nextGroup]) => {
+  ([nextGroup, tick]) => {
     if (nextGroup) {
       activeGroup.value = nextGroup
+      if (props.layoutMode === 'phone' && typeof tick === 'number' && tick > 0) {
+        mobileSubpage.value = nextGroup
+      }
     }
   }
 )
@@ -345,6 +421,7 @@ async function handleToggleDeveloperMode(nextVal: boolean) {
 }
 
 onMounted(async () => {
+  window.addEventListener('rockpan:back', handleSettingsAndroidBack)
   void loadUpdateSettings()
   void loadMediaPrefsAndDrives()
   await loadDeveloperMode()
@@ -353,52 +430,345 @@ onMounted(async () => {
   if (incomingPair) {
     pendingPairURI.value = incomingPair
     activeGroup.value = 'lan'
+    if (props.layoutMode === 'phone') {
+      mobileSubpage.value = 'lan'
+    }
   }
+})
+
+onUnmounted(() => {
+  window.removeEventListener('rockpan:back', handleSettingsAndroidBack)
 })
 </script>
 
 <template>
-  <div class="rp-view">
-    <header class="rp-view__header">
-      <div>
-        <h1 class="rp-view__title">系统设置与安全</h1>
-        <p class="rp-view__subtitle">
-          分组管理外观主题、保险箱安全护栏、网络与代理路由、局域网协同、外部下载播放、系统体检及开发者模式
+  <div :class="layoutMode === 'phone' ? 'rp-set-ios' : 'rp-view'">
+    <!-- 手机端一级设置分组首页 -->
+    <template v-if="layoutMode === 'phone' && mobileSubpage === null">
+      <header
+        class="rp-set-ios__nav"
+        :class="{ 'rp-set-ios__nav--scrolled': mobileRootScrolled }"
+      >
+        <div class="rp-set-ios__nav-left" aria-hidden="true" />
+        <span class="rp-set-ios__nav-title">设置</span>
+        <div class="rp-set-ios__nav-right" aria-hidden="true" />
+      </header>
+
+      <div class="rp-set-ios__scroll" @scroll.passive="handleMobileRootScroll">
+        <h1 class="rp-set-ios__large-title">设置</h1>
+
+        <section class="rp-set-ios__section" aria-label="核心配置">
+          <div class="rp-set-ios__section-label">核心配置</div>
+          <div class="rp-set-ios__card">
+            <button
+              id="settings-mobile-row-general"
+              type="button"
+              class="rp-set-ios__row"
+              @click="openMobileSection('general')"
+            >
+              <span class="rp-set-ios__badge rp-set-ios__badge--blue" aria-hidden="true">
+                <Palette :size="16" :stroke-width="1.9" />
+              </span>
+              <span class="rp-set-ios__row-label">外观与通用</span>
+              <span class="rp-set-ios__row-val">{{ mobileThemeSummary }}</span>
+              <ChevronRight :size="17" :stroke-width="2" class="rp-set-ios__chev" aria-hidden="true" />
+            </button>
+            <button
+              id="settings-mobile-row-security"
+              type="button"
+              class="rp-set-ios__row"
+              @click="openMobileSection('security')"
+            >
+              <span class="rp-set-ios__badge rp-set-ios__badge--green" aria-hidden="true">
+                <ShieldCheck :size="16" :stroke-width="1.9" />
+              </span>
+              <span class="rp-set-ios__row-label">安全与保险箱</span>
+              <span class="rp-set-ios__row-val">{{ mobileSecuritySummary }}</span>
+              <ChevronRight :size="17" :stroke-width="2" class="rp-set-ios__chev" aria-hidden="true" />
+            </button>
+            <button
+              id="settings-mobile-row-network"
+              type="button"
+              class="rp-set-ios__row rp-set-ios__row--last"
+              @click="openMobileSection('network')"
+            >
+              <span class="rp-set-ios__badge rp-set-ios__badge--indigo" aria-hidden="true">
+                <Globe :size="16" :stroke-width="1.9" />
+              </span>
+              <span class="rp-set-ios__row-label">网络与代理</span>
+              <span class="rp-set-ios__row-val">全局与路由</span>
+              <ChevronRight :size="17" :stroke-width="2" class="rp-set-ios__chev" aria-hidden="true" />
+            </button>
+          </div>
+        </section>
+
+        <section class="rp-set-ios__section" aria-label="互联与工具">
+          <div class="rp-set-ios__section-label">互联与工具</div>
+          <div class="rp-set-ios__card">
+            <button
+              id="settings-mobile-row-lan"
+              type="button"
+              class="rp-set-ios__row"
+              @click="openMobileSection('lan')"
+            >
+              <span class="rp-set-ios__badge rp-set-ios__badge--blue" aria-hidden="true">
+                <Wifi :size="16" :stroke-width="1.9" />
+              </span>
+              <span class="rp-set-ios__row-label">跨端与局域网</span>
+              <ChevronRight :size="17" :stroke-width="2" class="rp-set-ios__chev" aria-hidden="true" />
+            </button>
+            <button
+              id="settings-mobile-row-external"
+              type="button"
+              class="rp-set-ios__row"
+              @click="openMobileSection('external')"
+            >
+              <span class="rp-set-ios__badge rp-set-ios__badge--orange" aria-hidden="true">
+                <Download :size="16" :stroke-width="1.9" />
+              </span>
+              <span class="rp-set-ios__row-label">下载与播放</span>
+              <ChevronRight :size="17" :stroke-width="2" class="rp-set-ios__chev" aria-hidden="true" />
+            </button>
+            <button
+              id="settings-mobile-row-diagnostics"
+              type="button"
+              class="rp-set-ios__row"
+              @click="openMobileSection('diagnostics')"
+            >
+              <span class="rp-set-ios__badge rp-set-ios__badge--red" aria-hidden="true">
+                <Stethoscope :size="16" :stroke-width="1.9" />
+              </span>
+              <span class="rp-set-ios__row-label">系统体检与诊断</span>
+              <span class="rp-set-ios__row-val">{{ mobileDiagSummary }}</span>
+              <ChevronRight :size="17" :stroke-width="2" class="rp-set-ios__chev" aria-hidden="true" />
+            </button>
+            <button
+              id="settings-mobile-row-advanced"
+              type="button"
+              class="rp-set-ios__row rp-set-ios__row--last"
+              @click="openMobileSection('advanced')"
+            >
+              <span class="rp-set-ios__badge rp-set-ios__badge--gray" aria-hidden="true">
+                <Code2 :size="16" :stroke-width="1.9" />
+              </span>
+              <span class="rp-set-ios__row-label">高级选项</span>
+              <span class="rp-set-ios__row-val">{{ localDevMode ? '开发者已开' : '标准模式' }}</span>
+              <ChevronRight :size="17" :stroke-width="2" class="rp-set-ios__chev" aria-hidden="true" />
+            </button>
+          </div>
+        </section>
+
+        <section class="rp-set-ios__section" aria-label="关于">
+          <div class="rp-set-ios__section-label">关于</div>
+          <div class="rp-set-ios__card">
+            <button
+              id="settings-mobile-row-about"
+              type="button"
+              class="rp-set-ios__row rp-set-ios__row--last"
+              @click="openMobileSection('about')"
+            >
+              <span class="rp-set-ios__badge rp-set-ios__badge--gray" aria-hidden="true">
+                <Info :size="16" :stroke-width="1.9" />
+              </span>
+              <span class="rp-set-ios__row-label">关于 RockPan</span>
+              <span class="rp-set-ios__row-val rp-tabular">{{ appVersion || APP_RELEASE_VERSION }}</span>
+              <ChevronRight :size="17" :stroke-width="2" class="rp-set-ios__chev" aria-hidden="true" />
+            </button>
+          </div>
+        </section>
+
+        <p class="rp-set-ios__footer rp-tabular">
+          RockPan {{ appVersion || APP_RELEASE_VERSION }}
         </p>
       </div>
-    </header>
+    </template>
 
-    <div class="rp-settings-layout">
-      <!-- 左侧分组导航（桌面双栏，窄屏自动折叠为横向分组条） -->
-      <nav class="rp-settings-nav" role="tablist" aria-label="设置分组导航">
-        <button
-          v-for="g in SETTINGS_GROUPS"
-          :id="`settings-tab-${g.key}`"
-          :key="g.key"
-          type="button"
-          role="tab"
-          class="rp-settings-tab"
-          :class="{ 'rp-settings-tab--active': activeGroup === g.key }"
-          :aria-selected="activeGroup === g.key"
-          :aria-controls="activeGroup === g.key ? 'settings-active-panel' : undefined"
-          @click="activeGroup = g.key"
-        >
-          <component :is="g.icon" :size="17" :stroke-width="1.6" class="rp-settings-tab__icon" />
-          <span class="rp-settings-tab__text">
-            <span class="rp-settings-tab__label">{{ g.label }}</span>
-            <span class="rp-settings-tab__desc">{{ g.desc }}</span>
-          </span>
+    <!-- 桌面/平板双栏视图 与 手机端二级推入详情页 -->
+    <template v-else>
+      <header v-if="layoutMode === 'phone'" class="rp-set-ios__nav rp-set-ios__nav--scrolled">
+        <button type="button" class="rp-set-ios__back" @click="closeMobileSection">
+          <ChevronLeft :size="20" :stroke-width="2.2" aria-hidden="true" />
+          <span>设置</span>
         </button>
-      </nav>
+        <span class="rp-set-ios__nav-title rp-set-ios__nav-title--visible">
+          {{ mobileSubpageTitle }}
+        </span>
+        <div class="rp-set-ios__nav-right" aria-hidden="true" />
+      </header>
 
-      <!-- 右侧当前分组内容面板 -->
-      <div
-        id="settings-active-panel"
-        class="rp-settings-panel"
-        role="tabpanel"
-        :aria-labelledby="`settings-tab-${activeGroup}`"
-      >
-        <template v-if="activeGroup === 'general'">
+      <header v-else class="rp-view__header">
+        <div>
+          <h1 class="rp-view__title">系统设置与安全</h1>
+          <p class="rp-view__subtitle">
+            分组管理外观主题、保险箱安全护栏、网络与代理路由、局域网协同、外部下载播放、系统体检及开发者模式
+          </p>
+        </div>
+      </header>
+
+      <div :class="layoutMode === 'phone' ? 'rp-set-ios__detail-scroll' : 'rp-settings-layout'">
+        <!-- 左侧分组导航（仅桌面/平板渲染，保持原有选择器不变） -->
+        <nav
+          v-if="layoutMode !== 'phone'"
+          class="rp-settings-nav"
+          role="tablist"
+          aria-label="设置分组导航"
+        >
+          <button
+            v-for="g in SETTINGS_GROUPS"
+            :id="`settings-tab-${g.key}`"
+            :key="g.key"
+            type="button"
+            role="tab"
+            class="rp-settings-tab"
+            :class="{ 'rp-settings-tab--active': activeGroup === g.key }"
+            :aria-selected="activeGroup === g.key"
+            :aria-controls="activeGroup === g.key ? 'settings-active-panel' : undefined"
+            @click="activeGroup = g.key"
+          >
+            <component :is="g.icon" :size="17" :stroke-width="1.6" class="rp-settings-tab__icon" />
+            <span class="rp-settings-tab__text">
+              <span class="rp-settings-tab__label">{{ g.label }}</span>
+              <span class="rp-settings-tab__desc">{{ g.desc }}</span>
+            </span>
+          </button>
+        </nav>
+
+        <!-- 当前分组内容面板 -->
+        <div
+          id="settings-active-panel"
+          :class="layoutMode === 'phone' ? 'rp-set-ios__detail-body' : 'rp-settings-panel'"
+          :role="layoutMode !== 'phone' ? 'tabpanel' : undefined"
+          :aria-labelledby="layoutMode !== 'phone' ? `settings-tab-${activeGroup}` : undefined"
+        >
+          <!-- 手机端二级独立「关于 RockPan」页（版本信息 + 版本更新检测） -->
+          <template v-if="layoutMode === 'phone' && mobileSubpage === 'about'">
+            <RpInsetList title="关于与开源合规">
+              <RpRow
+                :title="`RockPan 统一网盘挂载客户端 · ${appVersion || APP_RELEASE_VERSION}`"
+                :subtitle="
+                  appCommit && appCommit !== 'unknown'
+                    ? `构建提交：${appCommit} · 许可证：GNU AGPL-3.0 · 底层驱动基于 OpenList v4.2.10 公开派生分支`
+                    : '许可证：GNU AGPL-3.0 · 底层驱动基于 OpenList v4.2.10 公开派生分支'
+                "
+              >
+                <template #trailing>
+                  <span class="rp-settings-ver-pill rp-tabular" aria-label="当前版本">
+                    {{ appVersion || APP_RELEASE_VERSION }}
+                  </span>
+                </template>
+              </RpRow>
+            </RpInsetList>
+
+            <RpInsetList
+              title="版本更新检测"
+              footer="仅在主动点击「检查更新」时发起一次只读版本号比对，不在后台静默联网。"
+            >
+              <RpRow
+                :title="updateChecking ? '正在检查远程版本…' : updateStatusHeadline"
+                :subtitle="updateStatusSubtitle"
+                :status-dot="
+                  effectiveUpdateStatus === 'update_available' || effectiveUpdateStatus === 'up_to_date'
+                    ? 'ok'
+                    : effectiveUpdateStatus === 'unreachable_private'
+                      ? 'degraded'
+                      : effectiveUpdateStatus === 'error'
+                        ? 'error'
+                        : 'idle'
+                "
+              >
+                <template #icon>
+                  <RefreshCw :size="18" :stroke-width="1.6" />
+                </template>
+                <template #trailing>
+                  <div class="rp-update-actions">
+                    <button
+                      type="button"
+                      class="rp-btn rp-btn--secondary rp-btn--sm"
+                      :aria-expanded="showUpdateConfig"
+                      @click="showUpdateConfig = !showUpdateConfig"
+                    >
+                      {{ showUpdateConfig ? '收起配置' : '更新源配置' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="rp-btn rp-btn--primary rp-btn--sm"
+                      :disabled="updateChecking"
+                      @click="handleCheckUpdate"
+                    >
+                      {{ updateChecking ? '检查中…' : '检查更新' }}
+                    </button>
+                  </div>
+                </template>
+              </RpRow>
+
+              <div
+                v-if="updateResult"
+                class="rp-update-banner"
+                :class="`rp-update-banner--${updateResult.status}`"
+                :role="updateResult.status === 'error' ? 'alert' : 'status'"
+              >
+                <div class="rp-update-banner__head">
+                  <strong>{{ updateStatusHeadline }}</strong>
+                  <a
+                    v-if="effectiveReleaseURL"
+                    :href="effectiveReleaseURL"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="rp-btn rp-btn--secondary rp-btn--sm"
+                  >
+                    <ExternalLink :size="14" :stroke-width="1.6" />
+                    <span>打开发布页</span>
+                  </a>
+                </div>
+                <p class="rp-update-banner__msg">{{ updateResult.message }}</p>
+                <p v-if="updateResult.release_notes" class="rp-update-banner__notes">
+                  {{ updateResult.release_notes }}
+                </p>
+              </div>
+
+              <div v-if="showUpdateConfig" class="rp-update-config">
+                <div class="rp-update-field">
+                  <label class="rp-update-label" for="rp-update-release-url-mobile">
+                    自定义更新源 URL（HTTPS / Releases API 或 latest.json）
+                  </label>
+                  <input
+                    id="rp-update-release-url-mobile"
+                    v-model="draftReleaseURL"
+                    type="url"
+                    class="rp-input"
+                    placeholder="留空使用默认官方 GitHub Releases，或填写自建 HTTPS latest.json"
+                  />
+                </div>
+                <div class="rp-update-proxy-row">
+                  <span class="rp-update-label">检查更新时经由当前全局代理通道访问</span>
+                  <RpSwitch
+                    v-model="draftUseProxy"
+                    label="检查更新时启用全局代理路由"
+                  />
+                </div>
+                <div class="rp-update-config__btns">
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--primary rp-btn--sm"
+                    :disabled="updateSavingConfig"
+                    @click="handleSaveUpdateConfig"
+                  >
+                    {{ updateSavingConfig ? '保存中…' : '保存配置' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="rp-btn rp-btn--secondary rp-btn--sm"
+                    :disabled="updateSavingConfig"
+                    @click="draftReleaseURL = ''; draftUseProxy = false"
+                  >
+                    恢复默认源
+                  </button>
+                </div>
+              </div>
+            </RpInsetList>
+          </template>
+
+          <template v-else-if="activeGroup === 'general'">
           <RpInsetList title="外观显示与窗口行为">
             <RpRow title="界面主题模式" subtitle="遵循原生级语义浅色与暗色对比色阶，200ms 平滑过渡">
               <template #trailing>
@@ -431,6 +801,22 @@ onMounted(async () => {
             </RpRow>
           </RpInsetList>
 
+          <RpInsetList v-if="layoutMode === 'phone'" title="版本与许可">
+            <button
+              type="button"
+              class="rp-set-ios__row rp-set-ios__row--last"
+              @click="openMobileSection('about')"
+            >
+              <span class="rp-set-ios__badge rp-set-ios__badge--gray" aria-hidden="true">
+                <Info :size="16" :stroke-width="1.9" />
+              </span>
+              <span class="rp-set-ios__row-label">关于 RockPan 与版本更新</span>
+              <span class="rp-set-ios__row-val rp-tabular">{{ appVersion || APP_RELEASE_VERSION }}</span>
+              <ChevronRight :size="17" :stroke-width="2" class="rp-set-ios__chev" aria-hidden="true" />
+            </button>
+          </RpInsetList>
+
+          <template v-else>
           <RpInsetList
             title="版本更新检测"
             footer="仅在主动点击「检查更新」时发起一次只读版本号比对，不在后台静默联网。"
@@ -555,6 +941,7 @@ onMounted(async () => {
               </template>
             </RpRow>
           </RpInsetList>
+          </template>
         </template>
 
         <template v-else-if="activeGroup === 'security'">
@@ -734,6 +1121,7 @@ onMounted(async () => {
         </template>
       </div>
     </div>
+    </template>
 
     <TrashCenterSheet
       v-if="trashSheetOpen"
@@ -996,5 +1384,268 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+}
+
+.rp-set-ios {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-set-ios__nav {
+  display: grid;
+  grid-template-columns: 5.5rem 1fr 5.5rem;
+  align-items: center;
+  min-height: calc(2.75rem + var(--safe-top));
+  padding: var(--safe-top) max(var(--space-2), var(--safe-right)) 0
+    max(var(--space-1), var(--safe-left));
+  background-color: transparent;
+  border-bottom: 1px solid transparent;
+  flex-shrink: 0;
+  transition: background-color var(--dur-normal) var(--ease-sheet),
+    border-color var(--dur-normal) var(--ease-sheet);
+}
+
+.rp-set-ios__nav--scrolled {
+  background-color: var(--color-material-glass);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border-bottom-color: var(--color-separator);
+}
+
+.rp-set-ios__nav-title {
+  text-align: center;
+  font-size: var(--text-headline);
+  font-weight: 600;
+  color: var(--color-label-primary);
+  opacity: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: opacity var(--dur-fast) var(--ease-press);
+}
+
+.rp-set-ios__nav--scrolled .rp-set-ios__nav-title,
+.rp-set-ios__nav-title--visible {
+  opacity: 1;
+}
+
+.rp-set-ios__back {
+  justify-self: start;
+  min-height: 2.75rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.0625rem;
+  padding: 0 var(--space-2) 0 var(--space-1);
+  border: none;
+  background: transparent;
+  color: var(--color-accent-text);
+  font-family: inherit;
+  font-size: var(--text-callout);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.rp-set-ios__back:active {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-set-ios__scroll,
+.rp-set-ios__detail-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 0 max(var(--space-4), var(--safe-right)) var(--space-8)
+    max(var(--space-4), var(--safe-left));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.rp-set-ios__detail-scroll {
+  padding-top: var(--space-3);
+}
+
+.rp-set-ios__detail-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.rp-set-ios__large-title {
+  margin: 0;
+  padding: var(--space-1) 0 0;
+  font-size: var(--text-large-title);
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--color-label-primary);
+}
+
+.rp-set-ios__section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rp-set-ios__section-label {
+  padding: 0 var(--space-3);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--color-label-group);
+}
+
+.rp-set-ios__card {
+  border-radius: var(--radius-lg);
+  background-color: var(--color-bg-tertiary);
+  overflow: hidden;
+  border: 1px solid var(--color-separator);
+}
+
+.rp-set-ios__row {
+  position: relative;
+  width: 100%;
+  min-height: 3.25rem;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-4);
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-set-ios__row::after {
+  content: '';
+  position: absolute;
+  left: 3.5rem;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  background-color: var(--color-separator);
+  pointer-events: none;
+}
+
+.rp-set-ios__row--last::after {
+  display: none;
+}
+
+.rp-set-ios__row:active {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-set-ios__row:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.rp-set-ios__badge {
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: var(--radius-xs);
+  color: var(--color-accent-contrast);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.rp-set-ios__badge--blue {
+  background-color: var(--color-badge-blue);
+}
+
+.rp-set-ios__badge--green {
+  background-color: var(--color-badge-green);
+}
+
+.rp-set-ios__badge--orange {
+  background-color: var(--color-badge-orange);
+}
+
+.rp-set-ios__badge--red {
+  background-color: var(--color-badge-red);
+}
+
+.rp-set-ios__badge--indigo {
+  background-color: var(--color-badge-indigo);
+}
+
+.rp-set-ios__badge--gray {
+  background-color: var(--color-badge-gray);
+}
+
+.rp-set-ios__row-label {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-callout);
+  font-weight: 500;
+  color: var(--color-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-set-ios__row-val {
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rp-set-ios__chev {
+  color: var(--color-label-tertiary);
+  flex-shrink: 0;
+}
+
+.rp-set-ios__footer {
+  margin: 0;
+  padding: var(--space-1) var(--space-2) var(--space-4);
+  text-align: center;
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+}
+
+@media (max-width: 767px) {
+  .rp-theme-select,
+  .rp-media-select {
+    width: auto;
+    min-width: 8.5rem;
+    max-width: 100%;
+  }
+
+  .rp-set-ios__detail-body :deep(.rp-row) {
+    flex-wrap: wrap;
+  }
+
+  .rp-set-ios__detail-body :deep(.rp-row__trailing) {
+    margin-left: auto;
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .rp-update-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .rp-set-ios__nav--scrolled {
+    background-color: var(--color-material-solid);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rp-set-ios__nav,
+  .rp-set-ios__nav-title {
+    transition: none;
+  }
 }
 </style>

@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ChevronUp,
   Cloud,
@@ -31,6 +32,8 @@ import {
   type ProxyDetectResponse
 } from '../api/client'
 import { deleteOAuthApp, listOAuthApps, saveOAuthApp, type OAuthAppStatusDTO } from '../api/oauthApps'
+import { triggerHaptic } from '../utils/haptics'
+import RpSegmented, { type SegmentedOption } from './RpSegmented.vue'
 import RpSheet from './RpSheet.vue'
 import RpSwitch from './RpSwitch.vue'
 
@@ -41,10 +44,12 @@ const props = withDefaults(
     open: boolean
     initialDriver?: string
     developerMode?: boolean
+    layoutMode?: 'desktop' | 'tablet' | 'phone'
   }>(),
   {
     initialDriver: '',
-    developerMode: false
+    developerMode: false,
+    layoutMode: 'desktop'
   }
 )
 
@@ -174,6 +179,32 @@ const visibleFallbackMethods = computed(() => {
   if (!prov) return []
   return (prov.fallback_methods ?? []).filter((opt) => opt.method !== activeMethod.value)
 })
+
+const allConnectMethods = computed(() => {
+  const prov = selectedProvider.value
+  if (!prov) return []
+  const seen = new Set<DriveConnectMethodKey>()
+  const list: Array<{ method: DriveConnectMethodKey; label: string; hint: string }> = []
+  seen.add(prov.primary_method)
+  list.push({
+    method: prov.primary_method,
+    label: prov.primary_label,
+    hint: prov.primary_hint
+  })
+  for (const opt of prov.fallback_methods ?? []) {
+    if (seen.has(opt.method)) continue
+    seen.add(opt.method)
+    list.push(opt)
+  }
+  return list
+})
+
+const methodSegmentOptions = computed<SegmentedOption[]>(() =>
+  allConnectMethods.value.map((m) => ({
+    value: m.method,
+    label: m.label
+  }))
+)
 
 const sheetTitle = computed(() => {
   if (!selectedProvider.value) {
@@ -305,6 +336,7 @@ async function detectProxyForProvider(prov: DriveConnectProviderDTO) {
 }
 
 async function selectProvider(prov: DriveConnectProviderDTO) {
+  triggerHaptic('light')
   resetProviderState()
   selectedProvider.value = prov
   activeMethod.value = prov.primary_method
@@ -1075,7 +1107,8 @@ onUnmounted(() => {
           class="add-drive__back-btn"
           @click="backToPicker"
         >
-          <ArrowLeft :size="16" :stroke-width="1.5" />
+          <ChevronLeft v-if="layoutMode === 'phone'" :size="19" :stroke-width="2.1" aria-hidden="true" />
+          <ArrowLeft v-else :size="16" :stroke-width="1.5" aria-hidden="true" />
           <span>全部网盘</span>
         </button>
         <div class="add-drive__flow-badges">
@@ -1088,6 +1121,15 @@ onUnmounted(() => {
           </span>
         </div>
       </div>
+
+      <RpSegmented
+        v-if="layoutMode === 'phone' && methodSegmentOptions.length > 1"
+        :model-value="activeMethod"
+        :options="methodSegmentOptions"
+        :full-width="true"
+        aria-label="切换登录连接方式"
+        @update:model-value="(v) => switchMethod(v as DriveConnectMethodKey)"
+      />
 
       <div v-if="statusError" class="add-drive__alert add-drive__alert--err" role="alert">
         {{ statusError }}
@@ -1841,9 +1883,9 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 底部单行小字：备选登录通道切换 -->
+      <!-- 底部单行小字：备选登录通道切换（桌面/平板） -->
       <div
-        v-if="visibleFallbackMethods.length > 0 || activeMethod !== selectedProvider.primary_method"
+        v-if="layoutMode !== 'phone' && (visibleFallbackMethods.length > 0 || activeMethod !== selectedProvider.primary_method)"
         class="add-drive__switcher"
       >
         <span class="add-drive__switcher-label">切换其他方式：</span>
@@ -2336,5 +2378,65 @@ onUnmounted(() => {
   gap: var(--space-1);
   margin-bottom: var(--space-3);
   text-align: left;
+}
+
+@media (max-width: 767px) {
+  .add-drive__grid {
+    gap: 0;
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--color-separator);
+    background-color: var(--color-bg-tertiary);
+    overflow: hidden;
+  }
+
+  .add-drive__card {
+    position: relative;
+    border: none;
+    border-radius: 0;
+    min-height: 3.625rem;
+    padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4);
+  }
+
+  .add-drive__card + .add-drive__card {
+    border-top: 1px solid var(--color-separator);
+  }
+
+  .add-drive__card-icon {
+    width: 2rem;
+    height: 2rem;
+    border-radius: var(--radius-xs);
+    background-color: var(--color-badge-blue);
+    color: var(--color-accent-contrast);
+  }
+
+  .add-drive__card-icon--muted {
+    background-color: var(--color-badge-gray);
+    color: var(--color-accent-contrast);
+  }
+
+  .add-drive__expand-btn {
+    border-radius: var(--radius-lg);
+    border-style: solid;
+    background-color: var(--color-bg-tertiary);
+    color: var(--color-label-primary);
+  }
+
+  .add-drive__panel,
+  .add-drive__optional {
+    border-radius: var(--radius-lg);
+  }
+
+  .add-drive__inline-form {
+    flex-wrap: wrap;
+  }
+
+  .add-drive__field--region {
+    width: auto;
+    flex: 1 1 8rem;
+  }
+
+  .add-drive__card-title-row {
+    flex-wrap: wrap;
+  }
 }
 </style>

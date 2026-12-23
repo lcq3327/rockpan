@@ -1,16 +1,26 @@
 <script setup lang="ts">
+import { triggerHaptic } from '../utils/haptics'
+
 export interface SegmentedOption {
   value: string
   label: string
   count?: number
 }
 
-const props = defineProps<{
-  modelValue: string
-  options: SegmentedOption[]
-  ariaLabel?: string
-  disabled?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    modelValue: string
+    options: SegmentedOption[]
+    ariaLabel?: string
+    disabled?: boolean
+    fullWidth?: boolean
+  }>(),
+  {
+    ariaLabel: '',
+    disabled: false,
+    fullWidth: false
+  }
+)
 
 const emit = defineEmits<{
   'update:modelValue': [value: string]
@@ -18,6 +28,7 @@ const emit = defineEmits<{
 
 function selectOption(value: string) {
   if (props.disabled || value === props.modelValue) return
+  triggerHaptic('light')
   emit('update:modelValue', value)
 }
 </script>
@@ -25,7 +36,7 @@ function selectOption(value: string) {
 <template>
   <div
     class="rp-seg"
-    :class="{ 'rp-seg--disabled': disabled }"
+    :class="{ 'rp-seg--disabled': disabled, 'rp-seg--full': fullWidth }"
     role="tablist"
     :aria-label="ariaLabel || '分段切换'"
   >
@@ -63,6 +74,18 @@ function selectOption(value: string) {
 .rp-seg--disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.rp-seg--full {
+  display: flex;
+  width: 100%;
+  overflow-x: hidden;
+}
+
+.rp-seg--full .rp-seg__item {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0 var(--space-1);
 }
 
 .rp-seg__item {
@@ -109,9 +132,22 @@ function selectOption(value: string) {
   padding: 0 var(--space-1);
   border-radius: var(--radius-pill);
   background-color: var(--color-accent-tint);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-size: var(--text-caption);
   font-weight: 600;
+}
+
+@media (max-width: 767px) {
+  .rp-seg--full .rp-seg__item {
+    min-height: 2.375rem;
+    font-size: var(--text-caption);
+    gap: 0.1875rem;
+  }
+
+  .rp-seg--full .rp-seg__badge {
+    min-width: 1rem;
+    padding: 0 0.25rem;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
