@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
+  AlertTriangle,
   Archive,
   ArrowDown,
   Calendar,
@@ -20,6 +21,7 @@ import {
   Trash2
 } from 'lucide-vue-next'
 import { formatByteSize, formatTimestampSec, type DriveFileEntryDTO } from '../api/client'
+import { hasLocalFileDrag, type EntrySyncBadge } from '../composables/useLocalUploadQueue'
 import { triggerHaptic } from '../utils/haptics'
 import AlbumTimelinePanel from './AlbumTimelinePanel.vue'
 import { isAlbumImageEntry } from '../utils/mediaPrefs'
@@ -65,6 +67,7 @@ const props = withDefaults(
     canDelete?: boolean
     footerSummary?: string
     refreshing?: boolean
+    syncBadges?: Record<string, EntrySyncBadge>
   }>(),
   {
     driveId: '',
@@ -86,7 +89,8 @@ const props = withDefaults(
     mobileSelectionMode: false,
     canDelete: true,
     footerSummary: '',
-    refreshing: false
+    refreshing: false,
+    syncBadges: () => ({})
   }
 )
 
@@ -108,6 +112,12 @@ const emit = defineEmits<{
       sourceDriveId: string
       paths: string[]
       copy: boolean
+    }
+  ]
+  dropLocalOnFolder: [
+    payload: {
+      targetFolder: DriveFileEntryDTO
+      dataTransfer: DataTransfer
     }
   ]
   dropForbidden: [reason: string]
@@ -852,19 +862,31 @@ function resolveFolderDropCopyMode(
 }
 
 function handleFolderDragOver(entry: DriveFileEntryDTO, ev: DragEvent) {
-  if (!entry.is_dir || !isInternalDragEvent(ev)) return
-  ev.preventDefault()
-  ev.stopPropagation()
-  const drag = effectiveDrag.value
-  const validity = checkFolderDropValidity(entry, drag)
-  hoverDropPath.value = entry.path
-  hoverDropForbidden.value = !validity.allowed
-  if (ev.dataTransfer) {
-    ev.dataTransfer.dropEffect = !validity.allowed
-      ? 'none'
-      : resolveFolderDropCopyMode(drag, ev)
-        ? 'copy'
-        : 'move'
+  if (!entry.is_dir) return
+  if (isInternalDragEvent(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const drag = effectiveDrag.value
+    const validity = checkFolderDropValidity(entry, drag)
+    hoverDropPath.value = entry.path
+    hoverDropForbidden.value = !validity.allowed
+    if (ev.dataTransfer) {
+      ev.dataTransfer.dropEffect = !validity.allowed
+        ? 'none'
+        : resolveFolderDropCopyMode(drag, ev)
+          ? 'copy'
+          : 'move'
+    }
+    return
+  }
+  if (hasLocalFileDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    hoverDropPath.value = entry.path
+    hoverDropForbidden.value = !props.canDropIntoFolder
+    if (ev.dataTransfer) {
+      ev.dataTransfer.dropEffect = props.canDropIntoFolder ? 'copy' : 'none'
+    }
   }
 }
 
@@ -878,25 +900,42 @@ function handleFolderDragLeave(entry: DriveFileEntryDTO, ev: DragEvent) {
 }
 
 function handleFolderDrop(entry: DriveFileEntryDTO, ev: DragEvent) {
-  if (!entry.is_dir || !isInternalDragEvent(ev)) return
-  ev.preventDefault()
-  ev.stopPropagation()
-  hoverDropPath.value = ''
-  hoverDropForbidden.value = false
+  if (!entry.is_dir) return
+  if (isInternalDragEvent(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    hoverDropPath.value = ''
+    hoverDropForbidden.value = false
 
-  const payload = parseInternalDragPayload(ev.dataTransfer)
-  const validity = checkFolderDropValidity(entry, payload)
-  if (!validity.allowed) {
-    if (validity.reason) emit('dropForbidden', validity.reason)
+    const payload = parseInternalDragPayload(ev.dataTransfer)
+    const validity = checkFolderDropValidity(entry, payload)
+    if (!validity.allowed) {
+      if (validity.reason) emit('dropForbidden', validity.reason)
+      return
+    }
+    if (!payload || payload.paths.length === 0) return
+    emit('dropOnFolder', {
+      targetFolder: entry,
+      sourceDriveId: payload.driveId || props.driveId,
+      paths: payload.paths,
+      copy: resolveFolderDropCopyMode(payload, ev)
+    })
     return
   }
-  if (!payload || payload.paths.length === 0) return
-  emit('dropOnFolder', {
-    targetFolder: entry,
-    sourceDriveId: payload.driveId || props.driveId,
-    paths: payload.paths,
-    copy: resolveFolderDropCopyMode(payload, ev)
-  })
+  if (hasLocalFileDrag(ev) && ev.dataTransfer) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    hoverDropPath.value = ''
+    hoverDropForbidden.value = false
+    if (!props.canDropIntoFolder) {
+      emit('dropForbidden', props.dropForbiddenReason || '当前网盘为只读模式，禁止投放至此文件夹')
+      return
+    }
+    emit('dropLocalOnFolder', {
+      targetFolder: entry,
+      dataTransfer: ev.dataTransfer
+    })
+  }
 }
 
 function openMoreMenu(entry: DriveFileEntryDTO, ev: MouseEvent) {
@@ -1353,6 +1392,24 @@ onUnmounted(() => {
                     </div>
                     <div class="rp-vfl__m-meta rp-tabular">
                       {{ mobileRowMeta(row.items[0]) }}
+                      <span
+                        v-if="syncBadges?.[row.items[0].path]"
+                        class="rp-vfl__sync-badge"
+                        :class="`rp-vfl__sync-badge--${syncBadges[row.items[0].path].kind}`"
+                      >
+                        <AlertTriangle
+                          v-if="syncBadges[row.items[0].path].kind === 'failed'"
+                          :size="11"
+                          :stroke-width="1.9"
+                        />
+                        <RefreshCw
+                          v-else
+                          :size="11"
+                          :stroke-width="1.9"
+                          class="rp-vfl__spin"
+                        />
+                        <span>{{ syncBadges[row.items[0].path].label }}</span>
+                      </span>
                     </div>
                   </div>
 
@@ -1470,6 +1527,25 @@ onUnmounted(() => {
                     title="私密保险箱加密区域"
                   >
                     <Lock :size="13" :stroke-width="1.7" />
+                  </span>
+                  <span
+                    v-if="syncBadges?.[row.items[0].path]"
+                    class="rp-vfl__sync-badge"
+                    :class="`rp-vfl__sync-badge--${syncBadges[row.items[0].path].kind}`"
+                    :title="syncBadges[row.items[0].path].label"
+                  >
+                    <AlertTriangle
+                      v-if="syncBadges[row.items[0].path].kind === 'failed'"
+                      :size="11"
+                      :stroke-width="1.9"
+                    />
+                    <RefreshCw
+                      v-else
+                      :size="11"
+                      :stroke-width="1.9"
+                      class="rp-vfl__spin"
+                    />
+                    <span>{{ syncBadges[row.items[0].path].label }}</span>
                   </span>
                 </div>
 
@@ -1615,7 +1691,26 @@ onUnmounted(() => {
                       {{ splitMiddleFilename(item.name).tail }}
                     </span>
                   </div>
-                  <span class="rp-vfl__card-meta rp-tabular">
+                  <span
+                    v-if="syncBadges?.[item.path]"
+                    class="rp-vfl__sync-badge rp-vfl__sync-badge--card"
+                    :class="`rp-vfl__sync-badge--${syncBadges[item.path].kind}`"
+                    :title="syncBadges[item.path].label"
+                  >
+                    <AlertTriangle
+                      v-if="syncBadges[item.path].kind === 'failed'"
+                      :size="10"
+                      :stroke-width="1.9"
+                    />
+                    <RefreshCw
+                      v-else
+                      :size="10"
+                      :stroke-width="1.9"
+                      class="rp-vfl__spin"
+                    />
+                    <span>{{ syncBadges[item.path].label }}</span>
+                  </span>
+                  <span v-else class="rp-vfl__card-meta rp-tabular">
                     {{ item.is_dir ? '文件夹' : formatByteSize(item.size) }}
                   </span>
                 </div>
@@ -2402,6 +2497,38 @@ onUnmounted(() => {
 .rp-vfl__card--phone .rp-vfl__card-name {
   font-size: var(--text-caption);
   line-height: 1.25;
+}
+
+.rp-vfl__sync-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin-left: var(--space-2);
+  padding: 0.0625rem var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rp-vfl__sync-badge--scanning,
+.rp-vfl__sync-badge--syncing {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
+.rp-vfl__sync-badge--failed {
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
+}
+
+.rp-vfl__sync-badge--card {
+  margin-left: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 @media (prefers-reduced-motion: reduce) {

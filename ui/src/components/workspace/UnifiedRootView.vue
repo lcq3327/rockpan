@@ -35,6 +35,11 @@ import {
   type SearchHitDTO
 } from '../../api/client'
 import { ROCKPAN_DRAG_MIME } from '../../composables/useFileOperations'
+import {
+  captureDroppedItems,
+  hasLocalFileDrag,
+  useLocalUploadQueue
+} from '../../composables/useLocalUploadQueue'
 import { triggerHaptic } from '../../utils/haptics'
 import GlobalSearchBar from '../GlobalSearchBar.vue'
 import RpActionSheet, { type ActionSheetItem } from '../RpActionSheet.vue'
@@ -93,6 +98,7 @@ const emit = defineEmits<{
   dropForbidden: [reason: string]
 }>()
 
+const localUploads = useLocalUploadQueue()
 const filter = ref<RootFilter>('all')
 const viewMode = ref<'grid' | 'list'>(
   (localStorage.getItem('rockpan_root_view') as 'grid' | 'list') === 'list' ? 'list' : 'grid'
@@ -297,17 +303,29 @@ function resolveCardCopyMode(drv: DriveEntityDTO, payload: InternalDragPayload |
 }
 
 function handleCardDragOver(drv: DriveEntityDTO, ev: DragEvent) {
-  if (!isInternalDrag(ev)) return
-  ev.preventDefault()
-  ev.stopPropagation()
-  const validity = checkDropValidity(drv)
-  dropDriveId.value = drv.id
-  dropForbidden.value = !validity.allowed
-  if (ev.dataTransfer) {
-    if (!validity.allowed) {
-      ev.dataTransfer.dropEffect = 'none'
-    } else {
-      ev.dataTransfer.dropEffect = resolveCardCopyMode(drv, props.internalDrag, ev) ? 'copy' : 'move'
+  if (isInternalDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const validity = checkDropValidity(drv)
+    dropDriveId.value = drv.id
+    dropForbidden.value = !validity.allowed
+    if (ev.dataTransfer) {
+      if (!validity.allowed) {
+        ev.dataTransfer.dropEffect = 'none'
+      } else {
+        ev.dataTransfer.dropEffect = resolveCardCopyMode(drv, props.internalDrag, ev) ? 'copy' : 'move'
+      }
+    }
+    return
+  }
+  if (hasLocalFileDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const validity = checkDropValidity(drv)
+    dropDriveId.value = drv.id
+    dropForbidden.value = !validity.allowed
+    if (ev.dataTransfer) {
+      ev.dataTransfer.dropEffect = validity.allowed ? 'copy' : 'none'
     }
   }
 }
@@ -322,26 +340,50 @@ function handleCardDragLeave(drv: DriveEntityDTO, ev: DragEvent) {
 }
 
 function handleCardDrop(drv: DriveEntityDTO, ev: DragEvent) {
-  if (!isInternalDrag(ev)) return
-  ev.preventDefault()
-  ev.stopPropagation()
-  dropDriveId.value = ''
-  dropForbidden.value = false
+  if (isInternalDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    dropDriveId.value = ''
+    dropForbidden.value = false
 
-  const validity = checkDropValidity(drv)
-  if (!validity.allowed) {
-    emit('dropForbidden', validity.reason)
+    const validity = checkDropValidity(drv)
+    if (!validity.allowed) {
+      emit('dropForbidden', validity.reason)
+      return
+    }
+    const payload = parseDragPayload(ev.dataTransfer)
+    if (!payload || payload.paths.length === 0) return
+    emit('dropOnDrive', {
+      targetDrive: drv,
+      targetRelDir: '/',
+      sourceDriveId: payload.driveId || '',
+      paths: payload.paths,
+      copy: resolveCardCopyMode(drv, payload, ev)
+    })
     return
   }
-  const payload = parseDragPayload(ev.dataTransfer)
-  if (!payload || payload.paths.length === 0) return
-  emit('dropOnDrive', {
-    targetDrive: drv,
-    targetRelDir: '/',
-    sourceDriveId: payload.driveId || '',
-    paths: payload.paths,
-    copy: resolveCardCopyMode(drv, payload, ev)
-  })
+  if (hasLocalFileDrag(ev) && ev.dataTransfer) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    dropDriveId.value = ''
+    dropForbidden.value = false
+
+    const validity = checkDropValidity(drv)
+    if (!validity.allowed) {
+      emit('dropForbidden', validity.reason)
+      return
+    }
+    const captured = captureDroppedItems(ev.dataTransfer)
+    if (!captured) {
+      emit('notify', 'warn', '未能读取拖入的本地文件或文件夹，请重试')
+      return
+    }
+    localUploads.enqueueCapturedUpload({
+      drive: drv,
+      targetDir: '/',
+      captured
+    })
+  }
 }
 
 function openCardContextMenu(drv: DriveEntityDTO, ev: MouseEvent) {
@@ -442,6 +484,13 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
                 </span>
                 <span class="rp-root__ios-row-sub rp-tabular">
                   {{ mobileDriveSubtext(drv) }}
+                  <span
+                    v-if="localUploads.getDriveSyncBadge(drv.id)"
+                    class="rp-root__sync-chip"
+                    :class="`rp-root__sync-chip--${localUploads.getDriveSyncBadge(drv.id)!.kind}`"
+                  >
+                    {{ localUploads.getDriveSyncBadge(drv.id)!.label }}
+                  </span>
                 </span>
               </span>
               <span
@@ -876,6 +925,13 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
                   <span>·</span>
                   <span>卷标 {{ drv.volume_name }}</span>
                 </template>
+                <span
+                  v-if="localUploads.getDriveSyncBadge(drv.id)"
+                  class="rp-root__sync-chip"
+                  :class="`rp-root__sync-chip--${localUploads.getDriveSyncBadge(drv.id)!.kind}`"
+                >
+                  {{ localUploads.getDriveSyncBadge(drv.id)!.label }}
+                </span>
               </div>
             </div>
 
@@ -1002,6 +1058,13 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
             </span>
             <span class="rp-root__row-name">{{ drv.name || drv.driver_title }}</span>
             <span class="rp-root__row-driver">{{ drv.driver_title || drv.driver }}</span>
+            <span
+              v-if="localUploads.getDriveSyncBadge(drv.id)"
+              class="rp-root__sync-chip"
+              :class="`rp-root__sync-chip--${localUploads.getDriveSyncBadge(drv.id)!.kind}`"
+            >
+              {{ localUploads.getDriveSyncBadge(drv.id)!.label }}
+            </span>
           </button>
 
           <span
@@ -2322,6 +2385,28 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }
+}
+
+.rp-root__sync-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.0625rem var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rp-root__sync-chip--scanning,
+.rp-root__sync-chip--syncing {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
+.rp-root__sync-chip--failed {
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
 }
 
 @media (prefers-reduced-motion: reduce) {

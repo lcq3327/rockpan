@@ -8,9 +8,11 @@ import {
   type DrivePermissionsDTO,
   type XferTaskItem
 } from '../api/client'
+import { useLocalUploadQueue, type LocalUploadTask } from './useLocalUploadQueue'
 
 export type InspectorSelection =
   | { kind: 'task'; id: string }
+  | { kind: 'local_upload'; id: string }
   | { kind: 'file'; driveId: string; entry: DriveFileEntryDTO }
   | null
 
@@ -23,6 +25,7 @@ export function useInspector(options: {
   onRefreshTelemetry: (force?: boolean) => Promise<void>
   onIncrementXferTick: () => void
 }) {
+  const localUploads = useLocalUploadQueue()
   const inspectorSelection = ref<InspectorSelection>(null)
   const inspectorBusy = ref(false)
   const inspectorDeleteConfirmTask = ref<XferTaskItem | null>(null)
@@ -36,6 +39,12 @@ export function useInspector(options: {
     const sel = inspectorSelection.value
     if (sel?.kind !== 'task') return null
     return options.liveTasks.value.find((t) => t.id === sel.id) ?? null
+  })
+
+  const inspectedLocalUpload = computed<LocalUploadTask | null>(() => {
+    const sel = inspectorSelection.value
+    if (sel?.kind !== 'local_upload') return null
+    return localUploads.tasks.value.find((t) => t.id === sel.id) ?? null
   })
 
   const inspectedTaskDriveName = computed(() => {
@@ -58,13 +67,25 @@ export function useInspector(options: {
     return options.drives.value.find((d) => d.id === f.driveId) ?? null
   })
 
-  const inspectorOpen = computed(() => Boolean(inspectedTask.value || inspectedFile.value))
+  const inspectorOpen = computed(() =>
+    Boolean(inspectedTask.value || inspectedLocalUpload.value || inspectedFile.value)
+  )
 
   const inspectedFilePermissions = computed<DrivePermissionsDTO | null>(
     () => inspectedFileStat.value?.permissions ?? inspectedFileDrive.value?.permissions ?? null
   )
 
   const inspectorBadge = computed(() => {
+    if (inspectedLocalUpload.value) {
+      if (inspectedLocalUpload.value.status === 'done') return '已完成'
+      if (
+        inspectedLocalUpload.value.status === 'failed' ||
+        inspectedLocalUpload.value.status === 'partial_failed'
+      ) {
+        return '异常'
+      }
+      return inspectedLocalUpload.value.status === 'scanning' ? '扫描中' : '同步中'
+    }
     if (inspectedFile.value) {
       if (inspectedFile.value.entry.in_crypt_scope || inspectedFileStat.value?.in_crypt_scope) {
         return '加密区'
@@ -102,6 +123,9 @@ export function useInspector(options: {
   }
 
   const inspectorTitle = computed(() => {
+    if (inspectedLocalUpload.value) {
+      return inspectedLocalUpload.value.sourceName
+    }
     if (inspectedTask.value) {
       const raw =
         inspectedTask.value.direction === 'upload'
@@ -116,6 +140,11 @@ export function useInspector(options: {
   })
 
   const inspectorSubtitle = computed(() => {
+    if (inspectedLocalUpload.value) {
+      return inspectedLocalUpload.value.kind === 'folder'
+        ? '本地文件夹实时上传详情'
+        : '本地文件实时上传详情'
+    }
     if (inspectedTask.value) {
       switch (inspectedTask.value.direction) {
         case 'upload':
@@ -173,8 +202,22 @@ export function useInspector(options: {
     inspectorSelection.value = { kind: 'task', id: task.id }
   }
 
+  function handleSelectLocalUpload(task: LocalUploadTask) {
+    if (inspectorSelection.value?.kind === 'local_upload' && inspectorSelection.value.id === task.id) {
+      inspectorSelection.value = null
+      return
+    }
+    inspectorSelection.value = { kind: 'local_upload', id: task.id }
+  }
+
   function handleTaskDeleted(taskId: string) {
     if (inspectorSelection.value?.kind === 'task' && inspectorSelection.value.id === taskId) {
+      inspectorSelection.value = null
+    }
+  }
+
+  function handleLocalUploadRemoved(taskId: string) {
+    if (inspectorSelection.value?.kind === 'local_upload' && inspectorSelection.value.id === taskId) {
       inspectorSelection.value = null
     }
   }
@@ -326,6 +369,7 @@ export function useInspector(options: {
     inspectorBusy,
     inspectorDeleteConfirmTask,
     inspectedTask,
+    inspectedLocalUpload,
     inspectedTaskDriveName,
     inspectedFile,
     inspectedFileDrive,
@@ -343,7 +387,9 @@ export function useInspector(options: {
     handleSelectFile,
     handleOpenProperties,
     handleSelectTask,
+    handleSelectLocalUpload,
     handleTaskDeleted,
+    handleLocalUploadRemoved,
     loadInspectedFileStat,
     copyInspectedFilePath,
     handleInspectorTogglePause,

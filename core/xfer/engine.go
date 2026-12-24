@@ -73,6 +73,7 @@ type EnqueueOptions struct {
 	Direction      string
 	LocalPath      string
 	VFSPath        string
+	BatchID        string
 	SequentialPlay bool
 }
 
@@ -355,6 +356,7 @@ func (e *Engine) EnqueueWithOptions(ctx context.Context, opts EnqueueOptions) (s
 		Direction:  opts.Direction,
 		LocalPath:  opts.LocalPath,
 		VFSPath:    opts.VFSPath,
+		BatchID:    strings.TrimSpace(opts.BatchID),
 		TotalBytes: total,
 		DoneBytes:  0,
 		Status:     "queued",

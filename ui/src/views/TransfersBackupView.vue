@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
+  AlertTriangle,
   ArrowDownToLine,
   ArrowLeftRight,
   ArrowUpFromLine,
+  ChevronDown,
+  ChevronUp,
   CloudDownload,
+  FolderOpen,
   FolderSync,
   Plus,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
   Trash2
 } from 'lucide-vue-next'
@@ -25,6 +30,11 @@ import {
 } from '../api/client'
 import { p5Api } from '../api/p5'
 import { listSyncPairs } from '../api/p6'
+import {
+  computeLocalUploadPercent,
+  useLocalUploadQueue,
+  type LocalUploadTask
+} from '../composables/useLocalUploadQueue'
 import RpInsetList from '../components/RpInsetList.vue'
 import RpProgressRing from '../components/RpProgressRing.vue'
 import RpSegmented, { type SegmentedOption } from '../components/RpSegmented.vue'
@@ -49,6 +59,7 @@ const props = withDefaults(
     accounts: AccountItem[]
     mounts: MountItem[]
     selectedTaskId?: string | null
+    selectedLocalTaskId?: string | null
     refreshTick?: number
     layoutMode?: 'desktop' | 'tablet' | 'phone'
   }>(),
@@ -62,7 +73,10 @@ const emit = defineEmits<{
   activeCount: [count: number]
   telemetry: [payload: { tasks: XferTaskItem[]; summary: XferEngineSummary | null }]
   selectTask: [task: XferTaskItem]
+  selectLocalTask: [task: LocalUploadTask]
   taskDeleted: [taskId: string]
+  localTaskRemoved: [taskId: string]
+  openDriveDir: [payload: { driveId: string; path: string }]
 }>()
 
 type TransferSegment = 'active' | 'done' | 'backup' | 'sync' | 'rules'
@@ -114,15 +128,30 @@ const taskLimitPresets = [
 
 let pollTimer: number | null = null
 
+const localUploads = useLocalUploadQueue()
+const expandedLocalIds = ref<Set<string>>(new Set())
+const localFileFilters = ref<Record<string, 'all' | 'active' | 'failed' | 'done'>>({})
+const localFileLimits = ref<Record<string, number>>({})
+const FILE_PAGE_STEP = 50
+
 const activeTasks = computed(() => tasks.value.filter((t) => t.status !== 'done'))
 const doneTasks = computed(() => tasks.value.filter((t) => t.status === 'done'))
 const displayedTasks = computed(() =>
   activeSegment.value === 'done' ? doneTasks.value : activeTasks.value
 )
+const displayedLocalTasks = computed(() =>
+  activeSegment.value === 'done' ? localUploads.doneTasks.value : localUploads.activeTasks.value
+)
+const totalActiveCount = computed(
+  () => activeTasks.value.length + localUploads.activeTasks.value.length
+)
+const totalDoneCount = computed(
+  () => doneTasks.value.length + localUploads.doneTasks.value.length
+)
 
 const segmentOptions = computed<SegmentedOption[]>(() => [
-  { value: 'active', label: '进行中', count: activeTasks.value.length },
-  { value: 'done', label: '已完成', count: doneTasks.value.length },
+  { value: 'active', label: '进行中', count: totalActiveCount.value },
+  { value: 'done', label: '已完成', count: totalDoneCount.value },
   { value: 'backup', label: '自动备份', count: backupJobs.value.length },
   { value: 'sync', label: '双向同步', count: syncPairsCount.value },
   { value: 'rules', label: '自动整理', count: autoRulesCount.value }
@@ -131,17 +160,124 @@ const segmentOptions = computed<SegmentedOption[]>(() => [
 const runningOrQueuedCount = computed(
   () => tasks.value.filter((t) => t.status === 'running' || t.status === 'queued').length
 )
-const hasDoneTasks = computed(() => doneTasks.value.length > 0)
+const hasDoneTasks = computed(
+  () => doneTasks.value.length > 0 || localUploads.doneTasks.value.length > 0
+)
 
 const throughputSummaryText = computed(() => {
   const down = liveSummary.value?.total_download_bps ?? 0
-  const up = liveSummary.value?.total_upload_bps ?? 0
+  const up = (liveSummary.value?.total_upload_bps ?? 0) + localUploads.totalUploadBps.value
   if (down <= 0 && up <= 0) return '0 B/s'
   const parts: string[] = []
   if (down > 0) parts.push(`↓ ${formatSpeed(down)}`)
   if (up > 0) parts.push(`↑ ${formatSpeed(up)}`)
   return parts.join(' · ')
 })
+
+function localTaskStatusLabel(status: LocalUploadTask['status']): string {
+  switch (status) {
+    case 'scanning':
+      return '扫描中'
+    case 'uploading':
+      return '上传中'
+    case 'paused':
+      return '已暂停'
+    case 'done':
+      return '已完成'
+    case 'partial_failed':
+      return '部分失败'
+    case 'failed':
+      return '失败'
+    case 'cancelled':
+      return '已取消'
+  }
+}
+
+function localTaskRingStatus(
+  status: LocalUploadTask['status']
+): 'queued' | 'running' | 'paused' | 'done' | 'failed' {
+  switch (status) {
+    case 'scanning':
+      return 'queued'
+    case 'uploading':
+      return 'running'
+    case 'paused':
+      return 'paused'
+    case 'done':
+      return 'done'
+    default:
+      return 'failed'
+  }
+}
+
+function localFileStatusLabel(status: LocalUploadTask['files'][number]['status']): string {
+  switch (status) {
+    case 'pending':
+      return '排队'
+    case 'uploading':
+      return '上传中'
+    case 'done':
+      return '完成'
+    case 'skipped':
+      return '已跳过'
+    case 'failed':
+      return '失败'
+    case 'cancelled':
+      return '已取消'
+  }
+}
+
+function toggleLocalExpanded(taskId: string) {
+  const next = new Set(expandedLocalIds.value)
+  if (next.has(taskId)) next.delete(taskId)
+  else next.add(taskId)
+  expandedLocalIds.value = next
+}
+
+function getLocalFileFilter(taskId: string): 'all' | 'active' | 'failed' | 'done' {
+  return localFileFilters.value[taskId] || 'all'
+}
+
+function setLocalFileFilter(taskId: string, val: 'all' | 'active' | 'failed' | 'done') {
+  localFileFilters.value = { ...localFileFilters.value, [taskId]: val }
+}
+
+function getLocalFilteredFiles(task: LocalUploadTask) {
+  const flt = getLocalFileFilter(task.id)
+  if (flt === 'all') return task.files
+  if (flt === 'active') return task.files.filter((f) => f.status === 'pending' || f.status === 'uploading')
+  if (flt === 'failed') return task.files.filter((f) => f.status === 'failed')
+  return task.files.filter((f) => f.status === 'done' || f.status === 'skipped')
+}
+
+function getLocalVisibleFiles(task: LocalUploadTask) {
+  const lim = localFileLimits.value[task.id] || FILE_PAGE_STEP
+  return getLocalFilteredFiles(task).slice(0, lim)
+}
+
+function loadMoreLocalFiles(taskId: string) {
+  const cur = localFileLimits.value[taskId] || FILE_PAGE_STEP
+  localFileLimits.value = { ...localFileLimits.value, [taskId]: cur + FILE_PAGE_STEP }
+}
+
+function handleLocalRingToggle(task: LocalUploadTask) {
+  if (task.status === 'scanning' || task.status === 'uploading') {
+    localUploads.pauseTask(task.id)
+  } else if (task.status === 'paused') {
+    localUploads.resumeTask(task.id)
+  } else if (task.status === 'partial_failed' || task.status === 'failed') {
+    localUploads.retryFailedTask(task.id)
+  }
+}
+
+function handleRemoveLocalTask(task: LocalUploadTask) {
+  if (task.status === 'scanning' || task.status === 'uploading') {
+    localUploads.cancelTask(task.id)
+    return
+  }
+  localUploads.removeTask(task.id)
+  emit('localTaskRemoved', task.id)
+}
 
 function readableDriveName(accId?: string, vfsPath?: string): string {
   let matchedAccId = accId || ''
@@ -452,7 +588,10 @@ async function executeDeleteTask(t: XferTaskItem, deleteTemp: boolean) {
 async function handleClearDone() {
   busy.value = true
   try {
-    await api.clearDoneXferTasks()
+    localUploads.clearDoneTasks()
+    if (doneTasks.value.length > 0) {
+      await api.clearDoneXferTasks()
+    }
     emit('notify', 'info', '已清理已完成传输记录')
     await loadData(true)
   } finally {
@@ -650,11 +789,11 @@ function taskSummaryLine(t: XferTaskItem): string {
     <section class="rp-xfer-kpis" aria-label="传输与同步运行总览">
       <article class="rp-xfer-kpi">
         <span class="rp-xfer-kpi__k">进行中任务</span>
-        <strong class="rp-xfer-kpi__v rp-tabular">{{ activeTasks.length }}</strong>
+        <strong class="rp-xfer-kpi__v rp-tabular">{{ totalActiveCount }}</strong>
       </article>
       <article class="rp-xfer-kpi">
         <span class="rp-xfer-kpi__k">已完成任务</span>
-        <strong class="rp-xfer-kpi__v rp-tabular">{{ doneTasks.length }}</strong>
+        <strong class="rp-xfer-kpi__v rp-tabular">{{ totalDoneCount }}</strong>
       </article>
       <article class="rp-xfer-kpi">
         <span class="rp-xfer-kpi__k">实时吞吐速率</span>
@@ -739,15 +878,207 @@ function taskSummaryLine(t: XferTaskItem): string {
     <!-- 分片断点传输队列（单行严格 ≤ 3 要素，详情收归 Inspector） -->
     <RpInsetList
       v-if="activeSegment === 'active' || activeSegment === 'done'"
-      :loading="loading && displayedTasks.length === 0"
-      :empty="displayedTasks.length === 0"
+      :loading="loading && displayedTasks.length === 0 && displayedLocalTasks.length === 0"
+      :empty="displayedTasks.length === 0 && displayedLocalTasks.length === 0"
       :empty-text="
         activeSegment === 'done'
           ? '暂无已完成的传输记录'
-          : '当前没有进行中的传输任务 — 点击「新建传输」或直接拖放文件进窗口即可上传'
+          : '当前没有进行中的传输任务 — 点击「新建传输」或直接拖放文件/文件夹进窗口即可上传'
       "
-      footer="点击任意传输行可在右侧详情栏查看实时速率、ETA、看门狗重连次数与边下边播/外部推送操作。"
+      footer="点击任意传输行可在右侧详情栏查看实时速率、ETA、看门狗重连次数或本地文件夹明细。"
     >
+      <div
+        v-for="lt in displayedLocalTasks"
+        :key="lt.id"
+        class="rp-lu-item"
+        :class="{ 'rp-lu-item--selected': selectedLocalTaskId === lt.id }"
+      >
+        <div class="rp-lu-item__row">
+          <button
+            type="button"
+            class="rp-lu-item__main"
+            @click="emit('selectLocalTask', lt)"
+          >
+            <div class="rp-task-item__lead" aria-hidden="true">
+              <ArrowUpFromLine :size="18" :stroke-width="1.6" />
+            </div>
+            <div class="rp-lu-item__info">
+              <div class="rp-lu-item__title-line">
+                <span class="rp-task-item__name">{{ lt.sourceName }}</span>
+                <span
+                  class="rp-lu-badge"
+                  :class="`rp-lu-badge--${lt.status}`"
+                >
+                  {{ localTaskStatusLabel(lt.status) }}
+                </span>
+                <span class="rp-lu-item__target">
+                  {{ lt.driveName }} · {{ lt.targetDir }}
+                </span>
+              </div>
+              <div
+                class="rp-task-item__meta rp-tabular"
+                :class="{ 'rp-task-item__meta--err': lt.status === 'failed' || lt.status === 'partial_failed' }"
+              >
+                <span>{{ lt.stageText }}</span>
+                <span> · {{ lt.doneFiles }}/{{ lt.totalFiles }} 文件</span>
+                <span v-if="lt.skippedFiles > 0">（跳过 {{ lt.skippedFiles }}）</span>
+                <span v-if="lt.failedFiles > 0">（失败 {{ lt.failedFiles }}）</span>
+                <span v-if="lt.totalDirs > 0">
+                  · {{ lt.createdDirs }}/{{ lt.totalDirs }} 目录<template v-if="lt.emptyDirs > 0">（含 {{ lt.emptyDirs }} 空）</template>
+                </span>
+                <span v-if="lt.totalBytes > 0">
+                  · {{ formatBytes(lt.doneBytes) }} / {{ formatBytes(lt.totalBytes) }}
+                </span>
+                <span v-if="lt.status === 'uploading' && lt.speedBps > 0">
+                  · {{ formatSpeed(lt.speedBps) }}
+                </span>
+                <span v-if="lt.status === 'uploading' && lt.etaSec > 0">
+                  · {{ formatETA(lt.etaSec) }}
+                </span>
+                <span> · {{ computeLocalUploadPercent(lt) }}%</span>
+              </div>
+              <div v-if="lt.currentFile" class="rp-lu-item__cur">
+                当前：{{ lt.currentFile }}
+              </div>
+              <div
+                v-if="(lt.status === 'failed' || lt.status === 'partial_failed') && lt.errMsg"
+                class="rp-lu-item__err"
+              >
+                <AlertTriangle :size="12" :stroke-width="1.9" />
+                <span>{{ lt.errMsg }}</span>
+              </div>
+              <div class="rp-task-item__bar" aria-hidden="true">
+                <div
+                  class="rp-task-item__bar-fill"
+                  :class="[
+                    `rp-task-item__bar-fill--${lt.status === 'partial_failed' ? 'failed' : lt.status}`,
+                    { 'rp-lu-bar--pulse': lt.status === 'scanning' }
+                  ]"
+                  :style="{
+                    width: lt.status === 'scanning' ? '35%' : `${computeLocalUploadPercent(lt)}%`
+                  }"
+                />
+              </div>
+            </div>
+          </button>
+
+          <div class="rp-task-item__actions">
+            <button
+              type="button"
+              class="rp-task-item__tool"
+              :aria-expanded="expandedLocalIds.has(lt.id)"
+              :aria-label="expandedLocalIds.has(lt.id) ? `收起明细：${lt.sourceName}` : `展开明细：${lt.sourceName}`"
+              :title="expandedLocalIds.has(lt.id) ? '收起传输明细' : '展开子目录与文件明细'"
+              @click="toggleLocalExpanded(lt.id)"
+            >
+              <ChevronUp v-if="expandedLocalIds.has(lt.id)" :size="16" :stroke-width="1.7" />
+              <ChevronDown v-else :size="16" :stroke-width="1.7" />
+            </button>
+            <button
+              type="button"
+              class="rp-task-item__tool"
+              :aria-label="`打开目标目录：${lt.sourceName}`"
+              title="打开目标网盘目录"
+              @click="emit('openDriveDir', { driveId: lt.driveId, path: lt.targetDir })"
+            >
+              <FolderOpen :size="16" :stroke-width="1.6" />
+            </button>
+            <button
+              v-if="lt.status === 'partial_failed' || lt.status === 'failed'"
+              type="button"
+              class="rp-task-item__tool"
+              :aria-label="`重试失败项：${lt.sourceName}`"
+              title="重试失败项"
+              @click="localUploads.retryFailedTask(lt.id)"
+            >
+              <RotateCcw :size="16" :stroke-width="1.6" />
+            </button>
+            <RpProgressRing
+              v-if="lt.status !== 'cancelled'"
+              :percent="computeLocalUploadPercent(lt)"
+              :status="localTaskRingStatus(lt.status)"
+              @toggle="handleLocalRingToggle(lt)"
+            />
+            <button
+              type="button"
+              class="rp-task-item__del"
+              :aria-label="
+                lt.status === 'scanning' || lt.status === 'uploading'
+                  ? `取消上传任务 ${lt.sourceName}`
+                  : `移除任务记录 ${lt.sourceName}`
+              "
+              @click="handleRemoveLocalTask(lt)"
+            >
+              <Trash2 :size="16" :stroke-width="1.5" />
+            </button>
+          </div>
+        </div>
+
+        <div v-if="expandedLocalIds.has(lt.id)" class="rp-lu-detail">
+          <div v-if="lt.dirPreview.length > 0" class="rp-lu-detail__dirs">
+            <span class="rp-lu-detail__label">子目录（{{ lt.totalDirs }}）</span>
+            <div class="rp-lu-chips">
+              <span v-for="dp in lt.dirPreview.slice(0, 12)" :key="dp" class="rp-lu-chip">
+                {{ dp }}
+              </span>
+              <span v-if="lt.totalDirs > 12" class="rp-lu-chip">
+                +{{ lt.totalDirs - 12 }} 个目录
+              </span>
+            </div>
+          </div>
+
+          <div class="rp-lu-detail__head">
+            <span class="rp-lu-detail__label">文件清单（{{ getLocalFilteredFiles(lt).length }}）</span>
+            <div class="rp-lu-filters" role="group" aria-label="筛选传输明细文件状态">
+              <button
+                v-for="opt in [
+                  { k: 'all', label: '全部' },
+                  { k: 'active', label: '进行中' },
+                  { k: 'failed', label: '失败' },
+                  { k: 'done', label: '已完成' }
+                ] as const"
+                :key="opt.k"
+                type="button"
+                class="rp-lu-filter-btn"
+                :class="{ 'rp-lu-filter-btn--active': getLocalFileFilter(lt.id) === opt.k }"
+                @click="setLocalFileFilter(lt.id, opt.k)"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="getLocalFilteredFiles(lt).length === 0" class="rp-lu-detail__empty">
+            {{ lt.totalFiles === 0 && lt.totalDirs > 0 ? '此任务仅包含空目录结构' : '当前筛选下无文件' }}
+          </div>
+          <div v-else class="rp-lu-files">
+            <div
+              v-for="rec in getLocalVisibleFiles(lt)"
+              :key="rec.id"
+              class="rp-lu-file-row"
+            >
+              <span class="rp-lu-file-row__name" :title="rec.relPath">{{ rec.relPath }}</span>
+              <span class="rp-lu-file-row__size rp-tabular">{{ formatBytes(rec.size) }}</span>
+              <span
+                class="rp-lu-file-row__status"
+                :class="`rp-lu-file-row__status--${rec.status}`"
+              >
+                {{ localFileStatusLabel(rec.status) }}
+              </span>
+              <span v-if="rec.errMsg" class="rp-lu-file-row__err">{{ rec.errMsg }}</span>
+            </div>
+            <button
+              v-if="getLocalFilteredFiles(lt).length > getLocalVisibleFiles(lt).length"
+              type="button"
+              class="rp-btn rp-btn--ghost rp-btn--sm"
+              @click="loadMoreLocalFiles(lt.id)"
+            >
+              显示更多（剩余 {{ getLocalFilteredFiles(lt).length - getLocalVisibleFiles(lt).length }} 项）
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div
         v-for="t in displayedTasks"
         :key="t.id"
@@ -1251,6 +1582,274 @@ function taskSummaryLine(t: XferTaskItem): string {
 
 .rp-task-item__bar-fill--failed {
   background-color: var(--color-red);
+}
+
+.rp-lu-item {
+  border-bottom: 1px solid var(--color-separator);
+  transition: background-color var(--dur-fast) var(--ease-press);
+}
+
+.rp-lu-item:last-child {
+  border-bottom: none;
+}
+
+.rp-lu-item--selected {
+  background-color: var(--color-accent-tint);
+}
+
+.rp-lu-item__row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+}
+
+.rp-lu-item__main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-1);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-lu-item__info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.rp-lu-item__title-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.rp-lu-item__target {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-lu-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.0625rem var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.rp-lu-badge--scanning,
+.rp-lu-badge--uploading {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
+.rp-lu-badge--paused {
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
+}
+
+.rp-lu-badge--done {
+  background-color: var(--color-green-tint);
+  color: var(--color-green-text);
+}
+
+.rp-lu-badge--partial_failed,
+.rp-lu-badge--failed {
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
+}
+
+.rp-lu-badge--cancelled {
+  background-color: var(--color-bg-subtle);
+  color: var(--color-label-secondary);
+}
+
+.rp-lu-item__cur {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-lu-item__err {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: var(--text-caption);
+  color: var(--color-red-text);
+}
+
+.rp-lu-bar--pulse {
+  animation: rp-lu-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes rp-lu-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.rp-lu-detail {
+  padding: var(--space-2) var(--space-4) var(--space-3);
+  border-top: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rp-lu-detail__dirs,
+.rp-lu-detail__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rp-lu-detail__label {
+  font-size: var(--text-caption);
+  font-weight: 700;
+  color: var(--color-label-secondary);
+}
+
+.rp-lu-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.rp-lu-chip {
+  padding: 0.0625rem var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-label-primary);
+  font-size: var(--text-caption);
+}
+
+.rp-lu-filters {
+  display: inline-flex;
+  gap: var(--space-1);
+}
+
+.rp-lu-filter-btn {
+  min-height: 1.5rem;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-label-secondary);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rp-lu-filter-btn--active {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
+.rp-lu-detail__empty {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-lu-files {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  max-height: 14rem;
+  overflow-y: auto;
+}
+
+.rp-lu-file-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0.25rem var(--space-2);
+  border-radius: var(--radius-xs);
+  background-color: var(--color-bg-tertiary);
+  font-size: var(--text-caption);
+}
+
+.rp-lu-file-row__name {
+  flex: 1;
+  min-width: 10rem;
+  color: var(--color-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-lu-file-row__size {
+  color: var(--color-label-secondary);
+  flex-shrink: 0;
+}
+
+.rp-lu-file-row__status {
+  padding: 0 0.375rem;
+  border-radius: var(--radius-pill);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.rp-lu-file-row__status--done {
+  background-color: var(--color-green-tint);
+  color: var(--color-green-text);
+}
+
+.rp-lu-file-row__status--uploading,
+.rp-lu-file-row__status--pending {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
+.rp-lu-file-row__status--failed {
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
+}
+
+.rp-lu-file-row__status--skipped,
+.rp-lu-file-row__status--cancelled {
+  background-color: var(--color-bg-subtle);
+  color: var(--color-label-secondary);
+}
+
+.rp-lu-file-row__err {
+  width: 100%;
+  color: var(--color-red-text);
+}
+
+.rp-task-item__bar-fill--done {
+  background-color: var(--color-green);
+}
+
+.rp-task-item__bar-fill--cancelled {
+  background-color: var(--color-gray);
 }
 
 @media (max-width: 767px) {

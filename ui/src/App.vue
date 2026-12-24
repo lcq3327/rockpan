@@ -40,6 +40,11 @@ import {
 import { useDriveTree } from './composables/useDriveTree'
 import type { CloudClipboardState } from './composables/useFileOperations'
 import { useInspector } from './composables/useInspector'
+import {
+  computeLocalUploadPercent,
+  useLocalUploadQueue,
+  type LocalUploadTask
+} from './composables/useLocalUploadQueue'
 import { useQuickAccess } from './composables/useQuickAccess'
 import { type WorkspaceLocation } from './composables/useWorkspaceNavigation'
 import { useWorkspaceTabs } from './composables/useWorkspaceTabs'
@@ -93,8 +98,59 @@ const liveTasks = ref<XferTaskItem[]>([])
 const xferSummary = ref<XferEngineSummary | null>(null)
 const activeTransfersCount = ref(0)
 const xferRefreshTick = ref(0)
+const localUploads = useLocalUploadQueue()
+const localConflictApplyAll = ref(false)
+let unsubscribeLocalNotify: (() => void) | null = null
+let unsubscribeLocalDirty: (() => void) | null = null
 let lastTelemetryAt = 0
 let telemetryTimer: number | null = null
+
+const totalActiveTransfersCount = computed(
+  () => activeTransfersCount.value + localUploads.activeCount.value
+)
+
+const combinedXferSummary = computed<XferEngineSummary>(() => ({
+  total_download_bps: xferSummary.value?.total_download_bps ?? 0,
+  total_upload_bps:
+    (xferSummary.value?.total_upload_bps ?? 0) + localUploads.totalUploadBps.value,
+  active_downloads: xferSummary.value?.active_downloads ?? 0,
+  active_uploads: (xferSummary.value?.active_uploads ?? 0) + localUploads.uploadingCount.value
+}))
+
+watch(
+  () => localUploads.pendingConflict.value?.conflictPath,
+  () => {
+    localConflictApplyAll.value = false
+  }
+)
+
+function localUploadStatusLabel(status: LocalUploadTask['status']): string {
+  switch (status) {
+    case 'scanning':
+      return '扫描中'
+    case 'uploading':
+      return '上传中'
+    case 'paused':
+      return '已暂停'
+    case 'done':
+      return '已完成'
+    case 'partial_failed':
+      return '部分失败'
+    case 'failed':
+      return '失败'
+    case 'cancelled':
+      return '已取消'
+  }
+}
+
+function handleOpenDriveDirFromTransfer(payload: { driveId: string; path: string }) {
+  if (!payload.driveId) return
+  navigateWorkspace({
+    kind: 'drive',
+    driveId: payload.driveId,
+    path: payload.path || '/'
+  })
+}
 
 const vaultStatus = ref<VaultStatusResponse | null>(null)
 const vaultLocked = computed(() => Boolean(vaultStatus.value?.locked))
@@ -734,6 +790,7 @@ function scheduleAutoMountPoll() {
 
 function clearUnlockedState() {
   stopAutoMountPoll()
+  localUploads.clearAllTasks()
   drives.value = []
   accounts.value = []
   mounts.value = []
@@ -974,6 +1031,20 @@ onMounted(() => {
   if (new URLSearchParams(window.location.search).has('pair_uri')) {
     activeNav.value = 'settings'
   }
+  unsubscribeLocalNotify = localUploads.subscribeNotify((tone, msg) => showBanner(tone, msg))
+  unsubscribeLocalDirty = localUploads.subscribeDriveDirDirty((driveId, affectedDirs) => {
+    const uniqueDirs = Array.from(new Set(affectedDirs))
+    for (const dir of uniqueDirs) {
+      if (driveTree.hasLoaded(driveId, dir)) {
+        void driveTree.invalidatePath(driveId, dir)
+      }
+      const idx = dir.lastIndexOf('/')
+      const parent = idx > 0 ? dir.slice(0, idx) : '/'
+      if (parent !== dir && driveTree.hasLoaded(driveId, parent)) {
+        void driveTree.invalidatePath(driveId, parent)
+      }
+    }
+  })
   void bootstrapVaultState()
 
   telemetryTimer = window.setInterval(() => {
@@ -998,6 +1069,10 @@ onUnmounted(() => {
   window.removeEventListener('paste', handleGlobalPaste)
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('rockpan:desktop-state', handleDesktopStateEvent)
+  unsubscribeLocalNotify?.()
+  unsubscribeLocalNotify = null
+  unsubscribeLocalDirty?.()
+  unsubscribeLocalDirty = null
   if (telemetryTimer !== null) {
     window.clearInterval(telemetryTimer)
     telemetryTimer = null
@@ -1060,11 +1135,11 @@ onUnmounted(() => {
   <div v-else-if="miniMode" class="rp-mini-shell">
     <header class="rp-mini-bar">
       <div class="rp-mini-bar__title">
-        <span class="rp-mini-dot" :class="activeTransfersCount > 0 ? 'rp-mini-dot--active' : ''" />
+        <span class="rp-mini-dot" :class="totalActiveTransfersCount > 0 ? 'rp-mini-dot--active' : ''" />
         <span>RockPan</span>
         <span class="rp-version-pill rp-tabular">{{ displayVersion }}</span>
-        <span v-if="activeTransfersCount > 0" class="rp-mini-badge rp-tabular">
-          {{ activeTransfersCount }} 项
+        <span v-if="totalActiveTransfersCount > 0" class="rp-mini-badge rp-tabular">
+          {{ totalActiveTransfersCount }} 项
         </span>
       </div>
       <button
@@ -1081,11 +1156,11 @@ onUnmounted(() => {
     <div class="rp-mini-speeds">
       <div class="rp-mini-metric">
         <span class="rp-mini-metric__label">下载</span>
-        <span class="rp-mini-metric__val rp-tabular">{{ formatRate(xferSummary?.total_download_bps) }}</span>
+        <span class="rp-mini-metric__val rp-tabular">{{ formatRate(combinedXferSummary.total_download_bps) }}</span>
       </div>
       <div class="rp-mini-metric">
         <span class="rp-mini-metric__label">上传</span>
-        <span class="rp-mini-metric__val rp-tabular">{{ formatRate(xferSummary?.total_upload_bps) }}</span>
+        <span class="rp-mini-metric__val rp-tabular">{{ formatRate(combinedXferSummary.total_upload_bps) }}</span>
       </div>
     </div>
 
@@ -1096,6 +1171,7 @@ onUnmounted(() => {
     <RpDropZone
       :accounts="accounts"
       :mounts="mounts"
+      :drives="drives"
       @share-detected="triggerIncomingShare"
       @uploaded="handleDropUploaded"
       @notify="showBanner"
@@ -1111,7 +1187,7 @@ onUnmounted(() => {
         :drives="drives"
         :location="workspaceLocation"
         :tree="driveTree"
-        :active-transfers-count="activeTransfersCount"
+        :active-transfers-count="totalActiveTransfersCount"
         :collapsed="sidebarCollapsed"
       :drawer-mode="layoutMode === 'tablet'"
       :drawer-open="drawerOpen"
@@ -1153,8 +1229,8 @@ onUnmounted(() => {
         <div class="rp-toolbar__center">
           <RpStatusPill
             :toast="pillToast"
-            :summary="xferSummary"
-            :active-count="activeTransfersCount"
+            :summary="combinedXferSummary"
+            :active-count="totalActiveTransfersCount"
             @open-transfers="selectNav('transfers')"
             @dismiss-toast="pillToast = null"
           />
@@ -1171,8 +1247,8 @@ onUnmounted(() => {
       >
         <RpStatusPill
           :toast="pillToast"
-          :summary="xferSummary"
-          :active-count="activeTransfersCount"
+          :summary="combinedXferSummary"
+          :active-count="totalActiveTransfersCount"
           @open-transfers="selectNav('transfers')"
           @dismiss-toast="pillToast = null"
         />
@@ -1194,8 +1270,8 @@ onUnmounted(() => {
       >
         <RpStatusPill
           :toast="pillToast"
-          :summary="xferSummary"
-          :active-count="activeTransfersCount"
+          :summary="combinedXferSummary"
+          :active-count="totalActiveTransfersCount"
           @open-transfers="selectNav('transfers')"
           @dismiss-toast="pillToast = null"
         />
@@ -1323,13 +1399,17 @@ onUnmounted(() => {
               :accounts="accounts"
               :mounts="mounts"
               :selected-task-id="insp.inspectedTask.value?.id ?? null"
+              :selected-local-task-id="insp.inspectedLocalUpload.value?.id ?? null"
               :refresh-tick="xferRefreshTick"
               :layout-mode="layoutMode"
               @notify="showBanner"
               @active-count="(n) => (activeTransfersCount = n)"
               @telemetry="handleTelemetryUpdate"
               @select-task="insp.handleSelectTask"
+              @select-local-task="insp.handleSelectLocalUpload"
               @task-deleted="insp.handleTaskDeleted"
+              @local-task-removed="insp.handleLocalUploadRemoved"
+              @open-drive-dir="handleOpenDriveDirFromTransfer"
             />
             <ShareView
               v-else-if="activeNav === 'share'"
@@ -1390,7 +1470,81 @@ onUnmounted(() => {
           :wide-desktop="isWideDesktop"
           @close="insp.closeInspector"
         >
-          <template v-if="insp.inspectedTask.value">
+          <template v-if="insp.inspectedLocalUpload.value">
+            <div class="rp-insp-grid">
+              <div class="rp-insp-kv">
+                <span class="rp-insp-kv__k">目标网盘</span>
+                <span class="rp-insp-kv__v">{{ insp.inspectedLocalUpload.value.driveName }}</span>
+              </div>
+              <div class="rp-insp-kv">
+                <span class="rp-insp-kv__k">目标目录</span>
+                <span class="rp-insp-kv__v">{{ insp.inspectedLocalUpload.value.targetDir }}</span>
+              </div>
+              <div class="rp-insp-kv">
+                <span class="rp-insp-kv__k">当前状态</span>
+                <span class="rp-insp-kv__v">
+                  {{ localUploadStatusLabel(insp.inspectedLocalUpload.value.status) }}
+                </span>
+              </div>
+              <div class="rp-insp-kv">
+                <span class="rp-insp-kv__k">阶段说明</span>
+                <span class="rp-insp-kv__v">{{ insp.inspectedLocalUpload.value.stageText }}</span>
+              </div>
+              <div class="rp-insp-kv">
+                <span class="rp-insp-kv__k">文件进度</span>
+                <span class="rp-insp-kv__v rp-tabular">
+                  {{ insp.inspectedLocalUpload.value.doneFiles }} /
+                  {{ insp.inspectedLocalUpload.value.totalFiles }}
+                  <template v-if="insp.inspectedLocalUpload.value.skippedFiles > 0">
+                    （跳过 {{ insp.inspectedLocalUpload.value.skippedFiles }}）
+                  </template>
+                  <template v-if="insp.inspectedLocalUpload.value.failedFiles > 0">
+                    （失败 {{ insp.inspectedLocalUpload.value.failedFiles }}）
+                  </template>
+                </span>
+              </div>
+              <div class="rp-insp-kv">
+                <span class="rp-insp-kv__k">目录进度</span>
+                <span class="rp-insp-kv__v rp-tabular">
+                  {{ insp.inspectedLocalUpload.value.createdDirs }} /
+                  {{ insp.inspectedLocalUpload.value.totalDirs }}
+                  <template v-if="insp.inspectedLocalUpload.value.emptyDirs > 0">
+                    （含 {{ insp.inspectedLocalUpload.value.emptyDirs }} 空）
+                  </template>
+                </span>
+              </div>
+              <div class="rp-insp-kv">
+                <span class="rp-insp-kv__k">数据进度</span>
+                <span class="rp-insp-kv__v rp-tabular">
+                  {{ formatByteSize(insp.inspectedLocalUpload.value.doneBytes) }} /
+                  {{ formatByteSize(insp.inspectedLocalUpload.value.totalBytes) }} ({{
+                    computeLocalUploadPercent(insp.inspectedLocalUpload.value)
+                  }}%)
+                </span>
+              </div>
+              <div class="rp-insp-kv">
+                <span class="rp-insp-kv__k">实时速率</span>
+                <span class="rp-insp-kv__v rp-tabular">
+                  {{ formatRate(insp.inspectedLocalUpload.value.speedBps) }}
+                </span>
+              </div>
+              <div class="rp-insp-kv">
+                <span class="rp-insp-kv__k">预计剩余</span>
+                <span class="rp-insp-kv__v rp-tabular">
+                  {{ formatETA(insp.inspectedLocalUpload.value.etaSec) }}
+                </span>
+              </div>
+            </div>
+            <div v-if="insp.inspectedLocalUpload.value.currentFile" class="rp-insp-path">
+              <div class="rp-insp-path__label">当前条目</div>
+              <div class="rp-insp-path__val">{{ insp.inspectedLocalUpload.value.currentFile }}</div>
+            </div>
+            <div v-if="insp.inspectedLocalUpload.value.errMsg" class="rp-insp-err">
+              {{ insp.inspectedLocalUpload.value.errMsg }}
+            </div>
+          </template>
+
+          <template v-else-if="insp.inspectedTask.value">
             <div class="rp-insp-grid">
               <div
                 v-if="
@@ -1690,7 +1844,79 @@ onUnmounted(() => {
           </template>
 
           <template #footer>
-            <template v-if="insp.inspectedTask.value">
+            <template v-if="insp.inspectedLocalUpload.value">
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary"
+                @click="
+                  handleOpenDriveDirFromTransfer({
+                    driveId: insp.inspectedLocalUpload.value.driveId,
+                    path: insp.inspectedLocalUpload.value.targetDir
+                  })
+                "
+              >
+                <Folder :size="15" :stroke-width="1.6" />
+                <span>打开目标目录</span>
+              </button>
+              <button
+                v-if="
+                  insp.inspectedLocalUpload.value.status === 'scanning' ||
+                  insp.inspectedLocalUpload.value.status === 'uploading'
+                "
+                type="button"
+                class="rp-btn rp-btn--ghost"
+                @click="localUploads.pauseTask(insp.inspectedLocalUpload.value.id)"
+              >
+                <Pause :size="15" :stroke-width="1.6" />
+                <span>暂停</span>
+              </button>
+              <button
+                v-else-if="insp.inspectedLocalUpload.value.status === 'paused'"
+                type="button"
+                class="rp-btn rp-btn--primary"
+                @click="localUploads.resumeTask(insp.inspectedLocalUpload.value.id)"
+              >
+                <Play :size="15" :stroke-width="1.6" />
+                <span>继续</span>
+              </button>
+              <button
+                v-else-if="
+                  insp.inspectedLocalUpload.value.status === 'partial_failed' ||
+                  insp.inspectedLocalUpload.value.status === 'failed'
+                "
+                type="button"
+                class="rp-btn rp-btn--primary"
+                @click="localUploads.retryFailedTask(insp.inspectedLocalUpload.value.id)"
+              >
+                <RefreshCw :size="15" :stroke-width="1.6" />
+                <span>重试失败项</span>
+              </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--danger-text"
+                @click="
+                  () => {
+                    const lu = insp.inspectedLocalUpload.value
+                    if (!lu) return
+                    if (lu.status === 'scanning' || lu.status === 'uploading') {
+                      localUploads.cancelTask(lu.id)
+                    } else {
+                      localUploads.removeTask(lu.id)
+                      insp.handleLocalUploadRemoved(lu.id)
+                    }
+                  }
+                "
+              >
+                <Trash2 :size="15" :stroke-width="1.5" />
+                <span>{{
+                  insp.inspectedLocalUpload.value.status === 'scanning' ||
+                  insp.inspectedLocalUpload.value.status === 'uploading'
+                    ? '取消'
+                    : '移除'
+                }}</span>
+              </button>
+            </template>
+            <template v-else-if="insp.inspectedTask.value">
               <button
                 v-if="
                   insp.inspectedTask.value.direction === 'download' &&
@@ -1770,7 +1996,7 @@ onUnmounted(() => {
       <RpTabBar
         v-if="layoutMode === 'phone' && !(mobileSelectionActive && activeNav === 'drives')"
         :active="activeNav"
-        :active-transfers-count="activeTransfersCount"
+        :active-transfers-count="totalActiveTransfersCount"
         @select="selectNav"
       />
     </div>
@@ -1778,8 +2004,8 @@ onUnmounted(() => {
 
     <RpStatusBar
       v-if="layoutMode !== 'phone'"
-      :xfer-summary="xferSummary"
-      :active-transfers-count="activeTransfersCount"
+      :xfer-summary="combinedXferSummary"
+      :active-transfers-count="totalActiveTransfersCount"
       :mounted-count="mountedDrivesCount"
       :total-drives-count="drives.length"
       :mount-backend="preflight?.backend || ''"
@@ -1906,11 +2132,61 @@ onUnmounted(() => {
       </template>
     </RpSheet>
 
+    <!-- 全局本地文件夹上传同名冲突确认弹窗（切页期间也可响应） -->
+    <RpSheet
+      :open="Boolean(localUploads.pendingConflict.value)"
+      title="检测到云端同名文件"
+      @close="localUploads.resolvePendingConflict('cancel', false)"
+    >
+      <template v-if="localUploads.pendingConflict.value">
+        <p class="rp-insp-del-desc">
+          上传任务「{{ localUploads.pendingConflict.value.taskName }}」遇到同名文件：
+          <code>{{ localUploads.pendingConflict.value.conflictPath }}</code>
+          。建议重命名为 <code>{{ localUploads.pendingConflict.value.suggestedName }}</code>。
+        </p>
+        <label class="rp-lu-conflict-check">
+          <input v-model="localConflictApplyAll" type="checkbox" />
+          <span>将本次选择应用到当前批次剩余冲突文件</span>
+        </label>
+      </template>
+      <template #footer>
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost"
+          @click="localUploads.resolvePendingConflict('cancel', localConflictApplyAll)"
+        >
+          取消上传
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--secondary"
+          @click="localUploads.resolvePendingConflict('skip', localConflictApplyAll)"
+        >
+          跳过
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--secondary"
+          @click="localUploads.resolvePendingConflict('rename', localConflictApplyAll)"
+        >
+          自动重命名
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary"
+          @click="localUploads.resolvePendingConflict('overwrite', localConflictApplyAll)"
+        >
+          覆盖已有文件
+        </button>
+      </template>
+    </RpSheet>
+
     <!-- 仅在全部网盘根视图或非工作区页面挂载全局拖拽监听，避免拦截单盘内直接上传 -->
     <RpDropZone
       v-if="activeNav !== 'drives' || drives.length === 0 || !workspaceTabs.hasVisibleDrivePane.value"
       :accounts="accounts"
       :mounts="mounts"
+      :drives="drives"
       @share-detected="triggerIncomingShare"
       @uploaded="handleDropUploaded"
       @notify="showBanner"
@@ -2587,6 +2863,15 @@ onUnmounted(() => {
   font-size: var(--text-subheadline);
   font-weight: 700;
   color: var(--color-label-primary);
+}
+
+.rp-lu-conflict-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+  cursor: pointer;
 }
 
 .rp-probe-alert__reasons {

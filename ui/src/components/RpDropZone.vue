@@ -58,7 +58,12 @@ export function isSupportedQRImageFile(file: File): boolean {
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ArrowUpFromLine, File as FileIcon, FolderOpen, QrCode } from 'lucide-vue-next'
-import { api, type AccountItem, type MountItem } from '../api/client'
+import { api, type AccountItem, type DriveEntityDTO, type MountItem } from '../api/client'
+import {
+  captureDroppedItems,
+  useLocalUploadQueue,
+  type CapturedDropPayload
+} from '../composables/useLocalUploadQueue'
 import RpFileBrowserSheet, { type BrowserSelectedResult } from './RpFileBrowserSheet.vue'
 import RpSheet from './RpSheet.vue'
 
@@ -70,10 +75,19 @@ interface PendingDropFile {
 
 const MAX_QR_BYTES = 10 * 1024 * 1024
 
-const props = defineProps<{
-  accounts: AccountItem[]
-  mounts: MountItem[]
-}>()
+const props = withDefaults(
+  defineProps<{
+    accounts: AccountItem[]
+    mounts: MountItem[]
+    drives?: DriveEntityDTO[]
+  }>(),
+  {
+    drives: () => []
+  }
+)
+
+const localUploads = useLocalUploadQueue()
+const pendingCaptured = ref<CapturedDropPayload | null>(null)
 
 const emit = defineEmits<{
   shareDetected: [payload: ShareTriggerPayload]
@@ -147,13 +161,27 @@ function hasSupportedDragPayload(dt: DataTransfer | null): boolean {
   return types.includes('Files') || types.includes('text/plain') || types.includes('text/uri-list')
 }
 
+function isHandledByNestedDropTarget(ev: DragEvent): boolean {
+  const target = ev.target as HTMLElement | null
+  return Boolean(
+    target?.closest(
+      '.rp-root__card, .rp-root__list-row, .rp-sidebar__drive-row, .rp-tree-node__row, .rp-sidebar__fav-row'
+    )
+  )
+}
+
 function handleWindowDragEnter(ev: DragEvent) {
+  if (ev.defaultPrevented || isHandledByNestedDropTarget(ev)) return
   if (!hasSupportedDragPayload(ev.dataTransfer)) return
   ev.preventDefault()
   dragDepth.value += 1
 }
 
 function handleWindowDragOver(ev: DragEvent) {
+  if (ev.defaultPrevented || isHandledByNestedDropTarget(ev)) {
+    dragDepth.value = 0
+    return
+  }
   if (!hasSupportedDragPayload(ev.dataTransfer)) return
   ev.preventDefault()
   if (ev.dataTransfer) {
@@ -175,15 +203,18 @@ function resetDragOverlay() {
 }
 
 async function handleWindowDrop(ev: DragEvent) {
+  dragDepth.value = 0
+  if (ev.defaultPrevented || isHandledByNestedDropTarget(ev)) return
   if (!hasSupportedDragPayload(ev.dataTransfer)) return
   ev.preventDefault()
-  dragDepth.value = 0
 
   const dt = ev.dataTransfer
   if (!dt) return
 
+  // 必须在任何 await 之前同步捕获 DataTransferItemList，防止浏览器回收导致文件夹读取为空。
+  const captured = captureDroppedItems(dt)
   const files = Array.from(dt.files || [])
-  if (files.length === 0) {
+  if (!captured && files.length === 0) {
     const droppedText = (dt.getData('text/plain') || dt.getData('text/uri-list') || '').trim()
     if (!droppedText) return
     if (containsSupportedShareLink(droppedText)) {
@@ -199,7 +230,7 @@ async function handleWindowDrop(ev: DragEvent) {
   }
 
   // 单张 PNG/JPEG/GIF 图片优先尝试作为网盘分享二维码本机纯内存解码
-  if (files.length === 1 && isSupportedQRImageFile(files[0]) && files[0].size > 0) {
+  if (!captured?.hasDirectory && files.length === 1 && isSupportedQRImageFile(files[0]) && files[0].size > 0) {
     if (files[0].size <= MAX_QR_BYTES) {
       decodingQR.value = true
       try {
@@ -228,10 +259,10 @@ async function handleWindowDrop(ev: DragEvent) {
     }
   }
 
-  openQuickUploadForFiles(files)
+  openQuickUploadForFiles(files, captured)
 }
 
-function openQuickUploadForFiles(files: File[]) {
+function openQuickUploadForFiles(files: File[], captured: CapturedDropPayload | null = null) {
   if (activeMounts.value.length === 0) {
     emit(
       'notify',
@@ -246,14 +277,25 @@ function openQuickUploadForFiles(files: File[]) {
   }
 
   const firstMount = activeWritableMounts.value[0]
-  pendingFiles.value = files.map((f) => {
-    const maybeNative = (f as File & { path?: string }).path
-    return {
-      name: f.name,
-      size: f.size,
-      nativePath: typeof maybeNative === 'string' ? maybeNative : ''
-    }
-  })
+  pendingCaptured.value = captured
+  if (files.length > 0) {
+    pendingFiles.value = files.map((f) => {
+      const maybeNative = (f as File & { path?: string }).path
+      return {
+        name: f.name,
+        size: f.size,
+        nativePath: typeof maybeNative === 'string' ? maybeNative : ''
+      }
+    })
+  } else if (captured) {
+    pendingFiles.value = captured.sourceRoots.map((name) => ({
+      name,
+      size: 0,
+      nativePath: ''
+    }))
+  } else {
+    pendingFiles.value = []
+  }
   pickedOverridePaths.value = []
   uploadForm.accountId = firstMount.account_id
   uploadForm.targetVFSDir = firstMount.vfs_path
@@ -330,6 +372,44 @@ async function handleConfirmQuickUpload() {
     emit('notify', 'warn', '请选择具体的目标云端网盘目录')
     return
   }
+
+  // 标准 WebView2 / 浏览器拖入已同步捕获 FileSystemEntry 时，直接走本地实时上传队列，无需手动输入本地目录。
+  if (pendingCaptured.value && pickedOverridePaths.value.length === 0 && !allHaveNativePaths.value) {
+    const targetVFS = uploadForm.targetVFSDir.replace(/\/+$/, '') || '/'
+    const matchedMount = activeWritableMounts.value.find(
+      (m) => targetVFS === m.vfs_path || targetVFS.startsWith(`${m.vfs_path}/`)
+    )
+    const targetAccountId = matchedMount?.account_id || uploadForm.accountId
+    const targetDrive =
+      props.drives.find((d) => d.id === targetAccountId) ??
+      ({
+        id: targetAccountId,
+        name: matchedMount?.account_label || matchedMount?.driver || '目标网盘',
+        driver: matchedMount?.driver || '',
+        driver_title: matchedMount?.driver || '',
+        status: 'ok',
+        is_temp_share: false,
+        read_only: Boolean(matchedMount?.read_only)
+      } as DriveEntityDTO)
+    let relDir = '/'
+    if (matchedMount && targetVFS.length > matchedMount.vfs_path.length) {
+      relDir = targetVFS.slice(matchedMount.vfs_path.length)
+      if (!relDir.startsWith('/')) relDir = `/${relDir}`
+    }
+    const captured = pendingCaptured.value
+    pendingCaptured.value = null
+    showUploadSheet.value = false
+    const task = localUploads.enqueueCapturedUpload({
+      drive: targetDrive,
+      targetDir: relDir,
+      captured
+    })
+    if (task) {
+      emit('uploaded', Math.max(1, task.totalFiles || task.totalDirs))
+    }
+    return
+  }
+
   const localPaths = resolvedUploadLocalPaths.value
   if (localPaths.length === 0) {
     emit('notify', 'info', '请先选择拖入文件所在的本地文件夹以完成零拷贝路径绑定')
@@ -348,12 +428,27 @@ async function handleConfirmQuickUpload() {
       local_paths: localPaths,
       target_vfs_dir: uploadForm.targetVFSDir
     })
+    pendingCaptured.value = null
     showUploadSheet.value = false
-    emit(
-      'notify',
-      'success',
-      `已将 ${res.enqueued_count} 个文件加入上传队列（目标：${uploadForm.targetVFSDir}）`
-    )
+    if (res.enqueued_count === 0 && (res.created_dirs ?? 0) > 0) {
+      emit(
+        'notify',
+        'success',
+        `已在云端创建 ${res.created_dirs} 个目录（目标：${uploadForm.targetVFSDir}）`
+      )
+    } else if ((res.created_dirs ?? 0) > 0) {
+      emit(
+        'notify',
+        'success',
+        `已创建 ${res.created_dirs} 个目录并将 ${res.enqueued_count} 个文件加入上传队列（目标：${uploadForm.targetVFSDir}）`
+      )
+    } else {
+      emit(
+        'notify',
+        'success',
+        `已将 ${res.enqueued_count} 个文件加入上传队列（目标：${uploadForm.targetVFSDir}）`
+      )
+    }
     emit('uploaded', res.enqueued_count)
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '快速上传入队失败')
@@ -465,7 +560,7 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div v-if="!allHaveNativePaths">
+      <div v-if="!allHaveNativePaths && !pendingCaptured">
         <label class="rp-label" for="rp-drop-local-dir">
           源文件所在本地文件夹（WebView 安全沙箱需确认一次本地目录以启用零拷贝直传）
         </label>
@@ -493,6 +588,13 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <div v-else-if="pendingCaptured && !allHaveNativePaths" class="rp-hint">
+        {{
+          pendingCaptured.hasDirectory
+            ? `已捕获文件夹「${pendingCaptured.summaryName}」，确认后将立即创建传输任务并实时扫描上传全部子目录与文件。`
+            : `已捕获 ${pendingFiles.length} 个本地文件，确认后将立即创建传输任务并实时展示上传进度。`
+        }}
+      </div>
       <div>
         <label class="rp-label" for="rp-drop-mount-quick">快捷切换活跃挂载盘</label>
         <select

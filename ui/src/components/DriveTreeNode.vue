@@ -4,6 +4,11 @@ import { ChevronDown, ChevronRight, Folder, FolderOpen, RefreshCw } from 'lucide
 import type { DriveEntityDTO, DriveFileEntryDTO } from '../api/client'
 import { dirNodeKey, type DriveTreeController } from '../composables/useDriveTree'
 import { ROCKPAN_DRAG_MIME } from '../composables/useFileOperations'
+import {
+  captureDroppedItems,
+  hasLocalFileDrag,
+  useLocalUploadQueue
+} from '../composables/useLocalUploadQueue'
 import { normalizeRelPath, type WorkspaceLocation } from '../composables/useWorkspaceNavigation'
 import type { InternalDragPayload } from './RpVirtualFileList.vue'
 
@@ -33,10 +38,12 @@ const emit = defineEmits<{
   dropForbidden: [reason: string]
 }>()
 
+const localUploads = useLocalUploadQueue()
 const dragOver = ref(false)
 const dragForbidden = ref(false)
 
 const normPath = computed(() => normalizeRelPath(props.folder.path))
+const nodeSyncBadge = computed(() => localUploads.getTreeNodeSyncBadge(props.drive.id, normPath.value))
 const nodeKey = computed(() => dirNodeKey(props.drive.id, normPath.value))
 const expanded = computed(() => props.tree.isExpanded(nodeKey.value))
 const loading = computed(() => props.tree.isLoading(nodeKey.value))
@@ -105,19 +112,31 @@ function checkDropValidity(payload: InternalDragPayload | null): { allowed: bool
 }
 
 function handleDragOver(ev: DragEvent) {
-  if (!isInternalDrag(ev)) return
-  ev.preventDefault()
-  ev.stopPropagation()
-  const validity = checkDropValidity(props.internalDrag)
-  dragOver.value = true
-  dragForbidden.value = !validity.allowed
-  if (ev.dataTransfer) {
-    if (!validity.allowed) {
-      ev.dataTransfer.dropEffect = 'none'
-    } else {
-      const srcId = props.internalDrag?.driveId || ''
-      const willCopy = Boolean(ev.ctrlKey || (srcId && srcId !== props.drive.id))
-      ev.dataTransfer.dropEffect = willCopy ? 'copy' : 'move'
+  if (isInternalDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const validity = checkDropValidity(props.internalDrag)
+    dragOver.value = true
+    dragForbidden.value = !validity.allowed
+    if (ev.dataTransfer) {
+      if (!validity.allowed) {
+        ev.dataTransfer.dropEffect = 'none'
+      } else {
+        const srcId = props.internalDrag?.driveId || ''
+        const willCopy = Boolean(ev.ctrlKey || (srcId && srcId !== props.drive.id))
+        ev.dataTransfer.dropEffect = willCopy ? 'copy' : 'move'
+      }
+    }
+    return
+  }
+  if (hasLocalFileDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const validity = checkDropValidity(null)
+    dragOver.value = true
+    dragForbidden.value = !validity.allowed
+    if (ev.dataTransfer) {
+      ev.dataTransfer.dropEffect = validity.allowed ? 'copy' : 'none'
     }
   }
 }
@@ -131,26 +150,49 @@ function handleDragLeave(ev: DragEvent) {
 }
 
 function handleDrop(ev: DragEvent) {
-  if (!isInternalDrag(ev)) return
-  ev.preventDefault()
-  ev.stopPropagation()
-  dragOver.value = false
-  dragForbidden.value = false
+  if (isInternalDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    dragOver.value = false
+    dragForbidden.value = false
 
-  const payload = parseDragPayload(ev.dataTransfer)
-  const validity = checkDropValidity(payload)
-  if (!validity.allowed) {
-    emit('dropForbidden', validity.reason)
+    const payload = parseDragPayload(ev.dataTransfer)
+    const validity = checkDropValidity(payload)
+    if (!validity.allowed) {
+      emit('dropForbidden', validity.reason)
+      return
+    }
+    if (!payload || payload.paths.length === 0) return
+    emit('dropOnTarget', {
+      targetDrive: props.drive,
+      targetRelDir: normPath.value,
+      sourceDriveId: payload.driveId || '',
+      paths: payload.paths,
+      copy: Boolean(ev.ctrlKey || (payload.driveId && payload.driveId !== props.drive.id))
+    })
     return
   }
-  if (!payload || payload.paths.length === 0) return
-  emit('dropOnTarget', {
-    targetDrive: props.drive,
-    targetRelDir: normPath.value,
-    sourceDriveId: payload.driveId || '',
-    paths: payload.paths,
-    copy: Boolean(ev.ctrlKey || (payload.driveId && payload.driveId !== props.drive.id))
-  })
+  if (hasLocalFileDrag(ev) && ev.dataTransfer) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    dragOver.value = false
+    dragForbidden.value = false
+    const validity = checkDropValidity(null)
+    if (!validity.allowed) {
+      emit('dropForbidden', validity.reason)
+      return
+    }
+    const captured = captureDroppedItems(ev.dataTransfer)
+    if (!captured) {
+      emit('dropForbidden', '未能读取拖入的本地文件或文件夹，请重试')
+      return
+    }
+    localUploads.enqueueCapturedUpload({
+      drive: props.drive,
+      targetDir: normPath.value,
+      captured
+    })
+  }
 }
 </script>
 
@@ -189,6 +231,13 @@ function handleDrop(ev: DragEvent) {
         <FolderOpen v-if="isActive || expanded" :size="14" :stroke-width="1.7" class="rp-tree-node__icon" />
         <Folder v-else :size="14" :stroke-width="1.7" class="rp-tree-node__icon" />
         <span class="rp-tree-node__name">{{ folder.name }}</span>
+        <span
+          v-if="nodeSyncBadge"
+          class="rp-tree-node__sync-tag"
+          :class="`rp-tree-node__sync-tag--${nodeSyncBadge.kind}`"
+        >
+          {{ nodeSyncBadge.kind === 'failed' ? '异常' : '同步中' }}
+        </span>
       </button>
     </div>
 
@@ -362,6 +411,27 @@ function handleDrop(ev: DragEvent) {
   cursor: pointer;
   padding: 0;
   flex-shrink: 0;
+}
+
+.rp-tree-node__sync-tag {
+  padding: 0 0.3125rem;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rp-tree-node__sync-tag--scanning,
+.rp-tree-node__sync-tag--syncing {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
+.rp-tree-node__sync-tag--failed {
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
 }
 
 .rp-tree-node__spin {

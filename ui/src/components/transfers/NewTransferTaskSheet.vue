@@ -198,7 +198,7 @@ function openPicker(target: TaskPickerTarget) {
       pickerState.source = 'local'
       pickerState.mode = 'multi'
       pickerState.initialPath = localStorage.getItem('rockpan_last_up_dir') || ''
-      pickerState.title = '勾选待上传的本地文件或单层目录'
+      pickerState.title = '勾选待上传的本地文件或文件夹'
       pickerState.confirmLabel = '确认加入待上传列表'
       break
     case 'task-up-vfs-dir':
@@ -311,7 +311,17 @@ async function handleCreateTask() {
         target_vfs_dir: cleanVFS
       })
       emit('close')
-      emit('notify', 'success', `已批量加入 ${res.enqueued_count} 条分片上传任务`)
+      if (res.enqueued_count === 0 && (res.created_dirs ?? 0) > 0) {
+        emit('notify', 'success', `已创建 ${res.created_dirs} 个云端目录`)
+      } else if ((res.created_dirs ?? 0) > 0) {
+        emit(
+          'notify',
+          'success',
+          `已创建 ${res.created_dirs} 个目录并将 ${res.enqueued_count} 条上传任务加入队列`
+        )
+      } else {
+        emit('notify', 'success', `已批量加入 ${res.enqueued_count} 条分片上传任务`)
+      }
     } else {
       await api.createXferTask({
         account_id: taskForm.accountId,
@@ -342,7 +352,7 @@ async function handleCreateTask() {
         @change="handleTaskDirectionChange"
       >
         <option value="download">批量/断点下载（云端挂载文件 → 本地目录 .part 续传）</option>
-        <option value="upload">批量/分片上传（本地文件或单层目录 → 云端挂载目录）</option>
+        <option value="upload">批量/分片上传（本地文件或文件夹 → 云端挂载目录，支持多层子目录与空目录）</option>
       </select>
     </div>
 
@@ -438,7 +448,7 @@ async function handleCreateTask() {
 
     <template v-else>
       <div>
-        <label class="rp-label" for="tk-local-up">待上传的本地文件或单层目录</label>
+        <label class="rp-label" for="tk-local-up">待上传的本地文件或文件夹（支持多层子目录与空目录）</label>
         <div v-if="taskBatchPaths.length > 0" class="rp-picked-summary">
           <div class="rp-picked-summary__top">
             <span class="rp-picked-summary__count">

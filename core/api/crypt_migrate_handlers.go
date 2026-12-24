@@ -47,8 +47,16 @@ func ensureVFSDirChain(ctx context.Context, v *vfs.VFS, mountRoot, relDir string
 		if !errors.Is(err, errs.ErrNotFound) {
 			return err
 		}
-		if mkErr := v.MakeDir(ctx, curVFS); mkErr != nil && !errors.Is(mkErr, errs.ErrAlreadyExists) {
-			return mkErr
+		if mkErr := v.MakeDir(ctx, curVFS); mkErr != nil {
+			if stEnt, stErr := v.Stat(ctx, curVFS); stErr == nil {
+				if !stEnt.IsDir {
+					return errs.WrapWithDetail(errs.ErrNotDir, "crypt", "ensure_dir", "target_is_file", "目标路径已存在同名文件: "+curRel, nil)
+				}
+				continue
+			}
+			if !errors.Is(mkErr, errs.ErrAlreadyExists) {
+				return mkErr
+			}
 		}
 	}
 	return nil

@@ -427,9 +427,16 @@ export interface LocalFSListResponse {
 }
 
 export interface XferBatchResponse {
+  ok?: boolean
+  batch_id?: string
   tasks: XferTaskItem[]
   enqueued_count: number
+  created_dirs?: number
+  total_files?: number
+  total_dirs?: number
+  total_bytes?: number
   skipped_dirs: number
+  skipped_conflicts?: number
   target_local_dir?: string
 }
 
@@ -1597,11 +1604,24 @@ export const api = {
   driveMkdir(
     id: string,
     parentPath: string,
+    name: string,
+    opts?: { recursive?: boolean; ensureExisting?: boolean }
+  ): Promise<{
+    ok: boolean
+    already_exists?: boolean
+    path: string
     name: string
-  ): Promise<{ ok: boolean; path: string; name: string; pool_id?: string; target_account_id?: string }> {
+    pool_id?: string
+    target_account_id?: string
+  }> {
     return requestJSON(`/api/drives/${encodeURIComponent(id)}/mkdir`, {
       method: 'POST',
-      body: JSON.stringify({ parent_path: parentPath, name })
+      body: JSON.stringify({
+        parent_path: parentPath,
+        name,
+        recursive: opts?.recursive || undefined,
+        ensure_existing: opts?.ensureExisting || undefined
+      })
     })
   },
   driveCreateFile(
@@ -1630,15 +1650,104 @@ export const api = {
   },
   uploadDriveFile(
     id: string,
-    params: { dir: string; file: File; onConflict?: ConflictPolicy }
+    params: { dir: string; file: File; onConflict?: ConflictPolicy; ensureDir?: boolean }
   ): Promise<DriveUploadResponse> {
     const form = new FormData()
     form.append('dir', params.dir || '/')
     form.append('on_conflict', params.onConflict ?? 'ask')
+    if (params.ensureDir) {
+      form.append('ensure_dir', '1')
+    }
     form.append('file', params.file, params.file.name)
     return requestJSON<DriveUploadResponse>(`/api/drives/${encodeURIComponent(id)}/upload`, {
       method: 'POST',
       body: form
+    })
+  },
+  uploadDriveFileWithProgress(
+    id: string,
+    params: {
+      dir: string
+      file: File
+      onConflict?: ConflictPolicy
+      ensureDir?: boolean
+      signal?: AbortSignal
+      onProgress?: (loaded: number, total: number) => void
+    }
+  ): Promise<DriveUploadResponse> {
+    return new Promise((resolve, reject) => {
+      if (params.signal?.aborted) {
+        reject(new DOMException('Aborted', 'AbortError'))
+        return
+      }
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', `/api/drives/${encodeURIComponent(id)}/upload`, true)
+      xhr.withCredentials = true
+      xhr.setRequestHeader('X-RockPan-Client', 'webview')
+
+      const totalSize = Number.isFinite(params.file.size) && params.file.size >= 0 ? params.file.size : 0
+      const cleanup = () => {
+        if (params.signal) {
+          params.signal.removeEventListener('abort', onAbort)
+        }
+      }
+      const onAbort = () => {
+        try {
+          xhr.abort()
+        } catch {
+          // ignore
+        }
+        cleanup()
+        reject(new DOMException('Aborted', 'AbortError'))
+      }
+      if (params.signal) {
+        params.signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      xhr.upload.onprogress = (ev) => {
+        if (!params.onProgress) return
+        const denom = totalSize > 0 ? totalSize : ev.total > 0 ? ev.total : 0
+        const loaded = denom > 0 ? Math.max(0, Math.min(denom, ev.loaded)) : Math.max(0, ev.loaded)
+        params.onProgress(loaded, denom)
+      }
+
+      xhr.onerror = () => {
+        cleanup()
+        reject(new APIError('上传网络连接中断', 0, 'network_error'))
+      }
+      xhr.onabort = () => {
+        cleanup()
+        reject(new DOMException('Aborted', 'AbortError'))
+      }
+      xhr.onload = () => {
+        cleanup()
+        let payload: Record<string, unknown> = {}
+        try {
+          payload = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>
+        } catch {
+          payload = {}
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          params.onProgress?.(totalSize, totalSize)
+          resolve(payload as unknown as DriveUploadResponse)
+          return
+        }
+        const msg =
+          typeof payload.error === 'string' && payload.error
+            ? payload.error
+            : `上传请求失败 (${xhr.status})`
+        const code = typeof payload.code === 'string' ? payload.code : undefined
+        reject(new APIError(msg, xhr.status, code, payload))
+      }
+
+      const form = new FormData()
+      form.append('dir', params.dir || '/')
+      form.append('on_conflict', params.onConflict ?? 'ask')
+      if (params.ensureDir) {
+        form.append('ensure_dir', '1')
+      }
+      form.append('file', params.file, params.file.name)
+      xhr.send(form)
     })
   },
   async fetchDrivePreview(id: string, path: string): Promise<DrivePreviewResult> {

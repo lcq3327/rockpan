@@ -683,8 +683,10 @@ func (s *Server) handleDriveMkdir(w http.ResponseWriter, r *http.Request, driveI
 	defer cancel()
 
 	var req struct {
-		ParentPath string `json:"parent_path"`
-		Name       string `json:"name"`
+		ParentPath     string `json:"parent_path"`
+		Name           string `json:"name"`
+		Recursive      bool   `json:"recursive"`
+		EnsureExisting bool   `json:"ensure_existing"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "新建文件夹参数格式非法")
@@ -714,6 +716,34 @@ func (s *Server) handleDriveMkdir(w http.ResponseWriter, r *http.Request, driveI
 		}
 		targetVFS := stdpath.Join(fullTargetDir, winLeaf)
 		err := s.cfg.VFS.MakeDir(ctx, targetVFS)
+		if err != nil && req.EnsureExisting {
+			ent, stErr := s.cfg.VFS.Stat(ctx, targetVFS)
+			if stErr == nil {
+				if !ent.IsDir {
+					conflictErr := errors.New("目标路径已存在同名文件，无法创建文件夹")
+					s.RecordAuditEvent(target.Binding.AccountID, "unions", "union_mkdir", relTarget, time.Since(start), conflictErr, "pool="+pool.ID)
+					s.recordVFSOpLog(r.Context(), "", "mkdir", relTarget, targetVFS, conflictErr, false)
+					writeJSONError(w, http.StatusConflict, conflictErr.Error())
+					return
+				}
+				s.RecordAuditEvent(target.Binding.AccountID, "unions", "union_mkdir", relTarget, time.Since(start), nil, "pool="+pool.ID+",already_exists=1")
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":                true,
+					"already_exists":    true,
+					"pool_id":           pool.ID,
+					"target_account_id": target.Binding.AccountID,
+					"path":              relTarget,
+					"name":              winLeaf,
+				})
+				return
+			}
+			if errors.Is(err, errs.ErrAlreadyExists) {
+				s.RecordAuditEvent(target.Binding.AccountID, "unions", "union_mkdir", relTarget, time.Since(start), stErr, "pool="+pool.ID)
+				s.recordVFSOpLog(r.Context(), "", "mkdir", relTarget, targetVFS, stErr, false)
+				writeJSONError(w, errs.HTTPStatus(stErr), stErr.Error())
+				return
+			}
+		}
 		s.RecordAuditEvent(target.Binding.AccountID, "unions", "union_mkdir", relTarget, time.Since(start), err, "pool="+pool.ID)
 		s.recordVFSOpLog(r.Context(), "", "mkdir", relTarget, targetVFS, err, false)
 		if err != nil {
@@ -739,8 +769,42 @@ func (s *Server) handleDriveMkdir(w http.ResponseWriter, r *http.Request, driveI
 		writeJSONErrorWithCode(w, stCode, errCode, reason)
 		return
 	}
+	if req.Recursive && relDir != "/" {
+		if dirErr := ensureVFSDirChain(ctx, s.cfg.VFS, binding.Mount.VFSPath, relDir); dirErr != nil {
+			s.RecordAuditEvent(binding.Mount.AccountID, "drives", "drive_mkdir", relTarget, time.Since(start), dirErr, "")
+			s.recordVFSOpLog(r.Context(), "", "mkdir", relTarget, joinDriveVFSPath(binding.Mount.VFSPath, relTarget), dirErr, false)
+			writeJSONError(w, errs.HTTPStatus(dirErr), dirErr.Error())
+			return
+		}
+	}
 	targetVFS := stdpath.Join(joinDriveVFSPath(binding.Mount.VFSPath, relDir), winLeaf)
 	err = s.cfg.VFS.MakeDir(ctx, targetVFS)
+	if err != nil && req.EnsureExisting {
+		ent, stErr := s.cfg.VFS.Stat(ctx, targetVFS)
+		if stErr == nil {
+			if !ent.IsDir {
+				conflictErr := errors.New("目标路径已存在同名文件，无法创建文件夹")
+				s.RecordAuditEvent(binding.Mount.AccountID, "drives", "drive_mkdir", relTarget, time.Since(start), conflictErr, "")
+				s.recordVFSOpLog(r.Context(), "", "mkdir", relTarget, targetVFS, conflictErr, false)
+				writeJSONError(w, http.StatusConflict, conflictErr.Error())
+				return
+			}
+			s.RecordAuditEvent(binding.Mount.AccountID, "drives", "drive_mkdir", relTarget, time.Since(start), nil, "already_exists=1")
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":             true,
+				"already_exists": true,
+				"path":           relTarget,
+				"name":           winLeaf,
+			})
+			return
+		}
+		if errors.Is(err, errs.ErrAlreadyExists) {
+			s.RecordAuditEvent(binding.Mount.AccountID, "drives", "drive_mkdir", relTarget, time.Since(start), stErr, "")
+			s.recordVFSOpLog(r.Context(), "", "mkdir", relTarget, targetVFS, stErr, false)
+			writeJSONError(w, errs.HTTPStatus(stErr), stErr.Error())
+			return
+		}
+	}
 	s.RecordAuditEvent(binding.Mount.AccountID, "drives", "drive_mkdir", relTarget, time.Since(start), err, "")
 	s.recordVFSOpLog(r.Context(), "", "mkdir", relTarget, targetVFS, err, false)
 	if err != nil {

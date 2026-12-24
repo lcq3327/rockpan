@@ -28,6 +28,11 @@ import {
 } from '../api/client'
 import { driveNodeKey, type DriveTreeController } from '../composables/useDriveTree'
 import { ROCKPAN_DRAG_MIME } from '../composables/useFileOperations'
+import {
+  captureDroppedItems,
+  hasLocalFileDrag,
+  useLocalUploadQueue
+} from '../composables/useLocalUploadQueue'
 import { normalizeRelPath, type WorkspaceLocation } from '../composables/useWorkspaceNavigation'
 import DriveTreeNode, { type TreeDropTargetPayload } from './DriveTreeNode.vue'
 import type { InternalDragPayload } from './RpVirtualFileList.vue'
@@ -79,6 +84,7 @@ const emit = defineEmits<{
   dropForbidden: [reason: string]
 }>()
 
+const localUploads = useLocalUploadQueue()
 const dropDriveId = ref('')
 const dropDriveForbidden = ref(false)
 const dropFavKey = ref('')
@@ -213,20 +219,34 @@ function checkFavDropValidity(
 }
 
 function handleFavDragOver(item: QuickAccessItemDTO, ev: DragEvent) {
-  if (!item.is_dir || !isInternalDrag(ev)) return
-  ev.preventDefault()
-  ev.stopPropagation()
-  const key = favItemKey(item)
-  const check = checkFavDropValidity(item, props.internalDrag)
-  dropFavKey.value = key
-  dropFavForbidden.value = !check.allowed
-  if (ev.dataTransfer) {
-    if (!check.allowed) {
-      ev.dataTransfer.dropEffect = 'none'
-    } else {
-      const srcDriveId = props.internalDrag?.driveId || ''
-      const willCopy = Boolean(ev.ctrlKey || (srcDriveId && srcDriveId !== item.drive_id))
-      ev.dataTransfer.dropEffect = willCopy ? 'copy' : 'move'
+  if (!item.is_dir) return
+  if (isInternalDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const key = favItemKey(item)
+    const check = checkFavDropValidity(item, props.internalDrag)
+    dropFavKey.value = key
+    dropFavForbidden.value = !check.allowed
+    if (ev.dataTransfer) {
+      if (!check.allowed) {
+        ev.dataTransfer.dropEffect = 'none'
+      } else {
+        const srcDriveId = props.internalDrag?.driveId || ''
+        const willCopy = Boolean(ev.ctrlKey || (srcDriveId && srcDriveId !== item.drive_id))
+        ev.dataTransfer.dropEffect = willCopy ? 'copy' : 'move'
+      }
+    }
+    return
+  }
+  if (hasLocalFileDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const key = favItemKey(item)
+    const check = checkFavDropValidity(item, null)
+    dropFavKey.value = key
+    dropFavForbidden.value = !check.allowed
+    if (ev.dataTransfer) {
+      ev.dataTransfer.dropEffect = check.allowed ? 'copy' : 'none'
     }
   }
 }
@@ -242,26 +262,50 @@ function handleFavDragLeave(item: QuickAccessItemDTO, ev: DragEvent) {
 }
 
 function handleFavDrop(item: QuickAccessItemDTO, ev: DragEvent) {
-  if (!item.is_dir || !isInternalDrag(ev)) return
-  ev.preventDefault()
-  ev.stopPropagation()
-  dropFavKey.value = ''
-  dropFavForbidden.value = false
+  if (!item.is_dir) return
+  if (isInternalDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    dropFavKey.value = ''
+    dropFavForbidden.value = false
 
-  const payload = parseDragPayload(ev.dataTransfer)
-  const check = checkFavDropValidity(item, payload)
-  if (!check.allowed || !check.targetDrive) {
-    emit('dropForbidden', check.reason)
+    const payload = parseDragPayload(ev.dataTransfer)
+    const check = checkFavDropValidity(item, payload)
+    if (!check.allowed || !check.targetDrive) {
+      emit('dropForbidden', check.reason)
+      return
+    }
+    if (!payload || payload.paths.length === 0) return
+    emit('dropOnTreeTarget', {
+      targetDrive: check.targetDrive,
+      targetRelDir: normalizeRelPath(item.path),
+      sourceDriveId: payload.driveId || '',
+      paths: payload.paths,
+      copy: Boolean(ev.ctrlKey || (payload.driveId && payload.driveId !== check.targetDrive.id))
+    })
     return
   }
-  if (!payload || payload.paths.length === 0) return
-  emit('dropOnTreeTarget', {
-    targetDrive: check.targetDrive,
-    targetRelDir: normalizeRelPath(item.path),
-    sourceDriveId: payload.driveId || '',
-    paths: payload.paths,
-    copy: Boolean(ev.ctrlKey || (payload.driveId && payload.driveId !== check.targetDrive.id))
-  })
+  if (hasLocalFileDrag(ev) && ev.dataTransfer) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    dropFavKey.value = ''
+    dropFavForbidden.value = false
+    const check = checkFavDropValidity(item, null)
+    if (!check.allowed || !check.targetDrive) {
+      emit('dropForbidden', check.reason)
+      return
+    }
+    const captured = captureDroppedItems(ev.dataTransfer)
+    if (!captured) {
+      emit('dropForbidden', '未能读取拖入的本地文件或文件夹，请重试')
+      return
+    }
+    localUploads.enqueueCapturedUpload({
+      drive: check.targetDrive,
+      targetDir: normalizeRelPath(item.path),
+      captured
+    })
+  }
 }
 
 function handleWindowKeydown(ev: KeyboardEvent) {
@@ -309,19 +353,31 @@ function checkDriveDropValidity(drv: DriveEntityDTO): { allowed: boolean; reason
 }
 
 function handleDriveDragOver(drv: DriveEntityDTO, ev: DragEvent) {
-  if (!isInternalDrag(ev)) return
-  ev.preventDefault()
-  ev.stopPropagation()
-  const validity = checkDriveDropValidity(drv)
-  dropDriveId.value = drv.id
-  dropDriveForbidden.value = !validity.allowed
-  if (ev.dataTransfer) {
-    if (!validity.allowed) {
-      ev.dataTransfer.dropEffect = 'none'
-    } else {
-      const srcDriveId = props.internalDrag?.driveId || ''
-      const willCopy = Boolean(ev.ctrlKey || (srcDriveId && srcDriveId !== drv.id))
-      ev.dataTransfer.dropEffect = willCopy ? 'copy' : 'move'
+  if (isInternalDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const validity = checkDriveDropValidity(drv)
+    dropDriveId.value = drv.id
+    dropDriveForbidden.value = !validity.allowed
+    if (ev.dataTransfer) {
+      if (!validity.allowed) {
+        ev.dataTransfer.dropEffect = 'none'
+      } else {
+        const srcDriveId = props.internalDrag?.driveId || ''
+        const willCopy = Boolean(ev.ctrlKey || (srcDriveId && srcDriveId !== drv.id))
+        ev.dataTransfer.dropEffect = willCopy ? 'copy' : 'move'
+      }
+    }
+    return
+  }
+  if (hasLocalFileDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const validity = checkDriveDropValidity(drv)
+    dropDriveId.value = drv.id
+    dropDriveForbidden.value = !validity.allowed
+    if (ev.dataTransfer) {
+      ev.dataTransfer.dropEffect = validity.allowed ? 'copy' : 'none'
     }
   }
 }
@@ -336,26 +392,49 @@ function handleDriveDragLeave(drv: DriveEntityDTO, ev: DragEvent) {
 }
 
 function handleDriveDrop(drv: DriveEntityDTO, ev: DragEvent) {
-  if (!isInternalDrag(ev)) return
-  ev.preventDefault()
-  ev.stopPropagation()
-  dropDriveId.value = ''
-  dropDriveForbidden.value = false
+  if (isInternalDrag(ev)) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    dropDriveId.value = ''
+    dropDriveForbidden.value = false
 
-  const validity = checkDriveDropValidity(drv)
-  if (!validity.allowed) {
-    emit('dropForbidden', validity.reason)
+    const validity = checkDriveDropValidity(drv)
+    if (!validity.allowed) {
+      emit('dropForbidden', validity.reason)
+      return
+    }
+    const payload = parseDragPayload(ev.dataTransfer)
+    if (!payload || payload.paths.length === 0) return
+    emit('dropOnTreeTarget', {
+      targetDrive: drv,
+      targetRelDir: '/',
+      sourceDriveId: payload.driveId || '',
+      paths: payload.paths,
+      copy: Boolean(ev.ctrlKey || (payload.driveId && payload.driveId !== drv.id))
+    })
     return
   }
-  const payload = parseDragPayload(ev.dataTransfer)
-  if (!payload || payload.paths.length === 0) return
-  emit('dropOnTreeTarget', {
-    targetDrive: drv,
-    targetRelDir: '/',
-    sourceDriveId: payload.driveId || '',
-    paths: payload.paths,
-    copy: Boolean(ev.ctrlKey || (payload.driveId && payload.driveId !== drv.id))
-  })
+  if (hasLocalFileDrag(ev) && ev.dataTransfer) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    dropDriveId.value = ''
+    dropDriveForbidden.value = false
+    const validity = checkDriveDropValidity(drv)
+    if (!validity.allowed) {
+      emit('dropForbidden', validity.reason)
+      return
+    }
+    const captured = captureDroppedItems(ev.dataTransfer)
+    if (!captured) {
+      emit('dropForbidden', '未能读取拖入的本地文件或文件夹，请重试')
+      return
+    }
+    localUploads.enqueueCapturedUpload({
+      drive: drv,
+      targetDir: '/',
+      captured
+    })
+  }
 }
 
 function openStoragePoolsSheet() {
@@ -588,6 +667,13 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
                 />
                 <template v-if="drawerMode || !collapsed">
                   <span class="rp-sidebar__drive-name">{{ drv.name || drv.driver_title }}</span>
+                  <span
+                    v-if="localUploads.getDriveSyncBadge(drv.id)"
+                    class="rp-sidebar__sync-tag"
+                    :class="`rp-sidebar__sync-tag--${localUploads.getDriveSyncBadge(drv.id)!.kind}`"
+                  >
+                    {{ localUploads.getDriveSyncBadge(drv.id)!.kind === 'failed' ? '异常' : '同步中' }}
+                  </span>
                   <span
                     v-if="drv.letter && drv.mounted"
                     class="rp-sidebar__letter rp-tabular"
@@ -1551,6 +1637,27 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
 .rp-sidebar__util-btn--active {
   background-color: var(--color-bg-active);
   color: var(--color-accent-text);
+}
+
+.rp-sidebar__sync-tag {
+  padding: 0 0.3125rem;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rp-sidebar__sync-tag--scanning,
+.rp-sidebar__sync-tag--syncing {
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
+
+.rp-sidebar__sync-tag--failed {
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
 }
 
 .rp-sidebar__spin {

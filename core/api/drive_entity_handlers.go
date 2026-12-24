@@ -1547,6 +1547,7 @@ func (s *Server) handleUploadDriveFile(w http.ResponseWriter, r *http.Request, d
 
 	rawDir := strings.TrimSpace(r.URL.Query().Get("dir"))
 	rawPolicy := strings.TrimSpace(r.URL.Query().Get("on_conflict"))
+	rawEnsureDir := strings.TrimSpace(r.URL.Query().Get("ensure_dir"))
 
 	for partCount := 0; partCount < 16; partCount++ {
 		part, pErr := mr.NextPart()
@@ -1572,6 +1573,13 @@ func (s *Server) handleUploadDriveFile(w http.ResponseWriter, r *http.Request, d
 			_ = part.Close()
 			if rawPolicy == "" {
 				rawPolicy = strings.TrimSpace(string(b))
+			}
+			continue
+		case formName == "ensure_dir":
+			b, _ := io.ReadAll(io.LimitReader(part, 16))
+			_ = part.Close()
+			if rawEnsureDir == "" {
+				rawEnsureDir = strings.TrimSpace(string(b))
 			}
 			continue
 		case formName != "file" && part.FileName() == "":
@@ -1600,7 +1608,15 @@ func (s *Server) handleUploadDriveFile(w http.ResponseWriter, r *http.Request, d
 		winLeaf := vfs.ToWindowsName(leaf)
 
 		fullVFSDir := joinDriveVFSPath(binding.Mount.VFSPath, relDir)
+		ensureDir := rawEnsureDir == "1" || strings.EqualFold(rawEnsureDir, "true")
 		if relDir != "/" {
+			if ensureDir {
+				if dirErr := ensureVFSDirChain(metaCtx, s.cfg.VFS, binding.Mount.VFSPath, relDir); dirErr != nil {
+					_ = part.Close()
+					writeJSONError(w, errs.HTTPStatus(dirErr), dirErr.Error())
+					return
+				}
+			}
 			dirEnt, stErr := s.cfg.VFS.Stat(metaCtx, fullVFSDir)
 			if stErr != nil {
 				_ = part.Close()

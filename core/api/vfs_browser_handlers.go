@@ -18,6 +18,7 @@ import (
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vfs"
+	"github.com/lcq3327/rockpan/core/xfer"
 )
 
 const (
@@ -30,6 +31,8 @@ const (
 	conflictSkip      = "skip"
 	conflictRename    = "rename"
 )
+
+var errBatchResponseWritten = errors.New("batch response already written")
 
 // BrowserBreadcrumb 表示云端或本地路径面包屑节点。
 type BrowserBreadcrumb struct {
@@ -429,7 +432,14 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	const maxBatchTasks = 500
-	var enqueued []store.XferTask
+	const maxBatchUploadFiles = 2000
+	const maxBatchUploadDepth = 64
+	enqueued := []store.XferTask{}
+	batchID := ""
+	createdDirs := 0
+	totalDirs := 0
+	totalFiles := 0
+	var totalBytes int64
 	skippedDirs := 0
 	skippedConflicts := 0
 	resolvedLocalDir := ""
@@ -556,9 +566,72 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 		if accID == "" {
 			accID = binding.Mount.AccountID
 		}
+		if suf, rErr := randomHex(6); rErr == nil {
+			batchID = "ub-" + suf
+		} else {
+			batchID = fmt.Sprintf("ub-%d", time.Now().UnixNano())
+		}
+
+		ensureUploadDir := func(dirVFS string) error {
+			if mkErr := s.cfg.VFS.MakeDir(ctx, dirVFS); mkErr != nil {
+				if errors.Is(mkErr, errs.ErrAlreadyExists) {
+					ent, stErr := s.cfg.VFS.Stat(ctx, dirVFS)
+					if stErr != nil {
+						return stErr
+					}
+					if !ent.IsDir {
+						return errs.WrapWithDetail(errs.ErrNotDir, "xfer", "batch_upload", "target_is_file", "目标同名路径已存在文件，无法创建文件夹", nil)
+					}
+					return nil
+				}
+				// 部分驱动在目录已存在时可能返回泛化错误，复查 Stat 确为目录则幂等放行。
+				if ent, checkErr := s.cfg.VFS.Stat(ctx, dirVFS); checkErr == nil {
+					if !ent.IsDir {
+						return errs.WrapWithDetail(errs.ErrNotDir, "xfer", "batch_upload", "target_is_file", "目标同名路径已存在文件，无法创建文件夹", nil)
+					}
+					return nil
+				}
+				return mkErr
+			}
+			createdDirs++
+			return nil
+		}
+
+		enqueueUploadFile := func(localFilePath string, fileSize int64, dstVFSDir string, leafName string) error {
+			if len(enqueued) >= maxBatchUploadFiles {
+				return nil
+			}
+			winLeaf := vfs.ToWindowsName(leafName)
+			_, dstVFS, skip, suggested, cErr := resolveVFSConflict(ctx, s.cfg.VFS, dstVFSDir, winLeaf, conflictPolicy)
+			if errors.Is(cErr, errs.ErrConflict) {
+				writeConflictJSON(w, dstVFS, suggested)
+				return errBatchResponseWritten
+			}
+			if cErr != nil {
+				return cErr
+			}
+			if skip {
+				skippedConflicts++
+				return nil
+			}
+			t, enqErr := s.cfg.Xfer.EnqueueWithOptions(ctx, xfer.EnqueueOptions{
+				AccountID: accID,
+				Direction: "upload",
+				LocalPath: localFilePath,
+				VFSPath:   dstVFS,
+				BatchID:   batchID,
+			})
+			if enqErr != nil {
+				return enqErr
+			}
+			enqueued = append(enqueued, t)
+			totalFiles++
+			totalBytes += fileSize
+			return nil
+		}
 
 		for _, rawLP := range req.LocalPaths {
-			if len(enqueued) >= maxBatchTasks {
+			if len(enqueued) >= maxBatchUploadFiles {
 				break
 			}
 			cleanLP, code, errMsg := validateAndCleanLocalPath(rawLP)
@@ -576,84 +649,80 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if !fi.IsDir() {
-				leaf := vfs.ToWindowsName(filepath.Base(cleanLP))
-				_, dstVFS, skip, suggested, cErr := resolveVFSConflict(ctx, s.cfg.VFS, cleanTargetVFS, leaf, conflictPolicy)
-				if errors.Is(cErr, errs.ErrConflict) {
-					writeConflictJSON(w, dstVFS, suggested)
+				if err := enqueueUploadFile(cleanLP, fi.Size(), cleanTargetVFS, filepath.Base(cleanLP)); err != nil {
+					if errors.Is(err, errBatchResponseWritten) {
+						return
+					}
+					writeJSONError(w, errs.HTTPStatus(err), err.Error())
 					return
 				}
-				if cErr != nil {
-					writeJSONError(w, errs.HTTPStatus(cErr), cErr.Error())
-					return
-				}
-				if skip {
-					skippedConflicts++
-					continue
-				}
-				t, enqErr := s.cfg.Xfer.Enqueue(ctx, accID, "upload", cleanLP, dstVFS)
-				if enqErr != nil {
-					writeJSONError(w, errs.HTTPStatus(enqErr), enqErr.Error())
-					return
-				}
-				enqueued = append(enqueued, t)
 				continue
 			}
 
-			// 单层本地目录展开上传：确保远端同名子目录存在，并将直接子文件入队。
-			dirEntries, rdErr := os.ReadDir(cleanLP)
-			if rdErr != nil {
-				writeJSONError(w, http.StatusForbidden, "无法读取待上传本地目录")
-				return
+			// 递归遍历本地目录（含多层子目录与空目录，跳过符号链接及敏感系统文件）。
+			type walkNode struct {
+				localDir string
+				vfsDir   string
+				depth    int
 			}
-			subVFSDir := stdpath.Join(cleanTargetVFS, vfs.ToWindowsName(filepath.Base(cleanLP)))
-			if mkErr := s.cfg.VFS.MakeDir(ctx, subVFSDir); mkErr != nil && !errors.Is(mkErr, errs.ErrAlreadyExists) {
-				// 若目标子目录已存在则忽略，其余权限/只读错误直接回传。
-				if _, checkErr := s.cfg.VFS.Stat(ctx, subVFSDir); checkErr != nil {
-					writeJSONError(w, errs.HTTPStatus(mkErr), mkErr.Error())
+			rootVFSDir := stdpath.Join(cleanTargetVFS, vfs.ToWindowsName(filepath.Base(cleanLP)))
+			queue := []walkNode{{localDir: cleanLP, vfsDir: rootVFSDir, depth: 0}}
+			for len(queue) > 0 {
+				cur := queue[0]
+				queue = queue[1:]
+				if cur.depth > maxBatchUploadDepth {
+					writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("本地目录嵌套层级超过 %d 层上限", maxBatchUploadDepth))
 					return
 				}
-			}
-			for _, de := range dirEntries {
-				if len(enqueued) >= maxBatchTasks {
-					break
-				}
-				childPath := filepath.Join(cleanLP, de.Name())
-				if isSensitiveRockPanEntry(de.Name(), childPath) {
-					continue
-				}
-				if de.IsDir() {
-					skippedDirs++
-					continue
-				}
-				if de.Type()&os.ModeSymlink != 0 {
-					continue
-				}
-				leaf := vfs.ToWindowsName(de.Name())
-				_, dstVFS, skip, suggested, cErr := resolveVFSConflict(ctx, s.cfg.VFS, subVFSDir, leaf, conflictPolicy)
-				if errors.Is(cErr, errs.ErrConflict) {
-					writeConflictJSON(w, dstVFS, suggested)
+				if err := ensureUploadDir(cur.vfsDir); err != nil {
+					writeJSONError(w, errs.HTTPStatus(err), err.Error())
 					return
 				}
-				if cErr != nil {
-					writeJSONError(w, errs.HTTPStatus(cErr), cErr.Error())
+				totalDirs++
+
+				dirEntries, rdErr := os.ReadDir(cur.localDir)
+				if rdErr != nil {
+					writeJSONError(w, http.StatusForbidden, "无法读取待上传本地目录")
 					return
 				}
-				if skip {
-					skippedConflicts++
-					continue
+				for _, de := range dirEntries {
+					childPath := filepath.Join(cur.localDir, de.Name())
+					if isSensitiveRockPanEntry(de.Name(), childPath) {
+						continue
+					}
+					if de.Type()&os.ModeSymlink != 0 {
+						continue
+					}
+					if de.IsDir() {
+						childVFSDir := stdpath.Join(cur.vfsDir, vfs.ToWindowsName(de.Name()))
+						queue = append(queue, walkNode{
+							localDir: childPath,
+							vfsDir:   childVFSDir,
+							depth:    cur.depth + 1,
+						})
+						continue
+					}
+					if len(enqueued) >= maxBatchUploadFiles {
+						continue
+					}
+					var fSize int64
+					if info, iErr := de.Info(); iErr == nil {
+						fSize = info.Size()
+					}
+					if err := enqueueUploadFile(childPath, fSize, cur.vfsDir, de.Name()); err != nil {
+						if errors.Is(err, errBatchResponseWritten) {
+							return
+						}
+						writeJSONError(w, errs.HTTPStatus(err), err.Error())
+						return
+					}
 				}
-				t, enqErr := s.cfg.Xfer.Enqueue(ctx, accID, "upload", childPath, dstVFS)
-				if enqErr != nil {
-					writeJSONError(w, errs.HTTPStatus(enqErr), enqErr.Error())
-					return
-				}
-				enqueued = append(enqueued, t)
 			}
 		}
 	}
 
-	if len(enqueued) == 0 && skippedConflicts == 0 {
-		writeJSONError(w, http.StatusBadRequest, "所选条目中没有可传输的文件（子目录为空或仅含嵌套文件夹）")
+	if len(enqueued) == 0 && skippedConflicts == 0 && createdDirs == 0 {
+		writeJSONError(w, http.StatusBadRequest, "所选条目中没有可传输的文件或可新建的目录")
 		return
 	}
 
@@ -662,10 +731,18 @@ func (s *Server) handleCreateXferBatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{
+		"ok":                true,
 		"tasks":             enqueued,
 		"enqueued_count":    len(enqueued),
+		"created_dirs":      createdDirs,
+		"total_files":       totalFiles,
+		"total_dirs":        totalDirs,
+		"total_bytes":       totalBytes,
 		"skipped_dirs":      skippedDirs,
 		"skipped_conflicts": skippedConflicts,
+	}
+	if batchID != "" {
+		resp["batch_id"] = batchID
 	}
 	if resolvedLocalDir != "" {
 		resp["target_local_dir"] = resolvedLocalDir

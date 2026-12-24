@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
+  AlertTriangle,
   ArrowUpDown,
   Calendar,
   Cast,
@@ -58,6 +59,12 @@ import {
   useFileOperations,
   type CloudClipboardState
 } from '../../composables/useFileOperations'
+import {
+  captureDroppedItems,
+  computeLocalUploadPercent,
+  hasLocalFileDrag,
+  useLocalUploadQueue
+} from '../../composables/useLocalUploadQueue'
 import {
   downloadPathState,
   loadDownloadPathSettings,
@@ -275,10 +282,36 @@ const statusbarAriaLabel = computed(() =>
   props.isSplit ? (props.paneId === 'left' ? '左栏目录状态信息' : '右栏目录状态信息') : '目录状态信息'
 )
 
+const localUploads = useLocalUploadQueue()
+let unsubscribeLocalDirty: (() => void) | null = null
+
+const dirSyncBadges = computed(() =>
+  activeDrive.value
+    ? localUploads.getSyncBadgesForDir(activeDrive.value.id, currentPath.value)
+    : {}
+)
+
+const mergedEntries = computed<DriveFileEntryDTO[]>(() => {
+  const drv = activeDrive.value
+  if (!drv) return rawEntries.value
+  const existingPaths = new Set(rawEntries.value.map((e) => normalizeRelPath(e.path)))
+  const synth = localUploads.getSyntheticEntriesForDir(drv.id, currentPath.value, existingPaths)
+  if (synth.length === 0) return rawEntries.value
+  const synthDirs = synth.filter((e) => e.is_dir)
+  const synthFiles = synth.filter((e) => !e.is_dir)
+  return [...synthDirs, ...rawEntries.value, ...synthFiles]
+})
+
+const rawEntryPathSet = computed(() => new Set(rawEntries.value.map((e) => normalizeRelPath(e.path))))
+
+const paneActiveUploads = computed(() =>
+  activeDrive.value ? localUploads.getActiveTasksForDrive(activeDrive.value.id) : []
+)
+
 const filteredEntries = computed(() => {
   const q = filterQuery.value.trim().toLowerCase()
-  if (!q) return rawEntries.value
-  return rawEntries.value.filter((ent) => ent.name.toLowerCase().includes(q))
+  if (!q) return mergedEntries.value
+  return mergedEntries.value.filter((ent) => ent.name.toLowerCase().includes(q))
 })
 
 const sel = useFileSelection({
@@ -954,17 +987,20 @@ watch(
   }
 )
 
-async function fetchDirectory(targetPath: string) {
+async function fetchDirectory(targetPath: string, opts?: { silent?: boolean }) {
   const drv = activeDrive.value
   if (!drv) return
+  const silent = Boolean(opts?.silent)
 
   const seq = ++dirFetchSeq
-  loadingFiles.value = true
-  filesError.value = ''
-  sel.selectedPaths.value = []
-  topBarRef.value?.cancelAddressEdit()
-  if (props.isFocused) {
-    emit('selectFile', null)
+  if (!silent) {
+    loadingFiles.value = true
+    filesError.value = ''
+    sel.selectedPaths.value = []
+    topBarRef.value?.cancelAddressEdit()
+    if (props.isFocused) {
+      emit('selectFile', null)
+    }
   }
 
   try {
@@ -985,9 +1021,15 @@ async function fetchDirectory(targetPath: string) {
     breadcrumbs.value = res.breadcrumbs ?? [{ label: activeMountRoot.value.label, path: '/' }]
     rawEntries.value = res.entries ?? []
     allowDelete.value = Boolean(res.allow_delete)
+    filesError.value = ''
+
+    if (silent && sel.selectedPaths.value.length > 0) {
+      const validPaths = new Set(mergedEntries.value.map((e) => e.path))
+      sel.selectedPaths.value = sel.selectedPaths.value.filter((p) => validPaths.has(p))
+    }
 
     const normDir = normalizeRelPath(targetPath)
-    if (normDir !== '/') {
+    if (!silent && normDir !== '/') {
       const recKey = `${drv.id}::${normDir}`
       if (recKey !== lastRecordedDirKey) {
         lastRecordedDirKey = recKey
@@ -1005,6 +1047,7 @@ async function fetchDirectory(targetPath: string) {
 
     const pending = pendingSearchJump.value
     if (
+      !silent &&
       pending &&
       pending.driveId === drv.id &&
       normalizeRelPath(pending.dir) === normalizeRelPath(targetPath)
@@ -1018,12 +1061,21 @@ async function fetchDirectory(targetPath: string) {
         }
       }
     }
-    virtualListRef.value?.scrollToTop()
+    if (!silent) {
+      virtualListRef.value?.scrollToTop()
+    }
   } catch (err) {
     if (seq !== dirFetchSeq) return
-    filesError.value = err instanceof Error ? err.message : '读取云端目录失败'
+    if (localUploads.isPathActivelySyncing(drv.id, targetPath)) {
+      rawEntries.value = []
+      filesError.value = ''
+      return
+    }
+    if (!silent) {
+      filesError.value = err instanceof Error ? err.message : '读取云端目录失败'
+    }
   } finally {
-    if (seq === dirFetchSeq) {
+    if (!silent && seq === dirFetchSeq) {
       loadingFiles.value = false
     }
   }
@@ -1088,6 +1140,13 @@ function handleRefresh() {
   }
 }
 
+function isSyntheticSyncingEntry(entry: DriveFileEntryDTO): boolean {
+  const norm = normalizeRelPath(entry.path)
+  if (rawEntryPathSet.value.has(norm)) return false
+  const badge = dirSyncBadges.value[norm]
+  return Boolean(badge && (badge.kind === 'scanning' || badge.kind === 'syncing'))
+}
+
 function handleEntryOpen(entry: DriveFileEntryDTO) {
   if (!activeDrive.value) return
   if (entry.is_dir) {
@@ -1103,6 +1162,10 @@ function handleEntryOpen(entry: DriveFileEntryDTO) {
 
 function openPreviewForEntry(entry: DriveFileEntryDTO) {
   if (entry.is_dir) return
+  if (isSyntheticSyncingEntry(entry)) {
+    emit('notify', 'info', `「${entry.name}」正在同步上传中，完成后即可预览或下载`)
+    return
+  }
   if (activeDrive.value) {
     void props.quickAccess.recordVisit({
       drive_id: activeDrive.value.id,
@@ -1326,18 +1389,16 @@ function triggerFileUploadInput() {
   fileInputEl.value?.click()
 }
 
-async function handleFileInputPicked(ev: Event) {
+function handleFileInputPicked(ev: Event) {
   const input = ev.target as HTMLInputElement
   const files = Array.from(input.files || [])
   input.value = ''
-  if (files.length === 0) return
-  await ops.executeUploadQueue(
-    files.map((file) => ({ relDir: currentPath.value, file })),
-    []
-  )
-  if (activeDrive.value) {
-    emit('driveMutated', activeDrive.value.id)
-  }
+  if (files.length === 0 || !activeDrive.value) return
+  localUploads.enqueuePickedFiles({
+    drive: activeDrive.value,
+    targetDir: currentPath.value,
+    files
+  })
 }
 
 function resolvePaneInternalMode(
@@ -1416,9 +1477,13 @@ function handlePaneDragOverCapture(ev: DragEvent) {
 function handleDragEnter(ev: DragEvent) {
   if (props.tab.location.kind !== 'drive' || !activeDrive.value) return
   if (ops.isInternalDragEvent(ev) || !canUpload.value) return
-  if (ev.dataTransfer?.types?.includes('Files')) {
+  if (hasLocalFileDrag(ev)) {
     ev.preventDefault()
-    workspaceDragDepth.value += 1
+    ev.stopPropagation()
+    const target = ev.target as HTMLElement | null
+    if (!target?.closest('[data-is-dir="true"]')) {
+      workspaceDragDepth.value += 1
+    }
   }
 }
 
@@ -1442,9 +1507,14 @@ function handleDragOver(ev: DragEvent) {
     }
     return
   }
-  if (!canUpload.value) return
-  if (ev.dataTransfer?.types?.includes('Files')) {
+  if (hasLocalFileDrag(ev)) {
     ev.preventDefault()
+    ev.stopPropagation()
+    if (!canUpload.value) {
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'none'
+      return
+    }
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy'
   }
 }
 
@@ -1456,6 +1526,28 @@ function handleDragLeave(ev: DragEvent) {
   internalDropReason.value = ''
   if (props.tab.location.kind !== 'drive' || ops.isInternalDragEvent(ev)) return
   workspaceDragDepth.value = Math.max(0, workspaceDragDepth.value - 1)
+}
+
+function handleLocalDropOnFolder(payload: {
+  targetFolder: DriveFileEntryDTO
+  dataTransfer: DataTransfer
+}) {
+  workspaceDragDepth.value = 0
+  if (!activeDrive.value) return
+  if (!canUpload.value) {
+    emit('notify', 'warn', disabledReasonFor('upload'))
+    return
+  }
+  const captured = captureDroppedItems(payload.dataTransfer)
+  if (!captured) {
+    emit('notify', 'warn', '未能读取拖入的本地文件或文件夹，请重试')
+    return
+  }
+  localUploads.enqueueCapturedUpload({
+    drive: activeDrive.value,
+    targetDir: payload.targetFolder.path,
+    captured
+  })
 }
 
 async function handleWorkspaceDrop(ev: DragEvent) {
@@ -1488,20 +1580,24 @@ async function handleWorkspaceDrop(ev: DragEvent) {
   }
 
   workspaceDragDepth.value = 0
+  const dt = ev.dataTransfer
+  if (!dt) return
+  ev.preventDefault()
+  ev.stopPropagation()
   if (!canUpload.value) {
     emit('notify', 'warn', disabledReasonFor('upload'))
     return
   }
-  const dt = ev.dataTransfer
-  if (!dt) return
-  ev.preventDefault()
-  const collected = await ops.collectDroppedLocalFiles(dt, currentPath.value)
-  if (collected.uploads.length > 0) {
-    await ops.executeUploadQueue(collected.uploads, collected.dirsToCreate)
-    if (activeDrive.value) {
-      emit('driveMutated', activeDrive.value.id)
-    }
+  const captured = captureDroppedItems(dt)
+  if (!captured) {
+    emit('notify', 'warn', '未能读取拖入的本地文件或文件夹，请重试')
+    return
   }
+  localUploads.enqueueCapturedUpload({
+    drive: activeDrive.value,
+    targetDir: currentPath.value,
+    captured
+  })
 }
 
 async function handleMenuAction(action: ContextMenuAction, entry: DriveFileEntryDTO | null) {
@@ -2093,12 +2189,25 @@ onMounted(() => {
   window.addEventListener('keydown', handlePaneKeydown)
   window.addEventListener('rockpan:back', handlePaneAndroidBack)
   window.addEventListener('rockpan:dlna-cast', handleDlnaCastEvent)
+  unsubscribeLocalDirty = localUploads.subscribeDriveDirDirty((driveId, affectedDirs) => {
+    if (props.tab.location.kind !== 'drive' || activeDrive.value?.id !== driveId) return
+    const cur = currentPath.value
+    const hit = affectedDirs.some((d) => {
+      const normD = normalizeRelPath(d)
+      return normD === cur || parentRelPath(normD) === cur
+    })
+    if (hit) {
+      void fetchDirectory(cur, { silent: true })
+    }
+  })
 })
 onUnmounted(() => {
   emit('mobileSelectionChange', false)
   window.removeEventListener('keydown', handlePaneKeydown)
   window.removeEventListener('rockpan:back', handlePaneAndroidBack)
   window.removeEventListener('rockpan:dlna-cast', handleDlnaCastEvent)
+  unsubscribeLocalDirty?.()
+  unsubscribeLocalDirty = null
 })
 </script>
 
@@ -2320,14 +2429,95 @@ onUnmounted(() => {
         @change="handleFileInputPicked"
       />
 
-      <div v-if="ops.uploadProgress.active" class="rp-dw__upload-bar" role="status" aria-live="polite">
-        <span>正在上传「{{ ops.uploadProgress.currentName }}」</span>
-        <span class="rp-tabular">{{ ops.uploadProgress.done }} / {{ ops.uploadProgress.total }}</span>
+      <div
+        v-for="up in paneActiveUploads"
+        :key="up.id"
+        class="rp-dw__upload-bar"
+        :class="`rp-dw__upload-bar--${up.status}`"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="rp-dw__upload-main">
+          <div class="rp-dw__upload-head">
+            <span class="rp-dw__upload-badge">
+              <AlertTriangle
+                v-if="up.status === 'failed' || up.status === 'partial_failed'"
+                :size="12"
+                :stroke-width="2"
+              />
+              <RefreshCw
+                v-else-if="up.status === 'scanning' || up.status === 'uploading'"
+                :size="12"
+                :stroke-width="2"
+                class="rp-dw__spin"
+              />
+              <span>{{
+                up.status === 'scanning'
+                  ? '扫描中'
+                  : up.status === 'paused'
+                    ? '已暂停'
+                    : '同步中'
+              }}</span>
+            </span>
+            <strong class="rp-dw__upload-title">{{ up.sourceName }}</strong>
+            <span class="rp-dw__upload-meta rp-tabular">
+              {{ up.totalFiles }} 个文件 · {{ up.totalDirs }} 个目录
+              <template v-if="up.totalBytes > 0"> · {{ formatByteSize(up.totalBytes) }}</template>
+              · {{ computeLocalUploadPercent(up) }}%
+            </span>
+          </div>
+          <div class="rp-dw__upload-sub">
+            <span>{{ up.stageText }}</span>
+            <span v-if="up.currentFile" class="rp-dw__upload-cur">当前：{{ up.currentFile }}</span>
+          </div>
+          <div class="rp-dw__upload-track" aria-hidden="true">
+            <div
+              class="rp-dw__upload-fill"
+              :class="{ 'rp-dw__upload-fill--indeterminate': up.status === 'scanning' }"
+              :style="{
+                width: up.status === 'scanning' ? '35%' : `${computeLocalUploadPercent(up)}%`
+              }"
+            />
+          </div>
+        </div>
+        <div class="rp-dw__upload-actions">
+          <button
+            type="button"
+            class="rp-dw__upload-btn"
+            @click="emit('navigateTransfers')"
+          >
+            查看传输列表
+          </button>
+          <button
+            v-if="up.status === 'scanning' || up.status === 'uploading'"
+            type="button"
+            class="rp-dw__upload-btn"
+            @click="localUploads.pauseTask(up.id)"
+          >
+            暂停
+          </button>
+          <button
+            v-else-if="up.status === 'paused'"
+            type="button"
+            class="rp-dw__upload-btn"
+            @click="localUploads.resumeTask(up.id)"
+          >
+            继续
+          </button>
+          <button
+            type="button"
+            class="rp-dw__upload-btn rp-dw__upload-btn--ghost"
+            @click="localUploads.cancelTask(up.id)"
+          >
+            取消
+          </button>
+        </div>
       </div>
 
       <RpVirtualFileList
         ref="virtualListRef"
         :entries="filteredEntries"
+        :sync-badges="dirSyncBadges"
         :view-mode="viewMode"
         :selected-paths="sel.selectedPaths.value"
         :drive-id="activeDrive.id"
@@ -2377,6 +2567,7 @@ onUnmounted(() => {
           }
         "
         @drop-on-folder="handleDropOnFolder"
+        @drop-local-on-folder="handleLocalDropOnFolder"
         @drop-forbidden="(msg) => emit('notify', 'warn', msg)"
         @retry="fetchDirectory(currentPath)"
         @clear-filter="filterQuery = ''"
@@ -2739,14 +2930,149 @@ onUnmounted(() => {
 
 .rp-dw__upload-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
   background-color: var(--color-bg-active);
-  color: var(--color-accent-text);
+  color: var(--color-label-primary);
   font-size: var(--text-footnote);
+}
+
+.rp-dw__upload-bar--paused {
+  background-color: var(--color-orange-tint);
+  border-color: var(--color-orange);
+}
+
+.rp-dw__upload-main {
+  flex: 1;
+  min-width: 14rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.rp-dw__upload-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-dw__upload-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.0625rem var(--space-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent-text);
+  font-size: var(--text-caption);
+  font-weight: 700;
+}
+
+.rp-dw__upload-title {
+  font-size: var(--text-footnote);
+  font-weight: 700;
+  color: var(--color-label-primary);
+  max-width: 16rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-dw__upload-meta {
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-dw__upload-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-dw__upload-cur {
+  max-width: 24rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-dw__upload-track {
+  width: 100%;
+  height: 0.25rem;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-ring-track);
+  overflow: hidden;
+}
+
+.rp-dw__upload-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  transition: width var(--dur-normal) var(--ease-sheet);
+}
+
+.rp-dw__upload-fill--indeterminate {
+  animation: rp-upload-pulse 1.2s ease-in-out infinite;
+}
+
+.rp-dw__upload-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
+
+.rp-dw__upload-btn {
+  min-height: 1.75rem;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-accent-text);
+  font-size: var(--text-caption);
   font-weight: 600;
+  cursor: pointer;
+}
+
+.rp-dw__upload-btn--ghost {
+  background-color: transparent;
+  color: var(--color-label-secondary);
+}
+
+.rp-dw__upload-btn:hover {
+  background-color: var(--color-bg-hover);
+}
+
+.rp-dw__spin {
+  animation: rp-dw-spin 0.9s linear infinite;
+}
+
+@keyframes rp-dw-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes rp-upload-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 .rp-dw__statusbar {
