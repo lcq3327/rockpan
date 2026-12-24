@@ -78,7 +78,7 @@
   - `core/xfer/cloud_transfer_test.go`：将 `slowDownloadDriver.delayNanos` 改为 `atomic.Int64` 消除测试数据竞态，并新增 12 轮串行与并发交错暂停/恢复压测 `TestPauseResumeRapidLoopNeverSticksPaused`。
 
 ### Added
-- **正式发布 `v2.6.3` 累积改进 + Cloudflare Worker 私有 OAuth 构建**：本版为 `v2.6.2` 之后首个全平台正式 Release，统一携带 `v2.6.3` 的双端动态登录优先级、安卓隔离官方网页登录、Google/OneDrive 易用化改造、桌面顶底栏重构、`CHANGELOG.md` 硬门禁，以及仓库新配置的 `ROCKPAN_OAUTH_WORKER_URL`（`https://rock.5500.ltd`）+ `ROCKPAN_BAIDU_CLIENT_ID` 零私钥云端换码注入。
+- **正式发布 `v2.6.3` 累积改进 + Cloudflare Worker 私有 OAuth 构建**：本版为 `v2.6.2` 之后首个全平台正式 Release，统一携带 `v2.6.3` 的双端动态登录优先级、安卓隔离官方网页登录、Google/OneDrive 易用化改造、桌面顶底栏重构、`CHANGELOG.md` 硬门禁，以及仓库新配置的 `ROCKPAN_OAUTH_WORKER_URL`（私有 Cloudflare Worker HTTPS 端点）+ `ROCKPAN_BAIDU_CLIENT_ID` 零私钥云端换码注入。
 
 ### 兼容性与回退指引
 - 数据与凭据格式完全兼容 `v2.6.2` / `v2.6.3`，无需数据库迁移。
