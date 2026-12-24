@@ -401,18 +401,21 @@ func (m *Manager) Mount(ctx context.Context, req platform.MountRequest) (platfor
 	_ = wnetDisconnect(letter)
 
 	var (
-		connectErr     error
-		firstHTTPErr   error
-		lastUNCErr     error
-		usedRawRemote  string
-		usedSafeRemote string
-		usedCapToken   bool
+		connectErr      error
+		firstHTTPErr    error
+		lastUNCErr      error
+		usedRawRemote   string
+		usedSafeRemote  string
+		usedCapToken    bool
+		preWrittenToken string
 	)
 
 	tok := strings.TrimSpace(req.MountToken)
 	if tok != "" {
 		if tokUNC, tokHTTP, tErr := buildTokenWebDAVTargets(req.GatewayURL, tok, req.VFSPath); tErr == nil {
 			usedCapToken = true
+			preWrittenToken = tokHTTP
+			m.preApplyWebDAVVolumeLabel(ctx, req.VolumeName, tokHTTP)
 			firstHTTPErr = wnetConnect(letter, tokHTTP, "", "")
 			if firstHTTPErr == nil {
 				usedRawRemote = tokHTTP
@@ -430,6 +433,9 @@ func (m *Manager) Mount(ctx context.Context, req platform.MountRequest) (platfor
 	}
 
 	if usedRawRemote == "" && (tok == "" || (req.Username != "" && req.AuthKey != "")) {
+		if tok == "" {
+			m.preApplyWebDAVVolumeLabel(ctx, req.VolumeName, httpTarget)
+		}
 		bHTTPErr := wnetConnect(letter, httpTarget, req.Username, req.AuthKey)
 		if firstHTTPErr == nil {
 			firstHTTPErr = bHTTPErr
@@ -452,6 +458,9 @@ func (m *Manager) Mount(ctx context.Context, req platform.MountRequest) (platfor
 	}
 
 	if usedRawRemote == "" {
+		if preWrittenToken != "" {
+			m.cleanupEphemeralTokenLabelKeys(preWrittenToken)
+		}
 		if connectErr == nil {
 			connectErr = firstHTTPErr
 		}
@@ -487,15 +496,21 @@ func (m *Manager) Unmount(_ context.Context, rawLetter string) error {
 	}
 	m.mu.Lock()
 	unmountFn := m.unmountFns[letter]
+	rawRemote := m.rawRemotes[letter]
 	delete(m.unmountFns, letter)
 	delete(m.active, letter)
 	delete(m.rawRemotes, letter)
 	m.mu.Unlock()
 
 	if unmountFn != nil {
-		return unmountFn()
+		err = unmountFn()
+	} else {
+		err = wnetDisconnect(letter)
 	}
-	return wnetDisconnect(letter)
+	if rawRemote != "" {
+		m.cleanupEphemeralTokenLabelKeys(rawRemote)
+	}
+	return err
 }
 
 // UnmountAll 在应用退出时自动卸载本进程已挂载的全部盘符，不留僵尸盘符。

@@ -10,8 +10,6 @@ import (
 	stdpath "path"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/errs"
@@ -35,19 +33,15 @@ func DefaultMountVolumeName(driverName string) string {
 	return fmt.Sprintf("%s - %s", base, hexCode)
 }
 
-// ValidateVolumeName 校验自定义本地挂载盘名称，禁止空串、超长、控制字符与非法文件卷标字符。
+// ValidateVolumeName 校验自定义本地挂载盘名称，统一委托 platform.ValidateVolumeName。
 func ValidateVolumeName(raw string) (string, error) {
-	cleaned := strings.TrimSpace(raw)
-	if cleaned == "" {
-		return "", fmt.Errorf("本地挂载盘名称不能为空")
-	}
-	if utf8.RuneCountInString(cleaned) > 64 {
-		return "", fmt.Errorf("本地挂载盘名称不能超过 64 个字符")
-	}
-	for _, r := range cleaned {
-		if unicode.IsControl(r) || strings.ContainsRune(`\/:*?"<>|`, r) {
-			return "", fmt.Errorf("本地挂载盘名称包含非法字符 %q", r)
+	cleaned, err := platform.ValidateVolumeName(raw)
+	if err != nil {
+		msg := err.Error()
+		if idx := strings.Index(msg, ": "); idx >= 0 && idx+2 < len(msg) {
+			msg = msg[idx+2:]
 		}
+		return "", errors.New(msg)
 	}
 	return cleaned, nil
 }
@@ -139,14 +133,12 @@ func (s *Server) fillDrivePermissionsAndVolume(ctx context.Context, acc store.Ac
 	if dto == nil {
 		return
 	}
-	volName := strings.TrimSpace(m.VolumeName)
-	if volName == "" {
-		volName = strings.TrimSpace(acc.Label)
+	fallback := DefaultMountVolumeName(acc.Driver)
+	rawVol := strings.TrimSpace(m.VolumeName)
+	if rawVol == "" {
+		rawVol = strings.TrimSpace(acc.Label)
 	}
-	if volName == "" {
-		volName = DefaultMountVolumeName(acc.Driver)
-	}
-	dto.VolumeName = volName
+	dto.VolumeName = platform.SanitizeMountVolumeName(rawVol, fallback)
 	dto.Permissions = s.computeDrivePermissions(ctx, acc, m, dto.IsTempShare)
 }
 

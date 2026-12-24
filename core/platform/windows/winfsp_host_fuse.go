@@ -170,18 +170,7 @@ func startWinFspMount(ctx context.Context, letter string, req platform.MountRequ
 	host := fuse.NewFileSystemHost(adapter)
 	host.SetCapReaddirPlus(true)
 
-	volName := strings.TrimSpace(req.VolumeName)
-	if volName == "" {
-		volName = "RockPan"
-	}
-	opts := []string{
-		"-o", "uid=-1,gid=-1",
-		"-o", "volname=" + volName,
-		"--FileSystemName=RockPan",
-	}
-	if req.ReadOnly {
-		opts = append(opts, "-o", "ro")
-	}
+	opts := buildWinFspMountOptions(req)
 
 	errCh := make(chan error, 1)
 	go func() {

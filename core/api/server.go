@@ -1529,9 +1529,10 @@ func (s *Server) ActivateMount(ctx context.Context, m store.Mount) error {
 	if strings.TrimSpace(m.Letter) == "" {
 		return nil
 	}
-	volName := strings.TrimSpace(m.VolumeName)
-	if volName == "" {
-		volName = DefaultMountVolumeName(acc.Driver)
+	fallbackVol := DefaultMountVolumeName(acc.Driver)
+	rawVol := strings.TrimSpace(m.VolumeName)
+	volName := platform.SanitizeMountVolumeName(rawVol, fallbackVol)
+	if rawVol == "" {
 		m.VolumeName = volName
 		if s.cfg.Store != nil {
 			_ = s.cfg.Store.SaveMount(ctx, m)

@@ -4,13 +4,12 @@ package windows
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"strings"
 	"syscall"
-	"unicode"
-	"unicode/utf8"
 	"unsafe"
 
 	"github.com/lcq3327/rockpan/core/errs"
@@ -46,6 +45,7 @@ var _ platform.VolumeRenamer = (*Manager)(nil)
 type volumeLabelOps struct {
 	wnetGetConnection func(letter string) (string, error)
 	writeLabelReg     func(keyName, label string) error
+	deleteLabelKey    func(keyName string) error
 	notifyShell       func(letter string)
 	driveExists       func(letter string) bool
 }
@@ -55,6 +55,9 @@ func defaultVolumeLabelOps() volumeLabelOps {
 		wnetGetConnection: wnetGetConnectionW,
 		writeLabelReg: func(keyName, label string) error {
 			return writeLabelToRegistryPath(registry.CURRENT_USER, mountPoints2BasePath, keyName, label)
+		},
+		deleteLabelKey: func(keyName string) error {
+			return deleteLabelKeyFromRegistryPath(registry.CURRENT_USER, mountPoints2BasePath, keyName)
 		},
 		notifyShell: notifyExplorerVolumeLabelChanged,
 		driveExists: func(letter string) bool {
@@ -83,6 +86,9 @@ func (m *Manager) effectiveLabelOps() volumeLabelOps {
 		}
 		if m.labelOps.writeLabelReg != nil {
 			ops.writeLabelReg = m.labelOps.writeLabelReg
+		}
+		if m.labelOps.deleteLabelKey != nil {
+			ops.deleteLabelKey = m.labelOps.deleteLabelKey
 		}
 		if m.labelOps.notifyShell != nil {
 			ops.notifyShell = m.labelOps.notifyShell
@@ -144,10 +150,7 @@ func (m *Manager) applyInitialVolumeLabel(ctx context.Context, letter, volumeNam
 	if m == nil || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
-	label, err := validateVolumeLabel(volumeName)
-	if err != nil {
-		return
-	}
+	label := platform.SanitizeMountVolumeName(volumeName, platform.DefaultFallbackVolumeName)
 	ops := m.effectiveLabelOps()
 	keys := collectMountPoints2Keys(ops, letter, act, true, fallbackUNC)
 	if len(keys) == 0 {
@@ -158,6 +161,51 @@ func (m *Manager) applyInitialVolumeLabel(ctx context.Context, letter, volumeNam
 	}
 	if ops.notifyShell != nil {
 		ops.notifyShell(letter)
+	}
+}
+
+// preApplyWebDAVVolumeLabel 在发起 WNetAddConnection2W 前预写无 #DavWWWRoot# 主键及兼容键，
+// 避免资源管理器收到首次 SHCNE_DRIVEADD 广播时尚未读取到中文 _LabelFromReg 而显示原始路径。
+func (m *Manager) preApplyWebDAVVolumeLabel(ctx context.Context, volumeName string, targets ...string) {
+	if m == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	label := platform.SanitizeMountVolumeName(volumeName, platform.DefaultFallbackVolumeName)
+	ops := m.effectiveLabelOps()
+	seen := make(map[string]bool)
+	for _, raw := range targets {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "winfsp://") {
+			continue
+		}
+		for _, k := range expandMountPoints2Keys(trimmed) {
+			if k == "" || seen[k] {
+				continue
+			}
+			seen[k] = true
+			_ = ops.writeLabelReg(k, label)
+		}
+	}
+}
+
+func isEphemeralTokenRemote(rawRemote string) bool {
+	s := strings.ToLower(strings.TrimSpace(rawRemote))
+	return strings.Contains(s, "/dav/") || strings.Contains(s, `\dav\`) || strings.Contains(s, "#dav#")
+}
+
+// cleanupEphemeralTokenLabelKeys 在卸载或挂载失败回滚后，仅清理包含一次性会话能力令牌 /dav/<token>/ 的临时注册表键。
+func (m *Manager) cleanupEphemeralTokenLabelKeys(rawRemote string) {
+	if m == nil || !isEphemeralTokenRemote(rawRemote) {
+		return
+	}
+	ops := m.effectiveLabelOps()
+	if ops.deleteLabelKey == nil {
+		return
+	}
+	for _, k := range expandMountPoints2Keys(rawRemote) {
+		if isEphemeralTokenRemote(k) {
+			_ = ops.deleteLabelKey(k)
+		}
 	}
 }
 
@@ -172,10 +220,15 @@ func collectMountPoints2Keys(ops volumeLabelOps, letter string, act platform.Act
 		seen[k] = true
 		keys = append(keys, k)
 	}
+	addRemote := func(remote string) {
+		for _, k := range expandMountPoints2Keys(remote) {
+			addKey(k)
+		}
+	}
 
 	if ops.wnetGetConnection != nil {
 		if remote, err := ops.wnetGetConnection(letter); err == nil && strings.TrimSpace(remote) != "" {
-			addKey(escapeMountPoints2Key(remote))
+			addRemote(remote)
 		}
 	}
 
@@ -184,12 +237,12 @@ func collectMountPoints2Keys(ops volumeLabelOps, letter string, act platform.Act
 			addKey(strings.TrimSuffix(letter, ":"))
 		}
 		if strings.TrimSpace(act.RemoteUNC) != "" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(act.RemoteUNC)), "winfsp://") {
-			addKey(escapeMountPoints2Key(act.RemoteUNC))
+			addRemote(act.RemoteUNC)
 		}
 	}
 
 	if strings.TrimSpace(extraFallback) != "" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(extraFallback)), "winfsp://") {
-		addKey(escapeMountPoints2Key(extraFallback))
+		addRemote(extraFallback)
 	}
 
 	if len(keys) == 0 && ops.driveExists != nil && ops.driveExists(letter) {
@@ -199,17 +252,20 @@ func collectMountPoints2Keys(ops volumeLabelOps, letter string, act platform.Act
 }
 
 func validateVolumeLabel(raw string) (string, error) {
-	cleaned := strings.TrimSpace(raw)
-	if cleaned == "" {
-		return "", errs.WrapWithDetail(errs.ErrNotSupported, "windows", "rename_volume", "empty_label", "挂载盘显示名称不能为空", nil)
-	}
-	if utf8.RuneCountInString(cleaned) > 64 {
-		return "", errs.WrapWithDetail(errs.ErrNotSupported, "windows", "rename_volume", "label_too_long", "挂载盘显示名称不能超过 64 个字符", nil)
-	}
-	for _, r := range cleaned {
-		if unicode.IsControl(r) || strings.ContainsRune(`\/:*?"<>|`, r) {
-			return "", errs.WrapWithDetail(errs.ErrNotSupported, "windows", "rename_volume", "invalid_label_char", fmt.Sprintf("挂载盘显示名称包含非法字符 %q", r), nil)
+	cleaned, err := platform.ValidateVolumeName(raw)
+	if err != nil {
+		detail := "invalid_label"
+		if errors.Is(err, errs.ErrNotSupported) {
+			var re *errs.RockError
+			if errors.As(err, &re) && re.Code != "" {
+				detail = re.Code
+			}
 		}
+		msg := err.Error()
+		if idx := strings.Index(msg, ": "); idx >= 0 && idx+2 < len(msg) {
+			msg = msg[idx+2:]
+		}
+		return "", errs.WrapWithDetail(errs.ErrNotSupported, "windows", "rename_volume", detail, msg, nil)
 	}
 	return cleaned, nil
 }
@@ -235,6 +291,7 @@ func escapeMountPoints2Key(remote string) string {
 			} else if port != "" && port != "80" {
 				server = host + "@" + port
 			}
+			// u.Path 已自动将非 ASCII 百分号转义段解码为 UTF-8，确保中文共享路径与资源管理器子键名一致。
 			sub := strings.Trim(strings.ReplaceAll(u.Path, "/", `\`), `\`)
 			if sub == "" {
 				s = `\\` + server + `\DavWWWRoot`
@@ -249,6 +306,41 @@ func escapeMountPoints2Key(remote string) string {
 		s = strings.TrimSuffix(s, `\`)
 	}
 	return strings.ReplaceAll(s, `\`, "#")
+}
+
+// stripDavWWWRootFromMountPoints2Key 将 ##server#DavWWWRoot#sub 规范化为 Windows 10/11 资源管理器实际读取的 ##server#sub 主键。
+func stripDavWWWRootFromMountPoints2Key(key string) string {
+	if !strings.HasPrefix(key, "##") {
+		return ""
+	}
+	rest := key[2:]
+	sep := strings.IndexByte(rest, '#')
+	if sep <= 0 || sep+1 >= len(rest) {
+		return ""
+	}
+	server := rest[:sep]
+	afterServer := rest[sep+1:]
+	const marker = "davwwwroot#"
+	if len(afterServer) <= len(marker) || !strings.EqualFold(afterServer[:len(marker)], marker) {
+		return ""
+	}
+	sub := strings.Trim(afterServer[len(marker):], "#")
+	if sub == "" {
+		return ""
+	}
+	return "##" + server + "#" + sub
+}
+
+// expandMountPoints2Keys 返回资源管理器实际读取的无 #DavWWWRoot# 主键（若存在）及保留的兼容键。
+func expandMountPoints2Keys(remote string) []string {
+	escaped := escapeMountPoints2Key(remote)
+	if escaped == "" {
+		return nil
+	}
+	if stripped := stripDavWWWRootFromMountPoints2Key(escaped); stripped != "" && stripped != escaped {
+		return []string{stripped, escaped}
+	}
+	return []string{escaped}
 }
 
 func wnetGetConnectionW(letter string) (string, error) {
@@ -301,6 +393,19 @@ func writeLabelToRegistryPath(root registry.Key, basePath, keyName, label string
 		return errs.WrapWithDetail(errs.ErrPermission, "windows", "rename_volume", "reg_set_failed", "写入 _LabelFromReg 盘符名称失败", err)
 	}
 	return nil
+}
+
+func deleteLabelKeyFromRegistryPath(root registry.Key, basePath, keyName string) error {
+	cleanKey := strings.Trim(strings.TrimSpace(keyName), `\`)
+	if cleanKey == "" {
+		return nil
+	}
+	fullPath := strings.TrimSuffix(basePath, `\`) + `\` + cleanKey
+	err := registry.DeleteKey(root, fullPath)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func notifyExplorerVolumeLabelChanged(letter string) {

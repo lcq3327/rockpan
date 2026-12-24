@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"github.com/lcq3327/rockpan/core/platform"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vfs"
+	"golang.org/x/sys/windows/registry"
 )
 
 func TestPreflightAndDriveLetters(t *testing.T) {
@@ -92,6 +94,7 @@ func TestLiveDriveMountReadAndUnmount(t *testing.T) {
 
 	user, key := srv.Credentials()
 	mountTok := srv.MountToken()
+	const initialLabel = "实盘中文测试 - A1B2"
 	act, err := mgr.Mount(ctx, platform.MountRequest{
 		MountID:    "m-win",
 		Letter:     letter,
@@ -100,6 +103,7 @@ func TestLiveDriveMountReadAndUnmount(t *testing.T) {
 		Username:   user,
 		AuthKey:    key,
 		MountToken: mountTok,
+		VolumeName: initialLabel,
 	})
 	if err != nil {
 		// 若宿主机 WebClient 服务尚未由管理员首次启动或被策略拦截，记录原因并跳过实机挂载断言。
@@ -111,7 +115,64 @@ func TestLiveDriveMountReadAndUnmount(t *testing.T) {
 	if mountTok != "" && strings.Contains(act.RemoteUNC, mountTok) {
 		t.Fatalf("ActiveMount.RemoteUNC 绝不应包含能力令牌: %q", act.RemoteUNC)
 	}
-	_ = mgr.RenameVolume(ctx, act.Letter, "能力令牌测试盘")
+
+	readShellDisplayName := func(drvLetter string) string {
+		outFile := filepath.Join(t.TempDir(), "shell_name.txt")
+		script := fmt.Sprintf(`$s = New-Object -ComObject Shell.Application; $n = $s.NameSpace('%s\'); $txt = if ($n) { $n.Self.Name } else { '' }; [System.IO.File]::WriteAllText('%s', $txt, (New-Object System.Text.UTF8Encoding($false)))`,
+			drvLetter, strings.ReplaceAll(outFile, `'`, `''`))
+		if out, pErr := exec.Command("powershell.exe", "-NoProfile", "-Command", script).CombinedOutput(); pErr != nil {
+			t.Fatalf("读取 Shell.Application 盘符显示名失败: %v out=%s", pErr, string(out))
+		}
+		b, rErr := os.ReadFile(outFile)
+		if rErr != nil {
+			t.Fatalf("读取 Shell 显示名输出文件失败: %v", rErr)
+		}
+		return string(b)
+	}
+
+	mgr.mu.RLock()
+	rawRemote := mgr.rawRemotes[act.Letter]
+	mgr.mu.RUnlock()
+	expandedKeys := expandMountPoints2Keys(rawRemote)
+	if len(expandedKeys) < 2 {
+		t.Fatalf("期望展开无 DavWWWRoot 主键与兼容键，实际=%v (raw=%q)", expandedKeys, rawRemote)
+	}
+	strippedKey := expandedKeys[0]
+	if strings.Contains(strings.ToLower(strippedKey), "#davwwwroot#") {
+		t.Fatalf("主键应已移除 #DavWWWRoot#: %q", strippedKey)
+	}
+
+	readRegLabel := func(keyName string) (string, error) {
+		k, oErr := registry.OpenKey(registry.CURRENT_USER, mountPoints2BasePath+`\`+keyName, registry.QUERY_VALUE)
+		if oErr != nil {
+			return "", oErr
+		}
+		defer k.Close()
+		v, _, qErr := k.GetStringValue(labelFromRegValueName)
+		return v, qErr
+	}
+
+	if gotReg, rErr := readRegLabel(strippedKey); rErr != nil || gotReg != initialLabel {
+		t.Fatalf("初始挂载无 DavWWWRoot 主键 %s 卷标异常: got=%q want=%q err=%v", strippedKey, gotReg, initialLabel, rErr)
+	}
+	shellInit := readShellDisplayName(act.Letter)
+	t.Logf("初始挂载 Shell.Application 显示名: %s", shellInit)
+	if !strings.Contains(shellInit, initialLabel) {
+		t.Fatalf("Explorer 初始显示名未包含中文卷标 %q: actual=%q", initialLabel, shellInit)
+	}
+
+	const renamedLabel = "实时改名中文盘_📁"
+	if err := mgr.RenameVolume(ctx, act.Letter, renamedLabel); err != nil {
+		t.Fatalf("实时 RenameVolume 失败: %v", err)
+	}
+	if gotReg, rErr := readRegLabel(strippedKey); rErr != nil || gotReg != renamedLabel {
+		t.Fatalf("实时改名后无 DavWWWRoot 主键 %s 卷标异常: got=%q want=%q err=%v", strippedKey, gotReg, renamedLabel, rErr)
+	}
+	shellRenamed := readShellDisplayName(act.Letter)
+	t.Logf("实时改名 Shell.Application 显示名: %s", shellRenamed)
+	if !strings.Contains(shellRenamed, renamedLabel) {
+		t.Fatalf("Explorer 实时改名后显示名未包含 %q: actual=%q", renamedLabel, shellRenamed)
+	}
 
 	t.Logf("已成功挂载盘符 %s -> %s", act.Letter, act.RemoteUNC)
 
@@ -147,6 +208,17 @@ func TestLiveDriveMountReadAndUnmount(t *testing.T) {
 	}
 	if _, statErr := os.Stat(act.Letter + `\`); statErr == nil {
 		t.Fatalf("卸载后盘符 %s 仍可访问，未干净消失", act.Letter)
+	}
+	if mountTok != "" {
+		for _, k := range expandedKeys {
+			if isEphemeralTokenRemote(k) {
+				if rk, oErr := registry.OpenKey(registry.CURRENT_USER, mountPoints2BasePath+`\`+k, registry.QUERY_VALUE); oErr == nil {
+					_ = rk.Close()
+					t.Fatalf("卸载后临时能力令牌注册表键未清理: %s", k)
+				}
+			}
+		}
+		t.Logf("已确认卸载后清理临时能力令牌注册表键: %v", expandedKeys)
 	}
 }
 

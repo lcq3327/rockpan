@@ -162,15 +162,15 @@ watch(
 )
 
 function validateVolumeNameInput(raw: string): { value: string; error: string } {
-  const cleaned = raw.trim()
+  const cleaned = raw.replace(/^\uFEFF/, '').trim()
   if (!cleaned) {
     return { value: '', error: '本地挂载盘显示名称不能为空' }
   }
   if (Array.from(cleaned).length > 64) {
     return { value: '', error: '本地挂载盘显示名称不能超过 64 个字符' }
   }
-  if (/[\\/:*?"<>|\u0000-\u001f\u007f]/.test(cleaned)) {
-    return { value: '', error: '本地挂载盘显示名称不能包含 \\ / : * ? " < > | 或控制字符' }
+  if (/[\\/:*?"<>|\u0000-\u001f\u007f\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF\uFFFD]/.test(cleaned)) {
+    return { value: '', error: '本地挂载盘显示名称不能包含 \\ / : * ? " < > |、控制字符或不可见特殊字符' }
   }
   return { value: cleaned, error: '' }
 }

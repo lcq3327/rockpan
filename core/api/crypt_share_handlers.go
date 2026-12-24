@@ -450,7 +450,7 @@ func (s *Server) activateTempShareMount(ctx context.Context, meta share.TempShar
 			MountToken:       s.cfg.Gateway.MountToken(),
 			ReadOnly:         true,
 			PreferredBackend: platform.BackendAuto,
-			VolumeName:       "RockPan-Share",
+			VolumeName:       platform.SanitizeMountVolumeName(meta.Title, "RockPan-Share"),
 			VFS:              s.cfg.VFS,
 		}); err != nil {
 			s.cfg.VFS.Unmount(meta.VFSPath)

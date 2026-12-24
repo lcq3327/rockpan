@@ -19,6 +19,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/driver/fakedriver"
 	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/gw"
 	"github.com/lcq3327/rockpan/core/platform"
 	"github.com/lcq3327/rockpan/core/share"
 	"github.com/lcq3327/rockpan/core/store"
@@ -639,12 +640,18 @@ func TestS801RecursiveCopyCrossMountMoveAndLiveVolumeRenameAPI(t *testing.T) {
 	}
 	beforeMounts := plat.mountCalls.Load()
 
-	// 非法卷标拦截。
-	if c, _ := doJSON(http.MethodPost, "/api/drives/acc-src/rename-volume", map[string]any{"volume_name": ""}); c != http.StatusBadRequest {
-		t.Fatalf("空盘名期望 400，实际=%d", c)
+	// 非法卷标拦截（含空串、路径分隔符、零宽与 BiDi 不可见字符、无效 UTF-8）。
+	for _, bad := range []string{"", `bad\name`, "零宽\u200B盘", "方向\u202E盘", "替\uFFFD换"} {
+		if c, _ := doJSON(http.MethodPost, "/api/drives/acc-src/rename-volume", map[string]any{"volume_name": bad}); c != http.StatusBadRequest {
+			t.Fatalf("非法盘名 %q 期望 400，实际=%d", bad, c)
+		}
 	}
-	if c, _ := doJSON(http.MethodPost, "/api/drives/acc-src/rename-volume", map[string]any{"volume_name": `bad\name`}); c != http.StatusBadRequest {
-		t.Fatalf("非法字符盘名期望 400，实际=%d", c)
+
+	// 支持中文与 Emoji 卷标。
+	if c, b := doJSON(http.MethodPost, "/api/drives/acc-src/rename-volume", map[string]any{"volume_name": "个人文档盘_📁"}); c != http.StatusOK ||
+		!strings.Contains(string(b), `"live_applied":true`) ||
+		!strings.Contains(string(b), `"volume_name":"个人文档盘_📁"`) {
+		t.Fatalf("中文/Emoji 免重挂改名失败: %d %s", c, string(b))
 	}
 
 	// 正常免重挂改名。
@@ -656,7 +663,7 @@ func TestS801RecursiveCopyCrossMountMoveAndLiveVolumeRenameAPI(t *testing.T) {
 	if plat.unmountCalls.Load() != 0 || plat.mountCalls.Load() != beforeMounts {
 		t.Fatalf("免重挂改名严禁触发 Unmount/Mount，unmount=%d mount=%d->%d", plat.unmountCalls.Load(), beforeMounts, plat.mountCalls.Load())
 	}
-	if plat.renamedLabels["Z:"] != "个人文档盘" || plat.renameCalls.Load() != 1 {
+	if plat.renamedLabels["Z:"] != "个人文档盘" || plat.renameCalls.Load() != 2 {
 		t.Fatalf("未触发平台 RenameVolume: labels=%+v calls=%d", plat.renamedLabels, plat.renameCalls.Load())
 	}
 	savedMnt, err := st.GetMount(ctx, "mnt-src")
@@ -697,4 +704,146 @@ func TestS801RecursiveCopyCrossMountMoveAndLiveVolumeRenameAPI(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestActivateMountAndListDrivesSanitizeVolumeName(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	vlt := vault.New(nil)
+	if _, err := vlt.InitNew(""); err != nil {
+		t.Fatal(err)
+	}
+	v := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	plat := newS801MockPlatform()
+
+	accInvalidLabel := store.Account{
+		ID:            "acc-lbl-bad",
+		Driver:        "Quark",
+		Label:         "夸克:主盘/\u200B测试",
+		PrimaryDriver: "Quark",
+		Status:        "ok",
+	}
+	cipher, nonce, err := vlt.SealCredential(accInvalidLabel.ID, []byte(`{"cookie":"dummy"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAccountWithCredential(ctx, accInvalidLabel, store.Credential{
+		AccountID: accInvalidLabel.ID,
+		Cipher:    cipher,
+		Nonce:     nonce,
+		UpdatedAt: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	drvMgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: t.TempDir(),
+		TempDir: t.TempDir(),
+		Store:   st,
+		Vault:   vlt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drvMgr.RegisterCustomDriver(accInvalidLabel.ID, fakedriver.New(accInvalidLabel.ID, "Quark", nil))
+
+	gwSrv, err := gw.NewServer(gw.Config{
+		ListenAddr: "127.0.0.1:0",
+		VFS:        v,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gwSrv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer gwSrv.Close(ctx)
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vlt,
+		DriverMgr:  drvMgr,
+		VFS:        v,
+		Gateway:    gwSrv,
+		Platform:   plat,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Mount.VolumeName 为空时，fillDrivePermissionsAndVolume 回退 acc.Label 必须做安全清洗。
+	var dto DriveEntityDTO
+	srv.fillDrivePermissionsAndVolume(ctx, accInvalidLabel, store.Mount{ID: "m-empty", AccountID: accInvalidLabel.ID, VFSPath: "/q"}, &dto)
+	if dto.VolumeName != "夸克 主盘 测试" {
+		t.Fatalf("acc.Label 回退未安全清洗: got=%q", dto.VolumeName)
+	}
+
+	// 2. ActivateMount 面对空串、含非法字符、超长 80 字符、非法 UTF-8 字节时均须成功挂载并传递安全卷标。
+	cases := []struct {
+		name      string
+		rawVol    string
+		wantCheck func(got string) bool
+	}{
+		{
+			name:      "empty_persists_default",
+			rawVol:    "",
+			wantCheck: func(got string) bool { return strings.HasPrefix(got, "夸克网盘 - ") },
+		},
+		{
+			name:      "forbidden_chars_and_invisible",
+			rawVol:    "工作:盘/A*B\u200B",
+			wantCheck: func(got string) bool { return got == "工作 盘 A B" },
+		},
+		{
+			name:      "too_long_80_runes",
+			rawVol:    strings.Repeat("云", 80),
+			wantCheck: func(got string) bool { return got == strings.Repeat("云", 64) },
+		},
+		{
+			name:      "invalid_utf8_bytes",
+			rawVol:    string([]byte{0xFF, 0xFE, 'A', 'B'}),
+			wantCheck: func(got string) bool { return got != "" && !strings.ContainsRune(got, '\uFFFD') },
+		},
+	}
+
+	for i, tc := range cases {
+		letter := string(byte('S'-i)) + ":"
+		mnt := store.Mount{
+			ID:         fmt.Sprintf("mnt-san-%d", i),
+			AccountID:  accInvalidLabel.ID,
+			VFSPath:    fmt.Sprintf("/san-%d", i),
+			Letter:     letter,
+			Profile:    vfs.ProfileDocs,
+			VolumeName: tc.rawVol,
+		}
+		if err := st.SaveMount(ctx, mnt); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.ActivateMount(ctx, mnt); err != nil {
+			t.Fatalf("%s: ActivateMount 失败: %v", tc.name, err)
+		}
+		plat.mu.Lock()
+		gotLabel := plat.renamedLabels[letter]
+		plat.mu.Unlock()
+		if !tc.wantCheck(gotLabel) {
+			t.Fatalf("%s: 传给 Platform.Mount 的卷标不符合预期: got=%q", tc.name, gotLabel)
+		}
+		if tc.rawVol == "" {
+			saved, gErr := st.GetMount(ctx, mnt.ID)
+			if gErr != nil || saved.VolumeName == "" {
+				t.Fatalf("%s: 空卷标应持久化默认值: saved=%+v err=%v", tc.name, saved, gErr)
+			}
+		} else {
+			saved, gErr := st.GetMount(ctx, mnt.ID)
+			if gErr != nil || saved.VolumeName != tc.rawVol {
+				t.Fatalf("%s: 非空历史卷标在挂载期清洗不应破坏库中原值: saved=%q raw=%q err=%v", tc.name, saved.VolumeName, tc.rawVol, gErr)
+			}
+		}
+	}
 }
