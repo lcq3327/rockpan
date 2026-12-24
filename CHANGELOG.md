@@ -10,6 +10,40 @@
 
 ---
 
+## [v2.6.6] - 2026-12-24
+
+- **关联提交**：`b12077c`（默认下载路径与下载到上一次路径）、`af77a1d`（多盘合并池设为默认打开目录并作为置顶虚拟网盘）、`761db3b` / `3c4caa0` / `7a8ccef` / `ebae32d`（移动端四阶段界面重构、安卓沉浸式壳与全三端回归验收）。
+- **影响范围**：下载路径设置（`core/api/download_path_handlers.go`、`core/api/download_path_handlers_test.go`、`core/api/{crypt_share_handlers,migration_handlers,server,vfs_browser_handlers,xfer_handlers}.go`、`ui/src/utils/downloadPath.ts`、`ui/src/components/settings/SettingsExternalPanel.vue`、`ui/src/components/share/ShareExportSheet.vue`、`ui/src/components/transfers/NewTransferTaskSheet.vue`、`ui/src/components/RpContextMenu.vue`、`ui/src/composables/useFileOperations.ts`）、多盘合并池虚拟盘桥接与默认打开目录（`core/api/{union_drive_bridge,union_drive_bridge_test,workspace_default_handlers,drive_entity_handlers,drive_ops_handlers,media_preview_handlers,quick_access_handlers,union_handlers}.go`、`ui/src/components/RpSidebar.vue`、`ui/src/composables/{useInspector,useWorkspaceTabs}.ts`、`ui/src/views/StoragePoolsView.vue`）、移动端设计令牌与全视图重构（`ui/design/tokens.json`、`ui/src/styles/{tokens,base}.css`、`ui/src/utils/haptics.ts`、`ui/src/components/{RpActionSheet,RpSheet,RpTabBar,RpSegmented,RpInsetList,RpSwitch,RpVirtualFileList,GlobalSearchBar,AddDriveSheet}.vue`、`ui/src/components/workspace/{UnifiedRootView,DrivePane}.vue`、`ui/src/views/{DriveWorkspaceView,SettingsView,TransfersBackupView,ShareView}.vue`、`ui/src/App.vue`）、安卓沉浸式壳（`android/app/src/main/java/io/rockpan/app/{MainActivity,LoginWebViewActivity}.kt`）与全三端无障碍校验（`ui/scripts/a11y-check.mjs`）。
+
+### Added
+- **支持默认下载路径与下载到上一次路径（`b12077c`）**：
+  - 新增下载路径配置接口与前端工具（`download_path_handlers.go`、`downloadPath.ts`），支持在「设置 → 下载与播放」配置默认下载目录与是否自动复用上一次下载路径，并打通文件列表右键菜单（「下载 / 下载到指定目录…」）、分享导出弹窗与新建传输弹窗。
+- **多盘合并池设为默认打开目录并作为置顶虚拟网盘接入网盘列表（`af77a1d`）**：
+  - 新增 `union_drive_bridge.go` 与 `workspace_default_handlers.go`，合并池创建成功后自动设为默认打开目录，并以独立虚拟网盘形式置顶展示在所有已连接网盘上方，保持与普通网盘一致的入口层级、列表样式与浏览/管理交互。
+- **移动端底部操作表单与多级触感反馈（`761db3b`、`3c4caa0`）**：
+  - 新增 `RpActionSheet.vue`（支持分组分隔、危险项语义色、禁用原因提示、毛玻璃卡片与独立「取消」底卡，响应 `Escape` 与 `rockpan:back`）与 `ui/src/utils/haptics.ts` 多级触感封装（`light` / `medium` / `confirm` / `reject`）。
+- **全三端无障碍与无溢出回归校验（`ebae32d`）**：
+  - 扩展 `ui/scripts/a11y-check.mjs` 覆盖桌面（`1280×840`）、平板（`820×1180`，验证安卓宿主宽屏不误锁手机底栏）与手机（`390×844`）浅暗色全部关键页面与交互链路，全量 0 serious/critical 违例、0 横向溢出。
+
+### Changed
+- **移动端四阶段界面与交互深度重构（`761db3b`、`3c4caa0`、`7a8ccef`、`ebae32d`）**：
+  - **设计令牌与导航弹窗骨架**：在 `ui/design/tokens.json` 新增移动端专有高对比浅色与纯黑暗色语义令牌（`mobile.color.*`）及彩色图标徽章令牌；精简手机端顶栏（移除常驻版本号徽章与状态胶囊）并改为顶部悬浮提示；`RpTabBar` 保持 4 项精简毛玻璃底栏；`RpSheet` 补齐手机端顶部抓手条与下拉关闭手势（保留桌面端无过渡即时响应）。
+  - **网盘首页、推入式导航与文件列表**：`UnifiedRootView` 手机端改为内嵌分组首页（位置 / 快捷访问 / 实用工具 6 项）；`DrivePane` 手机端采用单行推入式导航栏与可折叠圆角搜索栏，移除旧胶囊切换条与顶部工具横条；`RpVirtualFileList` 移除手机端常驻复选框，新增左滑快捷操作（下载 / 删除，保留 `24px` 边缘手势死区）、3 列缩略图网格、下拉刷新及 4 等分底部多选操作栏。
+  - **次级视图与核心表单**：`SettingsView` 手机端升级为二级推入分组列表并分离独立「关于 RockPan」与版本更新检测页；`TransfersBackupView` 改为 2×2 紧凑总览、全宽分段控制与任务细线性进度条；`ShareView` 新增「剪贴板智能识别」卡片与单列触控布局；`AddDriveSheet` 手机端改为内嵌分组列表与全宽多方式分段切换器；桌面端与平板端结构保持不变。
+- **安卓原生壳沉浸式与日夜自适应对齐（`761db3b`、`ebae32d`）**：
+  - `MainActivity.kt` 与 `LoginWebViewActivity.kt` 统一启用无标题栏与边缘到边缘（Edge-to-Edge）透明状态栏/导航栏，注入 `--rp-android-safe-*` 四向安全区变量并同步系统深浅色图标外观；补齐 API 26 兼容的 `Build.VERSION_CODES.O_MR1` 保护及 `MainActivity.onConfigurationChanged` 运行期主题与安全区刷新。
+
+### Fixed
+- **修复移动端单行操作表单误触多选模式（`3c4caa0`）**：手机端点击文件行 `···` 或长按触发底部操作表单、以及单行复制/剪切时，不再提前写入选中态误隐藏底部 `RpTabBar`。
+- **修复移动端暗色主按钮悬停态与浅色警示文本对比度（`3c4caa0`、`7a8ccef`）**：调整 `mobile.color.light.orange-text` 至 `#8A3D00`、`mobile.color.dark.accent` 至 `#005EC4`、`mobile.color.dark.accent-hover` 至 `#004EA3`，确保浅暗色叠层均满足 WCAG AA `4.5:1` 对比度门禁。
+
+### 兼容性与回退指引
+- 数据与凭据格式完全兼容 `v2.6.5`，无需数据库迁移；旧数据升级后直接可用，跨大版本降级前建议先导出 `.rpbak` 安全备份。
+- 源码回退：`git checkout v2.6.5`（上一稳定发布基线 `d42fb70`）。
+- 产物回退：前往 `https://github.com/lcq3327/rockpan/releases/tag/v2.6.5` 下载对应平台归档包。
+
+---
+
 ## [v2.6.5] - 2026-12-23
 
 - **关联提交**：`eb00793`（联通扫码与默认根 ID 修复，已真机实测通过）、`970f484`（13 盘统一契约测试、百度默认根路径兜底与 Windows CI 验证）、`70c514e`（新增 `README.md`、校准文档与归档 `PROGRESS.md`）。

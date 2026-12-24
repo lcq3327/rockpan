@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：安卓端移动端 UI 四阶段重构（阶段 1～4）已完成本地开发与全三端验证（版本保持 `v2.6.5`，未推送/未打标签）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.6.5` 稳定性与工程护栏收敛（基线 `v2.6.5`）
+- 阶段：V2.6.6 正式发布（默认下载路径、合并池置顶虚拟盘与移动端四阶段界面重构全三端收官）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.6.6` 稳定性、工程护栏与移动端体验重构（基线 `v2.6.6`）
 - 待开发卡片：0
 - 进行中：无
 - 阻塞：无
@@ -80,3 +80,8 @@
 - 已完成：阶段 1～3 依次落地移动端语义令牌与沉浸式壳（`761db3b`）、内嵌分组网盘首页/推入式单行导航/左滑文件列表/`RpActionSheet`（`3c4caa0`）、二级推入设置与独立关于页/传输紧凑分段卡片/分享剪贴板卡片/分组添加向导（`7a8ccef`）；阶段 4 补齐 `MainActivity.kt` `onConfigurationChanged` 与 `O_MR1` 保护、`LoginWebViewActivity.kt` Edge-to-Edge/日夜自适应与安全区边距，并将 `ui/scripts/a11y-check.mjs` 扩展至桌面 `1280×840` + 平板 `820×1180` + 手机 `390×844` 全三端浅暗色回归（`tools/verify` 7 门全绿、`./cmd/...` + `./tools/...` `-race` 全绿、Linux `amd64` 交叉编译通过、Windows `--smoke-test` `EXIT=0`）
 - 未完成：本宿主机未安装 Android SDK / NDK / JDK / Gradle，无法本地编译 APK，待 CI（`.github/workflows/ci-release.yml` `build-android-apk`）或具备 SDK 环境构建签名验证
 - 坑：① API 26（`minSdk=26`）上 `View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR` 属 API 27（`O_MR1`）新增常量，旧版路径须按版本判断保护；② 移动端主按钮悬停态与警示文本在暗色/浅色半透明叠层下易跌破 `4.5:1`，须通过 `ui/design/tokens.json` 调整 `mobile.color.*`（`accent: #005EC4`、`accent-hover: #004EA3`、`orange-text: #8A3D00`）并经 `gen-tokens.mjs` 重新生成
+
+## v2.6.6 正式发版（默认下载路径、合并池置顶虚拟盘与移动端四阶段重构） ✅ 2026-12-24
+- 已完成：同步升版至 `v2.6.6`（`ui/src/api/client.ts`、`android/app/build.gradle.kts` `versionCode=266`、`ui/scripts/a11y-check.mjs` mock 版本），补全 `CHANGELOG.md` `## [v2.6.6]` 变更记录与 `v2.6.5` 回退指引，纳入 `b12077c`、`af77a1d`、`761db3b`、`3c4caa0`、`7a8ccef`、`ebae32d` 并推送 `main` 与 `v2.6.6` 标签触发 GitHub Actions 全平台发布矩阵
+- 未完成：安卓安装包编译与签名交由远端 `ci-release.yml`（`build-android-apk`）产出，后续可在安卓真机安装验证沉浸式状态栏、边缘手势与登录容器
+- 坑：`.githooks/post-commit` 会自动创建带注释标签 `v2.6.6` 并尝试原子推送，提交后须用 `git ls-remote --heads --tags origin main v2.6.6` 核验远端双引用是否确实对齐本地 `HEAD`
