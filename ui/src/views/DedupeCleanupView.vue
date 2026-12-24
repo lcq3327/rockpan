@@ -2153,7 +2153,7 @@ onUnmounted(() => {
             <button
               type="button"
               class="rp-dedupe__jump-btn"
-              :aria-label="`定位空目录：${dir.drive_name} ${dir.path}`"
+              :aria-label="`定位目录：${dir.drive_name} ${dir.path}`"
               @click="jumpToAnalyticsEntry(dir.drive_id, dir.vfs_path, dir.name, true, 0, dir.verified_at)"
             >
               <FolderOpen :size="13" :stroke-width="1.7" />

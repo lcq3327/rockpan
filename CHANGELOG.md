@@ -10,6 +10,29 @@
 
 ---
 
+## [v2.6.7] - 2026-12-24
+
+- **关联提交**：`0daf2bb`（本地挂载磁盘名称乱码与边界处理修复）、`d7a41c3`（手动拖入本地文件夹传输展示与同步中状态修复）、`16b7aba`（按需云端实盘空目录扫描、索引显式 `is_dir` 与清理缓存穿透加固）。
+- **影响范围**：跨平台卷标编码与 Windows `MountPoints2` / WinFsp（`core/platform/{volume_name,volume_name_windows,volume_name_other}.go`、`core/platform/windows/{volume_label,manager,winfsp_options,winfsp_host_fuse}.go`、`core/api/{drive_ops_handlers,server,crypt_share_handlers}.go`、`ui/src/components/DriveSettingsSheet.vue`）、本地文件夹拖放上传与进度状态（`core/api/drive_entity_handlers.go`、`ui/src/composables/useLocalUploadQueue.ts` 及相关工作区/传输组件）、Schema v9 索引目录标识与实盘空目录扫描（`core/store/migrations/009_file_index_is_dir.sql`、`core/store/{v21_types,file_index,storage_analytics}.go`、`core/driver/{types,manager}.go`、`core/driver/cloud189/fallback.go`、`core/vfs/{vfs,search}.go`、`core/api/{empty_dir_scan_handlers,p5_router,storage_analytics_handlers,server}.go`、`ui/src/api/p5.ts`、`ui/src/views/DedupeCleanupView.vue`、`ui/scripts/a11y-check.mjs`）。
+- **回退锚点**：如需回退至上一稳定版本，请检出标签 `v2.6.6` 或前往 Release `v2.6.6` 下载对应平台归档并核对校验文件；Schema v9 为向后兼容增量迁移，回退前建议导出 `.rpbak` 备份。
+
+### Fixed
+- **修复本地挂载磁盘名称乱码与非法/超长边界问题（`0daf2bb`）**：
+  - 修正 Windows `MountPoints2` 主键（去掉 `#DavWWWRoot#`）并在连接前预写卷标、卸载/失败时安全清理临时能力令牌键；新增跨平台 `EnsureUTF8VolumeText`（Windows 优先按 GB18030/CP_ACP 还原）、`SanitizeMountVolumeName` 与 `FormatWinFspVolumeLabel`（英文逗号转全角、UTF-16 代理对边界截断 <= 32 码元）；统一前后端卷标校验与 API 兜底清洗，覆盖空串、控制符、零宽/BiDi 不可见符与 `U+FFFD`。
+- **修复手动拖入本地文件夹到网盘时的传输展示与目录同步中状态异常（`d7a41c3`）**：
+  - 拖入后立即创建传输任务并持续展示源文件夹、文件与子目录进度、总大小、当前文件及扫描/上传/完成/失败状态；预创建目录与文件显式标注同步中并在完成后及时刷新云端目录，覆盖大文件夹、多层子目录与空目录场景。
+- **根治空间治理中心空目录清理高误报问题（`16b7aba`）**：
+  - 彻底解耦空目录发现与局部 `file_index_fts` 搜索索引（`ComputeStorageAnalytics` 不再从可能未展开或截断的索引猜测空目录，修正 `hasDescendant` 按账号隔离）。
+  - 新增 Schema v9（`009_file_index_is_dir.sql`）为 `file_index_fts` 补齐显式 `is_dir` 列，消除带点号目录名误算文件数与 0 字节无后缀文件误判目录的问题。
+  - 加固 `handleCleanEmptyDirs`：新增 `driver.PathCacheInvalidator` 与 `VFS.InvalidatePathWithParent`，清理前穿透目标与父目录双层缓存；批量清理超时提升至 10 分钟；实盘 `List` 跳过非空目录时自动回写索引并同步更新最新扫描快照。
+
+### Added
+- **按需云端实盘空目录扫描（`16b7aba`）**：
+  - 新增异步实盘空目录扫描接口（`POST /api/storage/empty-dirs/scans`、`GET .../latest`、`GET .../{id}`、`POST .../{id}/cancel`），每次枚举前强制穿透缓存实时拉取云端目录，严格遵循「宁漏勿错」并隔离加密保险箱与 `.rockpan_trash`。
+  - 支持自底向上识别底层纯空目录（`leaf_empty`）与级联空父目录（`nested_empty`）；前端「空间治理中心 → 空目录清理」升级为选盘、进度条、KPI、只读区分、仅选纯空目录与门控安全清理完整交互。
+
+---
+
 ## [v2.6.6] - 2026-12-24
 
 - **关联提交**：`b12077c`（默认下载路径与下载到上一次路径）、`af77a1d`（多盘合并池设为默认打开目录并作为置顶虚拟网盘）、`761db3b` / `3c4caa0` / `7a8ccef` / `ebae32d`（移动端四阶段界面重构、安卓沉浸式壳与全三端回归验收）。
