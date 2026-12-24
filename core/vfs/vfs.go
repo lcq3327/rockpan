@@ -543,9 +543,9 @@ func (v *VFS) StagingDir() string {
 	return v.stagingDir
 }
 
-// InvalidatePath 失效指定虚拟路径及其子树目录缓存，确保增量同步获取远端最新元数据。
+// InvalidatePath 失效指定虚拟路径及其子树目录缓存（含底层驱动对象节点缓存），确保后续操作获取远端最新元数据。
 func (v *VFS) InvalidatePath(vfsPath string) {
-	if v == nil || v.cache == nil {
+	if v == nil {
 		return
 	}
 	cleanP := cleanVFSPath(vfsPath)
@@ -553,7 +553,38 @@ func (v *VFS) InvalidatePath(vfsPath string) {
 		return
 	}
 	if binding, cloudPath, err := v.Resolve(cleanP); err == nil {
-		v.cache.invalidateSubtree(binding.Mount.VFSPath, cloudPath)
+		if v.cache != nil {
+			v.cache.invalidateSubtree(binding.Mount.VFSPath, cloudPath)
+		}
+		if inv, ok := UnwrapDriver(binding.Driver).(driver.PathCacheInvalidator); ok && inv != nil {
+			inv.InvalidatePathCache(cloudPath)
+		}
+	}
+}
+
+// InvalidatePathWithParent 同时失效目标路径及其父目录的 VFS 与底层驱动缓存，防止 Stat/List 命中过期父目录快照。
+func (v *VFS) InvalidatePathWithParent(vfsPath string) {
+	if v == nil {
+		return
+	}
+	cleanP := cleanVFSPath(vfsPath)
+	if cleanP == "/" {
+		return
+	}
+	if binding, cloudPath, err := v.Resolve(cleanP); err == nil {
+		parentCloud := stdpath.Dir(cloudPath)
+		if v.cache != nil {
+			v.cache.invalidateSubtree(binding.Mount.VFSPath, cloudPath)
+			if parentCloud != cloudPath {
+				v.cache.invalidateSubtree(binding.Mount.VFSPath, parentCloud)
+			}
+		}
+		if inv, ok := UnwrapDriver(binding.Driver).(driver.PathCacheInvalidator); ok && inv != nil {
+			inv.InvalidatePathCache(cloudPath)
+			if parentCloud != cloudPath {
+				inv.InvalidatePathCache(parentCloud)
+			}
+		}
 	}
 }
 

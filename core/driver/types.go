@@ -112,6 +112,11 @@ type OfflineDownloader interface {
 	CancelOfflineTask(ctx context.Context, remoteTaskID string) error
 }
 
+// PathCacheInvalidator 为内部缓存了远端目录对象节点的驱动提供按路径前缀强制穿透缓存的能力。
+type PathCacheInvalidator interface {
+	InvalidatePathCache(relPath string)
+}
+
 // RouteUpdater 允许自定义原生驱动在运行时热更新账号代理路由，无需重建驱动实例。
 type RouteUpdater interface {
 	UpdateAccountRoute(route AccountRoute)

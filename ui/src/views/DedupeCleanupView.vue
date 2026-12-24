@@ -31,7 +31,14 @@ import {
   type DriveEntityDTO,
   type QuickAccessItemDTO
 } from '../api/client'
-import { p5Api, type StorageAnalyticsResponse } from '../api/p5'
+import {
+  p5Api,
+  type CleanEmptyDirsResponse,
+  type EmptyDirDriveStatusDTO,
+  type EmptyDirItemDTO,
+  type EmptyDirScanDTO,
+  type StorageAnalyticsResponse
+} from '../api/p5'
 import RpSegmented, { type SegmentedOption } from '../components/RpSegmented.vue'
 import RpSheet from '../components/RpSheet.vue'
 import RpSwitch from '../components/RpSwitch.vue'
@@ -60,13 +67,7 @@ interface ExtendedStorageAnalyticsResponse extends StorageAnalyticsResponse {
   encrypted_isolated?: boolean
 }
 
-interface CleanEmptyDirsResult {
-  ok: boolean
-  batch_id?: string
-  deleted: number
-  skipped?: number
-  errors?: string[]
-}
+type CleanEmptyDirsResult = CleanEmptyDirsResponse
 
 const props = defineProps<{
   drives: DriveEntityDTO[]
@@ -91,6 +92,11 @@ const coldDays = ref<90 | 180 | 365>(180)
 const topFileFilter = ref('')
 const coldFileFilter = ref('')
 
+const emptyScan = ref<EmptyDirScanDTO | null>(null)
+const emptyScanLoaded = ref(false)
+const loadingEmptyLatest = ref(false)
+const startingEmptyScan = ref(false)
+const cancellingEmptyScan = ref(false)
 const selectedEmptyMap = ref<Record<string, boolean>>({})
 const emptyConfirmSheetOpen = ref(false)
 const cleaningEmptyBusy = ref(false)
@@ -120,7 +126,7 @@ const governanceTabOptions = computed<SegmentedOption[]>(() => [
   {
     value: 'empty_dirs',
     label: '空目录清理',
-    count: analytics.value?.empty_dirs?.length ? analytics.value.empty_dirs.length : undefined
+    count: emptyScan.value?.empty_count ? emptyScan.value.empty_count : undefined
   }
 ])
 
@@ -157,6 +163,7 @@ const cleaningBusy = ref(false)
 const lastCleanReport = ref<DedupeCleanResponse | null>(null)
 
 let pollTimer: number | null = null
+let emptyPollTimer: number | null = null
 
 watch(
   () => props.drives,
@@ -176,8 +183,10 @@ watch(
 )
 
 watch(activeTab, (tab) => {
-  if ((tab === 'analytics' || tab === 'empty_dirs') && !analyticsLoaded.value && !analyticsLoading.value) {
+  if (tab === 'analytics' && !analyticsLoaded.value && !analyticsLoading.value) {
     void loadStorageAnalytics(false)
+  } else if (tab === 'empty_dirs' && !emptyScanLoaded.value && !loadingEmptyLatest.value) {
+    void fetchLatestEmptyDirScan()
   }
 })
 
@@ -626,9 +635,11 @@ function shortSignature(sig: string): string {
   return `${sig.slice(0, 18)}…${sig.slice(-6)}`
 }
 
-// ---------- 空间分布分析 & 冷文件 & 空目录治理 ----------
-function pruneEmptyDirSelection(nextAnalytics: ExtendedStorageAnalyticsResponse | null) {
-  const valid = new Set((nextAnalytics?.empty_dirs ?? []).map((d) => d.vfs_path))
+// ---------- 空间分布分析 & 冷文件 & 按需实盘空目录扫描治理 ----------
+function pruneEmptyDirSelection(nextScan: EmptyDirScanDTO | null) {
+  const valid = new Set(
+    (nextScan?.items ?? []).filter((d) => d.can_delete).map((d) => d.vfs_path)
+  )
   const next: Record<string, boolean> = {}
   for (const k of Object.keys(selectedEmptyMap.value)) {
     if (selectedEmptyMap.value[k] && valid.has(k)) {
@@ -656,7 +667,6 @@ async function loadStorageAnalytics(forceNotifyError = true) {
       encrypted_isolated: res.encrypted_isolated !== false
     }
     analyticsLoaded.value = true
-    pruneEmptyDirSelection(analytics.value)
   } catch (err) {
     const msg = err instanceof Error ? err.message : '读取全盘空间分析失败'
     analyticsError.value = msg
@@ -817,25 +827,158 @@ function formatColdAge(mtime: number): string {
   return `${diffDays} 天未改`
 }
 
-const emptyDirItems = computed(() => analytics.value?.empty_dirs ?? [])
+const emptyScanRunning = computed(() => emptyScan.value?.status === 'running')
+
+const emptyScanProgressPercent = computed(() => {
+  const s = emptyScan.value
+  if (!s) return 0
+  if (s.status === 'completed') return 100
+  if (s.total_drives <= 0) return 0
+  return Math.min(96, Math.max(6, Math.round((s.scanned_drives / s.total_drives) * 100)))
+})
+
+const emptyScanStatusLabel = computed(() => {
+  switch (emptyScan.value?.status) {
+    case 'running':
+      return '实盘扫描中'
+    case 'completed':
+      return '已完成'
+    case 'cancelled':
+      return '已停止'
+    case 'failed':
+      return '扫描异常'
+    default:
+      return '未开始'
+  }
+})
+
+function emptyDriveStatusText(st: EmptyDirDriveStatusDTO): string {
+  switch (st.status) {
+    case 'scanning':
+      return `扫描中（${st.scanned_dirs} 目录）`
+    case 'done':
+      return `${st.scanned_dirs} 目录 · ${st.empty_count} 空目录`
+    case 'skipped':
+      return st.reason || '已跳过'
+    case 'error':
+      return st.reason || '扫描失败'
+    default:
+      return '等待中'
+  }
+}
+
+function stopEmptyPolling() {
+  if (emptyPollTimer !== null) {
+    window.clearTimeout(emptyPollTimer)
+    emptyPollTimer = null
+  }
+}
+
+function scheduleEmptyPoll(scanId: string) {
+  stopEmptyPolling()
+  emptyPollTimer = window.setTimeout(async () => {
+    emptyPollTimer = null
+    try {
+      const latest = await p5Api.getEmptyDirScan(scanId)
+      emptyScan.value = latest
+      pruneEmptyDirSelection(latest)
+      if (latest.status === 'running') {
+        scheduleEmptyPoll(scanId)
+      }
+    } catch {
+      // 忽略单次轮询失败，交由用户手动重试或重新扫描
+    }
+  }, 900)
+}
+
+async function fetchLatestEmptyDirScan() {
+  loadingEmptyLatest.value = true
+  try {
+    const res = await p5Api.getLatestEmptyDirScan()
+    emptyScan.value = res
+    emptyScanLoaded.value = true
+    pruneEmptyDirSelection(res)
+    if (res.status === 'running' && res.id) {
+      scheduleEmptyPoll(res.id)
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '读取空目录扫描状态失败')
+  } finally {
+    loadingEmptyLatest.value = false
+  }
+}
+
+async function handleStartEmptyDirScan() {
+  if (startingEmptyScan.value || emptyScanRunning.value) return
+  if (props.drives.length === 0) {
+    emit('notify', 'warn', '请先添加至少一个网盘后再执行空目录扫描')
+    return
+  }
+  if (selectedDriveIds.value.length === 0) {
+    emit('notify', 'warn', '请至少选择一个要扫描的网盘')
+    return
+  }
+  startingEmptyScan.value = true
+  lastEmptyCleanReport.value = null
+  selectedEmptyMap.value = {}
+  try {
+    const res = await p5Api.startEmptyDirScan({
+      drive_ids: selectedDriveIds.value
+    })
+    emptyScan.value = res
+    emptyScanLoaded.value = true
+    if (res.status === 'running' && res.id) {
+      scheduleEmptyPoll(res.id)
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '启动实盘空目录扫描失败')
+  } finally {
+    startingEmptyScan.value = false
+  }
+}
+
+async function handleCancelEmptyDirScan() {
+  if (!emptyScan.value?.id || cancellingEmptyScan.value) return
+  cancellingEmptyScan.value = true
+  try {
+    stopEmptyPolling()
+    const res = await p5Api.cancelEmptyDirScan(emptyScan.value.id)
+    emptyScan.value = res
+    emit('notify', 'info', '已停止当前空目录扫描')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '停止空目录扫描失败')
+  } finally {
+    cancellingEmptyScan.value = false
+  }
+}
+
+const emptyDirItems = computed<EmptyDirItemDTO[]>(() => emptyScan.value?.items ?? [])
+const deletableEmptyDirItems = computed<EmptyDirItemDTO[]>(() =>
+  emptyDirItems.value.filter((d) => d.can_delete)
+)
 const selectedEmptyPaths = computed(() =>
-  emptyDirItems.value.map((d) => d.vfs_path).filter((p) => Boolean(selectedEmptyMap.value[p]))
+  deletableEmptyDirItems.value
+    .map((d) => d.vfs_path)
+    .filter((p) => Boolean(selectedEmptyMap.value[p]))
 )
 const selectedEmptyCount = computed(() => selectedEmptyPaths.value.length)
 const allEmptySelected = computed(
-  () => emptyDirItems.value.length > 0 && selectedEmptyCount.value === emptyDirItems.value.length
+  () =>
+    deletableEmptyDirItems.value.length > 0 &&
+    selectedEmptyCount.value === deletableEmptyDirItems.value.length
 )
 
 function isEmptyDirSelected(vfsPath: string): boolean {
   return Boolean(selectedEmptyMap.value[vfsPath])
 }
 
-function toggleEmptyDirSelect(vfsPath: string) {
+function toggleEmptyDirSelect(dir: EmptyDirItemDTO) {
+  if (!dir.can_delete) return
   const next = { ...selectedEmptyMap.value }
-  if (next[vfsPath]) {
-    delete next[vfsPath]
+  if (next[dir.vfs_path]) {
+    delete next[dir.vfs_path]
   } else {
-    next[vfsPath] = true
+    next[dir.vfs_path] = true
   }
   selectedEmptyMap.value = next
 }
@@ -846,14 +989,27 @@ function toggleSelectAllEmptyDirs() {
     return
   }
   const next: Record<string, boolean> = {}
-  for (const d of emptyDirItems.value) {
+  for (const d of deletableEmptyDirItems.value) {
     next[d.vfs_path] = true
   }
   selectedEmptyMap.value = next
 }
 
+function selectLeafEmptyDirsOnly() {
+  const next: Record<string, boolean> = {}
+  for (const d of deletableEmptyDirItems.value) {
+    if (d.kind === 'leaf_empty') {
+      next[d.vfs_path] = true
+    }
+  }
+  selectedEmptyMap.value = next
+  if (Object.keys(next).length === 0) {
+    emit('notify', 'info', '当前结果中暂无可清理的底层纯空目录')
+  }
+}
+
 function openEmptyCleanConfirm() {
-  if (!props.allowDelete || selectedEmptyCount.value === 0) return
+  if (!props.allowDelete || selectedEmptyCount.value === 0 || emptyScanRunning.value) return
   emptyConfirmSheetOpen.value = true
 }
 
@@ -861,7 +1017,7 @@ async function handleEmptyCleanSubmit() {
   if (cleaningEmptyBusy.value || !props.allowDelete || selectedEmptyCount.value === 0) return
   cleaningEmptyBusy.value = true
   try {
-    const res = (await p5Api.cleanEmptyDirs(selectedEmptyPaths.value)) as CleanEmptyDirsResult
+    const res = await p5Api.cleanEmptyDirs(selectedEmptyPaths.value)
     lastEmptyCleanReport.value = {
       ok: Boolean(res.ok),
       batch_id: res.batch_id,
@@ -889,7 +1045,10 @@ async function handleEmptyCleanSubmit() {
     } else {
       emit('notify', 'success', `已安全清理 ${lastEmptyCleanReport.value.deleted} 个空目录`)
     }
-    await loadStorageAnalytics(false)
+    await fetchLatestEmptyDirScan()
+    if (analyticsLoaded.value) {
+      await loadStorageAnalytics(false)
+    }
     emit('cleaned')
   } catch (err) {
     emit('notify', 'error', err instanceof Error ? err.message : '空目录清理失败')
@@ -900,10 +1059,12 @@ async function handleEmptyCleanSubmit() {
 
 onMounted(() => {
   void fetchLatestScan()
+  void fetchLatestEmptyDirScan()
 })
 
 onUnmounted(() => {
   stopPolling()
+  stopEmptyPolling()
 })
 </script>
 
@@ -937,6 +1098,28 @@ onUnmounted(() => {
           >
             <X :size="15" :stroke-width="1.8" />
             <span>{{ cancellingScan ? '正在停止…' : '停止扫描' }}</span>
+          </button>
+        </template>
+        <template v-else-if="activeTab === 'empty_dirs'">
+          <button
+            v-if="!emptyScanRunning"
+            type="button"
+            class="rp-btn rp-btn--primary"
+            :disabled="startingEmptyScan || drives.length === 0"
+            @click="handleStartEmptyDirScan"
+          >
+            <Play :size="15" :stroke-width="1.8" />
+            <span>{{ startingEmptyScan ? '正在启动…' : emptyScan?.status === 'completed' ? '重新扫描' : '开始扫描空目录' }}</span>
+          </button>
+          <button
+            v-else
+            type="button"
+            class="rp-btn rp-btn--danger"
+            :disabled="cancellingEmptyScan"
+            @click="handleCancelEmptyDirScan"
+          >
+            <X :size="15" :stroke-width="1.8" />
+            <span>{{ cancellingEmptyScan ? '正在停止…' : '停止扫描' }}</span>
           </button>
         </template>
         <button
@@ -1703,7 +1886,7 @@ onUnmounted(() => {
       </template>
     </template>
 
-    <!-- ==================== 分段 3：安全门控空目录清理 ==================== -->
+    <!-- ==================== 分段 3：按需云端实盘空目录扫描与安全门控清理 ==================== -->
     <template v-else>
       <section
         v-if="lastEmptyCleanReport"
@@ -1737,14 +1920,122 @@ onUnmounted(() => {
         </button>
       </section>
 
+      <!-- 扫描范围配置卡 -->
+      <section class="rp-dedupe__card" aria-labelledby="empty-scan-config-heading">
+        <div class="rp-dedupe__card-head">
+          <h2 id="empty-scan-config-heading" class="rp-dedupe__section-title">实盘空目录扫描范围</h2>
+          <button
+            type="button"
+            class="rp-dedupe__text-btn"
+            :disabled="emptyScanRunning || drives.length === 0"
+            @click="selectAllRegularDrives"
+          >
+            全选常规网盘
+          </button>
+        </div>
+
+        <div class="rp-dedupe__drive-pills" role="group" aria-label="选择参与空目录扫描的网盘">
+          <button
+            v-for="drv in drives"
+            :key="drv.id"
+            type="button"
+            class="rp-dedupe__drive-pill"
+            :class="{ 'rp-dedupe__drive-pill--active': selectedDriveIds.includes(drv.id) }"
+            :aria-pressed="selectedDriveIds.includes(drv.id)"
+            :disabled="emptyScanRunning"
+            @click="toggleDriveSelection(drv.id)"
+          >
+            <HardDrive :size="13" :stroke-width="1.7" />
+            <span>{{ drv.name || drv.driver_title }}</span>
+            <span v-if="drv.letter && drv.mounted" class="rp-dedupe__pill-tag rp-tabular">
+              {{ drv.letter }}
+            </span>
+            <span v-else-if="drv.is_temp_share" class="rp-dedupe__pill-tag">只读分享</span>
+          </button>
+          <span v-if="drives.length === 0" class="rp-dedupe__hint">尚未添加任何网盘</span>
+        </div>
+
+        <p class="rp-dedupe__field-help">
+          按需强制穿透缓存逐目录实时枚举云端内容，遵循「宁漏勿错」原则；自动隔离加密保险箱与 <span class="rp-mono">.rockpan_trash</span> 保留目录，未枚举或拉取失败的目录绝不入榜。
+        </p>
+      </section>
+
+      <!-- 实时扫描进度卡 -->
+      <section
+        v-if="emptyScan && (emptyScanRunning || emptyScan.status === 'cancelled' || emptyScan.status === 'failed')"
+        class="rp-dedupe__card rp-dedupe__progress-card"
+        aria-labelledby="empty-progress-heading"
+      >
+        <div class="rp-dedupe__card-head">
+          <h2 id="empty-progress-heading" class="rp-dedupe__section-title">
+            <RefreshCw
+              v-if="emptyScanRunning"
+              :size="15"
+              :stroke-width="1.8"
+              class="rp-dedupe__spin"
+            />
+            <span>扫描状态：{{ emptyScanStatusLabel }}</span>
+          </h2>
+          <span class="rp-dedupe__hint rp-tabular">
+            已完成 {{ emptyScan.scanned_drives }} / {{ emptyScan.total_drives }} 个网盘 ·
+            已核验 {{ emptyScan.scanned_dirs }} 目录 · 跳过 {{ emptyScan.skipped_dirs }} 目录
+          </span>
+        </div>
+
+        <div class="rp-dedupe__progress-track" aria-hidden="true">
+          <div class="rp-dedupe__progress-fill" :style="{ width: `${emptyScanProgressPercent}%` }" />
+        </div>
+
+        <p v-if="emptyScan.current_drive" class="rp-dedupe__current-path">
+          正在核验：{{ emptyScan.current_drive }} · <span class="rp-mono">{{ emptyScan.current_path || '/' }}</span>
+        </p>
+
+        <div v-if="emptyScan.drive_statuses.length > 0" class="rp-dedupe__drive-status-list">
+          <div
+            v-for="ds in emptyScan.drive_statuses"
+            :key="ds.drive_id"
+            class="rp-dedupe__drive-status-chip"
+          >
+            <span class="rp-dedupe__drive-status-name">{{ ds.drive_name }}</span>
+            <span class="rp-dedupe__drive-status-meta rp-tabular">{{ emptyDriveStatusText(ds) }}</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 汇总 KPI 卡 -->
+      <section class="rp-dedupe__kpi-grid" aria-label="空目录实盘扫描统计">
+        <article class="rp-dedupe__kpi">
+          <span class="rp-dedupe__kpi-label">已确认空目录</span>
+          <strong class="rp-dedupe__kpi-value rp-tabular">{{ emptyScan?.empty_count ?? 0 }}</strong>
+          <span class="rp-dedupe__kpi-sub rp-tabular">
+            已实盘核验 {{ emptyScan?.scanned_dirs ?? 0 }} 个目录
+          </span>
+        </article>
+        <article class="rp-dedupe__kpi">
+          <span class="rp-dedupe__kpi-label">底层纯空目录</span>
+          <strong class="rp-dedupe__kpi-value rp-tabular">{{ emptyScan?.leaf_empty_count ?? 0 }}</strong>
+          <span class="rp-dedupe__kpi-sub">自身无任何文件与子目录</span>
+        </article>
+        <article class="rp-dedupe__kpi">
+          <span class="rp-dedupe__kpi-label">级联空父目录</span>
+          <strong class="rp-dedupe__kpi-value rp-tabular">{{ emptyScan?.nested_empty_count ?? 0 }}</strong>
+          <span class="rp-dedupe__kpi-sub">仅含已确认空子目录</span>
+        </article>
+        <article class="rp-dedupe__kpi">
+          <span class="rp-dedupe__kpi-label">已勾选待清理</span>
+          <strong class="rp-dedupe__kpi-value rp-dedupe__kpi-value--danger rp-tabular">{{ selectedEmptyCount }}</strong>
+          <span class="rp-dedupe__kpi-sub rp-tabular">可清理 {{ deletableEmptyDirItems.length }} 个目录</span>
+        </article>
+      </section>
+
       <section class="rp-dedupe__card" aria-labelledby="gov-empty-dirs-heading">
         <div class="rp-dedupe__toolbar">
           <div class="rp-dedupe__toolbar-left">
             <h2 id="gov-empty-dirs-heading" class="rp-dedupe__section-title">
-              候选空目录清理清单 ({{ emptyDirItems.length }})
+              已确认空目录清理清单 ({{ emptyDirItems.length }})
             </h2>
             <p class="rp-dedupe__field-help">
-              已自动剔除网盘挂载根、加密保险箱目录与 <span class="rp-mono">.rockpan_trash</span> 保留目录；删除前将实时拉取云端目录复核确为空后执行。
+              仅展示经云端实时枚举确认空无一物的目录；删除前再次穿透缓存复核，非空自动跳过并同步更新索引。
             </p>
           </div>
 
@@ -1752,15 +2043,23 @@ onUnmounted(() => {
             <button
               type="button"
               class="rp-btn rp-btn--secondary rp-btn--sm"
-              :disabled="emptyDirItems.length === 0 || cleaningEmptyBusy"
+              :disabled="deletableEmptyDirItems.length === 0 || cleaningEmptyBusy || emptyScanRunning"
+              @click="selectLeafEmptyDirsOnly"
+            >
+              仅选纯空目录
+            </button>
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary rp-btn--sm"
+              :disabled="deletableEmptyDirItems.length === 0 || cleaningEmptyBusy || emptyScanRunning"
               @click="toggleSelectAllEmptyDirs"
             >
-              {{ allEmptySelected ? '取消全选' : '全选空目录' }}
+              {{ allEmptySelected ? '取消全选' : '全选可清理空目录' }}
             </button>
             <button
               type="button"
               class="rp-btn rp-btn--danger"
-              :disabled="!allowDelete || selectedEmptyCount === 0 || cleaningEmptyBusy"
+              :disabled="!allowDelete || selectedEmptyCount === 0 || cleaningEmptyBusy || emptyScanRunning"
               @click="openEmptyCleanConfirm"
             >
               <Trash2 :size="15" :stroke-width="1.7" />
@@ -1769,25 +2068,37 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div v-if="analyticsLoading && !analytics" class="rp-dedupe__empty">
-          <RefreshCw :size="24" :stroke-width="1.6" class="rp-dedupe__spin" />
-          <p>正在检索无子项的候选空目录…</p>
+        <p v-if="emptyScan?.truncated" class="rp-dedupe__truncate-note" role="note">
+          已达到单次目录数或深度保护上限：未完整枚举的目录均未纳入清单，确保零误报。
+        </p>
+
+        <div v-if="emptyScan && emptyScan.status === 'completed' && emptyScan.drive_statuses.length > 0" class="rp-dedupe__drive-status-list">
+          <div
+            v-for="ds in emptyScan.drive_statuses"
+            :key="ds.drive_id"
+            class="rp-dedupe__drive-status-chip"
+          >
+            <span class="rp-dedupe__drive-status-name">{{ ds.drive_name }}</span>
+            <span class="rp-dedupe__drive-status-meta rp-tabular">{{ emptyDriveStatusText(ds) }}</span>
+          </div>
         </div>
-        <div v-else-if="analyticsError && !analytics" class="rp-dedupe__empty" role="alert">
-          <ShieldAlert :size="26" :stroke-width="1.6" />
-          <p>{{ analyticsError }}</p>
-          <button type="button" class="rp-btn rp-btn--secondary rp-btn--sm" @click="loadStorageAnalytics(true)">
-            重试加载
-          </button>
+
+        <div v-if="loadingEmptyLatest && !emptyScan" class="rp-dedupe__empty">
+          <RefreshCw :size="24" :stroke-width="1.6" class="rp-dedupe__spin" />
+          <p>正在加载最近一次空目录扫描结果…</p>
         </div>
         <div v-else-if="emptyDirItems.length === 0" class="rp-dedupe__empty">
           <Folder :size="28" :stroke-width="1.5" />
-          <p>当前索引中未发现符合条件的候选空目录</p>
+          <p v-if="!emptyScan || emptyScan.status === 'idle'">
+            点击上方「开始扫描空目录」实时遍历选定网盘并确认真实空目录
+          </p>
+          <p v-else-if="emptyScanRunning">正在逐目录穿透缓存核验云端内容，完成后将展示已确认空目录…</p>
+          <p v-else>未发现符合条件的真实空目录</p>
         </div>
         <ul v-else class="rp-dedupe__file-list">
           <li
             v-for="dir in emptyDirItems"
-            :key="`${dir.account_id}::${dir.vfs_path}`"
+            :key="dir.vfs_path"
             class="rp-dedupe__file-row"
             :class="{ 'rp-dedupe__file-row--selected': isEmptyDirSelected(dir.vfs_path) }"
           >
@@ -1796,35 +2107,54 @@ onUnmounted(() => {
                 type="checkbox"
                 class="rp-dedupe__checkbox"
                 :checked="isEmptyDirSelected(dir.vfs_path)"
-                :disabled="cleaningEmptyBusy"
-                :aria-label="`选择空目录 ${resolveAccountLabel(dir.account_id)} ${stripMountPrefix(dir.vfs_path)}`"
-                @change="toggleEmptyDirSelect(dir.vfs_path)"
+                :disabled="!dir.can_delete || cleaningEmptyBusy || emptyScanRunning"
+                :aria-label="`选择空目录 ${dir.drive_name} ${dir.path}`"
+                @change="toggleEmptyDirSelect(dir)"
               />
               <span
                 class="rp-dedupe__state-pill"
                 :class="
-                  isEmptyDirSelected(dir.vfs_path)
-                    ? 'rp-dedupe__state-pill--del'
-                    : 'rp-dedupe__state-pill--keep'
+                  !dir.can_delete
+                    ? 'rp-dedupe__state-pill--ro'
+                    : isEmptyDirSelected(dir.vfs_path)
+                      ? 'rp-dedupe__state-pill--del'
+                      : 'rp-dedupe__state-pill--keep'
                 "
               >
-                {{ isEmptyDirSelected(dir.vfs_path) ? '待清理' : '保留' }}
+                {{ !dir.can_delete ? '只读保留' : isEmptyDirSelected(dir.vfs_path) ? '待清理' : '保留' }}
               </span>
             </label>
 
-            <span class="rp-dedupe__drive-tag">{{ resolveAccountLabel(dir.account_id) }}</span>
+            <span class="rp-dedupe__drive-tag">
+              {{ dir.drive_name }}
+              <template v-if="dir.drive_letter && dir.mounted"> {{ dir.drive_letter }}</template>
+            </span>
+
+            <span
+              class="rp-dedupe__badge"
+              :class="dir.kind === 'nested_empty' ? 'rp-dedupe__badge--likely' : 'rp-dedupe__badge--exact'"
+            >
+              {{ dir.kind === 'nested_empty' ? `级联空目录 · 含 ${dir.empty_subdir_count} 个空子目录` : '纯空目录' }}
+            </span>
 
             <div class="rp-dedupe__file-path-col">
               <span class="rp-dedupe__file-path rp-mono" :title="dir.vfs_path">
-                {{ stripMountPrefix(dir.vfs_path) }}
+                {{ dir.path }}
+              </span>
+              <span v-if="!dir.can_delete && dir.delete_disabled_reason" class="rp-dedupe__ro-reason">
+                {{ dir.delete_disabled_reason }}
               </span>
             </div>
+
+            <span class="rp-dedupe__file-time rp-tabular">
+              {{ formatTimestampSec(dir.verified_at) }}
+            </span>
 
             <button
               type="button"
               class="rp-dedupe__jump-btn"
-              :aria-label="`定位空目录：${resolveAccountLabel(dir.account_id)} ${stripMountPrefix(dir.vfs_path)}`"
-              @click="jumpToAnalyticsEntry(dir.account_id, dir.vfs_path, vfsLeafName(dir.vfs_path), true, 0, 0)"
+              :aria-label="`定位空目录：${dir.drive_name} ${dir.path}`"
+              @click="jumpToAnalyticsEntry(dir.drive_id, dir.vfs_path, dir.name, true, 0, dir.verified_at)"
             >
               <FolderOpen :size="13" :stroke-width="1.7" />
               <span>定位目录</span>

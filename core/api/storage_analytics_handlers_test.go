@@ -29,10 +29,12 @@ type p503MemFile struct {
 }
 
 type p503MemDriver struct {
-	accountID string
-	name      string
-	mu        sync.Mutex
-	files     map[string]p503MemFile
+	accountID        string
+	name             string
+	mu               sync.Mutex
+	files            map[string]p503MemFile
+	invalidatedPaths []string
+	failListPaths    map[string]error
 }
 
 func newP503MemDriver(accountID, name string) *p503MemDriver {
@@ -51,6 +53,11 @@ func (d *p503MemDriver) List(_ context.Context, dirPath string) ([]driver.Entry,
 	cleanDir := stdpath.Clean("/" + strings.TrimPrefix(strings.TrimSpace(dirPath), "/"))
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.failListPaths != nil {
+		if fErr, ok := d.failListPaths[cleanDir]; ok {
+			return nil, fErr
+		}
+	}
 	if cur, ok := d.files[cleanDir]; !ok || !cur.isDir {
 		return nil, errs.ErrNotFound
 	}
@@ -175,6 +182,12 @@ func (d *p503MemDriver) Put(_ context.Context, dstDirPath, name string, r io.Rea
 }
 func (d *p503MemDriver) Quota(_ context.Context) (driver.QuotaInfo, error) {
 	return driver.QuotaInfo{Total: 1024 * 1024, Used: 1024}, nil
+}
+func (d *p503MemDriver) InvalidatePathCache(relPath string) {
+	clean := stdpath.Clean("/" + strings.TrimPrefix(strings.TrimSpace(relPath), "/"))
+	d.mu.Lock()
+	d.invalidatedPaths = append(d.invalidatedPaths, clean)
+	d.mu.Unlock()
 }
 func (d *p503MemDriver) Close(_ context.Context) error { return nil }
 
@@ -322,13 +335,13 @@ func TestStorageAnalyticsIsolatesCryptVault(t *testing.T) {
 	// 刻意向 file_index_fts 写入明文路径以及残留的整盘/局部加密路径与 Crypt 密文工件，验证接口 0 泄漏过滤。
 	if err := st.UpsertFileIndexEntries(ctx, []store.FileIndexEntry{
 		{AccountID: "acc-plain", VFSPath: "/plain/video/demo.mp4", Name: "demo.mp4", Size: 4096, MTime: oldTS},
-		{AccountID: "acc-plain", VFSPath: "/plain/empty_dir", Name: "empty_dir", Size: 0, MTime: recentTS},
+		{AccountID: "acc-plain", VFSPath: "/plain/empty_dir", Name: "empty_dir", Size: 0, MTime: recentTS, IsDir: true},
 		{AccountID: "acc-plain", VFSPath: "/plain/rp1_leftover.rpcrypt", Name: "rp1_leftover.rpcrypt", Size: 7777, MTime: oldTS},
 		{AccountID: "acc-scoped", VFSPath: "/mixed/docs/spec.pdf", Name: "spec.pdf", Size: 1024, MTime: recentTS},
 		{AccountID: "acc-scoped", VFSPath: "/mixed/私密保险箱/secret_plan.pdf", Name: "secret_plan.pdf", Size: 999999, MTime: oldTS},
-		{AccountID: "acc-scoped", VFSPath: "/mixed/私密保险箱/empty_vault_sub", Name: "empty_vault_sub", Size: 0, MTime: oldTS},
+		{AccountID: "acc-scoped", VFSPath: "/mixed/私密保险箱/empty_vault_sub", Name: "empty_vault_sub", Size: 0, MTime: oldTS, IsDir: true},
 		{AccountID: "acc-whole", VFSPath: "/vault/top_secret.iso", Name: "top_secret.iso", Size: 888888, MTime: oldTS},
-		{AccountID: "acc-whole", VFSPath: "/vault/vault_empty", Name: "vault_empty", Size: 0, MTime: oldTS},
+		{AccountID: "acc-whole", VFSPath: "/vault/vault_empty", Name: "vault_empty", Size: 0, MTime: oldTS, IsDir: true},
 	}); err != nil {
 		t.Fatalf("UpsertFileIndexEntries failed: %v", err)
 	}
@@ -367,11 +380,11 @@ func TestStorageAnalyticsIsolatesCryptVault(t *testing.T) {
 	if report.TotalIndexedBytes != 5120 {
 		t.Fatalf("TotalIndexedBytes = %d, want 5120", report.TotalIndexedBytes)
 	}
-	if len(report.ByAccount) != 2 || len(report.TopFiles) != 2 || len(report.ColdFiles) != 1 || len(report.EmptyDirs) != 1 {
+	if len(report.ByAccount) != 2 || len(report.TopFiles) != 2 || len(report.ColdFiles) != 1 || len(report.EmptyDirs) != 0 {
 		t.Fatalf("unexpected isolated report counts: %+v", report)
 	}
-	if report.EmptyDirs[0].VFSPath != "/plain/empty_dir" || report.ColdFiles[0].VFSPath != "/plain/video/demo.mp4" {
-		t.Fatalf("unexpected empty_dirs/cold_files: %+v", report)
+	if report.ColdFiles[0].VFSPath != "/plain/video/demo.mp4" {
+		t.Fatalf("unexpected cold_files: %+v", report)
 	}
 }
 
@@ -397,8 +410,8 @@ func TestCleanEmptyDirsDeleteGateAndLiveSafety(t *testing.T) {
 
 	// 写入索引以验证清理成功后会同步清除 file_index_fts 中的空目录记录
 	if err := st.UpsertFileIndexEntries(ctx, []store.FileIndexEntry{
-		{AccountID: "acc-plain", VFSPath: "/plain/empty_leaf", Name: "empty_leaf", Size: 0, MTime: 1700000100},
-		{AccountID: "acc-plain", VFSPath: "/plain/parent_empty/child_empty", Name: "child_empty", Size: 0, MTime: 1700000100},
+		{AccountID: "acc-plain", VFSPath: "/plain/empty_leaf", Name: "empty_leaf", Size: 0, MTime: 1700000100, IsDir: true},
+		{AccountID: "acc-plain", VFSPath: "/plain/parent_empty/child_empty", Name: "child_empty", Size: 0, MTime: 1700000100, IsDir: true},
 	}); err != nil {
 		t.Fatalf("UpsertFileIndexEntries failed: %v", err)
 	}
@@ -458,6 +471,26 @@ func TestCleanEmptyDirsDeleteGateAndLiveSafety(t *testing.T) {
 	drvPlain.files["/not_empty/keep.txt"] = p503MemFile{content: []byte("important"), modTime: time.Now()}
 	drvPlain.mu.Unlock()
 
+	// 写入扫描快照以验证清理成功后会同步移除已删目录与复核非空目录
+	srv.emptyDirScans = map[string]*emptyDirScanJob{
+		"emptys-test": {
+			dto: EmptyDirScanDTO{
+				ID:     "emptys-test",
+				Status: "completed",
+				DriveStatuses: []EmptyDirDriveStatusDTO{
+					{DriveID: "acc-plain", DriveName: "普通盘", Status: "done", EmptyCount: 4},
+				},
+				Items: []EmptyDirItemDTO{
+					{AccountID: "acc-plain", DriveID: "acc-plain", VFSPath: "/plain/empty_leaf", Path: "/empty_leaf", Kind: "leaf_empty"},
+					{AccountID: "acc-plain", DriveID: "acc-plain", VFSPath: "/plain/parent_empty/child_empty", Path: "/parent_empty/child_empty", Kind: "leaf_empty"},
+					{AccountID: "acc-plain", DriveID: "acc-plain", VFSPath: "/plain/parent_empty", Path: "/parent_empty", Kind: "nested_empty"},
+					{AccountID: "acc-plain", DriveID: "acc-plain", VFSPath: "/plain/not_empty", Path: "/not_empty", Kind: "leaf_empty"},
+				},
+			},
+		},
+	}
+	srv.latestEmptyDirID = "emptys-test"
+
 	// 混合提交父子嵌套空目录（刻意把父目录放前面）+ 独立空目录 + 实际非空目录
 	batchBody := `{"vfs_paths":["/plain/parent_empty","/plain/empty_leaf","/plain/parent_empty/child_empty","/plain/not_empty"]}`
 	rec = httptest.NewRecorder()
@@ -487,6 +520,7 @@ func TestCleanEmptyDirsDeleteGateAndLiveSafety(t *testing.T) {
 	_, parentExists := drvPlain.files["/parent_empty"]
 	_, nonEmptyExists := drvPlain.files["/not_empty"]
 	_, keepFileExists := drvPlain.files["/not_empty/keep.txt"]
+	invCopy := append([]string(nil), drvPlain.invalidatedPaths...)
 	drvPlain.mu.Unlock()
 
 	if leafExists || childExists || parentExists {
@@ -496,10 +530,33 @@ func TestCleanEmptyDirsDeleteGateAndLiveSafety(t *testing.T) {
 		t.Fatalf("non-empty directory must be preserved by live safety check")
 	}
 
-	// 验证 file_index_fts 与 op_log 审计记录
-	idxCount, err := st.CountFileIndexByAccount(ctx, "acc-plain")
-	if err != nil || idxCount != 0 {
-		t.Fatalf("expected deleted empty dirs purged from file_index_fts, count=%d err=%v", idxCount, err)
+	// 验证底层 PathCacheInvalidator 被触发（含目标与父目录）
+	invSet := make(map[string]bool, len(invCopy))
+	for _, p := range invCopy {
+		invSet[p] = true
+	}
+	if !invSet["/not_empty"] || !invSet["/"] || !invSet["/parent_empty"] || !invSet["/parent_empty/child_empty"] {
+		t.Fatalf("expected PathCacheInvalidator invoked for targets and parents, got: %v", invCopy)
+	}
+
+	// 验证已删除空目录从索引清除，但复核非空的 /plain/not_empty/keep.txt 已自动回写 file_index_fts
+	idxRows, sErr := st.SearchFileIndex(ctx, store.FileIndexQuery{AccountID: "acc-plain", Keyword: "keep.txt"})
+	if sErr != nil || len(idxRows) != 1 || idxRows[0].VFSPath != "/plain/not_empty/keep.txt" {
+		t.Fatalf("expected skipped non-empty dir children written back to file_index_fts, got=%+v err=%v", idxRows, sErr)
+	}
+	emptyIdxRows, _ := st.SearchFileIndex(ctx, store.FileIndexQuery{AccountID: "acc-plain", Keyword: "empty_leaf"})
+	if len(emptyIdxRows) != 0 {
+		t.Fatalf("expected deleted empty_leaf purged from file_index_fts, got=%+v", emptyIdxRows)
+	}
+
+	// 验证最新内存扫描快照已同步清除已删与非空目录
+	latestJob, ok := srv.findEmptyDirJob("latest")
+	if !ok {
+		t.Fatalf("expected latest empty dir job present")
+	}
+	snap := latestJob.snapshotDTO()
+	if snap.EmptyCount != 0 || len(snap.Items) != 0 || snap.DriveStatuses[0].EmptyCount != 0 {
+		t.Fatalf("expected pruned empty scan snapshot, got: %+v", snap)
 	}
 
 	logs, total, err := st.ListOpLogs(ctx, store.OpLogFilter{BatchID: cleanOut.BatchID, OpType: "delete", Limit: 20})
@@ -518,5 +575,138 @@ func TestCleanEmptyDirsDeleteGateAndLiveSafety(t *testing.T) {
 		statusByPath["/plain/parent_empty"] != store.OpLogStatusOK ||
 		statusByPath["/plain/not_empty"] != store.OpLogStatusSkipped {
 		t.Fatalf("unexpected op_log statuses: %+v", statusByPath)
+	}
+}
+
+func TestEmptyDirLiveScanZeroFalsePositivesAndCascade(t *testing.T) {
+	srv, st, vfsInst, _ := setupP503TestServer(t)
+	ctx := context.Background()
+
+	drv := newP503MemDriver("acc-scan", "BaiduNetdisk")
+	drv.files["/leaf_empty"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/cascade_root"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/cascade_root/cascade_leaf"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/has_file"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/has_file/doc.txt"] = p503MemFile{content: []byte("hello"), modTime: time.Unix(1700000100, 0)}
+	drv.files["/mixed_parent"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/mixed_parent/empty_sub"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/mixed_parent/real_sub"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/mixed_parent/real_sub/keep.bin"] = p503MemFile{content: []byte("123"), modTime: time.Unix(1700000100, 0)}
+	drv.files["/list_fail_parent"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/list_fail_parent/unreadable"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/deep_a"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/deep_a/deep_b"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/deep_a/deep_b/deep_c"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/deep_a/deep_b/deep_c/file.dat"] = p503MemFile{content: []byte("x"), modTime: time.Unix(1700000100, 0)}
+	drv.files["/.rockpan_trash"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/.rockpan_trash/trash_empty"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/私密保险箱"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.files["/私密保险箱/vault_empty"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	drv.failListPaths = map[string]error{
+		"/list_fail_parent/unreadable": context.DeadlineExceeded,
+	}
+
+	scopedPrefix := "/私密保险箱"
+	seedP503AccountMount(t, srv, st, vfsInst, "acc-scan", "主盘", "/scan", false, drv, &scopedPrefix)
+
+	// 刻意在只读盘造一个空目录，验证返回 CanDelete=false
+	drvRO := newP503MemDriver("acc-ro-scan", "BaiduNetdisk")
+	drvRO.files["/ro_empty"] = p503MemFile{isDir: true, modTime: time.Unix(1700000100, 0)}
+	seedP503AccountMount(t, srv, st, vfsInst, "acc-ro-scan", "只读盘", "/roscan", true, drvRO, nil)
+
+	// 刻意预置脏索引：声称 /has_file 无子项，验证实盘扫描绝不受其误导
+	_ = st.UpsertFileIndexEntries(ctx, []store.FileIndexEntry{
+		{AccountID: "acc-scan", VFSPath: "/scan/has_file", Name: "has_file", IsDir: true},
+	})
+
+	// 1. max_depth=1 扫描：deep_a 因子目录 deep_b 超出深度上限绝不能判空；unreadable 失败导致其父目录也不判空
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/storage/empty-dirs/scans", bytes.NewBufferString(`{"drive_ids":["acc-scan","acc-ro-scan"],"max_depth":1}`))
+	srv.routeAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start empty dir scan failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var started EmptyDirScanDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &started); err != nil {
+		t.Fatalf("unmarshal start resp failed: %v", err)
+	}
+	var done EmptyDirScanDTO
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		gRec := httptest.NewRecorder()
+		gReq := httptest.NewRequest(http.MethodGet, "/api/storage/empty-dirs/scans/"+started.ID, nil)
+		srv.routeAPI(gRec, gReq)
+		if gRec.Code != http.StatusOK {
+			t.Fatalf("get scan failed: code=%d body=%s", gRec.Code, gRec.Body.String())
+		}
+		_ = json.Unmarshal(gRec.Body.Bytes(), &done)
+		if done.Status != "running" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if done.Status != "completed" || !done.Truncated {
+		t.Fatalf("expected completed truncated scan under max_depth=1, got: %+v", done)
+	}
+	depth1Set := make(map[string]EmptyDirItemDTO, len(done.Items))
+	for _, it := range done.Items {
+		depth1Set[it.VFSPath] = it
+	}
+	for _, forbidden := range []string{"/scan/has_file", "/scan/mixed_parent", "/scan/list_fail_parent", "/scan/list_fail_parent/unreadable", "/scan/deep_a", "/scan/.rockpan_trash", "/scan/私密保险箱", "/scan/cascade_root"} {
+		if _, leaked := depth1Set[forbidden]; leaked {
+			t.Fatalf("false positive or protected dir %q appeared under max_depth=1: %+v", forbidden, done.Items)
+		}
+	}
+	if _, ok := depth1Set["/scan/leaf_empty"]; !ok {
+		t.Fatalf("expected /scan/leaf_empty detected, got: %+v", done.Items)
+	}
+	if roItem, ok := depth1Set["/roscan/ro_empty"]; !ok || roItem.CanDelete {
+		t.Fatalf("expected /roscan/ro_empty with CanDelete=false, got: %+v", roItem)
+	}
+
+	// 2. max_depth=10 完整扫描：识别 leaf_empty 与级联空目录 cascade_root -> cascade_leaf
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/api/storage/empty-dirs/scans", bytes.NewBufferString(`{"drive_ids":["acc-scan"],"max_depth":10}`))
+	srv.routeAPI(rec2, req2)
+	var started2 EmptyDirScanDTO
+	_ = json.Unmarshal(rec2.Body.Bytes(), &started2)
+	var done2 EmptyDirScanDTO
+	deadline2 := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline2) {
+		gRec := httptest.NewRecorder()
+		gReq := httptest.NewRequest(http.MethodGet, "/api/storage/empty-dirs/scans/latest", nil)
+		srv.routeAPI(gRec, gReq)
+		_ = json.Unmarshal(gRec.Body.Bytes(), &done2)
+		if done2.Status != "running" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if done2.Status != "completed" || done2.EmptyCount != 4 || done2.LeafEmptyCount != 3 || done2.NestedEmptyCount != 1 {
+		t.Fatalf("expected 4 empty dirs (3 leaf + 1 nested), got: %+v", done2)
+	}
+	gotByPath := make(map[string]EmptyDirItemDTO, len(done2.Items))
+	for _, it := range done2.Items {
+		gotByPath[it.VFSPath] = it
+	}
+	if gotByPath["/scan/cascade_root"].Kind != "nested_empty" || gotByPath["/scan/cascade_root"].EmptySubdirCount != 1 {
+		t.Fatalf("expected cascade_root as nested_empty with 1 subdir, got: %+v", gotByPath["/scan/cascade_root"])
+	}
+	if gotByPath["/scan/mixed_parent/empty_sub"].Kind != "leaf_empty" {
+		t.Fatalf("expected mixed_parent/empty_sub detected as leaf_empty, got: %+v", gotByPath["/scan/mixed_parent/empty_sub"])
+	}
+	if _, bad := gotByPath["/scan/mixed_parent"]; bad {
+		t.Fatalf("mixed_parent containing real file must not be empty")
+	}
+	if _, bad := gotByPath["/scan/list_fail_parent"]; bad {
+		t.Fatalf("list_fail_parent containing unreadable child must not be empty")
+	}
+
+	// 3. 取消接口幂等校验
+	cRec := httptest.NewRecorder()
+	cReq := httptest.NewRequest(http.MethodPost, "/api/storage/empty-dirs/scans/"+done2.ID+"/cancel", nil)
+	srv.routeAPI(cRec, cReq)
+	if cRec.Code != http.StatusOK {
+		t.Fatalf("cancel endpoint failed: code=%d body=%s", cRec.Code, cRec.Body.String())
 	}
 }

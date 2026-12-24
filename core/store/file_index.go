@@ -30,8 +30,8 @@ func (s *Store) UpsertFileIndexEntries(ctx context.Context, entries []FileIndexE
 	defer delStmt.Close()
 
 	insStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO file_index_fts(account_id, vfs_path, name, ext, size, mtime)
-		VALUES (?, ?, ?, ?, ?, ?);
+		INSERT INTO file_index_fts(account_id, vfs_path, name, ext, size, mtime, is_dir)
+		VALUES (?, ?, ?, ?, ?, ?, ?);
 	`)
 	if err != nil {
 		return err
@@ -46,7 +46,7 @@ func (s *Store) UpsertFileIndexEntries(ctx context.Context, entries []FileIndexE
 		if _, err := delStmt.ExecContext(ctx, entry.AccountID, entry.VFSPath); err != nil {
 			return err
 		}
-		if _, err := insStmt.ExecContext(ctx, entry.AccountID, entry.VFSPath, entry.Name, entry.Ext, entry.Size, entry.MTime); err != nil {
+		if _, err := insStmt.ExecContext(ctx, entry.AccountID, entry.VFSPath, entry.Name, entry.Ext, entry.Size, entry.MTime, boolToInt(entry.IsDir)); err != nil {
 			return err
 		}
 	}
@@ -72,8 +72,8 @@ func (s *Store) ReplaceFileIndexPrefix(ctx context.Context, accountID, prefix st
 
 	if len(entries) > 0 {
 		insStmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO file_index_fts(account_id, vfs_path, name, ext, size, mtime)
-			VALUES (?, ?, ?, ?, ?, ?);
+			INSERT INTO file_index_fts(account_id, vfs_path, name, ext, size, mtime, is_dir)
+			VALUES (?, ?, ?, ?, ?, ?, ?);
 		`)
 		if err != nil {
 			return err
@@ -94,7 +94,7 @@ func (s *Store) ReplaceFileIndexPrefix(ctx context.Context, accountID, prefix st
 				continue
 			}
 			seen[key] = struct{}{}
-			if _, err := insStmt.ExecContext(ctx, entry.AccountID, entry.VFSPath, entry.Name, entry.Ext, entry.Size, entry.MTime); err != nil {
+			if _, err := insStmt.ExecContext(ctx, entry.AccountID, entry.VFSPath, entry.Name, entry.Ext, entry.Size, entry.MTime, boolToInt(entry.IsDir)); err != nil {
 				return err
 			}
 		}
@@ -203,8 +203,8 @@ func (s *Store) ReplaceFileIndexDirChildren(ctx context.Context, accountID, dirP
 
 	if len(entries) > 0 {
 		insStmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO file_index_fts(account_id, vfs_path, name, ext, size, mtime)
-			VALUES (?, ?, ?, ?, ?, ?);
+			INSERT INTO file_index_fts(account_id, vfs_path, name, ext, size, mtime, is_dir)
+			VALUES (?, ?, ?, ?, ?, ?, ?);
 		`)
 		if err != nil {
 			return err
@@ -228,7 +228,7 @@ func (s *Store) ReplaceFileIndexDirChildren(ctx context.Context, accountID, dirP
 				continue
 			}
 			seen[key] = struct{}{}
-			if _, err := insStmt.ExecContext(ctx, entry.AccountID, entry.VFSPath, entry.Name, entry.Ext, entry.Size, entry.MTime); err != nil {
+			if _, err := insStmt.ExecContext(ctx, entry.AccountID, entry.VFSPath, entry.Name, entry.Ext, entry.Size, entry.MTime, boolToInt(entry.IsDir)); err != nil {
 				return err
 			}
 		}
@@ -251,7 +251,7 @@ func appendCategoryCondition(conds *[]string, args *[]any, rawCat string) {
 	case "":
 		return
 	case "folder", "dir":
-		*conds = append(*conds, `(ext = '' AND size = 0)`)
+		*conds = append(*conds, `((COALESCE(is_dir, 0) = 1) OR (is_dir IS NULL AND ext = '' AND size = 0))`)
 	case "other":
 		var placeholders []string
 		for _, group := range []string{"video", "audio", "image", "doc", "archive"} {
@@ -260,7 +260,7 @@ func appendCategoryCondition(conds *[]string, args *[]any, rawCat string) {
 				*args = append(*args, ext)
 			}
 		}
-		*conds = append(*conds, `NOT (ext = '' AND size = 0) AND ext NOT IN (`+strings.Join(placeholders, `,`)+`)`)
+		*conds = append(*conds, `NOT ((COALESCE(is_dir, 0) = 1) OR (is_dir IS NULL AND ext = '' AND size = 0)) AND ext NOT IN (`+strings.Join(placeholders, `,`)+`)`)
 	default:
 		exts, ok := categoryExtGroups[cat]
 		if !ok || len(exts) == 0 {
@@ -271,7 +271,7 @@ func appendCategoryCondition(conds *[]string, args *[]any, rawCat string) {
 			placeholders[i] = `?`
 			*args = append(*args, ext)
 		}
-		*conds = append(*conds, `ext IN (`+strings.Join(placeholders, `,`)+`)`)
+		*conds = append(*conds, `COALESCE(is_dir, 0) = 0 AND ext IN (`+strings.Join(placeholders, `,`)+`)`)
 	}
 }
 
@@ -346,7 +346,7 @@ func (s *Store) SearchFileIndex(ctx context.Context, q FileIndexQuery) ([]FileIn
 		orderSQL = ` ORDER BY LOWER(name) ASC, vfs_path ASC`
 	}
 
-	query := `SELECT account_id, vfs_path, name, ext, size, mtime FROM file_index_fts` +
+	query := `SELECT account_id, vfs_path, name, ext, size, mtime, COALESCE(is_dir, CASE WHEN size = 0 AND ext = '' THEN 1 ELSE 0 END) FROM file_index_fts` +
 		whereSQL + orderSQL + ` LIMIT ?;`
 	args = append(args, limit)
 
@@ -359,9 +359,11 @@ func (s *Store) SearchFileIndex(ctx context.Context, q FileIndexQuery) ([]FileIn
 	var out []FileIndexEntry
 	for rows.Next() {
 		var item FileIndexEntry
-		if err := rows.Scan(&item.AccountID, &item.VFSPath, &item.Name, &item.Ext, &item.Size, &item.MTime); err != nil {
+		var isDirInt int
+		if err := rows.Scan(&item.AccountID, &item.VFSPath, &item.Name, &item.Ext, &item.Size, &item.MTime, &isDirInt); err != nil {
 			return nil, err
 		}
+		item.IsDir = isDirInt != 0
 		out = append(out, item)
 	}
 	return out, rows.Err()
@@ -373,8 +375,12 @@ func normalizeFileIndexEntry(raw FileIndexEntry) FileIndexEntry {
 	if name == "" && cleanPath != "" {
 		name = path.Base(cleanPath)
 	}
+	size := raw.Size
 	ext := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw.Ext)), ".")
-	if ext == "" && name != "" {
+	if raw.IsDir {
+		ext = ""
+		size = 0
+	} else if ext == "" && name != "" {
 		ext = strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
 	}
 	return FileIndexEntry{
@@ -382,8 +388,9 @@ func normalizeFileIndexEntry(raw FileIndexEntry) FileIndexEntry {
 		VFSPath:   cleanPath,
 		Name:      name,
 		Ext:       ext,
-		Size:      raw.Size,
+		Size:      size,
 		MTime:     raw.MTime,
+		IsDir:     raw.IsDir,
 	}
 }
 

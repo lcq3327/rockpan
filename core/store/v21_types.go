@@ -57,6 +57,7 @@ type FileIndexEntry struct {
 	Ext       string `json:"ext"`
 	Size      int64  `json:"size"`
 	MTime     int64  `json:"mtime"`
+	IsDir     bool   `json:"is_dir"`
 }
 
 // FileIndexQuery 定义对 file_index_fts 执行关键词检索的作用域、多维过滤与排序参数。

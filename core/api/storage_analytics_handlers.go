@@ -18,7 +18,7 @@ import (
 
 const (
 	storageAnalyticsTimeout   = 15 * time.Second
-	cleanEmptyDirsTimeout     = 2 * time.Minute
+	cleanEmptyDirsTimeout     = 10 * time.Minute
 	cleanEmptyDirsMaxBatch    = 500
 	cleanEmptyDirsMaxBodySize = 256 * 1024
 )
@@ -286,11 +286,13 @@ func (s *Server) handleCleanEmptyDirs(w http.ResponseWriter, r *http.Request) {
 	deleted := 0
 	skipped := 0
 	errMsgs := []string{}
+	deletedPaths := make(map[string]bool)
+	nonEmptyPaths := make(map[string]bool)
 
 	for _, tgt := range targets {
 		cleanP := tgt.cleanPath
-		// 强制失效目录缓存，确保下方 List 实时拉取云端真实子项而非过期缓存。
-		s.cfg.VFS.InvalidatePath(cleanP)
+		// 同时失效目标与父目录的 VFS/驱动缓存，确保 Stat 与 List 均拉取远端真实状态。
+		s.cfg.VFS.InvalidatePathWithParent(cleanP)
 
 		statCtx, statCancel := context.WithTimeout(ctx, 20*time.Second)
 		ent, stErr := s.cfg.VFS.Stat(statCtx, cleanP)
@@ -298,6 +300,7 @@ func (s *Server) handleCleanEmptyDirs(w http.ResponseWriter, r *http.Request) {
 		if stErr != nil {
 			if errors.Is(stErr, errs.ErrNotFound) {
 				skipped++
+				deletedPaths[cleanP] = true
 				continue
 			}
 			s.recordVFSOpLog(r.Context(), batchID, "delete", cleanP, "", stErr, false)
@@ -306,6 +309,7 @@ func (s *Server) handleCleanEmptyDirs(w http.ResponseWriter, r *http.Request) {
 		}
 		if !ent.IsDir {
 			skipped++
+			nonEmptyPaths[cleanP] = true
 			continue
 		}
 
@@ -319,6 +323,12 @@ func (s *Server) handleCleanEmptyDirs(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(children) > 0 {
 			skipped++
+			nonEmptyPaths[cleanP] = true
+			if s.cfg.Store != nil {
+				idxCtx, idxCancel := context.WithTimeout(ctx, 2*time.Second)
+				_ = s.cfg.VFS.UpsertDirIndexIncremental(idxCtx, s.cfg.Store, cleanP, children)
+				idxCancel()
+			}
 			s.recordVFSOpLog(r.Context(), batchID, "delete", cleanP, "", nil, true)
 			continue
 		}
@@ -336,8 +346,11 @@ func (s *Server) handleCleanEmptyDirs(w http.ResponseWriter, r *http.Request) {
 		if s.cfg.Store != nil {
 			_, _ = s.cfg.Store.DeleteFileIndexByPrefix(ctx, cleanP)
 		}
+		deletedPaths[cleanP] = true
 		deleted++
 	}
+
+	s.pruneEmptyDirScanPaths(deletedPaths, nonEmptyPaths)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       len(errMsgs) == 0,

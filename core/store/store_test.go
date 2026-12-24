@@ -745,3 +745,47 @@ func TestMigration008P6SyncMobileNASIdempotentAndFKs(t *testing.T) {
 		}
 	}
 }
+
+func TestMigration009FileIndexIsDirIdempotentAndBackfill(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v9.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 连续重复 Migrate 3 次幂等且 schema_version 包含版本 9
+	for i := 0; i < 3; i++ {
+		if mErr := st.Migrate(ctx); mErr != nil {
+			t.Fatalf("重复 Migrate #%d 失败: %v", i+1, mErr)
+		}
+	}
+	var verCount int
+	if qErr := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_version WHERE version = 9;`).Scan(&verCount); qErr != nil || verCount != 1 {
+		t.Fatalf("schema_version 缺少版本 9: count=%d err=%v", verCount, qErr)
+	}
+
+	// 2. 校验 file_index_fts 包含显式 is_dir 列
+	rows, err := st.db.QueryContext(ctx, `PRAGMA table_info(file_index_fts);`)
+	if err != nil {
+		t.Fatalf("PRAGMA table_info(file_index_fts) 失败: %v", err)
+	}
+	defer rows.Close()
+	hasIsDir := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt any
+		if sErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); sErr != nil {
+			t.Fatalf("scan table_info 失败: %v", sErr)
+		}
+		if name == "is_dir" {
+			hasIsDir = true
+		}
+	}
+	if !hasIsDir {
+		t.Fatalf("迁移 009 后 file_index_fts 缺少 is_dir 列")
+	}
+}

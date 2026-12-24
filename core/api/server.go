@@ -108,6 +108,9 @@ type Server struct {
 	dedupeMu            sync.Mutex
 	dedupeScans         map[string]*dedupeScanJob
 	latestDedupeID      string
+	emptyDirMu          sync.Mutex
+	emptyDirScans       map[string]*emptyDirScanJob
+	latestEmptyDirID    string
 	localRootsMu        sync.Mutex
 	localRootsCached    []LocalFSRoot
 	localRootsKey       string
@@ -246,6 +249,7 @@ func (s *Server) Start() error {
 func (s *Server) Close(ctx context.Context) error {
 	s.stopSearchIndexer()
 	s.cancelAllDedupeScans()
+	s.cancelAllEmptyDirScans()
 	if s.probeSched != nil {
 		s.probeSched.Stop()
 	}

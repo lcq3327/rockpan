@@ -68,7 +68,61 @@ function startStaticServer() {
     throw new Error(`未找到前端构建产物: ${distDir}，请先执行 pnpm --dir ui run build`)
   }
   return new Promise((resolve, reject) => {
-    const server = http.createServer((req, res) => {
+    let emptyDirScanState = {
+    id: 'emptys-a11y-1',
+    status: 'completed',
+    started_at: quickNow - 120,
+    finished_at: quickNow - 90,
+    total_drives: 2,
+    scanned_drives: 2,
+    scanned_dirs: 28,
+    skipped_dirs: 0,
+    empty_count: 2,
+    leaf_empty_count: 1,
+    nested_empty_count: 1,
+    current_drive: '',
+    current_path: '',
+    truncated: false,
+    drive_statuses: [
+      { drive_id: 'acc-baidu-1', drive_name: '工作文档', drive_title: '百度网盘', status: 'done', scanned_dirs: 18, skipped_dirs: 0, empty_count: 2 },
+      { drive_id: 'acc-quark-1', drive_name: '个人资料', drive_title: '夸克网盘', status: 'done', scanned_dirs: 10, skipped_dirs: 0, empty_count: 0 }
+    ],
+    items: [
+      {
+        account_id: 'acc-baidu-1',
+        drive_id: 'acc-baidu-1',
+        drive_name: '工作文档',
+        drive_title: '百度网盘',
+        drive_letter: 'U:',
+        mounted: true,
+        vfs_path: '/baidu-1/归档空目录/空子层',
+        path: '/归档空目录/空子层',
+        name: '空子层',
+        depth: 2,
+        kind: 'leaf_empty',
+        empty_subdir_count: 0,
+        can_delete: true,
+        verified_at: quickNow - 90
+      },
+      {
+        account_id: 'acc-baidu-1',
+        drive_id: 'acc-baidu-1',
+        drive_name: '工作文档',
+        drive_title: '百度网盘',
+        drive_letter: 'U:',
+        mounted: true,
+        vfs_path: '/baidu-1/归档空目录',
+        path: '/归档空目录',
+        name: '归档空目录',
+        depth: 1,
+        kind: 'nested_empty',
+        empty_subdir_count: 1,
+        can_delete: true,
+        verified_at: quickNow - 90
+      }
+    ]
+  }
+  const server = http.createServer((req, res) => {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
       let rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '')
       if (!rel) rel = 'index.html'
@@ -1120,6 +1174,46 @@ async function attachMockApiRouter(page, opts = {}) {
         status: 200,
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify(dedupeScanState)
+      })
+      return
+    }
+    if (u.pathname === '/api/storage/empty-dirs/scans/latest' || (u.pathname.startsWith('/api/storage/empty-dirs/scans/') && method === 'GET')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(emptyDirScanState)
+      })
+      return
+    }
+    if (u.pathname === '/api/storage/empty-dirs/scans' && method === 'POST') {
+      emptyDirScanState = { ...emptyDirScanState, id: 'emptys-a11y-1', status: 'completed' }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(emptyDirScanState)
+      })
+      return
+    }
+    if (u.pathname.startsWith('/api/storage/empty-dirs/scans/') && u.pathname.endsWith('/cancel') && method === 'POST') {
+      emptyDirScanState = { ...emptyDirScanState, status: 'cancelled' }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(emptyDirScanState)
+      })
+      return
+    }
+    if (u.pathname === '/api/storage/clean-empty-dirs' && method === 'POST') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({
+          ok: true,
+          batch_id: 'empty-a11y-clean',
+          deleted: 0,
+          skipped: 0,
+          errors: []
+        })
       })
       return
     }
@@ -2258,6 +2352,13 @@ async function main() {
       if (rDedupeConfirm.blocking.length > 0) failures.push(rDedupeConfirm)
       await page.locator('button[aria-label="关闭弹窗面板"]').first().click()
       await page.waitForTimeout(100)
+
+      // 3c. 空间治理中心 → 按需实盘空目录扫描分段
+      await page.locator('.rp-gov__tabs button[role="tab"]', { hasText: '空目录清理' }).first().click()
+      await page.locator('#gov-empty-dirs-heading').waitFor({ state: 'visible', timeout: 5000 })
+      await page.waitForTimeout(120)
+      const rEmptyDirs = await runAxeAudit(page, axeContent, `${theme} / empty-dirs`)
+      if (rEmptyDirs.blocking.length > 0) failures.push(rEmptyDirs)
 
       // 4. 分组统一设置页（遍历全部 7 大分组 + 更新检测面板无障碍验证）
       await page.locator('aside .rp-sidebar__item[title="系统设置"]').first().click()

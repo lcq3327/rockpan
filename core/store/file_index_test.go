@@ -187,6 +187,50 @@ func TestFileIndexFacetFiltersAndIncrementalDirReplace(t *testing.T) {
 	}
 }
 
+func TestFileIndexExplicitIsDirDottedFolderAndZeroByteFile(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStoreS704(t)
+
+	err := st.UpsertFileIndexEntries(ctx, []FileIndexEntry{
+		{AccountID: "acc-1", VFSPath: "/drive/Movie.2026.x264-abd", Name: "Movie.2026.x264-abd", Size: 0, MTime: 1700001000, IsDir: true},
+		{AccountID: "acc-1", VFSPath: "/drive/v1.0", Name: "v1.0", Size: 999, MTime: 1700001000, IsDir: true},
+		{AccountID: "acc-1", VFSPath: "/drive/README", Name: "README", Size: 0, MTime: 1700001000, IsDir: false},
+		{AccountID: "acc-1", VFSPath: "/drive/empty.mp4", Name: "empty.mp4", Size: 0, MTime: 1700001000, IsDir: false},
+	})
+	if err != nil {
+		t.Fatalf("UpsertFileIndexEntries failed: %v", err)
+	}
+
+	folders, err := st.SearchFileIndex(ctx, FileIndexQuery{AccountID: "acc-1", Category: "folder", SortBy: "name"})
+	if err != nil {
+		t.Fatalf("SearchFileIndex(folder) failed: %v", err)
+	}
+	if len(folders) != 2 || folders[0].Name != "Movie.2026.x264-abd" || folders[1].Name != "v1.0" {
+		t.Fatalf("expected only 2 explicit folders, got %+v", folders)
+	}
+	for _, f := range folders {
+		if !f.IsDir || f.Ext != "" || f.Size != 0 {
+			t.Fatalf("folder entry must keep IsDir=true, Ext='', Size=0: %+v", f)
+		}
+	}
+
+	others, err := st.SearchFileIndex(ctx, FileIndexQuery{AccountID: "acc-1", Category: "other"})
+	if err != nil {
+		t.Fatalf("SearchFileIndex(other) failed: %v", err)
+	}
+	if len(others) != 1 || others[0].Name != "README" || others[0].IsDir {
+		t.Fatalf("expected 0-byte extensionless file README in other, got %+v", others)
+	}
+
+	videos, err := st.SearchFileIndex(ctx, FileIndexQuery{AccountID: "acc-1", Category: "video"})
+	if err != nil {
+		t.Fatalf("SearchFileIndex(video) failed: %v", err)
+	}
+	if len(videos) != 1 || videos[0].Name != "empty.mp4" || videos[0].IsDir {
+		t.Fatalf("expected empty.mp4 in video, got %+v", videos)
+	}
+}
+
 func TestOpLogInsertListUpdate(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStoreS704(t)

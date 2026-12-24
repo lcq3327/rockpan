@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	stdpath "path"
 	"sort"
 	"strings"
@@ -115,6 +116,7 @@ func (s *Store) ComputeStorageAnalytics(ctx context.Context, opts StorageAnalyti
 	topLimit := normalizeAnalyticsLimit(opts.TopLimit, defaultAnalyticsTopLimit)
 	coldLimit := normalizeAnalyticsLimit(opts.ColdLimit, defaultAnalyticsColdLimit)
 	emptyLimit := normalizeAnalyticsLimit(opts.EmptyDirLimit, defaultAnalyticsEmptyDirLimit)
+	_ = emptyLimit
 	topDirLimit := normalizeAnalyticsLimit(opts.TopDirLimit, defaultAnalyticsTopDirLimit)
 
 	nowUnix := opts.NowUnix
@@ -137,20 +139,21 @@ func (s *Store) ComputeStorageAnalytics(ctx context.Context, opts StorageAnalyti
 	}
 
 	hasDescendant := make(map[string]bool)
-	descRows, err := s.db.QueryContext(ctx, `SELECT vfs_path FROM file_index_fts;`)
+	descRows, err := s.db.QueryContext(ctx, `SELECT account_id, vfs_path FROM file_index_fts;`)
 	if err != nil {
 		return StorageAnalyticsReport{}, err
 	}
 	for descRows.Next() {
-		var rawPath string
-		if scanErr := descRows.Scan(&rawPath); scanErr != nil {
+		var accID, rawPath string
+		if scanErr := descRows.Scan(&accID, &rawPath); scanErr != nil {
 			_ = descRows.Close()
 			return StorageAnalyticsReport{}, scanErr
 		}
+		accID = strings.TrimSpace(accID)
 		cleanP := normalizeIndexVFSPath(rawPath)
 		if cleanP != "" && cleanP != "/" {
-			// 在隔离过滤之前先记录所有非自身祖先目录存在子孙项，避免“仅含加密子目录的普通父目录”被误判为空目录。
-			markStrictAncestors(hasDescendant, cleanP)
+			// 在隔离过滤之前先记录同一账号下非自身祖先目录存在子孙项，避免跨账号路径碰撞及误判。
+			markStrictAncestors(hasDescendant, accID, cleanP)
 		}
 	}
 	if err := descRows.Err(); err != nil {
@@ -160,7 +163,7 @@ func (s *Store) ComputeStorageAnalytics(ctx context.Context, opts StorageAnalyti
 	_ = descRows.Close()
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT account_id, vfs_path, name, ext, size, mtime
+		SELECT account_id, vfs_path, name, ext, size, mtime, is_dir
 		FROM file_index_fts;
 	`)
 	if err != nil {
@@ -189,18 +192,18 @@ func (s *Store) ComputeStorageAnalytics(ctx context.Context, opts StorageAnalyti
 
 	var topFiles []StorageFileItem
 	var coldFiles []StorageFileItem
-	var dirCandidates []EmptyDirCandidate
 
 	for rows.Next() {
 		var (
-			accID   string
-			rawPath string
-			name    string
-			ext     string
-			size    int64
-			mtime   int64
+			accID     string
+			rawPath   string
+			name      string
+			ext       string
+			size      int64
+			mtime     int64
+			isDirNull sql.NullInt64
 		)
-		if err := rows.Scan(&accID, &rawPath, &name, &ext, &size, &mtime); err != nil {
+		if err := rows.Scan(&accID, &rawPath, &name, &ext, &size, &mtime, &isDirNull); err != nil {
 			return StorageAnalyticsReport{}, err
 		}
 
@@ -228,15 +231,14 @@ func (s *Store) ComputeStorageAnalytics(ctx context.Context, opts StorageAnalyti
 			cleanName = stdpath.Base(cleanPath)
 		}
 		normExt := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ext)), ".")
-		isDir := size == 0 && (normExt == "" || hasDescendant[cleanPath] || strings.EqualFold(cleanName, ".rockpan_trash"))
+		var isDir bool
+		if isDirNull.Valid {
+			isDir = isDirNull.Int64 != 0 || hasDescendant[dedupKey] || strings.EqualFold(cleanName, ".rockpan_trash")
+		} else {
+			isDir = size == 0 && (normExt == "" || hasDescendant[dedupKey] || strings.EqualFold(cleanName, ".rockpan_trash"))
+		}
 
 		if isDir {
-			if normExt == "" && vfsPathDepth(cleanPath) >= 2 && !hasTrashPathSegment(cleanPath) {
-				dirCandidates = append(dirCandidates, EmptyDirCandidate{
-					AccountID: accID,
-					VFSPath:   cleanPath,
-				})
-			}
 			continue
 		}
 
@@ -371,27 +373,8 @@ func (s *Store) ComputeStorageAnalytics(ctx context.Context, opts StorageAnalyti
 		report.ColdFiles = coldFiles
 	}
 
-	for _, cand := range dirCandidates {
-		if hasDescendant[cand.VFSPath] {
-			continue
-		}
-		report.EmptyDirs = append(report.EmptyDirs, cand)
-	}
-	sort.Slice(report.EmptyDirs, func(i, j int) bool {
-		di := vfsPathDepth(report.EmptyDirs[i].VFSPath)
-		dj := vfsPathDepth(report.EmptyDirs[j].VFSPath)
-		if di != dj {
-			return di > dj
-		}
-		if report.EmptyDirs[i].VFSPath != report.EmptyDirs[j].VFSPath {
-			return report.EmptyDirs[i].VFSPath < report.EmptyDirs[j].VFSPath
-		}
-		return report.EmptyDirs[i].AccountID < report.EmptyDirs[j].AccountID
-	})
-	if len(report.EmptyDirs) > emptyLimit {
-		report.EmptyDirs = report.EmptyDirs[:emptyLimit]
-	}
-
+	// EmptyDirs 始终返回空切片：空目录发现已解耦为按需云端实盘扫描（/api/storage/empty-dirs/scans），
+	// 严禁基于可能未展开或被截断的局部 file_index_fts 索引猜测空目录。
 	return report, nil
 }
 
@@ -428,10 +411,10 @@ func classifyStorageCategory(normExt string) string {
 	return "other"
 }
 
-func markStrictAncestors(hasDescendant map[string]bool, cleanPath string) {
+func markStrictAncestors(hasDescendant map[string]bool, accountID, cleanPath string) {
 	cur := stdpath.Dir(cleanPath)
 	for cur != "/" && cur != "." && cur != "" {
-		hasDescendant[cur] = true
+		hasDescendant[accountID+"\x00"+cur] = true
 		next := stdpath.Dir(cur)
 		if next == cur {
 			break

@@ -280,6 +280,7 @@ func (v *VFS) UpsertDirIndexIncremental(ctx context.Context, st *store.Store, di
 			Name:      item.Name,
 			Size:      sz,
 			MTime:     modUnix,
+			IsDir:     item.IsDir,
 		})
 	}
 	return st.ReplaceFileIndexDirChildren(ctx, b.Mount.AccountID, cleanDir, safeEntries)
@@ -345,6 +346,7 @@ func (v *VFS) reindexMountPrefix(ctx context.Context, st *store.Store, b MountBi
 				Name:      item.Name,
 				Size:      sz,
 				MTime:     modUnix,
+				IsDir:     item.IsDir,
 			})
 			if len(entries) >= maxEntries {
 				break
@@ -728,7 +730,7 @@ func (v *VFS) searchSingleMount(
 					VFSPath:   row.VFSPath,
 					Size:      row.Size,
 					ModTime:   row.MTime,
-					IsDir:     row.Ext == "" && row.Size == 0,
+					IsDir:     row.IsDir,
 					Source:    SearchSourceIndex,
 				})
 			}

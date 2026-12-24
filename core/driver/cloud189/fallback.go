@@ -145,6 +145,21 @@ func (f *FallbackDriver) Put(ctx context.Context, dstDirPath, name string, r io.
 	return f.primary.Put(ctx, dstDirPath, name, r, size, modTime)
 }
 
+// InvalidatePathCache 向主备驱动透传路径缓存失效请求。
+func (f *FallbackDriver) InvalidatePathCache(relPath string) {
+	if f == nil {
+		return
+	}
+	if inv, ok := f.primary.(driver.PathCacheInvalidator); ok && inv != nil {
+		inv.InvalidatePathCache(relPath)
+	}
+	if f.backup != nil {
+		if inv, ok := f.backup.(driver.PathCacheInvalidator); ok && inv != nil {
+			inv.InvalidatePathCache(relPath)
+		}
+	}
+}
+
 func (f *FallbackDriver) Close(ctx context.Context) error {
 	err1 := f.primary.Close(ctx)
 	var err2 error

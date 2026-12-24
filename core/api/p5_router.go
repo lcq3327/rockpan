@@ -37,13 +37,53 @@ func (s *Server) routeP5API(w http.ResponseWriter, r *http.Request) bool {
 		s.handleVFSDiff(w, r)
 		return true
 
-	// P5-03: 空间分析与空目录清理
+	// P5-03: 空间分析、按需实盘空目录扫描与安全门控清理
 	case p == "/api/storage/analytics":
 		if r.Method != http.MethodGet {
 			writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
 			return true
 		}
 		s.handleStorageAnalytics(w, r)
+		return true
+	case p == "/api/storage/empty-dirs/scans":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
+			return true
+		}
+		s.handleStartEmptyDirScan(w, r)
+		return true
+	case p == "/api/storage/empty-dirs/scans/latest":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
+			return true
+		}
+		s.handleGetLatestEmptyDirScan(w, r)
+		return true
+	case strings.HasPrefix(p, "/api/storage/empty-dirs/scans/"):
+		rest := strings.TrimPrefix(p, "/api/storage/empty-dirs/scans/")
+		parts := strings.Split(rest, "/")
+		scanID, ok := sanitizeP5Segment(parts[0])
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, "非法的空目录扫描任务标识")
+			return true
+		}
+		if len(parts) == 1 {
+			if r.Method != http.MethodGet {
+				writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
+				return true
+			}
+			s.handleGetEmptyDirScan(w, r, scanID)
+			return true
+		}
+		if len(parts) == 2 && parts[1] == "cancel" {
+			if r.Method != http.MethodPost {
+				writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
+				return true
+			}
+			s.handleCancelEmptyDirScan(w, r, scanID)
+			return true
+		}
+		writeJSONError(w, http.StatusNotFound, "未知空目录扫描子接口路径")
 		return true
 	case p == "/api/storage/clean-empty-dirs":
 		if r.Method != http.MethodPost {

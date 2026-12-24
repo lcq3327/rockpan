@@ -87,6 +87,68 @@ export interface StorageAnalyticsResponse {
   }>
 }
 
+export interface EmptyDirScanRequest {
+  drive_ids?: string[]
+  max_depth?: number
+  max_dirs?: number
+}
+
+export interface EmptyDirDriveStatusDTO {
+  drive_id: string
+  drive_name: string
+  drive_title: string
+  status: 'pending' | 'scanning' | 'done' | 'skipped' | 'error'
+  scanned_dirs: number
+  skipped_dirs: number
+  empty_count: number
+  reason?: string
+}
+
+export interface EmptyDirItemDTO {
+  account_id: string
+  drive_id: string
+  drive_name: string
+  drive_title: string
+  drive_letter?: string
+  mounted: boolean
+  vfs_path: string
+  path: string
+  name: string
+  depth: number
+  kind: 'leaf_empty' | 'nested_empty'
+  empty_subdir_count: number
+  can_delete: boolean
+  delete_disabled_reason?: string
+  verified_at: number
+}
+
+export interface EmptyDirScanDTO {
+  id: string
+  status: 'idle' | 'running' | 'completed' | 'cancelled' | 'failed'
+  started_at: number
+  finished_at: number
+  total_drives: number
+  scanned_drives: number
+  scanned_dirs: number
+  skipped_dirs: number
+  empty_count: number
+  leaf_empty_count: number
+  nested_empty_count: number
+  current_drive: string
+  current_path: string
+  truncated: boolean
+  drive_statuses: EmptyDirDriveStatusDTO[]
+  items: EmptyDirItemDTO[]
+}
+
+export interface CleanEmptyDirsResponse {
+  ok: boolean
+  batch_id?: string
+  deleted: number
+  skipped?: number
+  errors?: string[]
+}
+
 export interface MediaPrefsDTO {
   playback_rate: number
   auto_play_next: boolean
@@ -278,7 +340,24 @@ export const p5Api = {
   getStorageAnalytics(coldDays = 180): Promise<StorageAnalyticsResponse> {
     return requestJSON(`/api/storage/analytics?cold_days=${encodeURIComponent(String(coldDays))}`)
   },
-  cleanEmptyDirs(vfsPaths: string[]): Promise<{ ok: boolean; deleted: number }> {
+  startEmptyDirScan(body: EmptyDirScanRequest = {}): Promise<EmptyDirScanDTO> {
+    return requestJSON('/api/storage/empty-dirs/scans', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  getLatestEmptyDirScan(): Promise<EmptyDirScanDTO> {
+    return requestJSON('/api/storage/empty-dirs/scans/latest')
+  },
+  getEmptyDirScan(scanId: string): Promise<EmptyDirScanDTO> {
+    return requestJSON(`/api/storage/empty-dirs/scans/${encodeURIComponent(scanId)}`)
+  },
+  cancelEmptyDirScan(scanId: string): Promise<EmptyDirScanDTO> {
+    return requestJSON(`/api/storage/empty-dirs/scans/${encodeURIComponent(scanId)}/cancel`, {
+      method: 'POST'
+    })
+  },
+  cleanEmptyDirs(vfsPaths: string[]): Promise<CleanEmptyDirsResponse> {
     return requestJSON('/api/storage/clean-empty-dirs', {
       method: 'POST',
       body: JSON.stringify({ vfs_paths: vfsPaths })

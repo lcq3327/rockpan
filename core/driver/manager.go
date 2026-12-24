@@ -966,6 +966,14 @@ func (d *managedDriver) putCachedObj(cleanP string, o rockpanfacade.Obj) {
 	d.objMu.Unlock()
 }
 
+// InvalidatePathCache 清除指定相对路径及其子树在驱动对象缓存中的节点，确保下次 List/Stat 实时访问云端。
+func (d *managedDriver) InvalidatePathCache(relPath string) {
+	if d == nil {
+		return
+	}
+	d.invalidatePrefix(cleanRelPath(relPath))
+}
+
 func (d *managedDriver) invalidatePrefix(cleanP string) {
 	d.objMu.Lock()
 	defer d.objMu.Unlock()
