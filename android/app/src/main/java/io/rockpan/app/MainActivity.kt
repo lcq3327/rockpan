@@ -113,6 +113,7 @@ class MainActivity : ComponentActivity() {
                     bootState = state,
                     widthSizeClass = widthSizeClass,
                     uiPrefs = uiPrefs,
+                    appPreferences = appPreferences,
                     thumbnailCacheManager = thumbnailCacheManager,
                     onRetryBoot = { bootCoreAsync() },
                     onVaultUnlocked = { unlockedStatus ->

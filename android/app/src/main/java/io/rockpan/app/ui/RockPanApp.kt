@@ -20,9 +20,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Person
@@ -80,15 +78,18 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.cache.ThumbnailCacheManager
-import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.PreflightResponseDto
 import io.rockpan.app.data.model.VaultStatusDto
+import io.rockpan.app.data.prefs.AppPreferences
 import io.rockpan.app.data.prefs.ThemeMode
 import io.rockpan.app.data.prefs.UiPreferences
 import io.rockpan.app.ui.components.RockPanEmptyView
 import io.rockpan.app.ui.components.RockPanErrorView
 import io.rockpan.app.ui.components.RockPanLoadingView
 import io.rockpan.app.ui.screens.VaultUnlockScreen
+import io.rockpan.app.ui.screens.files.FileBrowserViewModel
+import io.rockpan.app.ui.screens.files.FilesScreen
+import io.rockpan.app.ui.screens.files.GlobalSearchViewModel
 import io.rockpan.app.ui.screens.home.HomeScreen
 import io.rockpan.app.ui.screens.home.HomeViewModel
 import io.rockpan.app.ui.theme.TabularNumberStyle
@@ -127,6 +128,7 @@ fun RockPanApp(
     bootState: CoreBootState,
     widthSizeClass: WindowWidthSizeClass,
     uiPrefs: UiPreferences,
+    appPreferences: AppPreferences,
     thumbnailCacheManager: ThumbnailCacheManager,
     onRetryBoot: () -> Unit,
     onVaultUnlocked: (VaultStatusDto) -> Unit,
@@ -194,6 +196,7 @@ fun RockPanApp(
                     vaultStatus = state.vaultStatus,
                     widthSizeClass = widthSizeClass,
                     uiPrefs = uiPrefs,
+                    appPreferences = appPreferences,
                     thumbnailCacheManager = thumbnailCacheManager,
                     onVaultLocked = onVaultLocked,
                     onThemeModeChange = onThemeModeChange,
@@ -212,6 +215,7 @@ private fun RockPanReadyShell(
     vaultStatus: VaultStatusDto,
     widthSizeClass: WindowWidthSizeClass,
     uiPrefs: UiPreferences,
+    appPreferences: AppPreferences,
     thumbnailCacheManager: ThumbnailCacheManager,
     onVaultLocked: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
@@ -221,7 +225,6 @@ private fun RockPanReadyShell(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     var activeTab by remember { mutableStateOf(AppTab.HOME) }
-    var selectedDriveContext by remember { mutableStateOf<Pair<String, String>?>(null) }
     var cacheSizes by remember { mutableStateOf(thumbnailCacheManager.cacheSizeBytes()) }
 
     val handleVaultLocked: () -> Unit = remember(thumbnailCacheManager, onVaultLocked) {
@@ -232,13 +235,31 @@ private fun RockPanReadyShell(
     }
 
     val homeViewModel: HomeViewModel = viewModel(
-        key = apiClient.normalizedBaseUrl,
+        key = "home_${apiClient.normalizedBaseUrl}",
         factory = HomeViewModel.factory(
             apiClient = apiClient,
             onVaultLocked = handleVaultLocked
         )
     )
+    val filesViewModel: FileBrowserViewModel = viewModel(
+        key = "files_${apiClient.normalizedBaseUrl}",
+        factory = FileBrowserViewModel.factory(
+            apiClient = apiClient,
+            appPreferences = appPreferences,
+            onVaultLocked = handleVaultLocked,
+            onDataMutated = { homeViewModel.loadDashboard(isRefresh = true) }
+        )
+    )
+    val searchViewModel: GlobalSearchViewModel = viewModel(
+        key = "search_${apiClient.normalizedBaseUrl}",
+        factory = GlobalSearchViewModel.factory(
+            apiClient = apiClient,
+            onVaultLocked = handleVaultLocked
+        )
+    )
     val homeState by homeViewModel.state.collectAsState()
+    val filesState by filesViewModel.state.collectAsState()
+    val searchState by searchViewModel.state.collectAsState()
 
     val showHint: (String) -> Unit = { msg ->
         scope.launch {
@@ -258,8 +279,21 @@ private fun RockPanReadyShell(
         homeViewModel.consumeFeedback()
     }
 
+    LaunchedEffect(filesState.feedbackMessage) {
+        val msg = filesState.feedbackMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        filesViewModel.consumeFeedback()
+    }
+
     val useRail = widthSizeClass != WindowWidthSizeClass.Compact
+    val isExpandedWidth = widthSizeClass == WindowWidthSizeClass.Expanded
     val activeTransfersCount = homeState.summary.activeTransfersCount
+
+    val openGlobalSearch: () -> Unit = {
+        searchViewModel.updateContext(filesState.currentDriveId, filesState.currentPath)
+        filesViewModel.setSearchOpen(true)
+        activeTab = AppTab.FILES
+    }
 
     val lockNow: () -> Unit = {
         scope.launch {
@@ -275,24 +309,28 @@ private fun RockPanReadyShell(
                 isWideLayout = useRail,
                 onRefresh = { homeViewModel.loadDashboard(isRefresh = true) },
                 onOpenDrive = { driveId, path ->
-                    selectedDriveContext = driveId to path
+                    filesViewModel.setSearchOpen(false)
+                    filesViewModel.openDirectory(driveId, path)
                     activeTab = AppTab.FILES
                 },
                 onToggleMount = { drive -> homeViewModel.toggleDriveMount(drive) },
                 onRunProbe = { homeViewModel.runHealthProbe() },
-                onOpenSearch = { showHint("跨盘全局搜索将在 A1-02 卡片接入") },
+                onOpenSearch = openGlobalSearch,
                 onOpenAddDrive = { showHint("13 盘完整添加向导将在 A1-04 卡片接入") },
                 onOpenTransfers = { activeTab = AppTab.TRANSFERS },
                 onOpenSystemFiles = onOpenSystemFiles,
                 modifier = contentModifier
             )
 
-            AppTab.FILES -> FilesStarterScreen(
+            AppTab.FILES -> FilesScreen(
+                apiClient = apiClient,
                 drives = homeState.drives,
-                selectedDriveContext = selectedDriveContext,
-                loading = homeState.isInitialLoading,
-                error = homeState.errorMessage,
-                onRefresh = { homeViewModel.loadDashboard(isRefresh = true) },
+                filesState = filesState,
+                searchState = searchState,
+                thumbnailCacheManager = thumbnailCacheManager,
+                isExpandedWidth = isExpandedWidth,
+                viewModel = filesViewModel,
+                searchViewModel = searchViewModel,
                 onOpenSystemFiles = onOpenSystemFiles,
                 modifier = contentModifier
             )
@@ -332,7 +370,7 @@ private fun RockPanReadyShell(
             },
             actions = {
                 if (activeTab == AppTab.HOME) {
-                    IconButton(onClick = { showHint("跨盘全局搜索将在 A1-02 卡片接入") }) {
+                    IconButton(onClick = openGlobalSearch) {
                         Icon(Icons.Outlined.Search, contentDescription = "跨盘搜索")
                     }
                     if (vaultStatus.hasMasterPassword) {
@@ -341,7 +379,13 @@ private fun RockPanReadyShell(
                         }
                     }
                 }
-                IconButton(onClick = { homeViewModel.loadDashboard(isRefresh = true) }) {
+                IconButton(onClick = {
+                    if (activeTab == AppTab.FILES) {
+                        filesViewModel.refresh()
+                    } else {
+                        homeViewModel.loadDashboard(isRefresh = true)
+                    }
+                }) {
                     Icon(Icons.Outlined.Refresh, contentDescription = "刷新状态")
                 }
             },
@@ -419,126 +463,6 @@ private fun RockPanReadyShell(
             }
         ) { innerPadding ->
             tabContent(Modifier.padding(innerPadding))
-        }
-    }
-}
-
-@Composable
-private fun FilesStarterScreen(
-    drives: List<DriveEntityDto>,
-    selectedDriveContext: Pair<String, String>?,
-    loading: Boolean,
-    error: String?,
-    onRefresh: () -> Unit,
-    onOpenSystemFiles: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    if (loading && drives.isEmpty()) {
-        RockPanLoadingView(message = "正在加载网盘列表...", modifier = modifier)
-        return
-    }
-    if (error != null && drives.isEmpty()) {
-        RockPanErrorView(message = error, onRetry = onRefresh, modifier = modifier)
-        return
-    }
-    if (drives.isEmpty()) {
-        RockPanEmptyView(
-            title = "暂无可浏览网盘",
-            subtitle = "完整原生目录浏览、列表/网格切换与上传下载将在 A1-02 交付；你也可先打开系统文件管理器（SAF）。",
-            actionLabel = "打开系统文件（SAF）",
-            onAction = onOpenSystemFiles,
-            modifier = modifier
-        )
-        return
-    }
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        if (selectedDriveContext != null) {
-            item(key = "selected_hint") {
-                val targetDrive = drives.firstOrNull { it.id == selectedDriveContext.first }
-                val targetLabel = targetDrive?.name?.ifBlank { targetDrive.driverTitle } ?: selectedDriveContext.first
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "已定位：$targetLabel · ${selectedDriveContext.second}（完整目录视图将在 A1-02 展开）",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                    )
-                }
-            }
-        }
-        items(drives, key = { it.id }) { drive ->
-            val label = drive.name.ifBlank { drive.driverTitle.ifBlank { drive.driver } }
-            val statusText = when {
-                drive.isUnionPool -> "合并池"
-                drive.mounted -> "已挂载"
-                drive.status.isNotBlank() -> drive.status
-                else -> "未挂载"
-            }
-            Card(
-                onClick = onOpenSystemFiles,
-                shape = MaterialTheme.shapes.large,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.size(44.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Cloud,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        val quotaText = if (drive.quota.total > 0L) {
-                            "${formatByteSize(drive.quota.used)} / ${formatByteSize(drive.quota.total)}"
-                        } else {
-                            drive.driverTitle.ifBlank { drive.driver }
-                        }
-                        Text(
-                            text = "$statusText · $quotaText",
-                            style = MaterialTheme.typography.bodyMedium.merge(TabularNumberStyle),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-        }
-        item {
-            Spacer(modifier = Modifier.height(4.dp))
-            OutlinedButton(
-                onClick = onOpenSystemFiles,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Outlined.FolderOpen, contentDescription = null)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("在系统文件管理器（SAF）中打开")
-            }
         }
     }
 }

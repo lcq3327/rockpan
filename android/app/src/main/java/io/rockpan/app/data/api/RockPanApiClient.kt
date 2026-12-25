@@ -1,15 +1,28 @@
 package io.rockpan.app.data.api
 
 import io.rockpan.app.data.model.ApiErrorBody
+import io.rockpan.app.data.model.DriveCreateFileRequest
+import io.rockpan.app.data.model.DriveEntryStatDto
+import io.rockpan.app.data.model.DriveFilesResponseDto
+import io.rockpan.app.data.model.DriveMkdirRequest
 import io.rockpan.app.data.model.DriveMountRequest
 import io.rockpan.app.data.model.DriveMountResponseDto
+import io.rockpan.app.data.model.DriveStreamUrlResponseDto
+import io.rockpan.app.data.model.DriveWriteTargetResponseDto
 import io.rockpan.app.data.model.ListDrivesResponseDto
+import io.rockpan.app.data.model.ListMountsResponseDto
 import io.rockpan.app.data.model.OfflineCacheListResponseDto
 import io.rockpan.app.data.model.PreflightResponseDto
 import io.rockpan.app.data.model.ProbesSummaryResponseDto
 import io.rockpan.app.data.model.QuickAccessResponseDto
+import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
+import io.rockpan.app.data.model.SearchResponseDto
 import io.rockpan.app.data.model.VaultStatusDto
 import io.rockpan.app.data.model.VaultUnlockRequest
+import io.rockpan.app.data.model.VfsCopyRequest
+import io.rockpan.app.data.model.VfsDeleteRequest
+import io.rockpan.app.data.model.VfsMoveRequest
+import io.rockpan.app.data.model.VfsRenameRequest
 import io.rockpan.app.data.model.XferTasksResponseDto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -20,8 +33,10 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.net.URLEncoder
@@ -156,6 +171,180 @@ class RockPanApiClient(
         return json.decodeFromString(body)
     }
 
+    fun buildThumbnailUrl(driveId: String, relPath: String, widthPx: Int = 320): String {
+        val encId = encodePathSegment(driveId)
+        val encPath = encodeQueryValue(relPath)
+        return "$normalizedBaseUrl/api/drives/$encId/thumb?path=$encPath&w=$widthPx"
+    }
+
+    suspend fun listMounts(): ListMountsResponseDto {
+        val body = getJson("/api/mounts")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun listDriveFiles(
+        driveId: String,
+        path: String = "/",
+        sortBy: String = "name",
+        order: String = "asc",
+        query: String = ""
+    ): DriveFilesResponseDto {
+        val encId = encodePathSegment(driveId)
+        val qs = buildString {
+            append("path=").append(encodeQueryValue(path))
+            append("&sort_by=").append(encodeQueryValue(sortBy))
+            append("&order=").append(encodeQueryValue(order))
+            if (query.isNotBlank()) {
+                append("&q=").append(encodeQueryValue(query))
+            }
+        }
+        val body = getJson("/api/drives/$encId/files?$qs")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun statDriveEntry(driveId: String, relPath: String): DriveEntryStatDto {
+        val encId = encodePathSegment(driveId)
+        val body = getJson("/api/drives/$encId/stat?path=${encodeQueryValue(relPath)}")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getDriveStreamUrl(driveId: String, relPath: String): DriveStreamUrlResponseDto {
+        val encId = encodePathSegment(driveId)
+        val body = getJson("/api/drives/$encId/stream-url?path=${encodeQueryValue(relPath)}")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getDriveWriteTarget(driveId: String, relDir: String): DriveWriteTargetResponseDto {
+        val encId = encodePathSegment(driveId)
+        val body = getJson("/api/drives/$encId/write-target?dir=${encodeQueryValue(relDir)}")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun createDriveFolder(
+        driveId: String,
+        parentPath: String,
+        name: String,
+        recursive: Boolean = false
+    ) {
+        val encId = encodePathSegment(driveId)
+        val payload = json.encodeToString(
+            DriveMkdirRequest(parentPath = parentPath, name = name, recursive = recursive)
+        )
+        postJson("/api/drives/$encId/mkdir", payload)
+    }
+
+    suspend fun createDriveFile(
+        driveId: String,
+        parentPath: String,
+        name: String,
+        onConflict: String = "rename"
+    ) {
+        val encId = encodePathSegment(driveId)
+        val payload = json.encodeToString(
+            DriveCreateFileRequest(parentPath = parentPath, name = name, onConflict = onConflict)
+        )
+        postJson("/api/drives/$encId/create-file", payload)
+    }
+
+    /**
+     * 使用 streamingHttpClient 流式上传文件至目标网盘目录（不设短总超时，避免大文件被掐断）。
+     */
+    suspend fun uploadDriveFile(
+        driveId: String,
+        targetDir: String,
+        fileName: String,
+        requestBody: RequestBody,
+        onConflict: String = "rename"
+    ): String = withContext(Dispatchers.IO) {
+        val encId = encodePathSegment(driveId)
+        val url = resolveUrl(
+            "/api/drives/$encId/upload?dir=${encodeQueryValue(targetDir)}&on_conflict=${encodeQueryValue(onConflict)}&ensure_dir=true"
+        )
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("dir", targetDir)
+            .addFormDataPart("on_conflict", onConflict)
+            .addFormDataPart("ensure_dir", "true")
+            .addFormDataPart("file", fileName, requestBody)
+            .build()
+        val req = Request.Builder().url(url).post(multipart).build()
+        streamingHttpClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw parseApiFailure(resp.code, raw)
+            }
+            raw
+        }
+    }
+
+    suspend fun renameVfsEntry(fullVfsPath: String, newName: String) {
+        val payload = json.encodeToString(VfsRenameRequest(path = fullVfsPath, newName = newName))
+        postJson("/api/vfs/rename", payload)
+    }
+
+    suspend fun moveVfsEntry(srcVfsPath: String, dstVfsDir: String, onConflict: String = "rename") {
+        val payload = json.encodeToString(
+            VfsMoveRequest(srcPath = srcVfsPath, dstDir = dstVfsDir, onConflict = onConflict)
+        )
+        postJson("/api/vfs/move", payload)
+    }
+
+    suspend fun copyVfsEntry(srcVfsPath: String, dstVfsDir: String, onConflict: String = "rename") {
+        val payload = json.encodeToString(
+            VfsCopyRequest(srcPath = srcVfsPath, dstDir = dstVfsDir, onConflict = onConflict)
+        )
+        postJson("/api/vfs/copy", payload)
+    }
+
+    suspend fun deleteVfsEntry(fullVfsPath: String, confirmName: String) {
+        val payload = json.encodeToString(
+            VfsDeleteRequest(path = fullVfsPath, confirmName = confirmName)
+        )
+        postJson("/api/vfs/delete", payload)
+    }
+
+    suspend fun searchFiles(
+        query: String,
+        scope: String = "all",
+        driveId: String? = null,
+        path: String? = null,
+        category: String = "",
+        sortBy: String = "mtime",
+        limit: Int = 100
+    ): SearchResponseDto {
+        val qs = buildString {
+            append("q=").append(encodeQueryValue(query))
+            append("&scope=").append(encodeQueryValue(scope))
+            append("&sort_by=").append(encodeQueryValue(sortBy))
+            append("&limit=").append(limit)
+            if (!driveId.isNullOrBlank()) {
+                append("&drive_id=").append(encodeQueryValue(driveId))
+            }
+            if (!path.isNullOrBlank()) {
+                append("&path=").append(encodeQueryValue(path))
+            }
+            if (category.isNotBlank()) {
+                append("&category=").append(encodeQueryValue(category))
+            }
+        }
+        val body = getJson("/api/search?$qs")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun addFavorite(req: QuickAccessUpsertRequestDto) {
+        postJson("/api/quick-access/favorites", json.encodeToString(req))
+    }
+
+    suspend fun removeFavorite(driveId: String, relPath: String) {
+        deleteJson(
+            "/api/quick-access/favorites?drive_id=${encodeQueryValue(driveId)}&path=${encodeQueryValue(relPath)}"
+        )
+    }
+
+    suspend fun recordRecent(req: QuickAccessUpsertRequestDto) {
+        postJson("/api/quick-access/recents", json.encodeToString(req))
+    }
+
     suspend fun getJson(path: String): String = executeJson("GET", path, null)
 
     suspend fun postJson(path: String, jsonBody: String): String = executeJson("POST", path, jsonBody)
@@ -184,23 +373,33 @@ class RockPanApiClient(
             client.newCall(reqBuilder.build()).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    if (resp.code == RockPanApiException.HTTP_LOCKED) {
-                        _vaultLockedEvents.tryEmit(Unit)
-                    }
-                    val parsed = runCatching {
-                        json.decodeFromString<ApiErrorBody>(raw)
-                    }.getOrNull()
-                    val message = parsed?.error?.takeIf { it.isNotBlank() }
-                        ?: "本机核心请求失败 (${resp.code})"
-                    throw RockPanApiException(
-                        statusCode = resp.code,
-                        errorCode = parsed?.code?.takeIf { it.isNotBlank() },
-                        message = message
-                    )
+                    throw parseApiFailure(resp.code, raw)
                 }
                 raw
             }
         }
+
+    private fun parseApiFailure(statusCode: Int, rawBody: String): RockPanApiException {
+        if (statusCode == RockPanApiException.HTTP_LOCKED) {
+            _vaultLockedEvents.tryEmit(Unit)
+        }
+        val parsed = runCatching {
+            json.decodeFromString<ApiErrorBody>(rawBody)
+        }.getOrNull()
+        val message = parsed?.error?.takeIf { it.isNotBlank() }
+            ?: "本机核心请求失败 ($statusCode)"
+        return RockPanApiException(
+            statusCode = statusCode,
+            errorCode = parsed?.code?.takeIf { it.isNotBlank() },
+            message = message
+        )
+    }
+
+    private fun encodePathSegment(raw: String): String =
+        URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
+
+    private fun encodeQueryValue(raw: String): String =
+        URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
 
     private fun resolveUrl(path: String): String {
         val clean = if (path.startsWith("/")) path else "/$path"

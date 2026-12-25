@@ -202,3 +202,181 @@ data class XferTasksResponseDto(
     @SerialName("speed_tier") val speedTier: String = "normal",
     @SerialName("active_chunk_workers") val activeChunkWorkers: Int = 0
 )
+
+@Serializable
+data class MountItemDto(
+    val id: String = "",
+    @SerialName("account_id") val accountId: String = "",
+    @SerialName("account_label") val accountLabel: String = "",
+    val driver: String = "",
+    @SerialName("vfs_path") val vfsPath: String = "",
+    val letter: String = "",
+    @SerialName("read_only") val readOnly: Boolean = false,
+    @SerialName("crypt_enabled") val cryptEnabled: Boolean = false,
+    @SerialName("crypt_scope_prefix") val cryptScopePrefix: String = ""
+)
+
+@Serializable
+data class ListMountsResponseDto(
+    val mounts: List<MountItemDto> = emptyList()
+)
+
+@Serializable
+data class BreadcrumbDto(
+    val label: String = "",
+    val path: String = "/"
+)
+
+@Serializable
+data class DriveFileEntryDto(
+    val name: String = "",
+    val path: String = "",
+    val size: Long = 0L,
+    @SerialName("mod_time") val modTime: Long = 0L,
+    @SerialName("is_dir") val isDir: Boolean = false,
+    val category: String = "other",
+    val hash: String = "",
+    @SerialName("in_crypt_scope") val inCryptScope: Boolean = false,
+    @SerialName("source_drive_id") val sourceDriveId: String = "",
+    @SerialName("source_path") val sourcePath: String = "",
+    @SerialName("source_count") val sourceCount: Int = 0
+)
+
+@Serializable
+data class DriveFilesResponseDto(
+    @SerialName("drive_id") val driveId: String = "",
+    val path: String = "/",
+    @SerialName("parent_path") val parentPath: String = "",
+    @SerialName("sort_by") val sortBy: String = "name",
+    val order: String = "asc",
+    val query: String = "",
+    val mounted: Boolean = false,
+    @SerialName("read_only") val readOnly: Boolean = false,
+    @SerialName("allow_delete") val allowDelete: Boolean = false,
+    @SerialName("crypt_enabled") val cryptEnabled: Boolean = false,
+    @SerialName("crypt_scope_prefix") val cryptScopePrefix: String = "",
+    val breadcrumbs: List<BreadcrumbDto> = emptyList(),
+    val entries: List<DriveFileEntryDto> = emptyList()
+)
+
+@Serializable
+data class DriveEntryStatDto(
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("drive_name") val driveName: String = "",
+    val name: String = "",
+    val path: String = "",
+    val size: Long = 0L,
+    @SerialName("mod_time") val modTime: Long = 0L,
+    @SerialName("is_dir") val isDir: Boolean = false,
+    val category: String = "other",
+    val hash: String = "",
+    @SerialName("in_crypt_scope") val inCryptScope: Boolean = false,
+    @SerialName("item_count") val itemCount: Int = 0,
+    @SerialName("folder_count") val folderCount: Int = 0,
+    @SerialName("file_count") val fileCount: Int = 0,
+    @SerialName("total_size") val totalSize: Long = 0L,
+    @SerialName("deep_computed") val deepComputed: Boolean = false,
+    val permissions: DrivePermissionsDto = DrivePermissionsDto()
+)
+
+@Serializable
+data class DriveStreamUrlResponseDto(
+    val ok: Boolean = false,
+    @SerialName("stream_url") val streamUrl: String = "",
+    @SerialName("mime_type") val mimeType: String = "",
+    @SerialName("file_name") val fileName: String = "",
+    val size: Long = 0L,
+    @SerialName("media_kind") val mediaKind: String = "",
+    @SerialName("inline_supported") val inlineSupported: Boolean = false
+)
+
+@Serializable
+data class DriveWriteTargetResponseDto(
+    val ok: Boolean = false,
+    @SerialName("pool_id") val poolId: String = "",
+    @SerialName("target_account_id") val targetAccountId: String = "",
+    @SerialName("target_vfs_dir") val targetVfsDir: String = ""
+)
+
+@Serializable
+data class DriveMkdirRequest(
+    @SerialName("parent_path") val parentPath: String,
+    val name: String,
+    val recursive: Boolean = false,
+    @SerialName("ensure_existing") val ensureExisting: Boolean = false
+)
+
+@Serializable
+data class DriveCreateFileRequest(
+    @SerialName("parent_path") val parentPath: String,
+    val name: String,
+    @SerialName("on_conflict") val onConflict: String = "rename"
+)
+
+@Serializable
+data class VfsRenameRequest(
+    val path: String,
+    @SerialName("new_name") val newName: String
+)
+
+@Serializable
+data class VfsMoveRequest(
+    @SerialName("src_path") val srcPath: String,
+    @SerialName("dst_dir") val dstDir: String,
+    @SerialName("on_conflict") val onConflict: String = "rename"
+)
+
+@Serializable
+data class VfsCopyRequest(
+    @SerialName("src_path") val srcPath: String,
+    @SerialName("dst_dir") val dstDir: String,
+    @SerialName("on_conflict") val onConflict: String = "rename"
+)
+
+@Serializable
+data class VfsDeleteRequest(
+    val path: String,
+    @SerialName("confirm_name") val confirmName: String
+)
+
+@Serializable
+data class QuickAccessUpsertRequestDto(
+    @SerialName("drive_id") val driveId: String,
+    val path: String,
+    val name: String,
+    @SerialName("is_dir") val isDir: Boolean,
+    val category: String = "other",
+    val size: Long = 0L,
+    @SerialName("in_crypt_scope") val inCryptScope: Boolean = false
+)
+
+@Serializable
+data class SearchHitDto(
+    @SerialName("drive_id") val driveId: String = "",
+    val drive: String = "",
+    val name: String = "",
+    val path: String = "",
+    val size: Long = 0L,
+    @SerialName("mod_time") val modTime: Long = 0L,
+    @SerialName("is_dir") val isDir: Boolean = false,
+    val category: String = "other",
+    val source: String = ""
+)
+
+@Serializable
+data class SearchSourceStatusDto(
+    @SerialName("drive_id") val driveId: String = "",
+    val drive: String = "",
+    val source: String = "",
+    val degraded: Boolean = false,
+    val skipped: Boolean = false,
+    val reason: String = ""
+)
+
+@Serializable
+data class SearchResponseDto(
+    val query: String = "",
+    val scope: String = "all",
+    val hits: List<SearchHitDto> = emptyList(),
+    val sources: List<SearchSourceStatusDto> = emptyList()
+)

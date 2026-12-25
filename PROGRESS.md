@@ -102,3 +102,9 @@
 - 验收：`go build ./... && go vet ./...` 退出码 `0`；`gradle -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease` `BUILD SUCCESSFUL in 2m 18s`（12/12 JVM 单测通过、`lintVitalRelease` / R8 / 资源收缩全绿，产出 `app-release-unsigned.apk` `1.7M`）；`A0-00`（`2811592`）GitHub Actions 全 5 构建任务（含 Android APK）已绿灯
 - 未完成：下一卡进入 **A1-02（「文件」核心浏览与操作 + 跨盘全局搜索）**
 - 坑：Kotlin `SharedFlow`（`replay = 0`）单测中若直接 `async { flow.first() }` 后立即触发 `tryEmit`，在单线程 `runBlocking` 下会因订阅晚于发射而永久挂起，必须改用 `async(start = CoroutineStart.UNDISPATCHED)` + `withTimeout`
+
+## A1-02 安卓纯原生文件浏览器与跨盘全局搜索 ✅ 2026-12-25
+- 已完成：零 Go 改动，复用既有 14 个回环接口；扩展 `ApiModels.kt` / `RockPanApiClient.kt`（流式 multipart 上传、缩略图 URL、挂载表、目录/文件 CRUD、搜索、收藏/最近访问）与 `AppPreferences.kt`（每目录视图模式记忆，上限 100 条）；新增 `AndroidFileBridge.kt`（`ContentResolver` 64 KiB 流式请求体、回环安全 `DownloadManager` 下载与外部播放器拉起）、`FileBrowserHelpers.kt`（合并池 `sourceDriveId`/`sourcePath` 真实 VFS 路径解析、媒体目录默认网格策略、文件名清洗）、`FileBrowserViewModel.kt`、`GlobalSearchViewModel.kt`、`FolderPickerSheet.kt`、`GlobalSearchScreen.kt`、`FilesScreen.kt`（平板 ≥840dp 双栏侧边栏、顶部搜索胶囊、横向面包屑、排序/网格切换、Coil 3 双桶私有缩略图、避让屏幕边缘的左滑快捷按钮、长按多选浮动批量操作栏、上传进度条、FAB 上传/新建、属性 Sheet 与显式动词删除确认弹窗）并接入 `RockPanApp.kt`（首页搜索/网盘直达联动）；版本维持 `v2.6.7` / `versionCode = 267`
+- 验收：`go build ./... && go vet ./...` 退出码 `0`；`gradle -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease` `BUILD SUCCESSFUL in 3m 17s`（17/17 JVM 单测全绿、`lintVitalRelease` / R8 / 资源收缩全绿，产出 `app-release-unsigned.apk` `2.3M`）；`A1-01`（`100a44d`）CI `run #31` 绿灯通过
+- 未完成：下一卡进入 **A1-03（全原生媒体预览与播放：Coil 双指缩放看图灯箱 + Media3 音视频播放器 + 文本/Markdown/PDF 预览）**，届时顺手替换 `FilesScreen.kt` 中 `NoteAdd` / `OpenInNew` 两个 `AutoMirrored` 图标提示
+- 坑：合并池虚拟条目调用 `/api/vfs/{rename,move,copy,delete}` 时必须优先解析 `source_drive_id` + `source_path` 映射的真实挂载根路径；大文件上传必须走 `ContentUriRequestBody` 流式直传配合 `streamingHttpClient`（零短总超时），严禁整包读入内存

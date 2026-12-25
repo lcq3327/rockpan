@@ -2,11 +2,14 @@ package io.rockpan.app
 
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.api.RockPanApiException
+import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -51,7 +54,8 @@ class RockPanApiClientTest {
         socket.use { s ->
             val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
             val requestLine = reader.readLine() ?: return
-            val path = requestLine.split(" ").getOrNull(1).orEmpty()
+            val rawTarget = requestLine.split(" ").getOrNull(1).orEmpty()
+            val path = rawTarget.substringBefore('?')
             val headers = mutableMapOf<String, String>()
             while (true) {
                 val line = reader.readLine() ?: break
@@ -120,6 +124,44 @@ class RockPanApiClientTest {
                     200,
                     "OK",
                     """{"favorites":[{"drive_id":"d1","path":"/docs","name":"docs","is_dir":true,"category":"folder","timestamp":1700000000}],"recents":[{"drive_id":"d1","path":"/movie.mkv","name":"movie.mkv","is_dir":false,"category":"video","size":2048,"timestamp":1700000100}]}"""
+                )
+
+                "/api/mounts" -> Triple(
+                    200,
+                    "OK",
+                    """{"mounts":[{"id":"m1","account_id":"d1","account_label":"测试盘","driver":"Quark","vfs_path":"/quark","read_only":false,"crypt_enabled":false}]}"""
+                )
+
+                "/api/drives/d1/files" -> Triple(
+                    200,
+                    "OK",
+                    """{"drive_id":"d1","path":"/","parent_path":"","sort_by":"name","order":"asc","mounted":true,"read_only":false,"allow_delete":true,"crypt_enabled":false,"breadcrumbs":[{"label":"根目录","path":"/"}],"entries":[{"name":"photo.jpg","path":"/photo.jpg","size":4096,"mod_time":1700000200,"is_dir":false,"category":"image","in_crypt_scope":false}]}"""
+                )
+
+                "/api/drives/d1/mkdir",
+                "/api/drives/d1/create-file",
+                "/api/drives/d1/upload",
+                "/api/vfs/rename",
+                "/api/vfs/move",
+                "/api/vfs/copy",
+                "/api/vfs/delete",
+                "/api/quick-access/favorites",
+                "/api/quick-access/recents" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true}"""
+                )
+
+                "/api/drives/d1/stream-url" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"stream_url":"http://127.0.0.1:9999/stream","mime_type":"video/mp4","file_name":"demo.mp4","size":1024,"media_kind":"video","inline_supported":true}"""
+                )
+
+                "/api/search" -> Triple(
+                    200,
+                    "OK",
+                    """{"query":"demo","scope":"all","hits":[{"drive_id":"d1","drive":"测试盘","name":"demo.mp4","path":"/videos/demo.mp4","size":1024,"mod_time":1700000200,"is_dir":false,"category":"video","source":"index"}],"sources":[{"drive_id":"d1","drive":"测试盘","source":"index","degraded":false,"skipped":false}]}"""
                 )
 
                 "/api/locked" -> Triple(
@@ -207,5 +249,44 @@ class RockPanApiClientTest {
         assertEquals(1, qaResp.favorites.size)
         assertEquals(1, qaResp.recents.size)
         assertEquals("movie.mkv", qaResp.recents[0].name)
+    }
+
+    @Test
+    fun `decodes file browser crud upload and search endpoints`() = runBlocking {
+        val cli = RockPanApiClient(baseUrl = baseUrl, apiToken = testToken)
+
+        val mounts = cli.listMounts()
+        assertEquals("/quark", mounts.mounts.first().vfsPath)
+
+        val files = cli.listDriveFiles("d1", "/")
+        assertEquals(1, files.entries.size)
+        assertTrue(files.allowDelete)
+        assertEquals("photo.jpg", files.entries.first().name)
+
+        cli.createDriveFolder("d1", "/", "docs")
+        cli.createDriveFile("d1", "/", "note.md")
+        cli.renameVfsEntry("/quark/note.md", "memo.md")
+        cli.moveVfsEntry("/quark/memo.md", "/quark/docs")
+        cli.copyVfsEntry("/quark/docs/memo.md", "/quark")
+        cli.deleteVfsEntry("/quark/memo.md", "memo.md")
+
+        val stream = cli.getDriveStreamUrl("d1", "/demo.mp4")
+        assertTrue(stream.ok)
+        assertEquals("video/mp4", stream.mimeType)
+
+        val uploadResp = cli.uploadDriveFile(
+            driveId = "d1",
+            targetDir = "/",
+            fileName = "hello.txt",
+            requestBody = "hello rockpan".toRequestBody("text/plain".toMediaType())
+        )
+        assertTrue(uploadResp.contains("true"))
+
+        val searchResp = cli.searchFiles(query = "demo", scope = "all")
+        assertEquals(1, searchResp.hits.size)
+        assertEquals("demo.mp4", searchResp.hits.first().name)
+
+        cli.addFavorite(QuickAccessUpsertRequestDto(driveId = "d1", path = "/docs", name = "docs", isDir = true))
+        cli.removeFavorite("d1", "/docs")
     }
 }
