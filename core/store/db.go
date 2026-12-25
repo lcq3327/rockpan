@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,7 +48,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	db.SetMaxIdleConns(1)
 
 	s := &Store{db: db}
-	if err := s.initPragmas(ctx); err != nil {
+	if err := s.initPragmas(ctx, dbPath); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -65,17 +66,38 @@ func buildDSN(dbPath string) string {
 	return dbPath
 }
 
-func (s *Store) initPragmas(ctx context.Context) error {
+func (s *Store) initPragmas(ctx context.Context, dbPath string) error {
 	pragmas := []string{
 		"PRAGMA foreign_keys = ON;",
 		"PRAGMA journal_mode = WAL;",
 		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA busy_timeout = 5000;",
+		"PRAGMA temp_store = MEMORY;",
 	}
 	for _, p := range pragmas {
 		if _, err := s.db.ExecContext(ctx, p); err != nil {
 			return fmt.Errorf("store: 执行 %s 失败: %w", p, err)
 		}
+	}
+	if runtime.GOOS == "android" && dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		tmpDir := filepath.Join(filepath.Dir(dbPath), "tmp")
+		if err := setSQLiteTempStoreDir(ctx, s.db, tmpDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setSQLiteTempStoreDir 配置 SQLite 进程级临时目录（覆盖 Android 沙盒下 /tmp 不可写导致的 6410 错误）。
+func setSQLiteTempStoreDir(ctx context.Context, db *sql.DB, dir string) error {
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("store: 创建 SQLite 临时目录失败: %w", err)
+		}
+	}
+	escaped := strings.ReplaceAll(dir, "'", "''")
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA temp_store_directory = '%s';", escaped)); err != nil {
+		return fmt.Errorf("store: 设置 temp_store_directory 失败: %w", err)
 	}
 	return nil
 }

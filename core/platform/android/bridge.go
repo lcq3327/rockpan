@@ -12,6 +12,7 @@ import (
 	"os"
 	stdpath "path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -154,6 +155,34 @@ func NewRuntime() *Runtime {
 	return &Runtime{}
 }
 
+// ensureProcessTempDir 在 Android 或当前 os.TempDir() 不可写时将 TMPDIR/SQLITE_TMPDIR 指向应用私有可写目录。
+func ensureProcessTempDir(baseDir string, force bool) string {
+	sqliteTmpDir := filepath.Join(baseDir, "sqlite-tmp")
+	if err := os.MkdirAll(sqliteTmpDir, 0o700); err != nil {
+		return ""
+	}
+	if force || !isWritableDir(os.TempDir()) {
+		_ = os.Setenv("TMPDIR", sqliteTmpDir)
+		_ = os.Setenv("SQLITE_TMPDIR", sqliteTmpDir)
+		return sqliteTmpDir
+	}
+	return os.TempDir()
+}
+
+func isWritableDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".rockpan-tmp-probe-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
 func registerAllAdapters() {
 	yun139.Register()
 	wopan.Register()
@@ -209,6 +238,8 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 	if err := os.MkdirAll(stageDir, 0o700); err != nil {
 		return nil, err
 	}
+	// 在打开 SQLite 前确保临时目录可写，避免 Android 沙盒下 modernc.org/sqlite 触发 SQLITE_IOERR_GETTEMPPATH (6410)。
+	ensureProcessTempDir(stageDir, runtime.GOOS == "android")
 	extDL := strings.TrimSpace(cfg.ExternalDownloadsDir)
 	if extDL == "" {
 		extDL = strings.TrimSpace(cfg.Hints.ExternalDownloadsDir)

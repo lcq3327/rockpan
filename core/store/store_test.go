@@ -789,3 +789,35 @@ func TestMigration009FileIndexIsDirIdempotentAndBackfill(t *testing.T) {
 		t.Fatalf("迁移 009 后 file_index_fts 缺少 is_dir 列")
 	}
 }
+
+func TestOpenConfiguresMemoryTempStoreAndTempDirHelper(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "temp-store.db"))
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	var tempStore int
+	if err := st.db.QueryRowContext(ctx, `PRAGMA temp_store;`).Scan(&tempStore); err != nil {
+		t.Fatalf("查询 PRAGMA temp_store 失败: %v", err)
+	}
+	if tempStore != 2 {
+		t.Fatalf("期望 temp_store=2 (MEMORY)，实际=%d", tempStore)
+	}
+
+	customTmp := filepath.Join(t.TempDir(), "sqlite-tmp")
+	t.Cleanup(func() {
+		_ = setSQLiteTempStoreDir(context.Background(), st.db, "")
+	})
+	if err := setSQLiteTempStoreDir(ctx, st.db, customTmp); err != nil {
+		t.Fatalf("setSQLiteTempStoreDir 失败: %v", err)
+	}
+	var gotDir string
+	if err := st.db.QueryRowContext(ctx, `PRAGMA temp_store_directory;`).Scan(&gotDir); err != nil {
+		t.Fatalf("查询 PRAGMA temp_store_directory 失败: %v", err)
+	}
+	if gotDir != customTmp {
+		t.Fatalf("temp_store_directory 不匹配: 期望=%q 实际=%q", customTmp, gotDir)
+	}
+}

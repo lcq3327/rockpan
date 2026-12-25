@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：V2.7.0 正式发布（安卓纯原生 Jetpack Compose + Material 3 Phase 0 & Phase 1 全量收官）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.6.7` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07`（基线 `v2.7.0`）
+- 阶段：V2.7.1 热修复发布（修复安卓真机启动迁移 `009` 触发 SQLite `disk I/O error (6410)`）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.7.1` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07`（基线 `v2.7.1`）
 - 待开发卡片：0（Phase 2 `A2-01`～`A2-04` 按需启动）
 - 进行中：无
 - 阻塞：无
@@ -137,3 +137,8 @@
 - 已完成：`TransfersScreen.kt` 宽屏改为队列+相册备份双栏（常驻轮询）；`ProfileScreen.kt` 宽屏改为 360dp 主列表+右侧详情双栏并隐藏无效返回键；`AddDriveScreen.kt` 宽屏详情表单居中限宽 `680.dp`；`RockPanApp.kt` 传入 `isWideLayout = isExpandedWidth` 并补根级 `BackHandler`；`AndroidManifest.xml` 开启 `enableOnBackInvokedCallback="true"` 并在 `LoginWebViewActivity.kt`（API 33+）注册/注销 `OnBackInvokedCallback`；`proguard-rules.pro` 增补属性与 4 大组件 `-keep` 规则；全端升版 `v2.7.0`（`versionCode = 270`），补写 `CHANGELOG.md` `## [v2.7.0]` 并重建本地 `ui/dist`
 - 未完成：无（Phase 1 正式收官；远端 `ci-release.yml` 将自动构建签名 APK、创建 `v2.7.0` 标签并发布 Release；Phase 2 `A2-01`～`A2-04` 待按需规划）
 - 坑：`LoginWebViewActivity` 继承原生 `android.app.Activity`，开启 `android:enableOnBackInvokedCallback="true"` 后 Android 13+ 不再回调 `onBackPressed()`，必须使用 `OnBackInvokedCallback` 并在 `onDestroy()` 注销（字段以 `Any?` 保存以免 API 26–32 类验证报错）
+
+## v2.7.1 修复安卓真机启动迁移 009 触发 SQLite disk I/O error (6410) ✅ 2026-12-25
+- 已完成：`core/store/db.go` 新增 `PRAGMA temp_store = MEMORY` 及 Android 私有可写 `PRAGMA temp_store_directory`（`setSQLiteTempStoreDir`）；`core/platform/android/bridge.go` 新增 `ensureProcessTempDir` 在 `store.Open` 前置 `TMPDIR`/`SQLITE_TMPDIR`；`RockPanNative.kt` 在首次加载 `librockpan.so` 前通过 `Os.setenv` 写入私有 `rockpan-tmp`；补齐 Go 回归单测 `TestOpenConfiguresMemoryTempStoreAndTempDirHelper` 与 `TestEnsureProcessTempDirSetsEnvWhenForced` 并全端升版 `v2.7.1`（`versionCode = 271`）
+- 未完成：待远端 CI 构建并发布 `v2.7.1` 签名 APK 后由真机覆盖安装复验
+- 坑：SQLite 扩展错误码 `6410` = `SQLITE_IOERR_GETTEMPPATH`；`modernc.org/libc` 在首次 `NewTLS()` 通过 `sync.Once` 冻结 `Xenviron = os.Environ()`，故必须在 `System.loadLibrary("rockpan")` 之前用 `Os.setenv` 预置 `TMPDIR` / `SQLITE_TMPDIR`；单测中不要在可写 Linux `/tmp` 上覆写全局 `TMPDIR` 指向结束后销毁的 `t.TempDir()`

@@ -10,6 +10,19 @@
 
 ---
 
+## [v2.7.1] - 2026-12-25
+
+- **关联提交**：`v2.7.1` 热修复提交。
+- **影响范围**：SQLite 连接初始化与临时目录保护（`core/store/db.go`、`core/store/store_test.go`）、Android 核心桥临时环境变量兜底（`core/platform/android/bridge.go`、`core/platform/android/android_test.go`、`android/app/src/main/java/io/rockpan/app/core/RockPanNative.kt`）与全端版本同步（`ui/src/api/client.ts`、`android/app/build.gradle.kts`、`ui/scripts/a11y-check.mjs`、`android/app/src/test/java/io/rockpan/app/RockPanApiClientTest.kt`）。`third_party/openlist/` 未做任何修改。
+- **回退锚点**：如需回退至上一版本，请检出标签 `v2.7.0`；本次热修复不涉及数据库结构变更，已受影响设备可直接覆盖安装，原数据完整无损。
+
+### Fixed
+- **修复安卓真机启动迁移 `009_file_index_is_dir.sql` 触发 SQLite `disk I/O error (6410)`（`SQLITE_IOERR_GETTEMPPATH`）**：
+  - `modernc.org/sqlite` 默认将临时文件落盘并探测 `/var/tmp`、`/usr/tmp`、`/tmp` 与 `.`，在 Android 应用沙盒下均不可写，导致需要临时存储的 FTS5 迁移 `009` 启动失败。
+  - 落地三层纵深防护：全平台连接启用 `PRAGMA temp_store = MEMORY`；Android 文件库额外指定私有可写目录 `PRAGMA temp_store_directory`；并在 Kotlin 首次加载 `librockpan.so` 前与 Go 启动数据库前预置进程级 `TMPDIR` / `SQLITE_TMPDIR` 指向应用私有缓存目录。
+
+---
+
 ## [v2.7.0] - 2026-12-25
 
 - **关联提交**：`2811592`（`A0-00` Compose + M3 骨架与鉴权桥接）、`100a44d`（`A1-01` 保险箱解锁与消费级多盘首页）、`f2bfb02`（`A1-02` 文件浏览器、批量操作与跨盘全局搜索）、`fc2da53`（`A1-03` 看图灯箱、Media3 音视频播放与文档预览）、`4cff246`（`A1-04` 13 盘添加向导与多通道登录联动）、`d788cc4`（`A1-05` 传输队列、限速守卫与相册自动备份）、`a9f6f61`（`A1-06` 我的中心、分享免转存解析、离线缓存与主密码/保活）及本提交（`A1-07` 平板双栏自适应精修、预测返回手势、R8 规则加固与正式升版）。

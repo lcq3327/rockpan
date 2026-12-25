@@ -775,3 +775,21 @@ func TestPhotoBackupIncrementalDeduplicationAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestEnsureProcessTempDirSetsEnvWhenForced(t *testing.T) {
+	t.Setenv("TMPDIR", "")
+	t.Setenv("SQLITE_TMPDIR", "")
+	baseDir := t.TempDir()
+
+	got := ensureProcessTempDir(baseDir, true)
+	want := filepath.Join(baseDir, "sqlite-tmp")
+	if got != want {
+		t.Fatalf("ensureProcessTempDir 返回值不符: 期望=%q 实际=%q", want, got)
+	}
+	if st, err := os.Stat(want); err != nil || !st.IsDir() {
+		t.Fatalf("未创建临时目录 %q: err=%v", want, err)
+	}
+	if os.Getenv("TMPDIR") != want || os.Getenv("SQLITE_TMPDIR") != want {
+		t.Fatalf("环境变量未正确写入: TMPDIR=%q SQLITE_TMPDIR=%q", os.Getenv("TMPDIR"), os.Getenv("SQLITE_TMPDIR"))
+	}
+}

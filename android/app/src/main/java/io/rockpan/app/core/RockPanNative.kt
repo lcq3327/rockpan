@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
+import android.system.Os
 import io.rockpan.app.security.KeystoreManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -59,6 +60,12 @@ object CoreBridge {
         val appCtx = context.applicationContext
         val dataDir = File(appCtx.filesDir, "rockpan").apply { mkdirs() }
         val cacheDir = File(appCtx.cacheDir, "rockpan-staging").apply { mkdirs() }
+        // 须在首次加载 librockpan.so 前设置 POSIX 环境变量，确保 modernc.org/libc 冻结 Xenviron 时已有可写临时目录。
+        val tmpDir = File(appCtx.cacheDir, "rockpan-tmp").apply { mkdirs() }
+        runCatching {
+            Os.setenv("TMPDIR", tmpDir.absolutePath, true)
+            Os.setenv("SQLITE_TMPDIR", tmpDir.absolutePath, true)
+        }
         val extDownloadsDir = resolveExternalDownloadsDir(appCtx)
         val seedB64 = KeystoreManager.loadOrCreateSeedBase64(appCtx)
 
