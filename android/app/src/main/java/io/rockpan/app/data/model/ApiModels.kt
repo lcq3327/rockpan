@@ -138,7 +138,67 @@ data class XferTaskItemDto(
 )
 
 @Serializable
+data class DriveMountRequest(
+    val enable: Boolean
+)
+
+@Serializable
+data class DriveMountResponseDto(
+    val ok: Boolean = false,
+    val id: String = "",
+    val mounted: Boolean = false,
+    val letter: String = ""
+)
+
+@Serializable
+data class ProbeAdviceDto(
+    val title: String = "",
+    val reasons: List<String> = emptyList(),
+    val action: String = "none"
+)
+
+@Serializable
+data class ProbeAccountSnapshotDto(
+    @SerialName("account_id") val accountId: String = "",
+    val driver: String = "",
+    val label: String = "",
+    @SerialName("alert_active") val alertActive: Boolean = false,
+    @SerialName("last_ok") val lastOk: Boolean = true,
+    @SerialName("last_err_code") val lastErrCode: String = "",
+    val advice: ProbeAdviceDto? = null
+)
+
+@Serializable
+data class ProbesSummaryResponseDto(
+    @SerialName("total_accounts") val totalAccounts: Int = 0,
+    @SerialName("alert_count") val alertCount: Int = 0,
+    @SerialName("degraded_count") val degradedCount: Int = 0,
+    @SerialName("need_relogin_count") val needReloginCount: Int = 0,
+    val alerts: List<ProbeAccountSnapshotDto> = emptyList()
+)
+
+@Serializable
+data class OfflineCacheItemDto(
+    val id: String = "",
+    @SerialName("account_id") val accountId: String = "",
+    @SerialName("vfs_path") val vfsPath: String = "",
+    @SerialName("size_bytes") val sizeBytes: Long = 0L,
+    val status: String = "",
+    val pinned: Boolean = false,
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class OfflineCacheListResponseDto(
+    @SerialName("cap_bytes") val capBytes: Long = 0L,
+    @SerialName("used_bytes") val usedBytes: Long = 0L,
+    val items: List<OfflineCacheItemDto> = emptyList()
+)
+
+@Serializable
 data class XferTasksResponseDto(
     val tasks: List<XferTaskItemDto> = emptyList(),
-    val summary: XferEngineSummaryDto? = null
+    val summary: XferEngineSummaryDto? = null,
+    @SerialName("speed_tier") val speedTier: String = "normal",
+    @SerialName("active_chunk_workers") val activeChunkWorkers: Int = 0
 )

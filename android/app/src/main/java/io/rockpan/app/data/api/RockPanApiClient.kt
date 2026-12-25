@@ -1,11 +1,16 @@
 package io.rockpan.app.data.api
 
 import io.rockpan.app.data.model.ApiErrorBody
+import io.rockpan.app.data.model.DriveMountRequest
+import io.rockpan.app.data.model.DriveMountResponseDto
 import io.rockpan.app.data.model.ListDrivesResponseDto
+import io.rockpan.app.data.model.OfflineCacheListResponseDto
 import io.rockpan.app.data.model.PreflightResponseDto
+import io.rockpan.app.data.model.ProbesSummaryResponseDto
 import io.rockpan.app.data.model.QuickAccessResponseDto
 import io.rockpan.app.data.model.VaultStatusDto
 import io.rockpan.app.data.model.VaultUnlockRequest
+import io.rockpan.app.data.model.XferTasksResponseDto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -19,6 +24,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 class RockPanApiException(
@@ -118,6 +124,38 @@ class RockPanApiClient(
         return json.decodeFromString(body)
     }
 
+    suspend fun toggleDriveMount(driveId: String, enable: Boolean): DriveMountResponseDto {
+        val encodedId = URLEncoder.encode(driveId, "UTF-8").replace("+", "%20")
+        val payload = json.encodeToString(DriveMountRequest(enable = enable))
+        val body = postJson("/api/drives/$encodedId/mount", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun listXferTasks(): XferTasksResponseDto {
+        val body = getJson("/api/xfer/tasks")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun listOfflineCache(): OfflineCacheListResponseDto {
+        val body = getJson("/api/offline-cache")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getProbesSummary(): ProbesSummaryResponseDto {
+        val body = getJson("/api/probes/summary")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun runProbes(): ProbesSummaryResponseDto {
+        // Go 端 handleProbesRun 总超时为 90s，派生 95s 客户端避免提前掐断巡检结果
+        val probeClient = metadataHttpClient.newBuilder()
+            .readTimeout(95, TimeUnit.SECONDS)
+            .callTimeout(95, TimeUnit.SECONDS)
+            .build()
+        val body = executeJson("POST", "/api/probes/run", "{}", probeClient)
+        return json.decodeFromString(body)
+    }
+
     suspend fun getJson(path: String): String = executeJson("GET", path, null)
 
     suspend fun postJson(path: String, jsonBody: String): String = executeJson("POST", path, jsonBody)
@@ -126,7 +164,12 @@ class RockPanApiClient(
 
     suspend fun deleteJson(path: String): String = executeJson("DELETE", path, null)
 
-    private suspend fun executeJson(method: String, path: String, jsonBody: String?): String =
+    private suspend fun executeJson(
+        method: String,
+        path: String,
+        jsonBody: String?,
+        client: OkHttpClient = metadataHttpClient
+    ): String =
         withContext(Dispatchers.IO) {
             val url = resolveUrl(path)
             val reqBuilder = Request.Builder().url(url)
@@ -138,7 +181,7 @@ class RockPanApiClient(
                 }
             reqBuilder.method(method, body)
 
-            metadataHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            client.newCall(reqBuilder.build()).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     if (resp.code == RockPanApiException.HTTP_LOCKED) {
