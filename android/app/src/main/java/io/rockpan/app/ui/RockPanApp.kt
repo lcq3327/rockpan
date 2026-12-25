@@ -1,5 +1,6 @@
 package io.rockpan.app.ui
 
+import android.net.Uri
 import android.os.Build
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
@@ -90,6 +91,7 @@ import io.rockpan.app.ui.components.RockPanEmptyView
 import io.rockpan.app.ui.components.RockPanErrorView
 import io.rockpan.app.ui.components.RockPanLoadingView
 import io.rockpan.app.ui.screens.VaultUnlockScreen
+import io.rockpan.app.ui.screens.adddrive.AddDriveScreen
 import io.rockpan.app.ui.screens.files.FileBrowserViewModel
 import io.rockpan.app.ui.screens.files.FilesScreen
 import io.rockpan.app.ui.screens.files.GlobalSearchViewModel
@@ -106,6 +108,8 @@ import io.rockpan.app.ui.screens.preview.classifyPreviewKind
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.utils.formatByteSize
 import io.rockpan.app.utils.formatTransferRate
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 
 enum class AppTab(
@@ -169,7 +173,8 @@ fun RockPanApp(
     onDynamicColorChange: (Boolean) -> Unit,
     onOpenSystemFiles: () -> Unit,
     inPictureInPictureMode: Boolean = false,
-    onEnterPiP: () -> Unit = {}
+    onEnterPiP: () -> Unit = {},
+    deepLinkEvents: SharedFlow<Uri> = remember { MutableSharedFlow() }
 ) {
     AnimatedContent(
         targetState = bootState,
@@ -237,7 +242,8 @@ fun RockPanApp(
                     onDynamicColorChange = onDynamicColorChange,
                     onOpenSystemFiles = onOpenSystemFiles,
                     inPictureInPictureMode = inPictureInPictureMode,
-                    onEnterPiP = onEnterPiP
+                    onEnterPiP = onEnterPiP,
+                    deepLinkEvents = deepLinkEvents
                 )
             }
         }
@@ -258,7 +264,8 @@ private fun RockPanReadyShell(
     onDynamicColorChange: (Boolean) -> Unit,
     onOpenSystemFiles: () -> Unit,
     inPictureInPictureMode: Boolean,
-    onEnterPiP: () -> Unit
+    onEnterPiP: () -> Unit,
+    deepLinkEvents: SharedFlow<Uri>
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -266,12 +273,14 @@ private fun RockPanReadyShell(
     var activeTab by remember { mutableStateOf(AppTab.HOME) }
     var cacheSizes by remember { mutableStateOf(thumbnailCacheManager.cacheSizeBytes()) }
     var activeOverlay by remember { mutableStateOf<ActivePreviewOverlay?>(null) }
+    var showAddDriveWizard by remember { mutableStateOf(false) }
     var audioControllerRef by remember { mutableStateOf<AudioPlayerController?>(null) }
 
     val handleVaultLocked: () -> Unit = remember(thumbnailCacheManager, onVaultLocked) {
         {
             audioControllerRef?.stopAndClear()
             activeOverlay = null
+            showAddDriveWizard = false
             thumbnailCacheManager.clearCryptCache()
             onVaultLocked()
         }
@@ -374,7 +383,7 @@ private fun RockPanReadyShell(
                 onToggleMount = { drive -> homeViewModel.toggleDriveMount(drive) },
                 onRunProbe = { homeViewModel.runHealthProbe() },
                 onOpenSearch = openGlobalSearch,
-                onOpenAddDrive = { showHint("13 盘完整添加向导将在 A1-04 卡片接入") },
+                onOpenAddDrive = { showAddDriveWizard = true },
                 onOpenTransfers = { activeTab = AppTab.TRANSFERS },
                 onOpenSystemFiles = onOpenSystemFiles,
                 modifier = contentModifier
@@ -390,6 +399,7 @@ private fun RockPanReadyShell(
                 viewModel = filesViewModel,
                 searchViewModel = searchViewModel,
                 onOpenSystemFiles = onOpenSystemFiles,
+                onOpenAddDrive = { showAddDriveWizard = true },
                 onOpenPreview = { driveId, entry, allEntries ->
                     when (val kind = classifyPreviewKind(entry.name, entry.category)) {
                         PreviewKind.IMAGE -> {
@@ -648,6 +658,27 @@ private fun RockPanReadyShell(
             }
 
             null -> Unit
+        }
+
+        if (showAddDriveWizard) {
+            AddDriveScreen(
+                apiClient = apiClient,
+                isWideLayout = useRail,
+                deepLinkEvents = deepLinkEvents,
+                onClose = { showAddDriveWizard = false },
+                onConnected = { result ->
+                    showAddDriveWizard = false
+                    homeViewModel.loadDashboard(isRefresh = true)
+                    filesViewModel.refresh()
+                    val msg = if (result.mountedLetter.isNotBlank()) {
+                        "${result.driverName} 已连接并挂载至 ${result.mountedLetter}"
+                    } else {
+                        "${result.driverName} 已安全连接"
+                    }
+                    showHint(msg)
+                },
+                onVaultLocked = handleVaultLocked
+            )
         }
     }
 }

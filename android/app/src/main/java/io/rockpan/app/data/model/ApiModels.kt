@@ -2,6 +2,7 @@ package io.rockpan.app.data.model
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 
 @Serializable
 data class ApiErrorBody(
@@ -437,4 +438,157 @@ data class SaveDriveTextResponseDto(
     val path: String = "",
     val size: Long = 0L,
     @SerialName("mod_time") val modTime: Long = 0L
+)
+
+@Serializable
+data class DriveConnectMethodOptionDto(
+    val method: String = "",
+    val label: String = "",
+    val hint: String = ""
+)
+
+@Serializable
+data class DriveConnectProviderDto(
+    val driver: String = "",
+    val name: String = "",
+    val tier: String = "extended",
+    val tagline: String = "",
+    val experimental: Boolean = false,
+    @SerialName("primary_method") val primaryMethod: String = "",
+    @SerialName("primary_label") val primaryLabel: String = "",
+    @SerialName("primary_hint") val primaryHint: String = "",
+    @SerialName("fallback_methods") val fallbackMethods: List<DriveConnectMethodOptionDto> = emptyList(),
+    @SerialName("needs_proxy") val needsProxy: Boolean = false,
+    @SerialName("requires_online_opt_in") val requiresOnlineOptIn: Boolean = false,
+    @SerialName("supports_root_dir") val supportsRootDir: Boolean = true,
+    @SerialName("supports_backup_driver") val supportsBackupDriver: Boolean = false
+)
+
+@Serializable
+data class DriveConnectCatalogResponseDto(
+    @SerialName("client_platform") val clientPlatform: String = "android",
+    val primary: List<DriveConnectProviderDto> = emptyList(),
+    val extended: List<DriveConnectProviderDto> = emptyList(),
+    @SerialName("free_letters") val freeLetters: List<String> = emptyList(),
+    @SerialName("developer_mode") val developerMode: Boolean = false
+)
+
+@Serializable
+data class DriveConnectSessionDto(
+    @SerialName("connect_id") val connectId: String = "",
+    val kind: String = "",
+    @SerialName("session_id") val sessionId: String = "",
+    val driver: String = "",
+    val method: String = "",
+    val state: String = "",
+    val message: String = "",
+    @SerialName("qr_data_url") val qrDataUrl: String = "",
+    @SerialName("auth_url") val authUrl: String = "",
+    @SerialName("redirect_uri") val redirectUri: String = "",
+    @SerialName("deliver_url") val deliverUrl: String = "",
+    @SerialName("ipc_key") val ipcKey: String = "",
+    @SerialName("capture_origins") val captureOrigins: List<String> = emptyList(),
+    @SerialName("proxy_url") val proxyUrl: String = "",
+    @SerialName("proxy_auto_detected") val proxyAutoDetected: Boolean = false,
+    @SerialName("used_private_oauth") val usedPrivateOAuth: Boolean = false,
+    @SerialName("root_dir") val rootDir: String = "/",
+    @SerialName("account_id") val accountId: String = "",
+    @SerialName("mounted_letter") val mountedLetter: String = ""
+)
+
+@Serializable
+data class DriveConnectStartRequest(
+    val driver: String,
+    val method: String,
+    val label: String? = null,
+    @SerialName("root_dir") val rootDir: String = "/",
+    val proxy: String? = null,
+    @SerialName("use_proxy") val useProxy: Boolean? = null,
+    @SerialName("use_online_api") val useOnlineApi: Boolean = false,
+    @SerialName("use_web_fallback") val useWebFallback: Boolean = false,
+    @SerialName("headless_qr") val headlessQr: Boolean? = null,
+    @SerialName("enable_backup") val enableBackup: Boolean? = null,
+    @SerialName("auto_mount") val autoMount: Boolean = true,
+    val profile: String = "stream",
+    val region: String? = null,
+    @SerialName("yun139_type") val yun139Type: String? = null,
+    val phone: String? = null,
+    val username: String? = null,
+    val password: String? = null,
+    @SerialName("open_browser") val openBrowser: Boolean = false,
+    @SerialName("pasted_input") val pastedInput: String? = null,
+    val addition: JsonObject? = null
+)
+
+@Serializable
+data class DriveConnectVerifyRequest(
+    @SerialName("sms_code") val smsCode: String? = null,
+    @SerialName("pasted_input") val pastedInput: String? = null
+)
+
+@Serializable
+data class ValidatePresetDirRequest(
+    val driver: String,
+    @SerialName("root_dir") val rootDir: String
+)
+
+@Serializable
+data class ValidatePresetDirResponseDto(
+    val valid: Boolean = false,
+    @SerialName("normalized_path") val normalizedPath: String = "/",
+    val exists: Boolean = false,
+    @SerialName("is_dir") val isDir: Boolean = false,
+    val message: String = ""
+)
+
+@Serializable
+data class OAuthAppStatusDto(
+    val driver: String = "",
+    @SerialName("driver_title") val driverTitle: String = "",
+    val configured: Boolean = false,
+    @SerialName("built_in") val builtIn: Boolean = false,
+    @SerialName("client_id_mask") val clientIdMask: String = "",
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class OAuthAppsListResponseDto(
+    val apps: List<OAuthAppStatusDto> = emptyList()
+)
+
+@Serializable
+data class OAuthAppSaveRequest(
+    val driver: String,
+    @SerialName("client_id") val clientId: String,
+    @SerialName("client_secret") val clientSecret: String
+)
+
+@Serializable
+data class OAuthAppMutationResponseDto(
+    val ok: Boolean = false,
+    val app: OAuthAppStatusDto = OAuthAppStatusDto()
+)
+
+@Serializable
+data class ProxyDetectResponseDto(
+    val found: Boolean = false,
+    val recommended: String = "",
+    @SerialName("latency_ms") val latencyMs: Long = 0L,
+    @SerialName("elapsed_ms") val elapsedMs: Long = 0L
+)
+
+@Serializable
+data class CreateAccountRequest(
+    val driver: String,
+    val label: String = "",
+    val proxy: String = "",
+    @SerialName("auto_mount") val autoMount: Boolean = true,
+    val profile: String = "stream",
+    val addition: JsonObject
+)
+
+@Serializable
+data class CreateAccountResponseDto(
+    val id: String = "",
+    @SerialName("mounted_letter") val mountedLetter: String = ""
 )

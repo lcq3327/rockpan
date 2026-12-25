@@ -2,9 +2,15 @@ package io.rockpan.app
 
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.api.RockPanApiException
+import io.rockpan.app.data.model.CreateAccountRequest
+import io.rockpan.app.data.model.DriveConnectStartRequest
+import io.rockpan.app.data.model.DriveConnectVerifyRequest
 import io.rockpan.app.data.model.MediaPrefsDto
+import io.rockpan.app.data.model.OAuthAppSaveRequest
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
 import io.rockpan.app.data.model.SaveDriveTextRequest
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.File
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -18,8 +24,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -53,15 +59,31 @@ class RockPanApiClientTest {
         pool.shutdownNow()
     }
 
+    private fun readAsciiLine(input: InputStream): String? {
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (out.size() == 0) null else out.toString(Charsets.ISO_8859_1.name())
+            }
+            if (b == '\n'.code) {
+                return out.toString(Charsets.ISO_8859_1.name()).trimEnd('\r')
+            }
+            out.write(b)
+        }
+    }
+
     private fun handleConnection(socket: Socket) {
         socket.use { s ->
-            val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
-            val requestLine = reader.readLine() ?: return
-            val rawTarget = requestLine.split(" ").getOrNull(1).orEmpty()
+            val input = s.getInputStream()
+            val requestLine = readAsciiLine(input) ?: return
+            val parts = requestLine.split(" ")
+            val method = parts.getOrNull(0).orEmpty()
+            val rawTarget = parts.getOrNull(1).orEmpty()
             val path = rawTarget.substringBefore('?')
             val headers = mutableMapOf<String, String>()
             while (true) {
-                val line = reader.readLine() ?: break
+                val line = readAsciiLine(input) ?: break
                 if (line.isEmpty()) break
                 val idx = line.indexOf(':')
                 if (idx > 0) {
@@ -70,10 +92,10 @@ class RockPanApiClientTest {
             }
             val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
             if (contentLen > 0) {
-                val buf = CharArray(contentLen)
+                val buf = ByteArray(contentLen)
                 var readTotal = 0
                 while (readTotal < contentLen) {
-                    val n = reader.read(buf, readTotal, contentLen - readTotal)
+                    val n = input.read(buf, readTotal, contentLen - readTotal)
                     if (n < 0) break
                     readTotal += n
                 }
@@ -195,6 +217,68 @@ class RockPanApiClientTest {
                     200,
                     "OK",
                     """{"query":"demo","scope":"all","hits":[{"drive_id":"d1","drive":"测试盘","name":"demo.mp4","path":"/videos/demo.mp4","size":1024,"mod_time":1700000200,"is_dir":false,"category":"video","source":"index"}],"sources":[{"drive_id":"d1","drive":"测试盘","source":"index","degraded":false,"skipped":false}]}"""
+                )
+
+                "/api/drives/connect/catalog" -> Triple(
+                    200,
+                    "OK",
+                    """{"client_platform":"android","primary":[{"driver":"BaiduNetdisk","name":"百度网盘","tier":"primary","primary_method":"android_webview_login","primary_label":"应用内网页登录","fallback_methods":[]}],"extended":[{"driver":"S3","name":"S3 对象存储","tier":"extended","primary_method":"s3_config","primary_label":"密钥配置接入","fallback_methods":[]}],"free_letters":["Z:"],"developer_mode":false}"""
+                )
+
+                "/api/drives/connect/start" -> Triple(
+                    200,
+                    "OK",
+                    """{"connect_id":"scan-1","kind":"scan","session_id":"scan-1","driver":"BaiduNetdisk","method":"android_webview_login","state":"waiting","message":"等待完成登录","auth_url":"https://pan.baidu.com/login","deliver_url":"http://127.0.0.1:18080/__scan_ipc/scan-1","ipc_key":"k-123","capture_origins":["https://pan.baidu.com"]}"""
+                )
+
+                "/api/drives/connect/scan-1/status" -> Triple(
+                    200,
+                    "OK",
+                    """{"connect_id":"scan-1","driver":"BaiduNetdisk","state":"confirmed","account_id":"acc-1","mounted_letter":""}"""
+                )
+
+                "/api/drives/connect/sms-1/verify" -> Triple(
+                    200,
+                    "OK",
+                    """{"connect_id":"sms-1","driver":"WoPan","state":"confirmed","account_id":"acc-wo","message":"已绑定"}"""
+                )
+
+                "/api/drives/connect/validate-dir" -> Triple(
+                    200,
+                    "OK",
+                    """{"valid":true,"normalized_path":"/media","exists":true,"is_dir":true,"message":"目录校验通过"}"""
+                )
+
+                "/api/settings/oauth-apps" -> if (method == "GET") {
+                    Triple(
+                        200,
+                        "OK",
+                        """{"apps":[{"driver":"GoogleDrive","driver_title":"谷歌云盘","configured":true,"built_in":false,"client_id_mask":"123***app"}]}"""
+                    )
+                } else {
+                    Triple(
+                        200,
+                        "OK",
+                        """{"ok":true,"app":{"driver":"GoogleDrive","driver_title":"谷歌云盘","configured":true,"built_in":false,"client_id_mask":"123***app"}}"""
+                    )
+                }
+
+                "/api/settings/oauth-apps/GoogleDrive" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"app":{"driver":"GoogleDrive","driver_title":"谷歌云盘","configured":false,"built_in":false}}"""
+                )
+
+                "/api/proxy/detect" -> Triple(
+                    200,
+                    "OK",
+                    """{"found":true,"recommended":"http://127.0.0.1:7890","latency_ms":12,"elapsed_ms":30}"""
+                )
+
+                "/api/accounts" -> Triple(
+                    200,
+                    "OK",
+                    """{"id":"acc-wd-1","mounted_letter":""}"""
                 )
 
                 "/api/locked" -> Triple(
@@ -378,5 +462,63 @@ class RockPanApiClientTest {
         } finally {
             tmpFile.delete()
         }
+    }
+
+    @Test
+    fun `decodes drive connect oauth proxy and account creation endpoints`() = runBlocking {
+        val cli = RockPanApiClient(baseUrl = baseUrl, apiToken = testToken)
+
+        val catalog = cli.getDriveConnectCatalog("android")
+        assertEquals("android", catalog.clientPlatform)
+        assertEquals("BaiduNetdisk", catalog.primary.first().driver)
+        assertEquals("S3", catalog.extended.first().driver)
+
+        val started = cli.startDriveConnect(
+            DriveConnectStartRequest(driver = "BaiduNetdisk", method = "android_webview_login")
+        )
+        assertEquals("scan-1", started.connectId)
+        assertEquals("k-123", started.ipcKey)
+
+        val polled = cli.pollDriveConnectStatus("scan-1")
+        assertEquals("confirmed", polled.state)
+        assertEquals("acc-1", polled.accountId)
+
+        val verified = cli.verifyDriveConnect("sms-1", DriveConnectVerifyRequest(smsCode = "123456"))
+        assertEquals("confirmed", verified.state)
+        assertEquals("acc-wo", verified.accountId)
+
+        val dirCheck = cli.validatePresetDir("BaiduNetdisk", "/media")
+        assertTrue(dirCheck.valid)
+        assertEquals("/media", dirCheck.normalizedPath)
+
+        val apps = cli.listOAuthApps()
+        assertEquals(1, apps.apps.size)
+        assertTrue(apps.apps.first().configured)
+
+        val saved = cli.saveOAuthApp(OAuthAppSaveRequest("GoogleDrive", "cid-val", "sec-val"))
+        assertTrue(saved.ok)
+        assertTrue(saved.app.configured)
+
+        val deleted = cli.deleteOAuthApp("GoogleDrive")
+        assertTrue(deleted.ok)
+        assertTrue(!deleted.app.configured)
+
+        val proxy = cli.detectLocalProxies()
+        assertTrue(proxy.found)
+        assertEquals("http://127.0.0.1:7890", proxy.recommended)
+
+        val created = cli.createAccount(
+            CreateAccountRequest(
+                driver = "WebDav",
+                label = "家里 NAS",
+                addition = buildJsonObject {
+                    put("address", "https://nas.example.com/dav")
+                    put("username", "admin")
+                    put("password", "pw-val")
+                    put("tls_insecure_skip_verify", false)
+                }
+            )
+        )
+        assertEquals("acc-wd-1", created.id)
     }
 }

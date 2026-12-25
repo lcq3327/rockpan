@@ -140,6 +140,7 @@ fun FilesScreen(
     viewModel: FileBrowserViewModel,
     searchViewModel: GlobalSearchViewModel,
     onOpenSystemFiles: () -> Unit,
+    onOpenAddDrive: () -> Unit = {},
     onOpenPreview: (driveId: String, entry: DriveFileEntryDto, allEntries: List<DriveFileEntryDto>) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
@@ -287,7 +288,7 @@ fun FilesScreen(
                     AllDrivesListView(
                         drives = drives,
                         onSelectDrive = { drive -> viewModel.openDirectory(drive.id, "/") },
-                        onOpenSystemFiles = onOpenSystemFiles,
+                        onOpenAddDrive = onOpenAddDrive,
                         modifier = Modifier.weight(1f)
                     )
                 } else {
@@ -902,15 +903,15 @@ private fun DriveSidebarPane(
 private fun AllDrivesListView(
     drives: List<DriveEntityDto>,
     onSelectDrive: (DriveEntityDto) -> Unit,
-    onOpenSystemFiles: () -> Unit,
+    onOpenAddDrive: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     if (drives.isEmpty()) {
         RockPanEmptyView(
             title = "暂无可浏览网盘",
-            subtitle = "13 盘添加向导将在 A1-04 交付；你也可先打开系统文件管理器（SAF）。",
-            actionLabel = "打开系统文件（SAF）",
-            onAction = onOpenSystemFiles,
+            subtitle = "支持连接百度、天翼、移动、联通、谷歌、夸克、WebDAV 等 13 种网盘。",
+            actionLabel = "添加云端网盘",
+            onAction = onOpenAddDrive,
             modifier = modifier
         )
         return
@@ -920,6 +921,26 @@ private fun AllDrivesListView(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        item(key = "add_drive_header") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "全部网盘（${drives.size}）",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                TextButton(onClick = onOpenAddDrive) {
+                    Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("添加网盘")
+                }
+            }
+        }
         items(drives, key = { it.id }) { drive ->
             val brand = resolveDriveBrand(drive.driver, drive.isUnionPool)
             val label = drive.name.ifBlank { drive.driverTitle.ifBlank { drive.driver } }

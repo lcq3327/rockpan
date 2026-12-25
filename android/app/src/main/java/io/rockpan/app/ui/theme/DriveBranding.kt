@@ -30,7 +30,7 @@ fun resolveDriveBrand(driver: String, isUnionPool: Boolean = false): DriveBrandS
         "WoPan" -> DriveBrandStyle(color = Color(0xFFE03E2D), badge = "联通")
         "Thunder", "ThunderX" -> DriveBrandStyle(color = Color(0xFF0078D4), badge = "迅雷")
         "GoogleDrive" -> DriveBrandStyle(color = Color(0xFF188038), badge = "GD")
-        "OneDrive" -> DriveBrandStyle(color = Color(0xFF0078D4), badge = "OD")
+        "Onedrive", "OneDrive" -> DriveBrandStyle(color = Color(0xFF0078D4), badge = "OD")
         "PikPak" -> DriveBrandStyle(color = Color(0xFF00A6A6), badge = "PP")
         "WebDav" -> DriveBrandStyle(color = Color(0xFF5C6B7A), badge = "WD")
         "S3" -> DriveBrandStyle(color = Color(0xFFD97706), badge = "S3")

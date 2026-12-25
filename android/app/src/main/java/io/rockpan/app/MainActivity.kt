@@ -140,7 +140,8 @@ class MainActivity : ComponentActivity() {
                     onDynamicColorChange = { appPreferences.setDynamicColorEnabled(it) },
                     onOpenSystemFiles = { openSystemFilesApp() },
                     inPictureInPictureMode = isInPiP,
-                    onEnterPiP = { enterVideoPiP() }
+                    onEnterPiP = { enterVideoPiP() },
+                    deepLinkEvents = deepLinkEvents
                 )
             }
         }

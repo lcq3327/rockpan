@@ -1,6 +1,12 @@
 package io.rockpan.app.data.api
 
 import io.rockpan.app.data.model.ApiErrorBody
+import io.rockpan.app.data.model.CreateAccountRequest
+import io.rockpan.app.data.model.CreateAccountResponseDto
+import io.rockpan.app.data.model.DriveConnectCatalogResponseDto
+import io.rockpan.app.data.model.DriveConnectSessionDto
+import io.rockpan.app.data.model.DriveConnectStartRequest
+import io.rockpan.app.data.model.DriveConnectVerifyRequest
 import io.rockpan.app.data.model.DriveCreateFileRequest
 import io.rockpan.app.data.model.DriveEntryStatDto
 import io.rockpan.app.data.model.DriveFilesResponseDto
@@ -14,15 +20,21 @@ import io.rockpan.app.data.model.ListDrivesResponseDto
 import io.rockpan.app.data.model.ListMountsResponseDto
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.MediaProgressDto
+import io.rockpan.app.data.model.OAuthAppMutationResponseDto
+import io.rockpan.app.data.model.OAuthAppSaveRequest
+import io.rockpan.app.data.model.OAuthAppsListResponseDto
 import io.rockpan.app.data.model.OfflineCacheListResponseDto
 import io.rockpan.app.data.model.PreflightResponseDto
 import io.rockpan.app.data.model.ProbesSummaryResponseDto
+import io.rockpan.app.data.model.ProxyDetectResponseDto
 import io.rockpan.app.data.model.QuickAccessResponseDto
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
 import io.rockpan.app.data.model.SaveDriveTextRequest
 import io.rockpan.app.data.model.SaveDriveTextResponseDto
 import io.rockpan.app.data.model.SaveMediaProgressRequest
 import io.rockpan.app.data.model.SearchResponseDto
+import io.rockpan.app.data.model.ValidatePresetDirRequest
+import io.rockpan.app.data.model.ValidatePresetDirResponseDto
 import io.rockpan.app.data.model.VaultStatusDto
 import io.rockpan.app.data.model.VaultUnlockRequest
 import io.rockpan.app.data.model.VfsCopyRequest
@@ -498,6 +510,75 @@ class RockPanApiClient(
         deleteJson(
             "/api/quick-access/favorites?drive_id=${encodeQueryValue(driveId)}&path=${encodeQueryValue(relPath)}"
         )
+    }
+
+    suspend fun getDriveConnectCatalog(client: String = "android"): DriveConnectCatalogResponseDto {
+        val body = getJson("/api/drives/connect/catalog?client=${encodeQueryValue(client)}")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun startDriveConnect(req: DriveConnectStartRequest): DriveConnectSessionDto {
+        val connectClient = metadataHttpClient.newBuilder()
+            .readTimeout(40, TimeUnit.SECONDS)
+            .callTimeout(40, TimeUnit.SECONDS)
+            .build()
+        val payload = json.encodeToString(req)
+        val body = executeJson("POST", "/api/drives/connect/start", payload, connectClient)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun pollDriveConnectStatus(connectId: String): DriveConnectSessionDto {
+        val encId = encodePathSegment(connectId)
+        val body = getJson("/api/drives/connect/$encId/status")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun verifyDriveConnect(
+        connectId: String,
+        req: DriveConnectVerifyRequest
+    ): DriveConnectSessionDto {
+        val verifyClient = metadataHttpClient.newBuilder()
+            .readTimeout(45, TimeUnit.SECONDS)
+            .callTimeout(45, TimeUnit.SECONDS)
+            .build()
+        val encId = encodePathSegment(connectId)
+        val payload = json.encodeToString(req)
+        val body = executeJson("POST", "/api/drives/connect/$encId/verify", payload, verifyClient)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun validatePresetDir(driver: String, rootDir: String): ValidatePresetDirResponseDto {
+        val payload = json.encodeToString(ValidatePresetDirRequest(driver = driver, rootDir = rootDir))
+        val body = postJson("/api/drives/connect/validate-dir", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun listOAuthApps(): OAuthAppsListResponseDto {
+        val body = getJson("/api/settings/oauth-apps")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun saveOAuthApp(req: OAuthAppSaveRequest): OAuthAppMutationResponseDto {
+        val payload = json.encodeToString(req)
+        val body = postJson("/api/settings/oauth-apps", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun deleteOAuthApp(driver: String): OAuthAppMutationResponseDto {
+        val encDriver = encodePathSegment(driver)
+        val body = deleteJson("/api/settings/oauth-apps/$encDriver")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun detectLocalProxies(): ProxyDetectResponseDto {
+        val body = getJson("/api/proxy/detect")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun createAccount(req: CreateAccountRequest): CreateAccountResponseDto {
+        val payload = json.encodeToString(req)
+        val body = postJson("/api/accounts", payload)
+        return json.decodeFromString(body)
     }
 
     suspend fun recordRecent(req: QuickAccessUpsertRequestDto) {
