@@ -38,6 +38,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
+import androidx.compose.material.icons.automirrored.outlined.NoteAdd
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.automirrored.outlined.ViewList
 import androidx.compose.material.icons.filled.CheckCircle
@@ -56,13 +58,12 @@ import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
-import androidx.compose.material.icons.outlined.NoteAdd
-import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -118,6 +119,7 @@ import io.rockpan.app.data.model.SearchHitDto
 import io.rockpan.app.ui.components.RockPanEmptyView
 import io.rockpan.app.ui.components.RockPanErrorView
 import io.rockpan.app.ui.components.RockPanLoadingView
+import io.rockpan.app.ui.screens.preview.isPreviewableFile
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.ui.theme.resolveCategoryIcon
 import io.rockpan.app.ui.theme.resolveDriveBrand
@@ -138,6 +140,7 @@ fun FilesScreen(
     viewModel: FileBrowserViewModel,
     searchViewModel: GlobalSearchViewModel,
     onOpenSystemFiles: () -> Unit,
+    onOpenPreview: (driveId: String, entry: DriveFileEntryDto, allEntries: List<DriveFileEntryDto>) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -204,7 +207,12 @@ fun FilesScreen(
             }
         } else {
             viewModel.recordRecent(entry)
-            viewModel.showActionSheet(entry)
+            val driveId = filesState.currentDriveId
+            if (driveId != null && isPreviewableFile(entry.name, entry.category)) {
+                onOpenPreview(driveId, entry, filesState.entries)
+            } else {
+                viewModel.showActionSheet(entry)
+            }
         }
     }
 
@@ -655,7 +663,7 @@ fun FilesScreen(
                 )
                 ListItem(
                     headlineContent = { Text("新建空白文件") },
-                    leadingContent = { Icon(Icons.Outlined.NoteAdd, contentDescription = null) },
+                    leadingContent = { Icon(Icons.AutoMirrored.Outlined.NoteAdd, contentDescription = null) },
                     modifier = Modifier.clickable {
                         showCreateSheet = false
                         newEntryName = ""
@@ -674,7 +682,18 @@ fun FilesScreen(
             isFavorite = viewModel.isFavorite(actionEntry),
             readOnly = filesState.readOnly,
             allowDelete = filesState.allowDelete,
+            canPreview = !actionEntry.isDir &&
+                filesState.currentDriveId != null &&
+                isPreviewableFile(actionEntry.name, actionEntry.category),
             onDismiss = { viewModel.showActionSheet(null) },
+            onPreview = {
+                viewModel.showActionSheet(null)
+                val driveId = filesState.currentDriveId
+                if (driveId != null) {
+                    viewModel.recordRecent(actionEntry)
+                    onOpenPreview(driveId, actionEntry, filesState.entries)
+                }
+            },
             onOpenExternal = {
                 viewModel.showActionSheet(null)
                 viewModel.openExternal(context, actionEntry)
@@ -1393,7 +1412,9 @@ private fun EntryActionSheet(
     isFavorite: Boolean,
     readOnly: Boolean,
     allowDelete: Boolean,
+    canPreview: Boolean,
     onDismiss: () -> Unit,
+    onPreview: () -> Unit,
     onOpenExternal: () -> Unit,
     onDownload: () -> Unit,
     onToggleFavorite: () -> Unit,
@@ -1420,9 +1441,16 @@ private fun EntryActionSheet(
             }
             HorizontalDivider()
             if (!entry.isDir) {
+                if (canPreview) {
+                    ListItem(
+                        headlineContent = { Text("预览 / 播放") },
+                        leadingContent = { Icon(Icons.Outlined.Visibility, contentDescription = null) },
+                        modifier = Modifier.clickable(onClick = onPreview)
+                    )
+                }
                 ListItem(
                     headlineContent = { Text("用外部应用打开 / 播放") },
-                    leadingContent = { Icon(Icons.Outlined.OpenInNew, contentDescription = null) },
+                    leadingContent = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null) },
                     modifier = Modifier.clickable(onClick = onOpenExternal)
                 )
                 ListItem(

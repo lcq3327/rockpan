@@ -2,7 +2,10 @@ package io.rockpan.app
 
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.api.RockPanApiException
+import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
+import io.rockpan.app.data.model.SaveDriveTextRequest
+import java.io.File
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
@@ -158,6 +161,36 @@ class RockPanApiClientTest {
                     """{"ok":true,"stream_url":"http://127.0.0.1:9999/stream","mime_type":"video/mp4","file_name":"demo.mp4","size":1024,"media_kind":"video","inline_supported":true}"""
                 )
 
+                "/api/drives/d1/subtitles" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"tracks":[{"name":"demo.zh.srt","path":"/demo.zh.srt","ext":".srt","label":"简体中文 (.srt)","lang":"zh"}]}"""
+                )
+
+                "/api/media/progress" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"drive_id":"d1","path":"/demo.mp4","position_sec":42.5,"duration_sec":120.0,"updated_at":1700000300}"""
+                )
+
+                "/api/media/prefs" -> Triple(
+                    200,
+                    "OK",
+                    """{"playback_rate":1.5,"auto_play_next":true,"subtitle_lang":"zh","volume":0.9}"""
+                )
+
+                "/api/drives/d1/preview" -> Triple(
+                    200,
+                    "OK",
+                    """# Hello RockPan"""
+                )
+
+                "/api/drives/d1/save-text" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"path":"/notes.md","size":15,"mod_time":1700000999}"""
+                )
+
                 "/api/search" -> Triple(
                     200,
                     "OK",
@@ -288,5 +321,62 @@ class RockPanApiClientTest {
 
         cli.addFavorite(QuickAccessUpsertRequestDto(driveId = "d1", path = "/docs", name = "docs", isDir = true))
         cli.removeFavorite("d1", "/docs")
+    }
+
+    @Test
+    fun `decodes media preview subtitles progress prefs and text save endpoints`() = runBlocking {
+        val cli = RockPanApiClient(baseUrl = baseUrl, apiToken = testToken)
+
+        assertEquals(
+            "$baseUrl/api/drives/d1/preview?path=%2Fnotes.md",
+            cli.buildPreviewUrl("d1", "/notes.md")
+        )
+        assertEquals(
+            "$baseUrl/api/drives/d1/subtitle?path=%2Fdemo.zh.srt",
+            cli.buildSubtitleUrl("d1", "/demo.zh.srt")
+        )
+
+        val subs = cli.listDriveSubtitles("d1", "/demo.mp4")
+        assertTrue(subs.ok)
+        assertEquals(1, subs.tracks.size)
+        assertEquals("zh", subs.tracks.first().lang)
+
+        val prog = cli.getMediaProgress("d1", "/demo.mp4")
+        assertEquals(42.5, prog.positionSec, 0.01)
+        val savedProg = cli.saveMediaProgress("d1", "/demo.mp4", 42.5, 120.0)
+        assertTrue(savedProg.ok)
+
+        val prefs = cli.getMediaPrefs()
+        assertEquals(1.5, prefs.playbackRate, 0.01)
+        val savedPrefs = cli.saveMediaPrefs(MediaPrefsDto(playbackRate = 1.5, autoPlayNext = true, subtitleLang = "zh", volume = 0.9))
+        assertEquals("zh", savedPrefs.subtitleLang)
+
+        val previewText = cli.fetchPreviewText("d1", "/notes.md")
+        assertEquals("# Hello RockPan", previewText)
+
+        val saveResp = cli.saveDriveTextFile(
+            driveId = "d1",
+            req = SaveDriveTextRequest(path = "/notes.md", content = "# Hello RockPan", expectedModTime = 1700000100L, expectedSize = 15L)
+        )
+        assertTrue(saveResp.ok)
+        assertEquals(1700000999L, saveResp.modTime)
+
+        val tmpFile = File.createTempFile("rockpan_preview_test", ".bin")
+        try {
+            val bytesWritten = cli.downloadUrlToTempFile(cli.buildPreviewUrl("d1", "/notes.md"), tmpFile, maxBytes = 1024L)
+            assertEquals(15L, bytesWritten)
+            assertEquals("# Hello RockPan", tmpFile.readText(Charsets.UTF_8))
+
+            var overflowErr: RockPanApiException? = null
+            try {
+                cli.downloadUrlToTempFile(cli.buildPreviewUrl("d1", "/notes.md"), tmpFile, maxBytes = 4L)
+            } catch (err: RockPanApiException) {
+                overflowErr = err
+            }
+            assertEquals(413, overflowErr?.statusCode)
+            assertTrue(!tmpFile.exists())
+        } finally {
+            tmpFile.delete()
+        }
     }
 }

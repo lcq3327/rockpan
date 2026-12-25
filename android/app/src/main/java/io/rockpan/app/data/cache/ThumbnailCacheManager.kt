@@ -22,6 +22,7 @@ class ThumbnailCacheManager(
 ) {
     val plainCacheDir: File = File(cacheRootDir, PLAIN_DIR_NAME).apply { mkdirs() }
     val cryptCacheDir: File = File(cacheRootDir, CRYPT_DIR_NAME).apply { mkdirs() }
+    val pdfTempDir: File = File(cacheRootDir, PDF_TEMP_DIR_NAME).apply { mkdirs() }
 
     @Volatile
     private var plainLoader: ImageLoader? = null
@@ -48,26 +49,30 @@ class ThumbnailCacheManager(
     }
 
     /**
-     * 清空 Crypt 加密目录缩略图磁盘缓存及对应内存缓存（保险箱锁定时必须调用）。
+     * 清空 Crypt 加密目录缩略图磁盘缓存、对应内存缓存与临时 PDF 预览文件（保险箱锁定时必须调用）。
      */
     @Synchronized
     fun clearCryptCache(): Long {
         cryptLoader?.memoryCache?.clear()
-        val freed = directorySizeBytes(cryptCacheDir)
+        val freed = directorySizeBytes(cryptCacheDir) + directorySizeBytes(pdfTempDir)
         wipeDirectoryContents(cryptCacheDir)
+        wipeDirectoryContents(pdfTempDir)
         return freed
     }
 
     /**
-     * 清空普通与加密双桶全部缩略图缓存。
+     * 清空普通与加密双桶全部缩略图缓存与临时 PDF 预览文件。
      */
     @Synchronized
     fun clearAllCaches(): Long {
         plainLoader?.memoryCache?.clear()
         cryptLoader?.memoryCache?.clear()
-        val freed = directorySizeBytes(plainCacheDir) + directorySizeBytes(cryptCacheDir)
+        val freed = directorySizeBytes(plainCacheDir) +
+            directorySizeBytes(cryptCacheDir) +
+            directorySizeBytes(pdfTempDir)
         wipeDirectoryContents(plainCacheDir)
         wipeDirectoryContents(cryptCacheDir)
+        wipeDirectoryContents(pdfTempDir)
         return freed
     }
 
@@ -120,6 +125,7 @@ class ThumbnailCacheManager(
     companion object {
         const val PLAIN_DIR_NAME = "thumbs_plain"
         const val CRYPT_DIR_NAME = "thumbs_crypt"
+        const val PDF_TEMP_DIR_NAME = "pdf_preview"
         const val PLAIN_MAX_BYTES = 128L * 1024L * 1024L
         const val CRYPT_MAX_BYTES = 64L * 1024L * 1024L
     }

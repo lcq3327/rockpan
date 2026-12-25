@@ -380,3 +380,61 @@ data class SearchResponseDto(
     val hits: List<SearchHitDto> = emptyList(),
     val sources: List<SearchSourceStatusDto> = emptyList()
 )
+
+@Serializable
+data class DriveSubtitleTrackDto(
+    val name: String = "",
+    val path: String = "",
+    val ext: String = "",
+    val label: String = "",
+    val lang: String = "und"
+)
+
+@Serializable
+data class DriveSubtitlesResponseDto(
+    val ok: Boolean = false,
+    val tracks: List<DriveSubtitleTrackDto> = emptyList()
+)
+
+@Serializable
+data class MediaProgressDto(
+    val ok: Boolean = false,
+    @SerialName("drive_id") val driveId: String = "",
+    val path: String = "",
+    @SerialName("position_sec") val positionSec: Double = 0.0,
+    @SerialName("duration_sec") val durationSec: Double = 0.0,
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class SaveMediaProgressRequest(
+    @SerialName("drive_id") val driveId: String,
+    val path: String,
+    @SerialName("position_sec") val positionSec: Double,
+    @SerialName("duration_sec") val durationSec: Double
+)
+
+@Serializable
+data class MediaPrefsDto(
+    @SerialName("playback_rate") val playbackRate: Double = 1.0,
+    @SerialName("auto_play_next") val autoPlayNext: Boolean = true,
+    @SerialName("subtitle_lang") val subtitleLang: String = "zh",
+    val volume: Double = 1.0
+)
+
+@Serializable
+data class SaveDriveTextRequest(
+    val path: String,
+    val content: String,
+    @SerialName("expected_mod_time") val expectedModTime: Long = 0L,
+    @SerialName("expected_size") val expectedSize: Long? = null,
+    val force: Boolean = false
+)
+
+@Serializable
+data class SaveDriveTextResponseDto(
+    val ok: Boolean = false,
+    val path: String = "",
+    val size: Long = 0L,
+    @SerialName("mod_time") val modTime: Long = 0L
+)

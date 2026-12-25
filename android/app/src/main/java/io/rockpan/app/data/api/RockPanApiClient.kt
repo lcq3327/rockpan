@@ -8,14 +8,20 @@ import io.rockpan.app.data.model.DriveMkdirRequest
 import io.rockpan.app.data.model.DriveMountRequest
 import io.rockpan.app.data.model.DriveMountResponseDto
 import io.rockpan.app.data.model.DriveStreamUrlResponseDto
+import io.rockpan.app.data.model.DriveSubtitlesResponseDto
 import io.rockpan.app.data.model.DriveWriteTargetResponseDto
 import io.rockpan.app.data.model.ListDrivesResponseDto
 import io.rockpan.app.data.model.ListMountsResponseDto
+import io.rockpan.app.data.model.MediaPrefsDto
+import io.rockpan.app.data.model.MediaProgressDto
 import io.rockpan.app.data.model.OfflineCacheListResponseDto
 import io.rockpan.app.data.model.PreflightResponseDto
 import io.rockpan.app.data.model.ProbesSummaryResponseDto
 import io.rockpan.app.data.model.QuickAccessResponseDto
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
+import io.rockpan.app.data.model.SaveDriveTextRequest
+import io.rockpan.app.data.model.SaveDriveTextResponseDto
+import io.rockpan.app.data.model.SaveMediaProgressRequest
 import io.rockpan.app.data.model.SearchResponseDto
 import io.rockpan.app.data.model.VaultStatusDto
 import io.rockpan.app.data.model.VaultUnlockRequest
@@ -38,6 +44,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -175,6 +183,157 @@ class RockPanApiClient(
         val encId = encodePathSegment(driveId)
         val encPath = encodeQueryValue(relPath)
         return "$normalizedBaseUrl/api/drives/$encId/thumb?path=$encPath&w=$widthPx"
+    }
+
+    fun buildPreviewUrl(driveId: String, relPath: String): String {
+        val encId = encodePathSegment(driveId)
+        val encPath = encodeQueryValue(relPath)
+        return "$normalizedBaseUrl/api/drives/$encId/preview?path=$encPath"
+    }
+
+    fun buildSubtitleUrl(driveId: String, relPath: String): String {
+        val encId = encodePathSegment(driveId)
+        val encPath = encodeQueryValue(relPath)
+        return "$normalizedBaseUrl/api/drives/$encId/subtitle?path=$encPath"
+    }
+
+    suspend fun listDriveSubtitles(driveId: String, relPath: String): DriveSubtitlesResponseDto {
+        val encId = encodePathSegment(driveId)
+        val body = getJson("/api/drives/$encId/subtitles?path=${encodeQueryValue(relPath)}")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getMediaProgress(driveId: String, relPath: String): MediaProgressDto {
+        val qs = "drive_id=${encodeQueryValue(driveId)}&path=${encodeQueryValue(relPath)}"
+        val body = getJson("/api/media/progress?$qs")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun saveMediaProgress(
+        driveId: String,
+        relPath: String,
+        positionSec: Double,
+        durationSec: Double
+    ): MediaProgressDto {
+        val payload = json.encodeToString(
+            SaveMediaProgressRequest(
+                driveId = driveId,
+                path = relPath,
+                positionSec = positionSec,
+                durationSec = durationSec
+            )
+        )
+        val body = postJson("/api/media/progress", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getMediaPrefs(): MediaPrefsDto {
+        val body = getJson("/api/media/prefs")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun saveMediaPrefs(prefs: MediaPrefsDto): MediaPrefsDto {
+        val payload = json.encodeToString(prefs)
+        val body = postJson("/api/media/prefs", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun fetchPreviewText(
+        driveId: String,
+        relPath: String,
+        maxBytes: Int = DEFAULT_PREVIEW_TEXT_MAX_BYTES
+    ): String = withContext(Dispatchers.IO) {
+        val url = buildPreviewUrl(driveId, relPath)
+        val req = Request.Builder().url(url).get().build()
+        metadataHttpClient.newCall(req).execute().use { resp ->
+            val stream = resp.body?.byteStream()
+            if (!resp.isSuccessful) {
+                val raw = stream?.readBytes()?.toString(Charsets.UTF_8).orEmpty()
+                throw parseApiFailure(resp.code, raw)
+            }
+            if (stream == null) return@use ""
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw RockPanApiException(
+                        statusCode = 413,
+                        errorCode = "preview_too_large",
+                        message = "文本内容超过预览上限 (${maxBytes / 1024} KiB)"
+                    )
+                }
+                out.write(buf, 0, n)
+            }
+            out.toString(Charsets.UTF_8.name())
+        }
+    }
+
+    suspend fun saveDriveTextFile(
+        driveId: String,
+        req: SaveDriveTextRequest
+    ): SaveDriveTextResponseDto {
+        val encId = encodePathSegment(driveId)
+        val payload = json.encodeToString(req)
+        val body = postJson("/api/drives/$encId/save-text", payload)
+        return json.decodeFromString(body)
+    }
+
+    /**
+     * 使用 streamingHttpClient 将回环 URL 流式下载至私有临时文件（如 PDF 预览），超限自动中断并清理残留。
+     */
+    suspend fun downloadUrlToTempFile(
+        url: String,
+        destFile: File,
+        maxBytes: Long = DEFAULT_TEMP_PREVIEW_MAX_BYTES
+    ): Long = withContext(Dispatchers.IO) {
+        ensureLoopbackUrl(url)
+        destFile.parentFile?.mkdirs()
+        val req = Request.Builder().url(url).get().build()
+        try {
+            streamingHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val raw = resp.body?.string().orEmpty()
+                    throw parseApiFailure(resp.code, raw)
+                }
+                val body = resp.body ?: throw IOException("空响应体")
+                val declaredLen = body.contentLength()
+                if (declaredLen > maxBytes) {
+                    throw RockPanApiException(
+                        statusCode = 413,
+                        errorCode = "preview_too_large",
+                        message = "文件体积超出在线预览上限 (${maxBytes / (1024 * 1024)} MiB)"
+                    )
+                }
+                var total = 0L
+                FileOutputStream(destFile).use { fos ->
+                    body.byteStream().use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) {
+                                throw RockPanApiException(
+                                    statusCode = 413,
+                                    errorCode = "preview_too_large",
+                                    message = "文件体积超出在线预览上限 (${maxBytes / (1024 * 1024)} MiB)"
+                                )
+                            }
+                            fos.write(buf, 0, n)
+                        }
+                    }
+                    fos.flush()
+                }
+                total
+            }
+        } catch (err: Throwable) {
+            runCatching { destFile.delete() }
+            throw err
+        }
     }
 
     suspend fun listMounts(): ListMountsResponseDto {
@@ -430,6 +589,8 @@ class RockPanApiClient(
         const val HEADER_AUTH = "Authorization"
         const val HEADER_CLIENT = "X-RockPan-Client"
         const val CLIENT_HEADER_VALUE = "android-native"
+        const val DEFAULT_PREVIEW_TEXT_MAX_BYTES = 2 * 1024 * 1024
+        const val DEFAULT_TEMP_PREVIEW_MAX_BYTES = 64L * 1024L * 1024L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         val defaultJson: Json = Json {

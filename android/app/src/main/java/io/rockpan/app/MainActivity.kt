@@ -1,13 +1,16 @@
 package io.rockpan.app
 
 import android.Manifest
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -48,6 +51,7 @@ class MainActivity : ComponentActivity() {
 
     private val bootState = MutableStateFlow<CoreBootState>(CoreBootState.Booting)
     private val splashDismissed = MutableStateFlow(false)
+    private val inPictureInPictureMode = MutableStateFlow(false)
 
     // 供后续 Phase 1.4 / Phase 2.4 订阅系统深链（rockpan://pair 与 rockpan://oauth-done）
     private val _deepLinkEvents = MutableSharedFlow<Uri>(extraBufferCapacity = 4)
@@ -81,6 +85,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val uiPrefs by appPreferences.state.collectAsState()
             val state by bootState.collectAsState()
+            val isInPiP by inPictureInPictureMode.collectAsState()
             val darkTheme = isEffectiveDarkTheme(uiPrefs.themeMode)
             val widthSizeClass = calculateWindowSizeClass(this).widthSizeClass
 
@@ -133,7 +138,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onThemeModeChange = { appPreferences.setThemeMode(it) },
                     onDynamicColorChange = { appPreferences.setDynamicColorEnabled(it) },
-                    onOpenSystemFiles = { openSystemFilesApp() }
+                    onOpenSystemFiles = { openSystemFilesApp() },
+                    inPictureInPictureMode = isInPiP,
+                    onEnterPiP = { enterVideoPiP() }
                 )
             }
         }
@@ -143,6 +150,25 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingDeepLink(intent)
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPictureInPictureMode.value = isInPictureInPictureMode
+    }
+
+    private fun enterVideoPiP() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        ) {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+                .build()
+            runCatching { enterPictureInPictureMode(params) }
+        }
     }
 
     override fun onResume() {

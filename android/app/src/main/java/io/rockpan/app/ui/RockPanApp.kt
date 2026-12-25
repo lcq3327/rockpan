@@ -63,6 +63,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -73,11 +74,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.cache.ThumbnailCacheManager
+import io.rockpan.app.data.model.DriveFileEntryDto
 import io.rockpan.app.data.model.PreflightResponseDto
 import io.rockpan.app.data.model.VaultStatusDto
 import io.rockpan.app.data.prefs.AppPreferences
@@ -92,6 +95,14 @@ import io.rockpan.app.ui.screens.files.FilesScreen
 import io.rockpan.app.ui.screens.files.GlobalSearchViewModel
 import io.rockpan.app.ui.screens.home.HomeScreen
 import io.rockpan.app.ui.screens.home.HomeViewModel
+import io.rockpan.app.ui.screens.preview.AudioMiniBar
+import io.rockpan.app.ui.screens.preview.AudioPlayerController
+import io.rockpan.app.ui.screens.preview.AudioPlayerSheet
+import io.rockpan.app.ui.screens.preview.DocumentPreviewScreen
+import io.rockpan.app.ui.screens.preview.ImageLightboxScreen
+import io.rockpan.app.ui.screens.preview.PreviewKind
+import io.rockpan.app.ui.screens.preview.VideoPlayerScreen
+import io.rockpan.app.ui.screens.preview.classifyPreviewKind
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.utils.formatByteSize
 import io.rockpan.app.utils.formatTransferRate
@@ -123,6 +134,27 @@ sealed interface CoreBootState {
     ) : CoreBootState
 }
 
+private sealed interface ActivePreviewOverlay {
+    data class ImageLightbox(
+        val driveId: String,
+        val images: List<DriveFileEntryDto>,
+        val initialIndex: Int
+    ) : ActivePreviewOverlay
+
+    data class VideoPlayer(
+        val driveId: String,
+        val videos: List<DriveFileEntryDto>,
+        val initialIndex: Int
+    ) : ActivePreviewOverlay
+
+    data class DocumentPreview(
+        val driveId: String,
+        val entry: DriveFileEntryDto,
+        val kind: PreviewKind,
+        val readOnly: Boolean
+    ) : ActivePreviewOverlay
+}
+
 @Composable
 fun RockPanApp(
     bootState: CoreBootState,
@@ -135,7 +167,9 @@ fun RockPanApp(
     onVaultLocked: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
-    onOpenSystemFiles: () -> Unit
+    onOpenSystemFiles: () -> Unit,
+    inPictureInPictureMode: Boolean = false,
+    onEnterPiP: () -> Unit = {}
 ) {
     AnimatedContent(
         targetState = bootState,
@@ -201,7 +235,9 @@ fun RockPanApp(
                     onVaultLocked = onVaultLocked,
                     onThemeModeChange = onThemeModeChange,
                     onDynamicColorChange = onDynamicColorChange,
-                    onOpenSystemFiles = onOpenSystemFiles
+                    onOpenSystemFiles = onOpenSystemFiles,
+                    inPictureInPictureMode = inPictureInPictureMode,
+                    onEnterPiP = onEnterPiP
                 )
             }
         }
@@ -220,19 +256,41 @@ private fun RockPanReadyShell(
     onVaultLocked: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
-    onOpenSystemFiles: () -> Unit
+    onOpenSystemFiles: () -> Unit,
+    inPictureInPictureMode: Boolean,
+    onEnterPiP: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     var activeTab by remember { mutableStateOf(AppTab.HOME) }
     var cacheSizes by remember { mutableStateOf(thumbnailCacheManager.cacheSizeBytes()) }
+    var activeOverlay by remember { mutableStateOf<ActivePreviewOverlay?>(null) }
+    var audioControllerRef by remember { mutableStateOf<AudioPlayerController?>(null) }
 
     val handleVaultLocked: () -> Unit = remember(thumbnailCacheManager, onVaultLocked) {
         {
+            audioControllerRef?.stopAndClear()
+            activeOverlay = null
             thumbnailCacheManager.clearCryptCache()
             onVaultLocked()
         }
     }
+
+    val audioController = remember(context, apiClient, handleVaultLocked) {
+        AudioPlayerController(
+            context = context,
+            apiClient = apiClient,
+            scope = scope,
+            onVaultLocked = handleVaultLocked
+        ).also { audioControllerRef = it }
+    }
+    DisposableEffect(audioController) {
+        onDispose {
+            audioController.release()
+        }
+    }
+    val audioState by audioController.state.collectAsState()
 
     val homeViewModel: HomeViewModel = viewModel(
         key = "home_${apiClient.normalizedBaseUrl}",
@@ -332,6 +390,47 @@ private fun RockPanReadyShell(
                 viewModel = filesViewModel,
                 searchViewModel = searchViewModel,
                 onOpenSystemFiles = onOpenSystemFiles,
+                onOpenPreview = { driveId, entry, allEntries ->
+                    when (val kind = classifyPreviewKind(entry.name, entry.category)) {
+                        PreviewKind.IMAGE -> {
+                            val images = allEntries
+                                .filter { !it.isDir && classifyPreviewKind(it.name, it.category) == PreviewKind.IMAGE }
+                                .ifEmpty { listOf(entry) }
+                            val idx = images.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
+                            activeOverlay = ActivePreviewOverlay.ImageLightbox(driveId, images, idx)
+                        }
+
+                        PreviewKind.VIDEO -> {
+                            audioController.stopAndClear()
+                            val videos = allEntries
+                                .filter { !it.isDir && classifyPreviewKind(it.name, it.category) == PreviewKind.VIDEO }
+                                .ifEmpty { listOf(entry) }
+                            val idx = videos.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
+                            activeOverlay = ActivePreviewOverlay.VideoPlayer(driveId, videos, idx)
+                        }
+
+                        PreviewKind.AUDIO -> {
+                            val tracks = allEntries
+                                .filter { !it.isDir && classifyPreviewKind(it.name, it.category) == PreviewKind.AUDIO }
+                                .ifEmpty { listOf(entry) }
+                            val idx = tracks.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
+                            audioController.playQueue(driveId, tracks, idx)
+                        }
+
+                        PreviewKind.PDF, PreviewKind.MARKDOWN, PreviewKind.TEXT -> {
+                            activeOverlay = ActivePreviewOverlay.DocumentPreview(
+                                driveId = driveId,
+                                entry = entry,
+                                kind = kind,
+                                readOnly = filesState.readOnly
+                            )
+                        }
+
+                        PreviewKind.UNSUPPORTED -> {
+                            filesViewModel.showActionSheet(entry)
+                        }
+                    }
+                },
                 modifier = contentModifier
             )
 
@@ -417,42 +516,16 @@ private fun RockPanReadyShell(
         }
     }
 
-    if (useRail) {
-        Row(modifier = Modifier.fillMaxSize()) {
-            NavigationRail(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-            ) {
-                Spacer(modifier = Modifier.height(16.dp))
-                AppTab.entries.forEach { tab ->
-                    val selected = activeTab == tab
-                    NavigationRailItem(
-                        selected = selected,
-                        onClick = { activeTab = tab },
-                        icon = { tabIcon(tab, selected) },
-                        label = { Text(tab.label) }
-                    )
-                }
-            }
-            Scaffold(
-                contentWindowInsets = WindowInsets.safeDrawing,
-                topBar = topBar,
-                snackbarHost = { SnackbarHost(snackbarHostState) }
-            ) { innerPadding ->
-                tabContent(Modifier.padding(innerPadding))
-            }
-        }
-    } else {
-        Scaffold(
-            contentWindowInsets = WindowInsets.safeDrawing,
-            topBar = topBar,
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            bottomBar = {
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (useRail) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                NavigationRail(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                 ) {
+                    Spacer(modifier = Modifier.height(16.dp))
                     AppTab.entries.forEach { tab ->
                         val selected = activeTab == tab
-                        NavigationBarItem(
+                        NavigationRailItem(
                             selected = selected,
                             onClick = { activeTab = tab },
                             icon = { tabIcon(tab, selected) },
@@ -460,9 +533,121 @@ private fun RockPanReadyShell(
                         )
                     }
                 }
+                Scaffold(
+                    contentWindowInsets = WindowInsets.safeDrawing,
+                    topBar = topBar,
+                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    bottomBar = {
+                        if (audioState.hasActiveTrack && activeOverlay !is ActivePreviewOverlay.VideoPlayer) {
+                            AudioMiniBar(
+                                state = audioState,
+                                onExpand = { audioController.setSheetExpanded(true) },
+                                onTogglePlayPause = { audioController.togglePlayPause() },
+                                onSkipNext = { audioController.skipNext() },
+                                onClose = { audioController.stopAndClear() }
+                            )
+                        }
+                    }
+                ) { innerPadding ->
+                    tabContent(Modifier.padding(innerPadding))
+                }
             }
-        ) { innerPadding ->
-            tabContent(Modifier.padding(innerPadding))
+        } else {
+            Scaffold(
+                contentWindowInsets = WindowInsets.safeDrawing,
+                topBar = topBar,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                bottomBar = {
+                    Column {
+                        if (audioState.hasActiveTrack && activeOverlay !is ActivePreviewOverlay.VideoPlayer) {
+                            AudioMiniBar(
+                                state = audioState,
+                                onExpand = { audioController.setSheetExpanded(true) },
+                                onTogglePlayPause = { audioController.togglePlayPause() },
+                                onSkipNext = { audioController.skipNext() },
+                                onClose = { audioController.stopAndClear() }
+                            )
+                        }
+                        NavigationBar(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainer
+                        ) {
+                            AppTab.entries.forEach { tab ->
+                                val selected = activeTab == tab
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { activeTab = tab },
+                                    icon = { tabIcon(tab, selected) },
+                                    label = { Text(tab.label) }
+                                )
+                            }
+                        }
+                    }
+                }
+            ) { innerPadding ->
+                tabContent(Modifier.padding(innerPadding))
+            }
+        }
+
+        if (audioState.isSheetExpanded && audioState.hasActiveTrack) {
+            AudioPlayerSheet(
+                state = audioState,
+                onDismiss = { audioController.setSheetExpanded(false) },
+                onTogglePlayPause = { audioController.togglePlayPause() },
+                onSeekTo = { audioController.seekTo(it) },
+                onSkipPrevious = { audioController.skipPrevious() },
+                onSkipNext = { audioController.skipNext() },
+                onCycleSpeed = { audioController.cycleSpeed() },
+                onSelectQueueItem = { audioController.playQueueItem(it) },
+                onOpenExternal = { track -> filesViewModel.openExternal(context, track) },
+                onStopAndClose = { audioController.stopAndClear() }
+            )
+        }
+
+        when (val overlay = activeOverlay) {
+            is ActivePreviewOverlay.ImageLightbox -> {
+                ImageLightboxScreen(
+                    driveId = overlay.driveId,
+                    images = overlay.images,
+                    initialIndex = overlay.initialIndex,
+                    apiClient = apiClient,
+                    thumbnailCacheManager = thumbnailCacheManager,
+                    onClose = { activeOverlay = null },
+                    onDownload = { entry -> filesViewModel.downloadEntries(context, listOf(entry)) },
+                    onOpenExternal = { entry -> filesViewModel.openExternal(context, entry) }
+                )
+            }
+
+            is ActivePreviewOverlay.VideoPlayer -> {
+                VideoPlayerScreen(
+                    driveId = overlay.driveId,
+                    videos = overlay.videos,
+                    initialIndex = overlay.initialIndex,
+                    apiClient = apiClient,
+                    inPictureInPictureMode = inPictureInPictureMode,
+                    onEnterPiP = onEnterPiP,
+                    onClose = { activeOverlay = null },
+                    onVaultLocked = handleVaultLocked,
+                    onOpenExternal = { entry -> filesViewModel.openExternal(context, entry) }
+                )
+            }
+
+            is ActivePreviewOverlay.DocumentPreview -> {
+                DocumentPreviewScreen(
+                    driveId = overlay.driveId,
+                    entry = overlay.entry,
+                    previewKind = overlay.kind,
+                    readOnly = overlay.readOnly,
+                    apiClient = apiClient,
+                    thumbnailCacheManager = thumbnailCacheManager,
+                    onClose = { activeOverlay = null },
+                    onVaultLocked = handleVaultLocked,
+                    onDownload = { entry -> filesViewModel.downloadEntries(context, listOf(entry)) },
+                    onOpenExternal = { entry -> filesViewModel.openExternal(context, entry) },
+                    onFileSaved = { filesViewModel.refresh() }
+                )
+            }
+
+            null -> Unit
         }
     }
 }
