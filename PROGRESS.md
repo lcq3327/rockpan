@@ -120,3 +120,9 @@
 - 验收：`go build ./... && go vet ./...` 退出码 `0`；`gradle -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease` 零 Kotlin 告警通过（29/29 JVM 单测全绿、`lintVitalRelease` / R8 / 资源收缩全绿，产出 `app-debug.apk` `23M` 与 `app-release-unsigned.apk` `3.4M`）
 - 未完成：下一卡进入 **A1-05（「传输」中心与手机相册自动备份）**
 - 坑：① Go 端 OneDrive 驱动名为 `"Onedrive"`（小写 `d`），WebDAV 键名为 `"address"` 且 `tls_insecure_skip_verify` 须恒为 `false`；② JVM 单测桩中 `android.net.Uri.parse` 返回 `null`，URL 安全校验辅助须使用纯 JDK `java.net.URI`；③ `ServerSocket` 单测桩读请求体须按原始字节而非 `CharArray` 计数，否则含中文 UTF-8 请求体（如 `label = "家里 NAS"`）会挂起超时
+
+## A1-05 安卓纯原生传输中心与手机相册自动备份 ✅ 2026-12-25
+- 已完成：零 Go 改动，复用既有 12 个回环接口（`xfer/tasks/{pause,resume,limit,delete}`、`clear-done`、`speed-tier`、`limits`、`network-policy`、`mobile/photo-backup` GET/PUT/run）；补全 `ApiModels.kt`（分片/限速/网络策略/相册配置 DTO）与 `RockPanApiClient.kt`（补齐 `PUT` 请求体与 310s 相册扫描超时客户端）；新增 `TransfersHelpers.kt`、`TransfersViewModel.kt`（自适应队列轮询、保存后自动调用 `PhotoBackupJobService.schedule/cancel` 同步系统 `JobScheduler`）与 `TransfersScreen.kt`（顶部分段「传输队列 / 相册备份」、实时速率与 `eco`/`normal`/`turbo` 档位、仅 Wi-Fi 暂停横幅、状态筛选、单任务暂停/恢复/限速/删除并可选删 `.part`、全局限速 Sheet、API 30+ `MANAGE_EXTERNAL_STORAGE` / 低版本 `READ_EXTERNAL_STORAGE` 权限引导、`DCIM/Camera` 等预设目录与自定义目录、电量/充电/周期策略及立即增量备份）；替换 `RockPanApp.kt` 中的 `TransfersStarterScreen`；版本维持 `v2.6.7` / `versionCode = 267`
+- 验收：`go build ./... && go vet ./...` 退出码 `0`；`gradle -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease` 零 Kotlin 告警通过（34/34 JVM 单测全绿、`lintVitalRelease` / R8 / 资源收缩全绿，产出 `app-debug.apk` `23M` 与 `app-release-unsigned.apk` `3.5M`）
+- 未完成：下一卡进入 **A1-06（「我的」基础中心：分享链接解析、星标离线缓存、主题/主密码保险箱/SAF/ROM 保活引导）**
+- 坑：`PUT /api/mobile/photo-backup` 仅接受 `GET`/`PUT`（发 `POST` 返回 `405`），且 `POST /api/mobile/photo-backup/run` 后端超时为 5 分钟，客户端须派生 310s 超时防止首次大相册扫描被提前断开

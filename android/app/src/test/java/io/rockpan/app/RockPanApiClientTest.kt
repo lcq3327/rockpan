@@ -9,6 +9,7 @@ import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.OAuthAppSaveRequest
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
 import io.rockpan.app.data.model.SaveDriveTextRequest
+import io.rockpan.app.data.model.SaveMobilePhotoBackupRequest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
@@ -281,6 +282,50 @@ class RockPanApiClientTest {
                     """{"id":"acc-wd-1","mounted_letter":""}"""
                 )
 
+                "/api/xfer/tasks/t1/pause",
+                "/api/xfer/tasks/t1/resume",
+                "/api/xfer/tasks/t1/limit",
+                "/api/xfer/tasks/t1",
+                "/api/xfer/clear-done" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true}"""
+                )
+
+                "/api/xfer/speed-tier" -> Triple(
+                    200,
+                    "OK",
+                    """{"tier":"turbo","multiplier":2.0,"active_chunk_workers":8}"""
+                )
+
+                "/api/xfer/limits" -> Triple(
+                    200,
+                    "OK",
+                    """{"global_upload_bps":1048576,"global_download_bps":5242880,"task_limits":{"t1":2097152}}"""
+                )
+
+                "/api/xfer/network-policy" -> Triple(
+                    200,
+                    "OK",
+                    """{"wifi_only":true,"network_type":"cellular","metered":true,"paused_by_network":true,"blocked":true}"""
+                )
+
+                "/api/mobile/photo-backup" -> if (method == "GET" || method == "PUT") {
+                    Triple(
+                        200,
+                        "OK",
+                        """{"config":{"id":"pb-1","account_id":"d1","target_dir":"/photos","source_dirs":["/storage/emulated/0/DCIM/Camera"],"wifi_only":true,"charging_only":false,"battery_min_pct":20,"interval_min":30,"enabled":true,"last_scan_at":1700000500,"uploaded_count":12,"skipped_count":88,"last_err":"","updated_at":1700000500}}"""
+                    )
+                } else {
+                    Triple(405, "Method Not Allowed", """{"error":"method not allowed"}""")
+                }
+
+                "/api/mobile/photo-backup/run" -> Triple(
+                    200,
+                    "OK",
+                    """{"uploaded":3,"skipped":45,"err":"","blocked_reason":""}"""
+                )
+
                 "/api/locked" -> Triple(
                     423,
                     "Locked",
@@ -520,5 +565,54 @@ class RockPanApiClientTest {
             )
         )
         assertEquals("acc-wd-1", created.id)
+    }
+
+    @Test
+    fun `decodes transfers control throttling network policy and photo backup endpoints`() = runBlocking {
+        val cli = RockPanApiClient(baseUrl = baseUrl, apiToken = testToken)
+
+        cli.pauseXferTask("t1")
+        cli.resumeXferTask("t1")
+        cli.setXferTaskLimit("t1", 2_097_152L)
+        cli.deleteXferTask("t1", deleteTemp = true)
+        cli.clearDoneXferTasks()
+
+        val tier = cli.getXferSpeedTier()
+        assertEquals("turbo", tier.tier)
+        assertEquals(8, tier.activeChunkWorkers)
+        assertEquals("turbo", cli.setXferSpeedTier("turbo").tier)
+
+        val lim = cli.getXferLimits()
+        assertEquals(5_242_880L, lim.globalDownloadBps)
+        val setLim = cli.setXferLimits(uploadBps = 1_048_576L, downloadBps = 5_242_880L)
+        assertEquals(1_048_576L, setLim.globalUploadBps)
+
+        val pol = cli.getXferNetworkPolicy()
+        assertTrue(pol.wifiOnly)
+        assertTrue(pol.blocked)
+        assertTrue(cli.setXferNetworkPolicy(true).pausedByNetwork)
+
+        val pb = cli.getMobilePhotoBackup()
+        assertEquals("pb-1", pb.config?.id)
+        assertTrue(pb.config?.enabled == true)
+
+        val savedPb = cli.saveMobilePhotoBackup(
+            SaveMobilePhotoBackupRequest(
+                id = "pb-1",
+                accountId = "d1",
+                targetDir = "/photos",
+                sourceDirs = listOf("/storage/emulated/0/DCIM/Camera"),
+                wifiOnly = true,
+                chargingOnly = false,
+                batteryMinPct = 20,
+                intervalMin = 30,
+                enabled = true
+            )
+        )
+        assertEquals(12, savedPb.config?.uploadedCount)
+
+        val runRes = cli.runMobilePhotoBackup(listOf("/storage/emulated/0/DCIM/Camera"))
+        assertEquals(3, runRes.uploaded)
+        assertEquals(45, runRes.skipped)
     }
 }

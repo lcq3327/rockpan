@@ -129,13 +129,22 @@ data class XferTaskItemDto(
     val direction: String = "",
     @SerialName("local_path") val localPath: String = "",
     @SerialName("vfs_path") val vfsPath: String = "",
+    @SerialName("src_vfs_path") val srcVfsPath: String = "",
     @SerialName("total_bytes") val totalBytes: Long = 0L,
     @SerialName("done_bytes") val doneBytes: Long = 0L,
     val status: String = "",
     @SerialName("err_msg") val errMsg: String = "",
+    @SerialName("created_at") val createdAt: Long = 0L,
+    @SerialName("updated_at") val updatedAt: Long = 0L,
     @SerialName("speed_bps") val speedBps: Long = 0L,
     @SerialName("eta_sec") val etaSec: Long = 0L,
-    @SerialName("paused_by_network") val pausedByNetwork: Boolean = false
+    val reconnects: Int = 0,
+    @SerialName("active_chunks") val activeChunks: Int = 0,
+    @SerialName("done_chunks") val doneChunks: Int = 0,
+    @SerialName("total_chunks") val totalChunks: Int = 0,
+    @SerialName("limit_bps") val limitBps: Long = 0L,
+    @SerialName("paused_by_network") val pausedByNetwork: Boolean = false,
+    val stage: String = ""
 )
 
 @Serializable
@@ -591,4 +600,97 @@ data class CreateAccountRequest(
 data class CreateAccountResponseDto(
     val id: String = "",
     @SerialName("mounted_letter") val mountedLetter: String = ""
+)
+
+@Serializable
+data class XferSpeedTierRequest(
+    val tier: String
+)
+
+@Serializable
+data class XferSpeedTierResponseDto(
+    val tier: String = "normal",
+    val multiplier: Double = 1.0,
+    @SerialName("active_chunk_workers") val activeChunkWorkers: Int = 0
+)
+
+@Serializable
+data class XferRateLimitsDto(
+    @SerialName("global_upload_bps") val globalUploadBps: Long = 0L,
+    @SerialName("global_download_bps") val globalDownloadBps: Long = 0L,
+    @SerialName("task_limits") val taskLimits: Map<String, Long> = emptyMap()
+)
+
+@Serializable
+data class SetXferRateLimitsRequest(
+    @SerialName("global_upload_bps") val globalUploadBps: Long? = null,
+    @SerialName("global_download_bps") val globalDownloadBps: Long? = null
+)
+
+@Serializable
+data class SetXferTaskLimitRequest(
+    @SerialName("limit_bps") val limitBps: Long
+)
+
+@Serializable
+data class XferNetworkPolicyDto(
+    @SerialName("wifi_only") val wifiOnly: Boolean = false,
+    @SerialName("network_type") val networkType: String = "unknown",
+    val metered: Boolean = false,
+    @SerialName("paused_by_network") val pausedByNetwork: Boolean = false,
+    val blocked: Boolean = false
+)
+
+@Serializable
+data class SetXferNetworkPolicyRequest(
+    @SerialName("wifi_only") val wifiOnly: Boolean
+)
+
+@Serializable
+data class MobilePhotoBackupConfigDto(
+    val id: String = "",
+    @SerialName("account_id") val accountId: String = "",
+    @SerialName("target_dir") val targetDir: String = "",
+    @SerialName("source_dirs") val sourceDirs: List<String> = emptyList(),
+    @SerialName("wifi_only") val wifiOnly: Boolean = true,
+    @SerialName("charging_only") val chargingOnly: Boolean = false,
+    @SerialName("battery_min_pct") val batteryMinPct: Int = 20,
+    @SerialName("interval_min") val intervalMin: Int = 30,
+    val enabled: Boolean = false,
+    @SerialName("last_scan_at") val lastScanAt: Long = 0L,
+    @SerialName("uploaded_count") val uploadedCount: Int = 0,
+    @SerialName("skipped_count") val skippedCount: Int = 0,
+    @SerialName("last_err") val lastErr: String = "",
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class MobilePhotoBackupResponseDto(
+    val config: MobilePhotoBackupConfigDto? = null
+)
+
+@Serializable
+data class SaveMobilePhotoBackupRequest(
+    val id: String = "",
+    @SerialName("account_id") val accountId: String,
+    @SerialName("target_dir") val targetDir: String,
+    @SerialName("source_dirs") val sourceDirs: List<String>,
+    @SerialName("wifi_only") val wifiOnly: Boolean,
+    @SerialName("charging_only") val chargingOnly: Boolean,
+    @SerialName("battery_min_pct") val batteryMinPct: Int,
+    @SerialName("interval_min") val intervalMin: Int,
+    val enabled: Boolean
+)
+
+@Serializable
+data class RunMobilePhotoBackupRequest(
+    @SerialName("source_dirs") val sourceDirs: List<String>? = null
+)
+
+@Serializable
+data class RunMobilePhotoBackupResponseDto(
+    val uploaded: Int = 0,
+    val skipped: Int = 0,
+    val err: String = "",
+    @SerialName("blocked_reason") val blockedReason: String = ""
 )

@@ -20,6 +20,7 @@ import io.rockpan.app.data.model.ListDrivesResponseDto
 import io.rockpan.app.data.model.ListMountsResponseDto
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.MediaProgressDto
+import io.rockpan.app.data.model.MobilePhotoBackupResponseDto
 import io.rockpan.app.data.model.OAuthAppMutationResponseDto
 import io.rockpan.app.data.model.OAuthAppSaveRequest
 import io.rockpan.app.data.model.OAuthAppsListResponseDto
@@ -29,10 +30,16 @@ import io.rockpan.app.data.model.ProbesSummaryResponseDto
 import io.rockpan.app.data.model.ProxyDetectResponseDto
 import io.rockpan.app.data.model.QuickAccessResponseDto
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
+import io.rockpan.app.data.model.RunMobilePhotoBackupRequest
+import io.rockpan.app.data.model.RunMobilePhotoBackupResponseDto
 import io.rockpan.app.data.model.SaveDriveTextRequest
 import io.rockpan.app.data.model.SaveDriveTextResponseDto
 import io.rockpan.app.data.model.SaveMediaProgressRequest
+import io.rockpan.app.data.model.SaveMobilePhotoBackupRequest
 import io.rockpan.app.data.model.SearchResponseDto
+import io.rockpan.app.data.model.SetXferNetworkPolicyRequest
+import io.rockpan.app.data.model.SetXferRateLimitsRequest
+import io.rockpan.app.data.model.SetXferTaskLimitRequest
 import io.rockpan.app.data.model.ValidatePresetDirRequest
 import io.rockpan.app.data.model.ValidatePresetDirResponseDto
 import io.rockpan.app.data.model.VaultStatusDto
@@ -41,6 +48,10 @@ import io.rockpan.app.data.model.VfsCopyRequest
 import io.rockpan.app.data.model.VfsDeleteRequest
 import io.rockpan.app.data.model.VfsMoveRequest
 import io.rockpan.app.data.model.VfsRenameRequest
+import io.rockpan.app.data.model.XferNetworkPolicyDto
+import io.rockpan.app.data.model.XferRateLimitsDto
+import io.rockpan.app.data.model.XferSpeedTierRequest
+import io.rockpan.app.data.model.XferSpeedTierResponseDto
 import io.rockpan.app.data.model.XferTasksResponseDto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -168,6 +179,85 @@ class RockPanApiClient(
 
     suspend fun listXferTasks(): XferTasksResponseDto {
         val body = getJson("/api/xfer/tasks")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun pauseXferTask(taskId: String) {
+        postJson("/api/xfer/tasks/${encodePathSegment(taskId)}/pause", "{}")
+    }
+
+    suspend fun resumeXferTask(taskId: String) {
+        postJson("/api/xfer/tasks/${encodePathSegment(taskId)}/resume", "{}")
+    }
+
+    suspend fun deleteXferTask(taskId: String, deleteTemp: Boolean = true) {
+        val flag = if (deleteTemp) "1" else "0"
+        deleteJson("/api/xfer/tasks/${encodePathSegment(taskId)}?delete_temp=$flag")
+    }
+
+    suspend fun clearDoneXferTasks() {
+        postJson("/api/xfer/clear-done", "{}")
+    }
+
+    suspend fun getXferSpeedTier(): XferSpeedTierResponseDto {
+        val body = getJson("/api/xfer/speed-tier")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun setXferSpeedTier(tier: String): XferSpeedTierResponseDto {
+        val payload = json.encodeToString(XferSpeedTierRequest(tier = tier))
+        val body = postJson("/api/xfer/speed-tier", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getXferLimits(): XferRateLimitsDto {
+        val body = getJson("/api/xfer/limits")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun setXferLimits(uploadBps: Long? = null, downloadBps: Long? = null): XferRateLimitsDto {
+        val payload = json.encodeToString(
+            SetXferRateLimitsRequest(globalUploadBps = uploadBps, globalDownloadBps = downloadBps)
+        )
+        val body = postJson("/api/xfer/limits", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun setXferTaskLimit(taskId: String, limitBps: Long) {
+        val payload = json.encodeToString(SetXferTaskLimitRequest(limitBps = limitBps))
+        postJson("/api/xfer/tasks/${encodePathSegment(taskId)}/limit", payload)
+    }
+
+    suspend fun getXferNetworkPolicy(): XferNetworkPolicyDto {
+        val body = getJson("/api/xfer/network-policy")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun setXferNetworkPolicy(wifiOnly: Boolean): XferNetworkPolicyDto {
+        val payload = json.encodeToString(SetXferNetworkPolicyRequest(wifiOnly = wifiOnly))
+        val body = postJson("/api/xfer/network-policy", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getMobilePhotoBackup(): MobilePhotoBackupResponseDto {
+        val body = getJson("/api/mobile/photo-backup")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun saveMobilePhotoBackup(req: SaveMobilePhotoBackupRequest): MobilePhotoBackupResponseDto {
+        val payload = json.encodeToString(req)
+        val body = putJson("/api/mobile/photo-backup", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun runMobilePhotoBackup(sourceDirs: List<String>? = null): RunMobilePhotoBackupResponseDto {
+        // Go 端 handleRunMobilePhotoBackup 扫描超时为 5 分钟，派生 310s 客户端避免提前断开
+        val backupClient = metadataHttpClient.newBuilder()
+            .readTimeout(310, TimeUnit.SECONDS)
+            .callTimeout(310, TimeUnit.SECONDS)
+            .build()
+        val payload = json.encodeToString(RunMobilePhotoBackupRequest(sourceDirs = sourceDirs))
+        val body = executeJson("POST", "/api/mobile/photo-backup/run", payload, backupClient)
         return json.decodeFromString(body)
     }
 
@@ -589,6 +679,8 @@ class RockPanApiClient(
 
     suspend fun postJson(path: String, jsonBody: String): String = executeJson("POST", path, jsonBody)
 
+    suspend fun putJson(path: String, jsonBody: String): String = executeJson("PUT", path, jsonBody)
+
     suspend fun patchJson(path: String, jsonBody: String): String = executeJson("PATCH", path, jsonBody)
 
     suspend fun deleteJson(path: String): String = executeJson("DELETE", path, null)
@@ -603,7 +695,7 @@ class RockPanApiClient(
             val url = resolveUrl(path)
             val reqBuilder = Request.Builder().url(url)
             val body = jsonBody?.toRequestBody(JSON_MEDIA_TYPE)
-                ?: if (method == "POST" || method == "PATCH") {
+                ?: if (method == "POST" || method == "PATCH" || method == "PUT") {
                     "{}".toRequestBody(JSON_MEDIA_TYPE)
                 } else {
                     null

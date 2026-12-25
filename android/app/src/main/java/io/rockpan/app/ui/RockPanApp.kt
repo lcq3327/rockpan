@@ -87,7 +87,6 @@ import io.rockpan.app.data.model.VaultStatusDto
 import io.rockpan.app.data.prefs.AppPreferences
 import io.rockpan.app.data.prefs.ThemeMode
 import io.rockpan.app.data.prefs.UiPreferences
-import io.rockpan.app.ui.components.RockPanEmptyView
 import io.rockpan.app.ui.components.RockPanErrorView
 import io.rockpan.app.ui.components.RockPanLoadingView
 import io.rockpan.app.ui.screens.VaultUnlockScreen
@@ -105,9 +104,10 @@ import io.rockpan.app.ui.screens.preview.ImageLightboxScreen
 import io.rockpan.app.ui.screens.preview.PreviewKind
 import io.rockpan.app.ui.screens.preview.VideoPlayerScreen
 import io.rockpan.app.ui.screens.preview.classifyPreviewKind
+import io.rockpan.app.ui.screens.transfers.TransfersScreen
+import io.rockpan.app.ui.screens.transfers.TransfersViewModel
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.utils.formatByteSize
-import io.rockpan.app.utils.formatTransferRate
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
@@ -324,9 +324,18 @@ private fun RockPanReadyShell(
             onVaultLocked = handleVaultLocked
         )
     )
+    val transfersViewModel: TransfersViewModel = viewModel(
+        key = "transfers_${apiClient.normalizedBaseUrl}",
+        factory = TransfersViewModel.factory(
+            apiClient = apiClient,
+            onVaultLocked = handleVaultLocked,
+            onQueueChanged = { homeViewModel.loadDashboard(isRefresh = true) }
+        )
+    )
     val homeState by homeViewModel.state.collectAsState()
     val filesState by filesViewModel.state.collectAsState()
     val searchState by searchViewModel.state.collectAsState()
+    val transfersState by transfersViewModel.state.collectAsState()
 
     val showHint: (String) -> Unit = { msg ->
         scope.launch {
@@ -350,6 +359,12 @@ private fun RockPanReadyShell(
         val msg = filesState.feedbackMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         filesViewModel.consumeFeedback()
+    }
+
+    LaunchedEffect(transfersState.feedbackMessage) {
+        val msg = transfersState.feedbackMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        transfersViewModel.consumeFeedback()
     }
 
     val useRail = widthSizeClass != WindowWidthSizeClass.Compact
@@ -444,11 +459,11 @@ private fun RockPanReadyShell(
                 modifier = contentModifier
             )
 
-            AppTab.TRANSFERS -> TransfersStarterScreen(
-                activeCount = homeState.summary.activeTransfersCount,
-                downloadBps = homeState.summary.totalDownloadBps,
-                uploadBps = homeState.summary.totalUploadBps,
-                onRefresh = { homeViewModel.loadDashboard(isRefresh = true) },
+            AppTab.TRANSFERS -> TransfersScreen(
+                state = transfersState,
+                drives = homeState.drives,
+                viewModel = transfersViewModel,
+                onOpenAddDrive = { showAddDriveWizard = true },
                 modifier = contentModifier
             )
 
@@ -489,10 +504,10 @@ private fun RockPanReadyShell(
                     }
                 }
                 IconButton(onClick = {
-                    if (activeTab == AppTab.FILES) {
-                        filesViewModel.refresh()
-                    } else {
-                        homeViewModel.loadDashboard(isRefresh = true)
+                    when (activeTab) {
+                        AppTab.FILES -> filesViewModel.refresh()
+                        AppTab.TRANSFERS -> transfersViewModel.refreshAll(isRefresh = true)
+                        else -> homeViewModel.loadDashboard(isRefresh = true)
                     }
                 }) {
                     Icon(Icons.Outlined.Refresh, contentDescription = "刷新状态")
@@ -681,29 +696,6 @@ private fun RockPanReadyShell(
             )
         }
     }
-}
-
-@Composable
-private fun TransfersStarterScreen(
-    activeCount: Int,
-    downloadBps: Long,
-    uploadBps: Long,
-    onRefresh: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val subtitle = if (activeCount > 0) {
-        "当前有 $activeCount 个活跃传输任务（↓ ${formatTransferRate(downloadBps)} · ↑ ${formatTransferRate(uploadBps)}）；完整断点队列、仅 Wi-Fi 限速与相册备份管理页将在 A1-05 交付。"
-    } else {
-        "当前无活跃传输任务；断点队列、仅 Wi-Fi 限速与自动相册备份管理页将在 A1-05 完整落地。"
-    }
-    RockPanEmptyView(
-        title = "传输中心与相册备份",
-        subtitle = subtitle,
-        icon = Icons.Outlined.SwapVert,
-        actionLabel = "刷新状态",
-        onAction = onRefresh,
-        modifier = modifier
-    )
 }
 
 @Composable
