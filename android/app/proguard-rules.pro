@@ -1,5 +1,31 @@
-# 保留 JNI 原生桥接类与 WebView JavascriptInterface 方法不被混淆裁剪
+# 保留 JNI 原生桥接类不被混淆裁剪
 -keep class io.rockpan.app.core.RockPanNative { *; }
--keepclassmembers class io.rockpan.app.MainActivity$AndroidJsBridge {
+
+# 保留受控第三方网页登录容器的 JavascriptInterface 方法
+-keepclassmembers class io.rockpan.app.LoginWebViewActivity$CaptureJsBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# kotlinx.serialization 生成的序列化器与数据模型
+-keepattributes *Annotation*, InnerClasses
+-dontnote kotlinx.serialization.AnnotationsKt
+-keepclassmembers class kotlinx.serialization.json.** {
+    *** Companion;
+}
+-keepclasseswithmembers class kotlinx.serialization.json.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep,includedescriptorclasses class io.rockpan.app.data.model.**$$serializer { *; }
+-keepclassmembers class io.rockpan.app.data.model.** {
+    *** Companion;
+}
+-keepclasseswithmembers class io.rockpan.app.data.model.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+
+# OkHttp / Okio / 常见可选 TLS 实现告警抑制
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**

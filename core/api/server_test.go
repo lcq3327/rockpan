@@ -5428,3 +5428,96 @@ func TestBuildMountIssueHintDeduplicatesRestartService(t *testing.T) {
 	}
 }
 
+func TestAndroidNativeClientAuth(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	v := vault.New(nil)
+	env, err := v.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	})
+	mgr, err := driver.NewManager(driver.ManagerConfig{DataDir: tmp, TempDir: tmp, Store: st, Vault: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vfsInst := vfs.New(vfs.Config{StagingDir: tmp})
+	gwSrv, err := gw.NewServer(gw.Config{ListenAddr: "127.0.0.1:0", VFS: vfsInst})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = gwSrv.Start()
+	defer gwSrv.Close(ctx)
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      v,
+		DriverMgr:  mgr,
+		VFS:        vfsInst,
+		Gateway:    gwSrv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{Timeout: 5 * time.Second}
+	cases := []struct {
+		name       string
+		method     string
+		path       string
+		clientHdr  string
+		bearer     string
+		origin     string
+		wantStatus int
+	}{
+		{"valid_get", http.MethodGet, "/api/vault/status", "android-native", srv.AuthKey(), "", http.StatusOK},
+		// 未设置主密码时 handleVaultLock 返回 400（而非 401），证明已通过鉴权进入业务处理器。
+		{"valid_post_no_origin", http.MethodPost, "/api/vault/lock", "android-native", srv.AuthKey(), "", http.StatusBadRequest},
+		{"bad_origin_post", http.MethodPost, "/api/vault/lock", "android-native", srv.AuthKey(), "https://evil.example.com", http.StatusUnauthorized},
+		{"unknown_client_header", http.MethodGet, "/api/vault/status", "other-app", srv.AuthKey(), "", http.StatusUnauthorized},
+		{"missing_client_header", http.MethodGet, "/api/vault/status", "", srv.AuthKey(), "", http.StatusUnauthorized},
+		{"invalid_bearer", http.MethodGet, "/api/vault/status", "android-native", "wrong-key", "", http.StatusUnauthorized},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, srv.BaseURL()+tc.path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.bearer != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.bearer)
+			}
+			if tc.clientHdr != "" {
+				req.Header.Set("X-RockPan-Client", tc.clientHdr)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			resp, err := cli.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("%s: want status %d, got %d", tc.name, tc.wantStatus, resp.StatusCode)
+			}
+		})
+	}
+}
+

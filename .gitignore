@@ -12,6 +12,7 @@ rockpan-seed/
 testdata/secrets/
 
 # 构建产物（禁区）
+.gradle/
 build/
 dist/
 ui/dist/
@@ -21,7 +22,7 @@ ui/node_modules/
 *.apk
 
 # 运行数据
-data/
+/data/
 *.db
 *.db-*
 *.log

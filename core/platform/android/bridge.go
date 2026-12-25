@@ -655,10 +655,12 @@ func (rt *Runtime) CallJSON(rawReq string) string {
 }
 
 func (rt *Runtime) endpointsSnapshotLocked() map[string]any {
-	out := make(map[string]any, 4)
+	out := make(map[string]any, 5)
 	if rt.apiSrv != nil {
 		out["api_base_url"] = rt.apiSrv.BaseURL()
 		out["launch_url"] = rt.apiSrv.LaunchURL()
+		// 仅在进程内存中回传给 Kotlin 原生 HTTP 客户端使用，严禁落盘或入日志（见 D-024）。
+		out["api_token"] = rt.apiSrv.AuthKey()
 	}
 	if rt.gwSrv != nil {
 		out["gw_base_url"] = rt.gwSrv.BaseURL()

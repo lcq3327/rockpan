@@ -391,7 +391,8 @@ func (s *Server) hasValidSession(r *http.Request) bool {
 }
 
 func (s *Server) checkAPIAuth(r *http.Request) bool {
-	if s.hasValidSession(r) && r.Header.Get("X-RockPan-Client") == "webview" {
+	clientHdr := r.Header.Get("X-RockPan-Client")
+	if s.hasValidSession(r) && (clientHdr == "webview" || clientHdr == "android-native") {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 				if s.webConsoleEnabled() {

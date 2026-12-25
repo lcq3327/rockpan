@@ -264,6 +264,26 @@
 
 ---
 
+### D-024 安卓端全面转向纯原生 Jetpack Compose + Material 3 架构与缓存策略修订
+- 日期：2026-12-25
+- 状态：locked
+- supersedes: D-019（安卓端 WebView UI 部分）、D-023（安卓端零新增 Gradle 依赖条款）、D-020（安卓端缩略图磁盘缓存作用域条款）
+- 决定：
+  1. **纯原生 Jetpack Compose + Material 3 彻底替代主界面 WebView**：`android/app` 全面采用 Kotlin + Jetpack Compose + Material 3 重写主界面，移除 `MainActivity` 中的 WebView；仅保留 `LoginWebViewActivity` 作为受控第三方网盘官方网页登录容器，并继续直接复用现有 Go JNI 核心（`librockpan.so`）、`CoreBridge`、`RockPanDocumentsProvider`（SAF 系统挂载）、`CoreKeepAliveService`、`NetworkMonitor`、`PhotoBackupJobService` 与 `KeystoreManager`。桌面端与无头 Web 控制台（`ui/` Vue 3）保持不变。
+  2. **本机回环 HTTP API 原生鉴权桥接**：`core/platform/android/bridge.go` 的 `endpointsSnapshotLocked()` 仅在内存中向 Kotlin 额外暴露 `api_token`（严禁落盘或入日志）；`core/api/server.go` 的 `checkAPIAuth()` 在保留 `Authorization: Bearer <authKey>` 与严格回环/同源校验的前提下，允许 `X-RockPan-Client: android-native` 与 `webview` 并行访问全部 50+ 个本机 `/api/*` 接口，避免重写任何核心业务逻辑。
+  3. **安卓依赖与 AGPL-3.0 许可合规（对齐 D-009）**：新增依赖（Compose BOM、Material 3、Material Icons Extended、WindowSizeClass、Navigation Compose、Lifecycle、Core SplashScreen、OkHttp、Kotlinx Serialization/Coroutines、Coil 3、AndroidX Media3）均为 **Apache-2.0** 许可，与 AGPL-3.0 完全兼容；全量依赖锁定兼容 `compileSdk = 34` 以对齐 CI。
+  4. **视觉气质、导航架构与媒体栈**：采用 Material 3 与消费级网盘视觉融合（RockPan 品牌蓝主色，设置中可选开启 Android 12+ 动态取色，支持浅/暗/跟随系统与全屏 Edge-to-Edge）；一级导航重组为 4 项 **「首页 / 文件 / 传输 / 我的」**，手机端用底部 `NavigationBar`、平板/折叠屏（`≥600dp`/`≥840dp`）自动切换侧边 `NavigationRail` + 双栏布局；音视频统一接入 AndroidX Media3（保留外部播放器出口），图片使用 Coil 原生加载与缩放滑屏浏览。
+  5. **D-020 安卓端缩略图磁盘缓存修订**：允许全部目录缩略图缓存落盘至应用私有 `context.cacheDir`（其他 App 不可读）以保障流畅浏览；Crypt 加密作用域缩略图必须隔离存于独立子目录 `thumbs_crypt`，且在**保险箱锁定**或**手动清理缓存**时立即自动清空。
+  6. **分阶段交付与发版节奏**：直推 `main` 分阶段小卡迭代，开发期内不升版本号（借助 CI 产出 `v2.6.7-ci` 测试包验机），每阶段收官时统一升版触发正式 GitHub Release：
+     - **Phase 0（`A0-00`）**：轻量 ARM64 本地编译链（Go 1.26.4 + JDK 17 + Android SDK 34 + Gradle 8.9，跳过 NDK）、`D-024` 契约、Go 鉴权桥接与 Compose 四 Tab 骨架；
+     - **Phase 1（`v2.7.0` / `versionCode=270`）**：纯原生可用闭环（保险箱+首页+文件+跨盘搜索+Media3/Coil 媒体预览播放+13 盘添加向导+传输与相册备份+我的基础中心）；
+     - **Phase 2（`v2.8.0`）**：消费级进阶（相册时间轴+DLNA 投屏+回收站+在线解压+扫码配对+单盘设置/代理+操作日志）；
+     - **Phase 3**：桌面重运维工具按需补齐（去重/Diff/批量重命名/双向同步/自动规则/存储池编排/`.rpbak` 迁移）。
+- 理由：彻底消除 WebView 套壳质感、转场生硬、媒体预览受限与手势冲突等移动体验痛点，同时最大化复用既有 Go 核心与 SAF/保活基础层。
+- 影响：更新 `AGENTS.md` §1、新增 [docs/android-compose-plan.md](docs/android-compose-plan.md)，改动 `core/platform/android/bridge.go`、`core/api/server.go` 与 `android/` 工程；`third_party/openlist/` 与 `ui/` 保持不动。
+
+---
+
 ## 新增格式
 
 ```markdown

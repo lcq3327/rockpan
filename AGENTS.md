@@ -22,7 +22,7 @@
 | 前端 | Vue 3 + TypeScript + Vite | Composition API + `<script setup>`，禁止 Options API |
 | 样式 | 自研纯 CSS Tokens + 零外部框架自研 Vue3 组件 | 见 `.agents/rules/ui-tokens.md` |
 | 桌面壳 | `github.com/webview/webview_go` | Windows 走 WebView2，Linux 走 WebKitGTK |
-| 安卓壳 | Kotlin + JNI（`-buildmode=c-shared`） | 核心编译为 `.so`，不重写业务逻辑 |
+| 安卓壳 | Kotlin + Jetpack Compose + Material 3 + JNI（`-buildmode=c-shared`） | 核心编译为 `.so`，纯原生 Compose UI 经本机 `127.0.0.1` HTTP API 复用全部核心逻辑（仅第三方网盘登录保留 `LoginWebViewActivity`，见 D-024） |
 | 存储 | SQLite（`modernc.org/sqlite`，纯 Go） | 禁止 cgo 版 sqlite3 |
 | 加密 | `golang.org/x/crypto`（Argon2id/BLAKE2b）+ stdlib AES-GCM | 禁止自造密码学 |
 | 日志 | `log/slog` + JSON handler | 结构化，字段名统一见 §7 |

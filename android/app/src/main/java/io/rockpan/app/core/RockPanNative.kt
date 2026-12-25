@@ -32,11 +32,27 @@ object RockPanNative {
 
 class BridgeException(val errClass: String, message: String) : Exception(message)
 
+/**
+ * Go 核心启动后暴露的本机回环连接端点。
+ * apiToken 仅保存在进程内存中供 OkHttp 客户端鉴权使用，严禁写入磁盘或日志（见 D-024）。
+ */
+data class CoreEndpoints(
+    val apiBaseUrl: String,
+    val apiToken: String,
+    val gwBaseUrl: String,
+    val launchUrl: String
+)
+
 object CoreBridge {
     const val AUTHORITY = "io.rockpan.documents"
 
     @Volatile
     private var lastLaunchUrl: String = ""
+
+    @Volatile
+    private var lastEndpoints: CoreEndpoints? = null
+
+    fun currentEndpoints(): CoreEndpoints? = lastEndpoints
 
     @Synchronized
     fun ensureStarted(context: Context, foregroundRunning: Boolean = false): JSONObject {
@@ -57,8 +73,19 @@ object CoreBridge {
 
         val resp = parseEnvelope(RockPanNative.nativeStart(cfg.toString()))
         val launch = resp.optString("launch_url", "")
+        val apiBase = resp.optString("api_base_url", "")
+        val apiToken = resp.optString("api_token", "")
+        val gwBase = resp.optString("gw_base_url", "")
         if (launch.isNotEmpty()) {
             lastLaunchUrl = launch
+        }
+        if (apiBase.isNotEmpty() && apiToken.isNotEmpty()) {
+            lastEndpoints = CoreEndpoints(
+                apiBaseUrl = apiBase,
+                apiToken = apiToken,
+                gwBaseUrl = gwBase,
+                launchUrl = launch
+            )
         }
         return resp
     }

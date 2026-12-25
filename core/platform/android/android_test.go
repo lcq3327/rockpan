@@ -164,6 +164,54 @@ func TestCompactJSONBridgeDocumentsProviderLifecycleAndOver4GBStream(t *testing.
 	if !strings.HasPrefix(launchURL, "http://127.0.0.1:") {
 		t.Fatalf("期望返回本机安全 WebView 启动链接，实际=%q", launchURL)
 	}
+	apiBaseURL, _ := startEnv.Data["api_base_url"].(string)
+	apiToken, _ := startEnv.Data["api_token"].(string)
+	if !strings.HasPrefix(apiBaseURL, "http://127.0.0.1:") || apiToken == "" {
+		t.Fatalf("期望返回本机 API 基地址与非空 api_token，实际 base=%q token_len=%d", apiBaseURL, len(apiToken))
+	}
+	// 验证原生 Compose 客户端使用 Bearer api_token + X-RockPan-Client: android-native 可直接访问受保护接口。
+	httpCli := &http.Client{Timeout: 5 * time.Second}
+	nativeReq, err := http.NewRequest(http.MethodGet, apiBaseURL+"/api/vault/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeReq.Header.Set("Authorization", "Bearer "+apiToken)
+	nativeReq.Header.Set("X-RockPan-Client", "android-native")
+	nativeResp, err := httpCli.Do(nativeReq)
+	if err != nil {
+		t.Fatalf("android-native 请求 /api/vault/status 失败: %v", err)
+	}
+	nativeBody, _ := io.ReadAll(nativeResp.Body)
+	_ = nativeResp.Body.Close()
+	if nativeResp.StatusCode != http.StatusOK {
+		t.Fatalf("android-native 请求期望 200，实际=%d body=%s", nativeResp.StatusCode, string(nativeBody))
+	}
+	var vaultStatus struct {
+		Unlocked bool `json:"unlocked"`
+	}
+	if err := json.Unmarshal(nativeBody, &vaultStatus); err != nil || !vaultStatus.Unlocked {
+		t.Fatalf("android-native 解析 /api/vault/status 异常: body=%s err=%v", string(nativeBody), err)
+	}
+	// 缺省客户端头或错误 Token 必须继续被 401 拦截。
+	badReq, _ := http.NewRequest(http.MethodGet, apiBaseURL+"/api/vault/status", nil)
+	badReq.Header.Set("Authorization", "Bearer invalid-token")
+	badReq.Header.Set("X-RockPan-Client", "android-native")
+	badResp, err := httpCli.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("错误 Token 期望 401，实际=%d", badResp.StatusCode)
+	}
+	noHdrResp, err := httpCli.Get(apiBaseURL + "/api/vault/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = noHdrResp.Body.Close()
+	if noHdrResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("缺少鉴权头期望 401，实际=%d", noHdrResp.StatusCode)
+	}
 
 	// 3. 挂载包含 5GiB (>4GB) 虚拟视频的模拟网盘，验证 SAF roots / list / create / commit_write / rename / move / open_read / remove 全链路。
 	ctx := context.Background()

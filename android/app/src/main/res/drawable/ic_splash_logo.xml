@@ -1,0 +1,13 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- RockPan 极简品牌云岩标志，用于 Android 12+ 与 SplashScreen 兼容层 -->
+    <path
+        android:fillColor="#005EC4"
+        android:pathData="M54,22C42.95,22 33.62,29.55 30.89,39.77C23.59,41.29 18.1,47.76 18.1,55.5C18.1,64.34 25.26,71.5 34.1,71.5H74.5C82.51,71.5 89,65.01 89,57C89,49.49 83.29,43.31 75.97,42.58C72.64,30.69 64.17,22 54,22Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M42,57L50,45L58,54L64,47L71,57Z" />
+</vector>
