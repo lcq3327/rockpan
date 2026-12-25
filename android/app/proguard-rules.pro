@@ -1,13 +1,19 @@
 # 保留 JNI 原生桥接类不被混淆裁剪
 -keep class io.rockpan.app.core.RockPanNative { *; }
 
+# 保留系统服务与 DocumentsProvider 组件入口
+-keep class io.rockpan.app.service.RockPanMediaPlaybackService { *; }
+-keep class io.rockpan.app.service.CoreKeepAliveService { *; }
+-keep class io.rockpan.app.service.PhotoBackupJobService { *; }
+-keep class io.rockpan.app.provider.RockPanDocumentsProvider { *; }
+
 # 保留受控第三方网页登录容器的 JavascriptInterface 方法
 -keepclassmembers class io.rockpan.app.LoginWebViewActivity$CaptureJsBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
 
 # kotlinx.serialization 生成的序列化器与数据模型
--keepattributes *Annotation*, InnerClasses
+-keepattributes *Annotation*, InnerClasses, Signature, RuntimeVisibleAnnotations, AnnotationDefault
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;

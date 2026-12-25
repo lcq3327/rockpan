@@ -10,6 +10,35 @@
 
 ---
 
+## [v2.7.0] - 2026-12-25
+
+- **关联提交**：`2811592`（`A0-00` Compose + M3 骨架与鉴权桥接）、`100a44d`（`A1-01` 保险箱解锁与消费级多盘首页）、`f2bfb02`（`A1-02` 文件浏览器、批量操作与跨盘全局搜索）、`fc2da53`（`A1-03` 看图灯箱、Media3 音视频播放与文档预览）、`4cff246`（`A1-04` 13 盘添加向导与多通道登录联动）、`d788cc4`（`A1-05` 传输队列、限速守卫与相册自动备份）、`a9f6f61`（`A1-06` 我的中心、分享免转存解析、离线缓存与主密码/保活）及本提交（`A1-07` 平板双栏自适应精修、预测返回手势、R8 规则加固与正式升版）。
+- **影响范围**：Android 纯原生客户端（`android/app/src/main/java/io/rockpan/app/**`、`android/app/src/test/java/io/rockpan/app/**`、`android/app/src/main/AndroidManifest.xml`、`android/app/proguard-rules.pro`、`android/app/build.gradle.kts`）、Go 本机桥接鉴权契约（`core/platform/android/bridge.go`、`core/api/server.go`）、版本真相源与校验脚本（`ui/src/api/client.ts`、`ui/scripts/a11y-check.mjs`）、文档与决策记录（`DECISIONS.md` `D-024`、`AGENTS.md`、`docs/android-compose-plan.md`、`CHANGELOG.md`、`PROGRESS.md`）。`third_party/openlist/` 未做任何修改。
+- **回退锚点**：如需回退至上一稳定版本（WebView 壳安卓端），请检出标签 `v2.6.7` 或前往 Release `v2.6.7` 下载对应平台归档并核对 `SHA256SUMS.txt`；数据库结构未发生变更。
+
+### Added
+- **安卓端 100% 纯原生 Jetpack Compose + Material 3 重构（Phase 0 + Phase 1 收官，`D-024`）**：
+  - **基建与安全桥接（`2811592`）**：移除 `MainActivity` 中的 WebView（仅保留受控 `LoginWebViewActivity.kt` 用于第三方官方网页登录），接入 SplashScreen / Edge-to-Edge / Compose BOM `2024.09.03` / Material 3 / Coil 3 / Media3 / OkHttp，复用 Go JNI 内核、`RockPanDocumentsProvider` 与后台保活服务；落地 `api_token` + `X-RockPan-Client: android-native` 本机回环鉴权契约及普通/加密双桶私有缩略图缓存（`thumbs_plain` 128 MiB / `thumbs_crypt` 64 MiB）。
+  - **保险箱与多盘首页（`100a44d`）**：纯原生 `VaultUnlockScreen`（触感反馈与错误提示）与消费级 `HomeScreen`（多色堆叠总容量卡、四宫格快捷入口、健康预警与活跃传输条、手机单列/平板双列网盘配额卡、一键挂卸载与收藏/最近访问分段列表）。
+  - **文件浏览器与跨盘全局搜索（`f2bfb02`）**：`FilesScreen`、`GlobalSearchScreen`、`FolderPickerSheet` 与 `AndroidFileBridge`（64 KiB 流式 multipart 上传与回环安全下载），支持平板侧边栏、缩略图网格/列表记忆、左滑快捷操作、长按多选批量操作、合并池 `sourceDriveId`/`sourcePath` 真实路径解析与删除确认弹窗。
+  - **全原生媒体预览与播放（`fc2da53`）**：Coil 3 双指缩放看图灯箱 `ImageLightboxScreen`、Media3 ExoPlayer 视频播放器 `VideoPlayerScreen`（亮度/音量/进度手势、外挂 `.srt`/`.vtt` 字幕、倍速记忆、画中画、横竖屏，加密视频禁存断点）、后台音频服务 `RockPanMediaPlaybackService` 与迷你条/队列面板，以及纯 Compose Markdown/文本在线编辑（含 `409` 冲突确认）与 `PdfRenderer` 临时分页预览（锁箱/清空缓存自动销毁 `pdf_preview/`）。
+  - **13 盘完整添加向导（`4cff246`）**：涵盖主力 5 盘与折叠 8 个扩展/自建存储（含 WebDAV 强制 TLS 校验），打通原生二维码保存相册与唤起官方 App、受控 `LoginWebViewActivity`、Chrome Custom Tabs OAuth（`rockpan://oauth-done` 深链与 `ON_RESUME` 复查）、短信/账密/S3/OneDrive/Google `client_secret_*.json` 导入与手动 Token。
+  - **传输中心与相册自动备份（`d788cc4`）**：自适应轮询（1.5s/5s）队列管理、`eco`/`normal`/`turbo` 速度档位、仅 Wi-Fi 守卫横幅、单任务与全局限速、删除可选清理 `.part`，以及联动 `PhotoBackupJobService` 的自动相册增量备份与 API 30+/低版本存储权限引导。
+  - **「我的」基础中心（`a9f6f61`）**：分享链接免转存解析（ToS 风险确认提直链与 7 天临时挂载）、512 MiB LRU 星标离线缓存（加密目录禁落盘）、Argon2id 主密码开启/修改/关闭/立即锁定、7 大厂商 ROM 后台保活引导、主题/动态取色、SAF 系统文件入口与双桶缓存清理。
+- **平板/折叠屏双栏自适应精修与预测返回手势（`A1-07`）**：
+  - `TransfersScreen` 在 `Expanded` 宽屏下切换为队列 + 相册备份双栏并排（队列持续自适应轮询）；`ProfileScreen` 切换为 360dp 主列表 + 右侧详情双栏；`AddDriveScreen` 详情表单居中限宽 `680.dp`。
+  - `RockPanApp` 增加根级 `BackHandler` 返回首页；`AndroidManifest.xml` 开启 `android:enableOnBackInvokedCallback="true"`，并在 `LoginWebViewActivity`（API 33+）注册/注销 `OnBackInvokedCallback`。
+
+### Changed
+- **R8 混淆规则加固与全端版本号统一升至 `v2.7.0`（`A1-07`）**：
+  - 在 `android/app/proguard-rules.pro` 增补 `Signature`、`RuntimeVisibleAnnotations`、`AnnotationDefault` 属性及 `RockPanMediaPlaybackService`、`CoreKeepAliveService`、`PhotoBackupJobService`、`RockPanDocumentsProvider` 显式 `-keep` 规则。
+  - 同步升级 `APP_RELEASE_VERSION = 'v2.7.0'`、`android/app/build.gradle.kts`（`versionCode = 270`、`versionName = "2.7.0"`）与相关测试桩版本断言。
+
+### Fixed
+- **修正 `OneDrive` 品牌映射大小写与多字节 UTF-8 测试桩挂起等细节**（详见 `A1-03`～`A1-06` 记录）：包括 `DriveBranding.kt` 匹配 `"Onedrive"`、Coil 3 `painter.state` 使用 `collectAsState()`、以及 `RockPanApiClientTest` 改为按字节流读取请求体。
+
+---
+
 ## [v2.6.7] - 2026-12-24
 
 - **关联提交**：`0daf2bb`（本地挂载磁盘名称乱码与边界处理修复）、`d7a41c3`（手动拖入本地文件夹传输展示与同步中状态修复）、`16b7aba`（按需云端实盘空目录扫描、索引显式 `is_dir` 与清理缓存穿透加固）。

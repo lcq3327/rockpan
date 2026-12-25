@@ -31,6 +31,8 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStreamWriter
@@ -67,6 +69,7 @@ class LoginWebViewActivity : Activity() {
     private val postingNow = AtomicBoolean(false)
     private var lastCookieDigest: String = ""
     private var pollTickCount: Int = 0
+    private var backInvokedCallback: Any? = null
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -277,6 +280,17 @@ class LoginWebViewActivity : Activity() {
         setContentView(root)
         root.requestApplyInsets()
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val cb = OnBackInvokedCallback {
+                handleBackNavigation()
+            }
+            backInvokedCallback = cb
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                cb
+            )
+        }
+
         webView.loadUrl(targetUrl)
         mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
     }
@@ -362,6 +376,12 @@ class LoginWebViewActivity : Activity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(pollRunnable)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            (backInvokedCallback as? OnBackInvokedCallback)?.let { cb ->
+                runCatching { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb) }
+            }
+            backInvokedCallback = null
+        }
         clearCapturedOriginCookies()
         if (this::webView.isInitialized) {
             webView.removeJavascriptInterface("RockPanCaptureBridge")
@@ -369,6 +389,15 @@ class LoginWebViewActivity : Activity() {
         }
         netPool.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun handleBackNavigation() {
+        if (this::webView.isInitialized && webView.canGoBack()) {
+            webView.goBack()
+            return
+        }
+        setResult(RESULT_CANCELED)
+        finish()
     }
 
     @Deprecated("Deprecated in Java")

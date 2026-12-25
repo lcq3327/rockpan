@@ -1,6 +1,7 @@
 package io.rockpan.app.ui
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -372,6 +373,12 @@ private fun RockPanReadyShell(
     val isExpandedWidth = widthSizeClass == WindowWidthSizeClass.Expanded
     val activeTransfersCount = homeState.summary.activeTransfersCount
 
+    BackHandler(
+        enabled = activeTab != AppTab.HOME && activeOverlay == null && !showAddDriveWizard
+    ) {
+        activeTab = AppTab.HOME
+    }
+
     val openGlobalSearch: () -> Unit = {
         searchViewModel.updateContext(filesState.currentDriveId, filesState.currentPath)
         filesViewModel.setSearchOpen(true)
@@ -470,6 +477,7 @@ private fun RockPanReadyShell(
                 drives = homeState.drives,
                 viewModel = transfersViewModel,
                 onOpenAddDrive = { showAddDriveWizard = true },
+                isWideLayout = isExpandedWidth,
                 modifier = contentModifier
             )
 
@@ -498,6 +506,7 @@ private fun RockPanReadyShell(
                 },
                 onLockVault = lockNow,
                 onShowHint = showHint,
+                isWideLayout = isExpandedWidth,
                 modifier = contentModifier
             )
         }

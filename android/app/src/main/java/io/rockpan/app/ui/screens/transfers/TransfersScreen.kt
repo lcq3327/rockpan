@@ -75,6 +75,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -118,6 +119,7 @@ fun TransfersScreen(
     drives: List<DriveEntityDto>,
     viewModel: TransfersViewModel,
     onOpenAddDrive: () -> Unit,
+    isWideLayout: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -150,57 +152,83 @@ fun TransfersScreen(
         }
     }
 
-    // 自适应队列轮询：有活跃任务 1.5s，空闲 5s
-    LaunchedEffect(state.activeSection, state.hasActiveTasks) {
-        if (state.activeSection != TransfersSection.QUEUE) return@LaunchedEffect
+    // 自适应队列轮询：有活跃任务 1.5s，空闲 5s；平板双栏下队列常驻可见，持续保持轮询
+    LaunchedEffect(state.activeSection, state.hasActiveTasks, isWideLayout) {
+        if (!isWideLayout && state.activeSection != TransfersSection.QUEUE) return@LaunchedEffect
         while (isActive) {
             delay(if (state.hasActiveTasks) 1_500L else 5_000L)
             viewModel.refreshQueueOnly()
         }
     }
 
-    Column(modifier = modifier.fillMaxSize()) {
-        // 顶部分段切换：传输队列 / 相册备份
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
-        ) {
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                TransfersSection.entries.forEachIndexed { idx, section ->
-                    SegmentedButton(
-                        shape = SegmentedButtonDefaults.itemShape(idx, TransfersSection.entries.size),
-                        selected = state.activeSection == section,
-                        onClick = { viewModel.selectSection(section) }
-                    ) {
-                        Text(section.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
+    val onRequestStorage: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            openAllFilesAccessSettings(context)
+        } else {
+            storagePermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
+    }
 
-        when (state.activeSection) {
-            TransfersSection.QUEUE -> TransferQueueContent(
+    if (isWideLayout) {
+        Row(modifier = modifier.fillMaxSize()) {
+            TransferQueueContent(
                 state = state,
                 viewModel = viewModel,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1.1f)
+                    .fillMaxSize()
             )
-
-            TransfersSection.PHOTO_BACKUP -> PhotoBackupContent(
+            VerticalDivider()
+            PhotoBackupContent(
                 state = state,
                 eligibleDrives = eligibleDrives,
                 storageGranted = storageGranted,
-                onRequestStorage = {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        openAllFilesAccessSettings(context)
-                    } else {
-                        storagePermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
-                    }
-                },
+                onRequestStorage = onRequestStorage,
                 onOpenAddDrive = onOpenAddDrive,
                 viewModel = viewModel,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(0.9f)
+                    .fillMaxSize()
             )
+        }
+    } else {
+        Column(modifier = modifier.fillMaxSize()) {
+            // 顶部分段切换：传输队列 / 相册备份
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    TransfersSection.entries.forEachIndexed { idx, section ->
+                        SegmentedButton(
+                            shape = SegmentedButtonDefaults.itemShape(idx, TransfersSection.entries.size),
+                            selected = state.activeSection == section,
+                            onClick = { viewModel.selectSection(section) }
+                        ) {
+                            Text(section.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+
+            when (state.activeSection) {
+                TransfersSection.QUEUE -> TransferQueueContent(
+                    state = state,
+                    viewModel = viewModel,
+                    modifier = Modifier.weight(1f)
+                )
+
+                TransfersSection.PHOTO_BACKUP -> PhotoBackupContent(
+                    state = state,
+                    eligibleDrives = eligibleDrives,
+                    storageGranted = storageGranted,
+                    onRequestStorage = onRequestStorage,
+                    onOpenAddDrive = onOpenAddDrive,
+                    viewModel = viewModel,
+                    modifier = Modifier.weight(1f)
+                )
+            }
         }
     }
 

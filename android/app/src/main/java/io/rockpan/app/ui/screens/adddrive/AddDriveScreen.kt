@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -308,6 +310,7 @@ fun AddDriveScreen(
                     provider = prov,
                     state = state,
                     vm = vm,
+                    isWideLayout = isWideLayout,
                     onPickGoogleJson = { googleJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
                     onCopyUrl = { url ->
                         clipboard.setText(AnnotatedString(url))
@@ -558,6 +561,7 @@ private fun ProviderConnectContent(
     provider: DriveConnectProviderDto,
     state: AddDriveUiState,
     vm: AddDriveViewModel,
+    isWideLayout: Boolean,
     onPickGoogleJson: () -> Unit,
     onCopyUrl: (String) -> Unit,
     onOpenExternalAuth: (String) -> Unit,
@@ -569,11 +573,23 @@ private fun ProviderConnectContent(
     val activeMethodMeta = methods.firstOrNull { it.method == state.activeMethod }
     val brand = resolveDriveBrand(provider.driver)
 
-    LazyColumn(
+    Box(
         modifier = modifier,
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentAlignment = Alignment.TopCenter
     ) {
+        val listModifier = if (isWideLayout) {
+            Modifier
+                .fillMaxHeight()
+                .widthIn(max = 680.dp)
+                .fillMaxWidth()
+        } else {
+            Modifier.fillMaxSize()
+        }
+        LazyColumn(
+            modifier = listModifier,
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
         // 顶部品牌卡
         item {
             Card(
@@ -688,6 +704,7 @@ private fun ProviderConnectContent(
         // 通用可折叠高级选项
         item {
             AdvancedOptionsCard(provider = provider, state = state, vm = vm)
+        }
         }
     }
 }

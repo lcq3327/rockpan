@@ -70,6 +70,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -124,6 +125,7 @@ fun ProfileScreen(
     onClearAllCache: () -> Unit,
     onLockVault: () -> Unit,
     onShowHint: (String) -> Unit,
+    isWideLayout: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -144,55 +146,114 @@ fun ProfileScreen(
         }
     }
 
-    BackHandler(enabled = state.subPage != ProfileSubPage.NONE) {
+    BackHandler(enabled = !isWideLayout && state.subPage != ProfileSubPage.NONE) {
         viewModel.openSubPage(ProfileSubPage.NONE)
     }
 
-    when (state.subPage) {
-        ProfileSubPage.NONE -> ProfileMainContent(
-            state = state,
-            vaultStatus = vaultStatus,
-            preflight = preflight,
-            uiPrefs = uiPrefs,
-            plainCacheBytes = plainCacheBytes,
-            cryptCacheBytes = cryptCacheBytes,
-            batteryIgnored = batteryIgnored,
-            onOpenSubPage = { viewModel.openSubPage(it) },
-            onOpenMasterPassword = { viewModel.setShowMasterPasswordSheet(true) },
-            onThemeModeChange = onThemeModeChange,
-            onDynamicColorChange = onDynamicColorChange,
-            onOpenSystemFiles = onOpenSystemFiles,
-            onClearAllCache = onClearAllCache,
-            onLockVault = onLockVault,
-            modifier = modifier
-        )
+    if (isWideLayout) {
+        val detailPage = if (state.subPage == ProfileSubPage.NONE) {
+            ProfileSubPage.SHARE_PARSER
+        } else {
+            state.subPage
+        }
+        Row(modifier = modifier.fillMaxSize()) {
+            ProfileMainContent(
+                state = state,
+                vaultStatus = vaultStatus,
+                preflight = preflight,
+                uiPrefs = uiPrefs,
+                plainCacheBytes = plainCacheBytes,
+                cryptCacheBytes = cryptCacheBytes,
+                batteryIgnored = batteryIgnored,
+                onOpenSubPage = { viewModel.openSubPage(it) },
+                onOpenMasterPassword = { viewModel.setShowMasterPasswordSheet(true) },
+                onThemeModeChange = onThemeModeChange,
+                onDynamicColorChange = onDynamicColorChange,
+                onOpenSystemFiles = onOpenSystemFiles,
+                onClearAllCache = onClearAllCache,
+                onLockVault = onLockVault,
+                modifier = Modifier.width(360.dp)
+            )
+            VerticalDivider()
+            when (detailPage) {
+                ProfileSubPage.OFFLINE_CACHE -> OfflineCacheSubScreen(
+                    state = state,
+                    viewModel = viewModel,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
 
-        ProfileSubPage.SHARE_PARSER -> ShareParserSubScreen(
-            state = state,
-            drives = drives,
-            viewModel = viewModel,
-            onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
-            onOpenTempShareDrive = onOpenTempShareDrive,
-            onShowHint = onShowHint,
-            modifier = modifier
-        )
+                ProfileSubPage.ROM_KEEPALIVE -> RomKeepAliveSubScreen(
+                    state = state,
+                    batteryIgnored = batteryIgnored,
+                    notifAllowed = notifAllowed,
+                    viewModel = viewModel,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onShowHint = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
 
-        ProfileSubPage.OFFLINE_CACHE -> OfflineCacheSubScreen(
-            state = state,
-            viewModel = viewModel,
-            onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
-            modifier = modifier
-        )
+                ProfileSubPage.NONE, ProfileSubPage.SHARE_PARSER -> ShareParserSubScreen(
+                    state = state,
+                    drives = drives,
+                    viewModel = viewModel,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onOpenTempShareDrive = onOpenTempShareDrive,
+                    onShowHint = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    } else {
+        when (state.subPage) {
+            ProfileSubPage.NONE -> ProfileMainContent(
+                state = state,
+                vaultStatus = vaultStatus,
+                preflight = preflight,
+                uiPrefs = uiPrefs,
+                plainCacheBytes = plainCacheBytes,
+                cryptCacheBytes = cryptCacheBytes,
+                batteryIgnored = batteryIgnored,
+                onOpenSubPage = { viewModel.openSubPage(it) },
+                onOpenMasterPassword = { viewModel.setShowMasterPasswordSheet(true) },
+                onThemeModeChange = onThemeModeChange,
+                onDynamicColorChange = onDynamicColorChange,
+                onOpenSystemFiles = onOpenSystemFiles,
+                onClearAllCache = onClearAllCache,
+                onLockVault = onLockVault,
+                modifier = modifier
+            )
 
-        ProfileSubPage.ROM_KEEPALIVE -> RomKeepAliveSubScreen(
-            state = state,
-            batteryIgnored = batteryIgnored,
-            notifAllowed = notifAllowed,
-            viewModel = viewModel,
-            onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
-            onShowHint = onShowHint,
-            modifier = modifier
-        )
+            ProfileSubPage.SHARE_PARSER -> ShareParserSubScreen(
+                state = state,
+                drives = drives,
+                viewModel = viewModel,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onOpenTempShareDrive = onOpenTempShareDrive,
+                onShowHint = onShowHint,
+                modifier = modifier
+            )
+
+            ProfileSubPage.OFFLINE_CACHE -> OfflineCacheSubScreen(
+                state = state,
+                viewModel = viewModel,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                modifier = modifier
+            )
+
+            ProfileSubPage.ROM_KEEPALIVE -> RomKeepAliveSubScreen(
+                state = state,
+                batteryIgnored = batteryIgnored,
+                notifAllowed = notifAllowed,
+                viewModel = viewModel,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onShowHint = onShowHint,
+                modifier = modifier
+            )
+        }
     }
 
     if (state.showMasterPasswordSheet) {
@@ -516,6 +577,7 @@ private fun ShareParserSubScreen(
     onBack: () -> Unit,
     onOpenTempShareDrive: (String) -> Unit,
     onShowHint: (String) -> Unit,
+    showBackButton: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
@@ -539,8 +601,10 @@ private fun ShareParserSubScreen(
     ) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                if (showBackButton) {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                    }
                 }
                 Text("分享链接免转存解析", style = MaterialTheme.typography.titleLarge)
             }
@@ -849,6 +913,7 @@ private fun OfflineCacheSubScreen(
     state: ProfileUiState,
     viewModel: ProfileViewModel,
     onBack: () -> Unit,
+    showBackButton: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val ratio = offlineCacheUsageRatio(state.offlineUsedBytes, state.offlineCapBytes)
@@ -860,8 +925,10 @@ private fun OfflineCacheSubScreen(
     ) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                if (showBackButton) {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                    }
                 }
                 Text("星标离线缓存", style = MaterialTheme.typography.titleLarge)
             }
@@ -1004,6 +1071,7 @@ private fun RomKeepAliveSubScreen(
     viewModel: ProfileViewModel,
     onBack: () -> Unit,
     onShowHint: (String) -> Unit,
+    showBackButton: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1017,8 +1085,10 @@ private fun RomKeepAliveSubScreen(
     ) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                if (showBackButton) {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                    }
                 }
                 Text("ROM 后台保活引导", style = MaterialTheme.typography.titleLarge)
             }
