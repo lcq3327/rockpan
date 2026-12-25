@@ -126,3 +126,9 @@
 - 验收：`go build ./... && go vet ./...` 退出码 `0`；`gradle -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease` 零 Kotlin 告警通过（34/34 JVM 单测全绿、`lintVitalRelease` / R8 / 资源收缩全绿，产出 `app-debug.apk` `23M` 与 `app-release-unsigned.apk` `3.5M`）
 - 未完成：下一卡进入 **A1-06（「我的」基础中心：分享链接解析、星标离线缓存、主题/主密码保险箱/SAF/ROM 保活引导）**
 - 坑：`PUT /api/mobile/photo-backup` 仅接受 `GET`/`PUT`（发 `POST` 返回 `405`），且 `POST /api/mobile/photo-backup/run` 后端超时为 5 分钟，客户端须派生 310s 超时防止首次大相册扫描被提前断开
+
+## A1-06 安卓纯原生「我的」基础中心（分享解析、离线缓存、保险箱与保活） ✅ 2026-12-25
+- 已完成：零 Go 改动，复用既有 12 个回环接口（`vault/master-password`、`share/{settings,parse,save,direct-link,temp-mounts}`、`offline-cache/{pin,sync,delete}`、`mobile/rom-guides`）；扩展 `ApiModels.kt`（`ShareNodeDto.modTime` 对齐 Go RFC3339 字符串、`SaveShareSettingsResponseDto`）与 `RockPanApiClient.kt`（50s 分享超时、310s 离线同步超时）；新增 `ProfileHelpers.kt`、`AndroidKeepAliveHelper.kt`（电池优化白名单与厂商自启动页安全跳转回落）、`ProfileViewModel.kt` 与 `ProfileScreen.kt`（总览状态卡、分享免转存解析/子目录浏览/转存/7 天临时挂载/ToS 风险确认提直链、512 MiB LRU 离线缓存同步与移除、主密码开启/修改/关闭/立即锁定 Sheet、7 大厂商 ROM 保活引导与实时权限检测、外观/动态取色/SAF/双桶缓存清理）；串联 `MainActivity.kt`（`onVaultStatusUpdated`）、`FilesScreen.kt`（非加密文件操作单新增「固定为离线缓存」）与 `RockPanApp.kt`（移除 `ProfileStarterScreen`）；版本维持 `v2.6.7` / `versionCode = 267`
+- 验收：`go build ./... && go vet ./...` 退出码 `0`；`gradle -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease` 零新增 Kotlin 告警通过（38/38 JVM 单测全绿、`lintVitalRelease` / R8 / 资源收缩全绿，产出 `app-debug.apk` `23M` 与 `app-release-unsigned.apk` `3.5M`）
+- 未完成：下一卡进入 Phase 1 收官 **A1-07（平板/折叠屏双栏自适应精修、预测返回手势、R8 规则校验、更新 `CHANGELOG.md` 升版 `v2.7.0` 发布正式 Release）**
+- 坑：① Go `ShareNode.mod_time` 序列化为 RFC3339 字符串而非 Unix `Long`；② `POST /api/share/settings` 仅返回 `{"direct_link_opt_in":...}` 且开启直链强制校验 `confirm_tos_risk=true`；③ Kotlin 2.0 中 `viewModel(...).also { ... }` 会干扰类型参数推断，赋值给外部引用须拆成独立语句

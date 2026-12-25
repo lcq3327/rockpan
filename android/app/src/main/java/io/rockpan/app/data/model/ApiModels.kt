@@ -192,9 +192,12 @@ data class OfflineCacheItemDto(
     val id: String = "",
     @SerialName("account_id") val accountId: String = "",
     @SerialName("vfs_path") val vfsPath: String = "",
+    @SerialName("local_cache_path") val localCachePath: String = "",
     @SerialName("size_bytes") val sizeBytes: Long = 0L,
+    @SerialName("remote_mtime") val remoteMtime: Long = 0L,
     val status: String = "",
     val pinned: Boolean = false,
+    @SerialName("last_accessed_at") val lastAccessedAt: Long = 0L,
     @SerialName("updated_at") val updatedAt: Long = 0L
 )
 
@@ -693,4 +696,175 @@ data class RunMobilePhotoBackupResponseDto(
     val skipped: Int = 0,
     val err: String = "",
     @SerialName("blocked_reason") val blockedReason: String = ""
+)
+
+@Serializable
+data class VaultMasterPasswordRequest(
+    val action: String,
+    @SerialName("current_password") val currentPassword: String = "",
+    @SerialName("new_password") val newPassword: String = ""
+)
+
+@Serializable
+data class DetectedShareDto(
+    val provider: String = "",
+    @SerialName("driver_name") val driverName: String = "",
+    @SerialName("display_name") val displayName: String = "",
+    @SerialName("share_id") val shareId: String = "",
+    @SerialName("clean_url") val cleanUrl: String = "",
+    val passcode: String = "",
+    @SerialName("supports_parse") val supportsParse: Boolean = false,
+    @SerialName("supports_direct_link") val supportsDirectLink: Boolean = false,
+    @SerialName("supports_temp_mount") val supportsTempMount: Boolean = false,
+    @SerialName("supports_save_to_cloud") val supportsSaveToCloud: Boolean = false,
+    val notice: String = ""
+)
+
+@Serializable
+data class ShareNodeDto(
+    val fid: String = "",
+    @SerialName("share_fid_token") val shareFidToken: String = "",
+    val name: String = "",
+    val size: Long = 0L,
+    @SerialName("is_dir") val isDir: Boolean = false,
+    @SerialName("mod_time") val modTime: String = ""
+)
+
+@Serializable
+data class ShareParseRequest(
+    @SerialName("session_id") val sessionId: String = "",
+    @SerialName("raw_text") val rawText: String = "",
+    val passcode: String = "",
+    @SerialName("account_id") val accountId: String = "",
+    @SerialName("parent_fid") val parentFid: String = "",
+    @SerialName("parent_dir") val parentDir: String = "/"
+)
+
+@Serializable
+data class ShareParseResponseDto(
+    val detected: DetectedShareDto? = null,
+    val supported: Boolean = false,
+    @SerialName("session_id") val sessionId: String = "",
+    val title: String = "",
+    val author: String = "",
+    val entries: List<ShareNodeDto> = emptyList()
+)
+
+@Serializable
+data class ShareSaveRequest(
+    @SerialName("session_id") val sessionId: String,
+    @SerialName("account_id") val accountId: String,
+    @SerialName("to_pdir_fid") val toPdirFid: String = "0",
+    val fids: List<String>
+)
+
+@Serializable
+data class ShareSaveResponseDto(
+    val ok: Boolean = false,
+    @SerialName("task_id") val taskId: String = ""
+)
+
+@Serializable
+data class ShareDirectLinkRequest(
+    @SerialName("session_id") val sessionId: String,
+    @SerialName("account_id") val accountId: String,
+    val fid: String
+)
+
+@Serializable
+data class ShareExportBundleDto(
+    val url: String = "",
+    @SerialName("file_name") val fileName: String = "",
+    @SerialName("curl_command") val curlCommand: String = ""
+)
+
+@Serializable
+data class ShareDirectLinkResponseDto(
+    val export: ShareExportBundleDto = ShareExportBundleDto()
+)
+
+@Serializable
+data class TempShareMountDto(
+    val id: String = "",
+    @SerialName("account_id") val accountId: String = "",
+    val provider: String = "",
+    @SerialName("share_id") val shareId: String = "",
+    @SerialName("clean_url") val cleanUrl: String = "",
+    val passcode: String = "",
+    val title: String = "",
+    @SerialName("vfs_path") val vfsPath: String = "",
+    val letter: String = "",
+    @SerialName("created_at") val createdAt: Long = 0L,
+    @SerialName("expires_at") val expiresAt: Long = 0L,
+    val active: Boolean = false
+)
+
+@Serializable
+data class ShareSettingsResponseDto(
+    @SerialName("direct_link_opt_in") val directLinkOptIn: Boolean = false,
+    @SerialName("temp_mounts") val tempMounts: List<TempShareMountDto> = emptyList()
+)
+
+@Serializable
+data class SaveShareSettingsRequest(
+    @SerialName("direct_link_opt_in") val directLinkOptIn: Boolean,
+    @SerialName("confirm_tos_risk") val confirmTosRisk: Boolean
+)
+
+@Serializable
+data class SaveShareSettingsResponseDto(
+    @SerialName("direct_link_opt_in") val directLinkOptIn: Boolean = false
+)
+
+@Serializable
+data class CreateTempShareMountRequest(
+    @SerialName("session_id") val sessionId: String = "",
+    @SerialName("raw_text") val rawText: String = "",
+    val passcode: String = "",
+    @SerialName("account_id") val accountId: String
+)
+
+@Serializable
+data class PinOfflineCacheRequest(
+    @SerialName("account_id") val accountId: String,
+    @SerialName("vfs_path") val vfsPath: String
+)
+
+@Serializable
+data class PinOfflineCacheResponseDto(
+    val item: OfflineCacheItemDto = OfflineCacheItemDto()
+)
+
+@Serializable
+data class SyncOfflineCacheRequest(
+    val id: String = ""
+)
+
+@Serializable
+data class SyncOfflineCacheResponseDto(
+    val synced: Int = 0,
+    val evicted: Int = 0,
+    @SerialName("used_bytes") val usedBytes: Long = 0L
+)
+
+@Serializable
+data class DeleteOfflineCacheResponseDto(
+    val ok: Boolean = false,
+    @SerialName("used_bytes") val usedBytes: Long = 0L
+)
+
+@Serializable
+data class RomGuideDto(
+    @SerialName("vendor_key") val vendorKey: String = "",
+    @SerialName("display_name") val displayName: String = "",
+    val summary: String = "",
+    @SerialName("primary_intent") val primaryIntent: String = "",
+    @SerialName("vendor_component") val vendorComponent: String = "",
+    val steps: List<String> = emptyList()
+)
+
+@Serializable
+data class RomGuidesResponseDto(
+    val matched: RomGuideDto = RomGuideDto(),
+    val guides: List<RomGuideDto> = emptyList()
 )

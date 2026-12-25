@@ -3,6 +3,7 @@ package io.rockpan.app
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.api.RockPanApiException
 import io.rockpan.app.data.model.CreateAccountRequest
+import io.rockpan.app.data.model.CreateTempShareMountRequest
 import io.rockpan.app.data.model.DriveConnectStartRequest
 import io.rockpan.app.data.model.DriveConnectVerifyRequest
 import io.rockpan.app.data.model.MediaPrefsDto
@@ -10,6 +11,10 @@ import io.rockpan.app.data.model.OAuthAppSaveRequest
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
 import io.rockpan.app.data.model.SaveDriveTextRequest
 import io.rockpan.app.data.model.SaveMobilePhotoBackupRequest
+import io.rockpan.app.data.model.ShareDirectLinkRequest
+import io.rockpan.app.data.model.ShareParseRequest
+import io.rockpan.app.data.model.ShareSaveRequest
+import io.rockpan.app.data.model.VaultMasterPasswordRequest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
@@ -326,6 +331,64 @@ class RockPanApiClientTest {
                     """{"uploaded":3,"skipped":45,"err":"","blocked_reason":""}"""
                 )
 
+                "/api/vault/master-password" -> Triple(
+                    200,
+                    "OK",
+                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.6.7"}"""
+                )
+
+                "/api/share/settings" -> if (method == "GET") {
+                    Triple(
+                        200,
+                        "OK",
+                        """{"direct_link_opt_in":false,"temp_mounts":[{"id":"sh-1","account_id":"q1","provider":"Quark","share_id":"abc","title":"资料包","vfs_path":"/share-abc","created_at":1700000000,"expires_at":1700604800,"active":true}]}"""
+                    )
+                } else {
+                    Triple(200, "OK", """{"direct_link_opt_in":true}""")
+                }
+
+                "/api/share/parse" -> Triple(
+                    200,
+                    "OK",
+                    """{"detected":{"provider":"Quark","display_name":"夸克网盘","share_id":"abc","supports_parse":true,"supports_direct_link":true,"supports_temp_mount":true,"supports_save_to_cloud":true},"supported":true,"session_id":"shs-1","title":"演示分享","entries":[{"fid":"f1","name":"video.mp4","size":2048,"is_dir":false,"mod_time":"2026-12-25T10:00:00Z"}]}"""
+                )
+
+                "/api/share/save" -> Triple(200, "OK", """{"ok":true,"task_id":"st-1"}""")
+
+                "/api/share/direct-link" -> Triple(
+                    200,
+                    "OK",
+                    """{"export":{"url":"https://dl.example.com/video.mp4","file_name":"video.mp4","curl_command":"curl ..."}}"""
+                )
+
+                "/api/share/temp-mounts" -> Triple(
+                    200,
+                    "OK",
+                    """{"id":"sh-2","account_id":"q1","provider":"Quark","share_id":"abc","title":"演示分享","vfs_path":"/share-abc-2","created_at":1700000000,"expires_at":1700604800}"""
+                )
+
+                "/api/share/temp-mounts/sh-1" -> Triple(200, "OK", """{"ok":true}""")
+
+                "/api/offline-cache/pin" -> Triple(
+                    200,
+                    "OK",
+                    """{"item":{"id":"oc-1","account_id":"d1","vfs_path":"/docs/a.pdf","size_bytes":1024,"status":"pending","pinned":true}}"""
+                )
+
+                "/api/offline-cache/sync" -> Triple(
+                    200,
+                    "OK",
+                    """{"synced":1,"evicted":0,"used_bytes":1024}"""
+                )
+
+                "/api/offline-cache/oc-1" -> Triple(200, "OK", """{"ok":true,"used_bytes":0}""")
+
+                "/api/mobile/rom-guides" -> Triple(
+                    200,
+                    "OK",
+                    """{"matched":{"vendor_key":"xiaomi","display_name":"小米 / Redmi","summary":"无限制","steps":["step 1"]},"guides":[{"vendor_key":"xiaomi","display_name":"小米 / Redmi","summary":"无限制","steps":["step 1"]}]}"""
+                )
+
                 "/api/locked" -> Triple(
                     423,
                     "Locked",
@@ -614,5 +677,44 @@ class RockPanApiClientTest {
         val runRes = cli.runMobilePhotoBackup(listOf("/storage/emulated/0/DCIM/Camera"))
         assertEquals(3, runRes.uploaded)
         assertEquals(45, runRes.skipped)
+    }
+
+    @Test
+    fun `decodes profile share offline cache vault password and rom guide endpoints`() = runBlocking {
+        val cli = RockPanApiClient(baseUrl = baseUrl, apiToken = testToken)
+
+        val vp = cli.updateVaultMasterPassword(
+            VaultMasterPasswordRequest(action = "enable", newPassword = "password123")
+        )
+        assertTrue(vp.hasMasterPassword)
+
+        val shareSettings = cli.getShareSettings()
+        assertEquals(1, shareSettings.tempMounts.size)
+        assertTrue(cli.saveShareSettings(directLinkOptIn = true, confirmTosRisk = true).directLinkOptIn)
+
+        val parsed = cli.parseShareLink(ShareParseRequest(rawText = "https://pan.quark.cn/s/abc"))
+        assertTrue(parsed.supported)
+        assertEquals("shs-1", parsed.sessionId)
+        assertEquals("video.mp4", parsed.entries.first().name)
+
+        val saved = cli.saveShareToCloud(ShareSaveRequest("shs-1", "q1", fids = listOf("f1")))
+        assertTrue(saved.ok)
+
+        val dl = cli.getShareDirectLink(ShareDirectLinkRequest("shs-1", "q1", "f1"))
+        assertEquals("https://dl.example.com/video.mp4", dl.export.url)
+
+        val createdMount = cli.createTempShareMount(CreateTempShareMountRequest(sessionId = "shs-1", accountId = "q1"))
+        assertEquals("sh-2", createdMount.id)
+        cli.deleteTempShareMount("sh-1")
+
+        val pinned = cli.pinOfflineCache("d1", "/docs/a.pdf")
+        assertEquals("oc-1", pinned.item.id)
+        assertEquals(1, cli.syncOfflineCache("oc-1").synced)
+        assertEquals(0L, cli.deleteOfflineCache("oc-1").usedBytes)
+        assertEquals("$baseUrl/api/offline-cache/oc-1/file", cli.buildOfflineCacheFileUrl("oc-1"))
+
+        val guides = cli.getRomGuides("Xiaomi", "Redmi")
+        assertEquals("xiaomi", guides.matched.vendorKey)
+        assertEquals(1, guides.guides.size)
     }
 }

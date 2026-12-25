@@ -125,6 +125,10 @@ class MainActivity : ComponentActivity() {
                         val cli = activeApiClient ?: return@RockPanApp
                         bootState.value = CoreBootState.Ready(cli, unlockedStatus)
                     },
+                    onVaultStatusUpdated = { updatedStatus ->
+                        val cli = activeApiClient ?: return@RockPanApp
+                        bootState.value = CoreBootState.Ready(cli, updatedStatus)
+                    },
                     onVaultLocked = {
                         val cli = activeApiClient ?: return@RockPanApp
                         lifecycleScope.launch {

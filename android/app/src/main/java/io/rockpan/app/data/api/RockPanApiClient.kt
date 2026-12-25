@@ -3,6 +3,8 @@ package io.rockpan.app.data.api
 import io.rockpan.app.data.model.ApiErrorBody
 import io.rockpan.app.data.model.CreateAccountRequest
 import io.rockpan.app.data.model.CreateAccountResponseDto
+import io.rockpan.app.data.model.CreateTempShareMountRequest
+import io.rockpan.app.data.model.DeleteOfflineCacheResponseDto
 import io.rockpan.app.data.model.DriveConnectCatalogResponseDto
 import io.rockpan.app.data.model.DriveConnectSessionDto
 import io.rockpan.app.data.model.DriveConnectStartRequest
@@ -25,23 +27,39 @@ import io.rockpan.app.data.model.OAuthAppMutationResponseDto
 import io.rockpan.app.data.model.OAuthAppSaveRequest
 import io.rockpan.app.data.model.OAuthAppsListResponseDto
 import io.rockpan.app.data.model.OfflineCacheListResponseDto
+import io.rockpan.app.data.model.PinOfflineCacheRequest
+import io.rockpan.app.data.model.PinOfflineCacheResponseDto
 import io.rockpan.app.data.model.PreflightResponseDto
 import io.rockpan.app.data.model.ProbesSummaryResponseDto
 import io.rockpan.app.data.model.ProxyDetectResponseDto
 import io.rockpan.app.data.model.QuickAccessResponseDto
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
+import io.rockpan.app.data.model.RomGuidesResponseDto
 import io.rockpan.app.data.model.RunMobilePhotoBackupRequest
 import io.rockpan.app.data.model.RunMobilePhotoBackupResponseDto
 import io.rockpan.app.data.model.SaveDriveTextRequest
 import io.rockpan.app.data.model.SaveDriveTextResponseDto
 import io.rockpan.app.data.model.SaveMediaProgressRequest
 import io.rockpan.app.data.model.SaveMobilePhotoBackupRequest
+import io.rockpan.app.data.model.SaveShareSettingsRequest
+import io.rockpan.app.data.model.SaveShareSettingsResponseDto
 import io.rockpan.app.data.model.SearchResponseDto
 import io.rockpan.app.data.model.SetXferNetworkPolicyRequest
 import io.rockpan.app.data.model.SetXferRateLimitsRequest
 import io.rockpan.app.data.model.SetXferTaskLimitRequest
+import io.rockpan.app.data.model.ShareDirectLinkRequest
+import io.rockpan.app.data.model.ShareDirectLinkResponseDto
+import io.rockpan.app.data.model.ShareParseRequest
+import io.rockpan.app.data.model.ShareParseResponseDto
+import io.rockpan.app.data.model.ShareSaveRequest
+import io.rockpan.app.data.model.ShareSaveResponseDto
+import io.rockpan.app.data.model.ShareSettingsResponseDto
+import io.rockpan.app.data.model.SyncOfflineCacheRequest
+import io.rockpan.app.data.model.SyncOfflineCacheResponseDto
+import io.rockpan.app.data.model.TempShareMountDto
 import io.rockpan.app.data.model.ValidatePresetDirRequest
 import io.rockpan.app.data.model.ValidatePresetDirResponseDto
+import io.rockpan.app.data.model.VaultMasterPasswordRequest
 import io.rockpan.app.data.model.VaultStatusDto
 import io.rockpan.app.data.model.VaultUnlockRequest
 import io.rockpan.app.data.model.VfsCopyRequest
@@ -263,6 +281,107 @@ class RockPanApiClient(
 
     suspend fun listOfflineCache(): OfflineCacheListResponseDto {
         val body = getJson("/api/offline-cache")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun pinOfflineCache(accountId: String, vfsPath: String): PinOfflineCacheResponseDto {
+        val payload = json.encodeToString(PinOfflineCacheRequest(accountId = accountId, vfsPath = vfsPath))
+        val body = postJson("/api/offline-cache/pin", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun syncOfflineCache(itemId: String? = null): SyncOfflineCacheResponseDto {
+        // Go 端 handleSyncOfflineCache 同步超时为 5 分钟，派生 310s 客户端
+        val syncClient = metadataHttpClient.newBuilder()
+            .readTimeout(310, TimeUnit.SECONDS)
+            .callTimeout(310, TimeUnit.SECONDS)
+            .build()
+        val payload = json.encodeToString(SyncOfflineCacheRequest(id = itemId.orEmpty()))
+        val body = executeJson("POST", "/api/offline-cache/sync", payload, syncClient)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun deleteOfflineCache(itemId: String): DeleteOfflineCacheResponseDto {
+        val body = deleteJson("/api/offline-cache/${encodePathSegment(itemId)}")
+        return json.decodeFromString(body)
+    }
+
+    fun buildOfflineCacheFileUrl(itemId: String): String {
+        return "$normalizedBaseUrl/api/offline-cache/${encodePathSegment(itemId)}/file"
+    }
+
+    suspend fun updateVaultMasterPassword(req: VaultMasterPasswordRequest): VaultStatusDto {
+        val payload = json.encodeToString(req)
+        val body = postJson("/api/vault/master-password", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getShareSettings(): ShareSettingsResponseDto {
+        val body = getJson("/api/share/settings")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun saveShareSettings(
+        directLinkOptIn: Boolean,
+        confirmTosRisk: Boolean
+    ): SaveShareSettingsResponseDto {
+        val payload = json.encodeToString(
+            SaveShareSettingsRequest(
+                directLinkOptIn = directLinkOptIn,
+                confirmTosRisk = confirmTosRisk
+            )
+        )
+        val body = postJson("/api/share/settings", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun parseShareLink(req: ShareParseRequest): ShareParseResponseDto {
+        val shareClient = metadataHttpClient.newBuilder()
+            .readTimeout(50, TimeUnit.SECONDS)
+            .callTimeout(50, TimeUnit.SECONDS)
+            .build()
+        val payload = json.encodeToString(req)
+        val body = executeJson("POST", "/api/share/parse", payload, shareClient)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun saveShareToCloud(req: ShareSaveRequest): ShareSaveResponseDto {
+        val shareClient = metadataHttpClient.newBuilder()
+            .readTimeout(50, TimeUnit.SECONDS)
+            .callTimeout(50, TimeUnit.SECONDS)
+            .build()
+        val payload = json.encodeToString(req)
+        val body = executeJson("POST", "/api/share/save", payload, shareClient)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getShareDirectLink(req: ShareDirectLinkRequest): ShareDirectLinkResponseDto {
+        val shareClient = metadataHttpClient.newBuilder()
+            .readTimeout(50, TimeUnit.SECONDS)
+            .callTimeout(50, TimeUnit.SECONDS)
+            .build()
+        val payload = json.encodeToString(req)
+        val body = executeJson("POST", "/api/share/direct-link", payload, shareClient)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun createTempShareMount(req: CreateTempShareMountRequest): TempShareMountDto {
+        val shareClient = metadataHttpClient.newBuilder()
+            .readTimeout(50, TimeUnit.SECONDS)
+            .callTimeout(50, TimeUnit.SECONDS)
+            .build()
+        val payload = json.encodeToString(req)
+        val body = executeJson("POST", "/api/share/temp-mounts", payload, shareClient)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun deleteTempShareMount(id: String) {
+        deleteJson("/api/share/temp-mounts/${encodePathSegment(id)}")
+    }
+
+    suspend fun getRomGuides(manufacturer: String, brand: String): RomGuidesResponseDto {
+        val qs = "manufacturer=${encodeQueryValue(manufacturer)}&brand=${encodeQueryValue(brand)}"
+        val body = getJson("/api/mobile/rom-guides?$qs")
         return json.decodeFromString(body)
     }
 

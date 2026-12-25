@@ -58,6 +58,7 @@ import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.OfflinePin
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SelectAll
@@ -141,6 +142,7 @@ fun FilesScreen(
     searchViewModel: GlobalSearchViewModel,
     onOpenSystemFiles: () -> Unit,
     onOpenAddDrive: () -> Unit = {},
+    onPinOfflineCache: (driveId: String, entry: DriveFileEntryDto) -> Unit = { _, _ -> },
     onOpenPreview: (driveId: String, entry: DriveFileEntryDto, allEntries: List<DriveFileEntryDto>) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
@@ -702,6 +704,14 @@ fun FilesScreen(
             onDownload = {
                 viewModel.showActionSheet(null)
                 viewModel.downloadEntries(context, listOf(actionEntry))
+            },
+            canPinOffline = !actionEntry.isDir && !actionEntry.inCryptScope && filesState.currentDriveId != null,
+            onPinOffline = {
+                viewModel.showActionSheet(null)
+                val driveId = filesState.currentDriveId
+                if (driveId != null) {
+                    onPinOfflineCache(driveId, actionEntry)
+                }
             },
             onToggleFavorite = {
                 viewModel.showActionSheet(null)
@@ -1438,6 +1448,8 @@ private fun EntryActionSheet(
     onPreview: () -> Unit,
     onOpenExternal: () -> Unit,
     onDownload: () -> Unit,
+    canPinOffline: Boolean,
+    onPinOffline: () -> Unit,
     onToggleFavorite: () -> Unit,
     onRename: () -> Unit,
     onMove: () -> Unit,
@@ -1479,6 +1491,14 @@ private fun EntryActionSheet(
                     leadingContent = { Icon(Icons.Outlined.Download, contentDescription = null) },
                     modifier = Modifier.clickable(onClick = onDownload)
                 )
+                if (canPinOffline) {
+                    ListItem(
+                        headlineContent = { Text("固定为离线缓存") },
+                        supportingContent = { Text("非加密文件可同步至本机离线查阅") },
+                        leadingContent = { Icon(Icons.Outlined.OfflinePin, contentDescription = null) },
+                        modifier = Modifier.clickable(onClick = onPinOffline)
+                    )
+                }
             }
             ListItem(
                 headlineContent = { Text(if (isFavorite) "取消收藏" else "加入收藏") },

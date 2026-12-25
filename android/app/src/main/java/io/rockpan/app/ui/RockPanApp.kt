@@ -1,34 +1,25 @@
 package io.rockpan.app.ui
 
 import android.net.Uri
-import android.os.Build
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.SwapVert
-import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Person
@@ -37,28 +28,18 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -72,17 +53,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.cache.ThumbnailCacheManager
 import io.rockpan.app.data.model.DriveFileEntryDto
-import io.rockpan.app.data.model.PreflightResponseDto
 import io.rockpan.app.data.model.VaultStatusDto
 import io.rockpan.app.data.prefs.AppPreferences
 import io.rockpan.app.data.prefs.ThemeMode
@@ -104,10 +82,11 @@ import io.rockpan.app.ui.screens.preview.ImageLightboxScreen
 import io.rockpan.app.ui.screens.preview.PreviewKind
 import io.rockpan.app.ui.screens.preview.VideoPlayerScreen
 import io.rockpan.app.ui.screens.preview.classifyPreviewKind
+import io.rockpan.app.ui.screens.profile.ProfileScreen
+import io.rockpan.app.ui.screens.profile.ProfileSubPage
+import io.rockpan.app.ui.screens.profile.ProfileViewModel
 import io.rockpan.app.ui.screens.transfers.TransfersScreen
 import io.rockpan.app.ui.screens.transfers.TransfersViewModel
-import io.rockpan.app.ui.theme.TabularNumberStyle
-import io.rockpan.app.utils.formatByteSize
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
@@ -168,6 +147,7 @@ fun RockPanApp(
     thumbnailCacheManager: ThumbnailCacheManager,
     onRetryBoot: () -> Unit,
     onVaultUnlocked: (VaultStatusDto) -> Unit,
+    onVaultStatusUpdated: (VaultStatusDto) -> Unit = {},
     onVaultLocked: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
@@ -238,6 +218,7 @@ fun RockPanApp(
                     appPreferences = appPreferences,
                     thumbnailCacheManager = thumbnailCacheManager,
                     onVaultLocked = onVaultLocked,
+                    onVaultStatusUpdated = onVaultStatusUpdated,
                     onThemeModeChange = onThemeModeChange,
                     onDynamicColorChange = onDynamicColorChange,
                     onOpenSystemFiles = onOpenSystemFiles,
@@ -260,6 +241,7 @@ private fun RockPanReadyShell(
     appPreferences: AppPreferences,
     thumbnailCacheManager: ThumbnailCacheManager,
     onVaultLocked: () -> Unit,
+    onVaultStatusUpdated: (VaultStatusDto) -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
     onOpenSystemFiles: () -> Unit,
@@ -275,10 +257,12 @@ private fun RockPanReadyShell(
     var activeOverlay by remember { mutableStateOf<ActivePreviewOverlay?>(null) }
     var showAddDriveWizard by remember { mutableStateOf(false) }
     var audioControllerRef by remember { mutableStateOf<AudioPlayerController?>(null) }
+    var profileViewModelRef by remember { mutableStateOf<ProfileViewModel?>(null) }
 
     val handleVaultLocked: () -> Unit = remember(thumbnailCacheManager, onVaultLocked) {
         {
             audioControllerRef?.stopAndClear()
+            profileViewModelRef?.resetOnLock()
             activeOverlay = null
             showAddDriveWizard = false
             thumbnailCacheManager.clearCryptCache()
@@ -332,10 +316,21 @@ private fun RockPanReadyShell(
             onQueueChanged = { homeViewModel.loadDashboard(isRefresh = true) }
         )
     )
+    val profileViewModel: ProfileViewModel = viewModel(
+        key = "profile_${apiClient.normalizedBaseUrl}",
+        factory = ProfileViewModel.factory(
+            apiClient = apiClient,
+            onVaultLocked = handleVaultLocked,
+            onVaultStatusUpdated = onVaultStatusUpdated,
+            onDrivesMutated = { homeViewModel.loadDashboard(isRefresh = true) }
+        )
+    )
+    profileViewModelRef = profileViewModel
     val homeState by homeViewModel.state.collectAsState()
     val filesState by filesViewModel.state.collectAsState()
     val searchState by searchViewModel.state.collectAsState()
     val transfersState by transfersViewModel.state.collectAsState()
+    val profileState by profileViewModel.state.collectAsState()
 
     val showHint: (String) -> Unit = { msg ->
         scope.launch {
@@ -365,6 +360,12 @@ private fun RockPanReadyShell(
         val msg = transfersState.feedbackMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         transfersViewModel.consumeFeedback()
+    }
+
+    LaunchedEffect(profileState.feedbackMessage) {
+        val msg = profileState.feedbackMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        profileViewModel.consumeFeedback()
     }
 
     val useRail = widthSizeClass != WindowWidthSizeClass.Compact
@@ -415,6 +416,11 @@ private fun RockPanReadyShell(
                 searchViewModel = searchViewModel,
                 onOpenSystemFiles = onOpenSystemFiles,
                 onOpenAddDrive = { showAddDriveWizard = true },
+                onPinOfflineCache = { driveId, entry ->
+                    val targetAccount = entry.sourceDriveId.ifBlank { driveId }
+                    val targetRelPath = entry.sourcePath.ifBlank { entry.path }
+                    profileViewModel.pinOfflineCacheFile(targetAccount, targetRelPath)
+                },
                 onOpenPreview = { driveId, entry, allEntries ->
                     when (val kind = classifyPreviewKind(entry.name, entry.category)) {
                         PreviewKind.IMAGE -> {
@@ -467,21 +473,31 @@ private fun RockPanReadyShell(
                 modifier = contentModifier
             )
 
-            AppTab.PROFILE -> ProfileStarterScreen(
+            AppTab.PROFILE -> ProfileScreen(
+                state = profileState,
                 vaultStatus = vaultStatus,
                 preflight = homeState.preflight,
+                drives = homeState.drives,
                 uiPrefs = uiPrefs,
                 plainCacheBytes = cacheSizes.first,
                 cryptCacheBytes = cacheSizes.second,
+                viewModel = profileViewModel,
                 onThemeModeChange = onThemeModeChange,
                 onDynamicColorChange = onDynamicColorChange,
                 onOpenSystemFiles = onOpenSystemFiles,
+                onOpenTempShareDrive = { shareDriveId ->
+                    profileViewModel.openSubPage(ProfileSubPage.NONE)
+                    filesViewModel.setSearchOpen(false)
+                    filesViewModel.openDirectory(shareDriveId, "/")
+                    activeTab = AppTab.FILES
+                },
                 onClearAllCache = {
                     thumbnailCacheManager.clearAllCaches()
                     cacheSizes = thumbnailCacheManager.cacheSizeBytes()
-                    showHint("已清空全部缩略图缓存")
+                    showHint("已清空全部缩略图与临时预览缓存")
                 },
                 onLockVault = lockNow,
+                onShowHint = showHint,
                 modifier = contentModifier
             )
         }
@@ -507,6 +523,10 @@ private fun RockPanReadyShell(
                     when (activeTab) {
                         AppTab.FILES -> filesViewModel.refresh()
                         AppTab.TRANSFERS -> transfersViewModel.refreshAll(isRefresh = true)
+                        AppTab.PROFILE -> {
+                            cacheSizes = thumbnailCacheManager.cacheSizeBytes()
+                            profileViewModel.refreshOverview()
+                        }
                         else -> homeViewModel.loadDashboard(isRefresh = true)
                     }
                 }) {
@@ -694,145 +714,6 @@ private fun RockPanReadyShell(
                 },
                 onVaultLocked = handleVaultLocked
             )
-        }
-    }
-}
-
-@Composable
-private fun ProfileStarterScreen(
-    vaultStatus: VaultStatusDto,
-    preflight: PreflightResponseDto?,
-    uiPrefs: UiPreferences,
-    plainCacheBytes: Long,
-    cryptCacheBytes: Long,
-    onThemeModeChange: (ThemeMode) -> Unit,
-    onDynamicColorChange: (Boolean) -> Unit,
-    onOpenSystemFiles: () -> Unit,
-    onClearAllCache: () -> Unit,
-    onLockVault: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        item {
-            Card(
-                shape = MaterialTheme.shapes.large,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("外观与主题", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(12.dp))
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        val options = listOf(
-                            ThemeMode.SYSTEM to "跟随系统",
-                            ThemeMode.LIGHT to "浅色",
-                            ThemeMode.DARK to "深色"
-                        )
-                        options.forEachIndexed { index, (mode, label) ->
-                            SegmentedButton(
-                                shape = SegmentedButtonDefaults.itemShape(
-                                    index = index,
-                                    count = options.size
-                                ),
-                                onClick = { onThemeModeChange(mode) },
-                                selected = uiPrefs.themeMode == mode
-                            ) {
-                                Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("动态取色（Android 12+）", style = MaterialTheme.typography.bodyLarge)
-                                Text(
-                                    "关闭时默认使用 RockPan 品牌蓝",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = uiPrefs.dynamicColorEnabled,
-                                onCheckedChange = onDynamicColorChange
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Card(
-                shape = MaterialTheme.shapes.large,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column {
-                    ListItem(
-                        headlineContent = { Text("系统文件挂载（SAF）") },
-                        supportingContent = { Text("打开系统文件管理器直接读写网盘") },
-                        leadingContent = { Icon(Icons.Outlined.FolderOpen, contentDescription = null) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
-                        OutlinedButton(onClick = onOpenSystemFiles) {
-                            Text("打开系统文件")
-                        }
-                    }
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("缩略图私有缓存") },
-                        supportingContent = {
-                            Text(
-                                "普通 ${formatByteSize(plainCacheBytes)} · 加密区 ${formatByteSize(cryptCacheBytes)}",
-                                style = MaterialTheme.typography.bodyMedium.merge(TabularNumberStyle)
-                            )
-                        },
-                        leadingContent = { Icon(Icons.Outlined.CleaningServices, contentDescription = null) }
-                    )
-                    Row(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
-                        OutlinedButton(onClick = onClearAllCache) {
-                            Text("清空全部缓存")
-                        }
-                    }
-                    if (vaultStatus.hasMasterPassword) {
-                        HorizontalDivider()
-                        ListItem(
-                            headlineContent = { Text("锁定保险箱") },
-                            supportingContent = { Text("锁定时将自动清空加密区缩略图缓存") },
-                            leadingContent = { Icon(Icons.Outlined.Lock, contentDescription = null) }
-                        )
-                        Row(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
-                            Button(onClick = onLockVault) {
-                                Text("立即锁定")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                val ver = preflight?.appVersion?.takeIf { it.isNotBlank() } ?: vaultStatus.appVersion.ifBlank { "dev" }
-                Text(
-                    text = "RockPan 纯原生 Compose ($ver) · Go JNI 内核",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
         }
     }
 }
