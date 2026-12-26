@@ -643,6 +643,10 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleGetMediaProgress(w, r)
 	case path == "/api/media/progress" && r.Method == http.MethodPost:
 		s.handleSaveMediaProgress(w, r)
+	case path == "/api/media/progress/recent" && r.Method == http.MethodGet:
+		s.handleGetRecentMediaProgress(w, r)
+	case path == "/api/tools/qr-png" && r.Method == http.MethodGet:
+		s.handleToolsQRPNG(w, r)
 	case path == "/api/dedupe/scans" && r.Method == http.MethodPost:
 		s.handleStartDedupeScan(w, r)
 	case path == "/api/dedupe/scans/latest" && r.Method == http.MethodGet:

@@ -1234,7 +1234,11 @@ func buildReadmeTxt(version, platformSlug string, binaries []string) string {
 		quickLines = append(quickLines, "- 命令行辅助工具：运行 rockpan-cli --help 查看加密建号与诊断子命令。")
 	}
 	if hasAPK {
-		quickLines = append(quickLines, "- Android 客户端：在手机上安装归档内 APK 文件，启用系统“文件”应用中的 RockPan SAF 文档提供程序。")
+		if strings.Contains(strings.ToLower(platformSlug), "android-tv") {
+			quickLines = append(quickLines, "- Android TV 客户端：在电视或盒子上安装归档内 APK，使用遥控器通过大屏扫码或局域网导入 .rpbak 登录网盘看片。")
+		} else {
+			quickLines = append(quickLines, "- Android 客户端：在手机上安装归档内 APK 文件，启用系统“文件”应用中的 RockPan SAF 文档提供程序。")
+		}
 	}
 	if len(quickLines) == 0 {
 		quickLines = append(quickLines, "- 请运行归档内的可执行程序启动 RockPan。")
@@ -1334,6 +1338,18 @@ func ValidateRepoReleaseVersion(repoRoot, version string) error {
 					}
 				}
 			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	tvGradlePath := filepath.Join(repoRoot, "android", "tv", "build.gradle.kts")
+	if raw, err := os.ReadFile(tvGradlePath); err == nil {
+		m := reAndroidVerName.FindStringSubmatch(string(raw))
+		if len(m) < 2 {
+			return fmt.Errorf("无法在 %s 中解析 Android TV versionName", tvGradlePath)
+		}
+		if "v"+strings.TrimSpace(m[1]) != v {
+			return fmt.Errorf("Android TV 版本号 (%s) 与待发布标签 (%s) 不一致，请先同步更新 %s", m[1], v, tvGradlePath)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err

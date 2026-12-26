@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "RockPanAndroid"
-include(":app")
+include(":core", ":app", ":tv")

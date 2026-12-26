@@ -29,6 +29,7 @@ import (
 	"github.com/lcq3327/rockpan/core/guard"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vfs"
+	qrcode "github.com/skip2/go-qrcode"
 )
 
 const (
@@ -519,6 +520,118 @@ func (s *Server) handleGetMediaProgress(w http.ResponseWriter, r *http.Request) 
 		"duration_sec": 0,
 		"updated_at":   0,
 	})
+}
+
+// RecentMediaProgressItemDTO 描述「继续观看」列表中的单条未加密播放进度记录。
+type RecentMediaProgressItemDTO struct {
+	DriveID     string  `json:"drive_id"`
+	DriveLabel  string  `json:"drive_label"`
+	Path        string  `json:"path"`
+	FileName    string  `json:"file_name"`
+	PositionSec float64 `json:"position_sec"`
+	DurationSec float64 `json:"duration_sec"`
+	UpdatedAt   int64   `json:"updated_at"`
+}
+
+func (s *Server) isDriveRelPathEncryptedLocal(ctx context.Context, driveID, relPath string) bool {
+	if s.cfg.VFS == nil {
+		return false
+	}
+	cleanRel := normalizeBrowserVFSPath(relPath)
+	for _, b := range s.cfg.VFS.ListMounts() {
+		if b.Mount.AccountID == driveID || b.Mount.ID == driveID {
+			fullVFS := joinDriveVFSPath(b.Mount.VFSPath, cleanRel)
+			if s.cfg.VFS.IsEncryptedPath(fullVFS) || s.isPathCryptConfiguredInStore(ctx, fullVFS) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) handleGetRecentMediaProgress(w http.ResponseWriter, r *http.Request) {
+	limit := 20
+	if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
+		if parsed, err := strconv.Atoi(rawLim); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	if limit > 50 {
+		limit = 50
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	s.mediaProgressMu.Lock()
+	items, err := s.loadMediaResumeListLocked(ctx)
+	s.mediaProgressMu.Unlock()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	metaMap := s.buildQuickAccessDriveMetaMap(ctx)
+	out := make([]RecentMediaProgressItemDTO, 0, min(limit, len(items)))
+	for _, it := range items {
+		dm, ok := metaMap[it.DriveID]
+		if !ok {
+			continue
+		}
+		if it.PositionSec < 3 {
+			continue
+		}
+		if s.isDriveRelPathEncryptedLocal(ctx, it.DriveID, it.Path) {
+			continue
+		}
+		cleanPath := normalizeBrowserVFSPath(it.Path)
+		label := strings.TrimSpace(dm.Name)
+		if label == "" {
+			label = strings.TrimSpace(dm.Title)
+		}
+		if label == "" {
+			label = it.DriveID
+		}
+		out = append(out, RecentMediaProgressItemDTO{
+			DriveID:     it.DriveID,
+			DriveLabel:  label,
+			Path:        cleanPath,
+			FileName:    stdpath.Base(cleanPath),
+			PositionSec: it.PositionSec,
+			DurationSec: it.DurationSec,
+			UpdatedAt:   it.UpdatedAt,
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"items": out,
+	})
+}
+
+func (s *Server) handleToolsQRPNG(w http.ResponseWriter, r *http.Request) {
+	text := strings.TrimSpace(r.URL.Query().Get("text"))
+	if text == "" {
+		writeJSONError(w, http.StatusBadRequest, "text 参数不能为空")
+		return
+	}
+	if len(text) > 512 {
+		writeJSONError(w, http.StatusBadRequest, "text 参数过长（上限 512 字节）")
+		return
+	}
+	pngBytes, err := qrcode.Encode(text, qrcode.Medium, 320)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "生成二维码失败: "+err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(pngBytes)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pngBytes)
 }
 
 func (s *Server) handleSaveMediaProgress(w http.ResponseWriter, r *http.Request) {

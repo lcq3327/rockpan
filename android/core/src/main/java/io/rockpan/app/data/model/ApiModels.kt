@@ -891,3 +891,20 @@ data class MigrationImportSummaryDto(
     @SerialName("accounts_skipped") val accountsSkipped: Int = 0,
     @SerialName("mounts_restored") val mountsRestored: Int = 0
 )
+
+@Serializable
+data class RecentMediaProgressItemDto(
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("drive_label") val driveLabel: String = "",
+    val path: String = "",
+    @SerialName("file_name") val fileName: String = "",
+    @SerialName("position_sec") val positionSec: Double = 0.0,
+    @SerialName("duration_sec") val durationSec: Double = 0.0,
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class RecentMediaProgressResponseDto(
+    val ok: Boolean = false,
+    val items: List<RecentMediaProgressItemDto> = emptyList()
+)

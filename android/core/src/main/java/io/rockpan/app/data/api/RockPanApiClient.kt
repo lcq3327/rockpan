@@ -23,6 +23,7 @@ import io.rockpan.app.data.model.ListMountsResponseDto
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.MediaProgressDto
 import io.rockpan.app.data.model.MigrationImportSummaryDto
+import io.rockpan.app.data.model.RecentMediaProgressResponseDto
 import io.rockpan.app.data.model.MobilePhotoBackupResponseDto
 import io.rockpan.app.data.model.OAuthAppMutationResponseDto
 import io.rockpan.app.data.model.OAuthAppSaveRequest
@@ -429,6 +430,36 @@ class RockPanApiClient(
         val qs = "drive_id=${encodeQueryValue(driveId)}&path=${encodeQueryValue(relPath)}"
         val body = getJson("/api/media/progress?$qs")
         return json.decodeFromString(body)
+    }
+
+    suspend fun getRecentMediaProgress(limit: Int = 20): RecentMediaProgressResponseDto {
+        val safeLim = limit.coerceIn(1, 50)
+        val body = getJson("/api/media/progress/recent?limit=$safeLim")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun fetchQrPngBytes(text: String): ByteArray = withContext(Dispatchers.IO) {
+        val clean = text.trim()
+        require(clean.isNotEmpty() && clean.toByteArray(Charsets.UTF_8).size <= 512) {
+            "二维码文本长度须在 1~512 字节之间"
+        }
+        val req = Request.Builder()
+            .url(resolveUrl("/api/tools/qr-png?text=${encodeQueryValue(clean)}"))
+            .get()
+            .build()
+        metadataHttpClient.newCall(req).execute().use { resp ->
+            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            if (!resp.isSuccessful) {
+                throw parseApiFailure(resp.code, bytes.toString(Charsets.UTF_8))
+            }
+            require(bytes.size <= 512 * 1024) { "二维码图片超过大小上限" }
+            bytes
+        }
+    }
+
+    suspend fun deleteAccount(accountId: String) {
+        val encId = encodePathSegment(accountId.trim())
+        deleteJson("/api/accounts/$encId")
     }
 
     suspend fun saveMediaProgress(

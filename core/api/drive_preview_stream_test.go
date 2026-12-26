@@ -285,3 +285,108 @@ func TestDriveStreamURLSignAndClassification(t *testing.T) {
 		t.Fatalf("越界路径期望 400，实际=%d", dotResp.StatusCode)
 	}
 }
+
+func TestRecentMediaProgressAndQRPngEndpoints(t *testing.T) {
+	ctx := context.Background()
+	srv, _, fakeDrv, driveID := newPreviewStreamTestEnv(t, true)
+
+	// 写入两部模拟视频并挂载以检验加密范围过滤
+	_ = fakeDrv.Put(ctx, "/", "ep1.mp4", bytes.NewReader([]byte("ep1")), 3, time.Now())
+	_ = fakeDrv.Put(ctx, "/", "ep2.mp4", bytes.NewReader([]byte("ep2")), 3, time.Now())
+	if err := srv.cfg.VFS.Mount(store.Mount{
+		ID:        "mnt-preview-1",
+		AccountID: driveID,
+		VFSPath:   "/preview",
+		Profile:   vfs.ProfileStream,
+	}, fakeDrv); err != nil {
+		t.Fatal(err)
+	}
+
+	saveProgress := func(path string, pos, dur float64) {
+		body, _ := json.Marshal(map[string]any{
+			"drive_id":     driveID,
+			"path":         path,
+			"position_sec": pos,
+			"duration_sec": dur,
+		})
+		req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/media/progress", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("save progress (%s) 期望 200，实际=%d", path, resp.StatusCode)
+		}
+	}
+
+	saveProgress("/ep1.mp4", 42.5, 600)
+	time.Sleep(5 * time.Millisecond)
+	saveProgress("/ep2.mp4", 120, 1200)
+
+	// 正常读取 + limit=1
+	r1, raw1 := doAuthedTestRequest(t, srv, http.MethodGet, "/api/media/progress/recent?limit=1")
+	if r1.StatusCode != http.StatusOK {
+		t.Fatalf("recent progress 期望 200，实际=%d %s", r1.StatusCode, string(raw1))
+	}
+	var dto struct {
+		OK    bool                         `json:"ok"`
+		Items []RecentMediaProgressItemDTO `json:"items"`
+	}
+	if err := json.Unmarshal(raw1, &dto); err != nil {
+		t.Fatal(err)
+	}
+	if !dto.OK || len(dto.Items) != 1 || dto.Items[0].FileName != "ep2.mp4" || dto.Items[0].DriveLabel == "" {
+		t.Fatalf("recent progress(limit=1) 异常: %+v", dto)
+	}
+
+	// 将挂载替换为一个加密作用域覆盖 /ep2.mp4 的 CryptDriver，验证加密记录被过滤
+	salt, _ := vfs.GenerateCryptSalt()
+	cd, err := vfs.NewCryptDriver(fakeDrv, vfs.CryptOptions{
+		Passphrase:   "unit-test-pass",
+		Salt:         salt,
+		EncryptNames: false,
+		ScopePrefix:  "/",
+		KDF:          vfs.CryptKDFParams{Time: 1, MemoryKiB: 8 * 1024, Threads: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.cfg.VFS.Mount(store.Mount{
+		ID:        "mnt-preview-1",
+		AccountID: driveID,
+		VFSPath:   "/preview",
+		Profile:   vfs.ProfileStream,
+	}, cd); err != nil {
+		t.Fatal(err)
+	}
+	r2, raw2 := doAuthedTestRequest(t, srv, http.MethodGet, "/api/media/progress/recent")
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("recent progress(crypt) 期望 200，实际=%d", r2.StatusCode)
+	}
+	var dtoCrypt struct {
+		Items []RecentMediaProgressItemDTO `json:"items"`
+	}
+	_ = json.Unmarshal(raw2, &dtoCrypt)
+	if len(dtoCrypt.Items) != 0 {
+		t.Fatalf("加密作用域下的观看记录必须被过滤，实际=%+v", dtoCrypt.Items)
+	}
+
+	// 二维码 PNG 接口校验
+	qrResp, qrBytes := doAuthedTestRequest(t, srv, http.MethodGet, "/api/tools/qr-png?text="+url.QueryEscape("http://192.168.1.2:8899/import/abc"))
+	if qrResp.StatusCode != http.StatusOK || qrResp.Header.Get("Content-Type") != "image/png" || !bytes.HasPrefix(qrBytes, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		t.Fatalf("qr-png 返回非法 PNG: status=%d ct=%q len=%d", qrResp.StatusCode, qrResp.Header.Get("Content-Type"), len(qrBytes))
+	}
+	badEmpty, _ := doAuthedTestRequest(t, srv, http.MethodGet, "/api/tools/qr-png")
+	if badEmpty.StatusCode != http.StatusBadRequest {
+		t.Fatalf("空 text 期望 400，实际=%d", badEmpty.StatusCode)
+	}
+	badLong, _ := doAuthedTestRequest(t, srv, http.MethodGet, "/api/tools/qr-png?text="+strings.Repeat("a", 513))
+	if badLong.StatusCode != http.StatusBadRequest {
+		t.Fatalf("超长 text 期望 400，实际=%d", badLong.StatusCode)
+	}
+}

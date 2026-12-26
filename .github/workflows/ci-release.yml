@@ -448,7 +448,7 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Assemble Android APK & Package AGPL-3.0 Bundle
+      - name: Assemble Android Phone & TV APKs & Package AGPL-3.0 Bundles
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -457,37 +457,63 @@ jobs:
         run: |
           VER="${{ needs.verify-gate.outputs.release_version }}"
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
-          APK_OUT="RockPan-${VER}-android-universal.apk"
+          APK_PHONE="RockPan-${VER}-android-universal.apk"
+          APK_TV="RockPan-${VER}-android-tv.apk"
+
+          gradle -p android :core:testDebugUnitTest :app:testDebugUnitTest :tv:testDebugUnitTest
+
           if [ -n "${ANDROID_KEYSTORE_B64}" ]; then
-            gradle -p android assembleRelease
+            gradle -p android :app:assembleRelease :tv:assembleRelease
             printf '%s' "${ANDROID_KEYSTORE_B64}" | base64 -d > /tmp/rockpan-release.jks
-            trap 'rm -f /tmp/rockpan-release.jks' EXIT
+            trap 'rm -f /tmp/rockpan-release.jks /tmp/rockpan-phone-aligned.apk /tmp/rockpan-tv-aligned.apk' EXIT
             BUILD_TOOLS="${SDK_ROOT}/build-tools/34.0.0"
-            "${BUILD_TOOLS}/zipalign" -f -p 4 android/app/build/outputs/apk/release/app-release-unsigned.apk /tmp/rockpan-aligned.apk
+
+            "${BUILD_TOOLS}/zipalign" -f -p 4 android/app/build/outputs/apk/release/app-release-unsigned.apk /tmp/rockpan-phone-aligned.apk
             "${BUILD_TOOLS}/apksigner" sign \
               --ks /tmp/rockpan-release.jks \
               --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
               --ks-key-alias "${ANDROID_KEY_ALIAS}" \
               --key-pass "env:ANDROID_KEY_PASSWORD" \
-              --out "${APK_OUT}" \
-              /tmp/rockpan-aligned.apk
-            rm -f "${APK_OUT}.idsig"
-            "${BUILD_TOOLS}/apksigner" verify --verbose "${APK_OUT}"
-            rm -f /tmp/rockpan-aligned.apk
+              --out "${APK_PHONE}" \
+              /tmp/rockpan-phone-aligned.apk
+            rm -f "${APK_PHONE}.idsig"
+            "${BUILD_TOOLS}/apksigner" verify --verbose "${APK_PHONE}"
+
+            "${BUILD_TOOLS}/zipalign" -f -p 4 android/tv/build/outputs/apk/release/tv-release-unsigned.apk /tmp/rockpan-tv-aligned.apk
+            "${BUILD_TOOLS}/apksigner" sign \
+              --ks /tmp/rockpan-release.jks \
+              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              --out "${APK_TV}" \
+              /tmp/rockpan-tv-aligned.apk
+            rm -f "${APK_TV}.idsig"
+            "${BUILD_TOOLS}/apksigner" verify --verbose "${APK_TV}"
           else
-            gradle -p android assembleDebug
-            cp android/app/build/outputs/apk/debug/app-debug.apk "${APK_OUT}"
+            gradle -p android :app:assembleDebug :tv:assembleDebug
+            cp android/app/build/outputs/apk/debug/app-debug.apk "${APK_PHONE}"
+            cp android/tv/build/outputs/apk/debug/tv-debug.apk "${APK_TV}"
           fi
 
           go run ./tools/release \
             --sync-patch-summary \
             --version "${VER}" \
             --platform "android-universal" \
-            --package-binary "${APK_OUT}" \
+            --package-binary "${APK_PHONE}" \
             --sbom-binary android/app/src/main/jniLibs/arm64-v8a/librockpan.so \
             --out-dir dist
+
+          go run ./tools/release \
+            --sync-patch-summary \
+            --version "${VER}" \
+            --platform "android-tv" \
+            --package-binary "${APK_TV}" \
+            --sbom-binary android/app/src/main/jniLibs/arm64-v8a/librockpan.so \
+            --out-dir dist
+
           mkdir -p dist
-          mv "${APK_OUT}" "dist/${APK_OUT}"
+          mv "${APK_PHONE}" "dist/${APK_PHONE}"
+          mv "${APK_TV}" "dist/${APK_TV}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -498,6 +524,16 @@ jobs:
         with:
           name: apk-android-universal
           path: dist/RockPan-*-android-universal.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-android-tv
+          path: dist/RockPan-*-android-tv.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-android-tv
+          path: dist/RockPan-*-android-tv.apk
 
   publish-release:
     name: Publish Verified AGPL-3.0 Release
