@@ -548,14 +548,9 @@ jobs:
           done
           (cd release-bundles && sha256sum *.zip *.apk > SHA256SUMS.txt)
           go run ./tools/release --sync-patch-summary
-          go run ./tools/release --extract-changelog release-changelog.md --version "${{ needs.verify-gate.outputs.release_tag }}"
-          {
-            cat release-changelog.md
-            printf '\n---\n\n'
-            cat patches/SUMMARY.md
-          } > release-notes.md
+          go run ./tools/release --extract-release-notes release-notes.md --version "${{ needs.verify-gate.outputs.release_tag }}"
 
-      - name: Create GitHub Release with changelog and patch summary
+      - name: Create GitHub Release with concise release notes
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.verify-gate.outputs.release_tag }}

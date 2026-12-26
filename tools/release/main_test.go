@@ -401,3 +401,57 @@ func TestBrandIconWindowsResourceIntegration(t *testing.T) {
 		t.Fatalf("rc 脚本内容不符合预期: %s", rc)
 	}
 }
+
+func TestExtractReleaseNotes(t *testing.T) {
+	dir := t.TempDir()
+	changelogBody := `# RockPan Changelog
+
+## [v2.8.0] - 2026-12-26
+
+- **关联提交**：` + "`abc1234`" + `
+- **影响范围**：` + "`core/vfs/`" + `、
+  ` + "`core/platform/windows/`" + `
+- **回退锚点**：如需回退至 ` + "`v2.7.2`" + `，请检出对应标签。
+
+### Added
+- 支持 Windows 原生标题栏深浅色同步
+
+### Fixed
+- 修复读写模式打开文件误清空内容的问题
+
+### 回退指引
+- 回退至 v2.7.2
+
+---
+
+## [v2.7.9] - 2026-12-20
+
+- 优化挂载速度
+`
+	if err := os.WriteFile(filepath.Join(dir, "CHANGELOG.md"), []byte(changelogBody), 0o644); err != nil {
+		t.Fatalf("写入测试 CHANGELOG.md 失败: %v", err)
+	}
+
+	notes, err := ExtractReleaseNotes(dir, "v2.8.0")
+	if err != nil {
+		t.Fatalf("ExtractReleaseNotes(v2.8.0) 失败: %v", err)
+	}
+	for _, want := range []string{"### Added", "支持 Windows 原生标题栏深浅色同步", "### Fixed", "修复读写模式打开文件误清空内容的问题"} {
+		if !strings.Contains(notes, want) {
+			t.Fatalf("精简发布说明缺少预期内容 %q:\n%s", want, notes)
+		}
+	}
+	for _, forbid := range []string{"## [v2.8.0]", "关联提交", "影响范围", "core/platform/windows", "回退锚点", "回退指引", "v2.7.2"} {
+		if strings.Contains(notes, forbid) {
+			t.Fatalf("精简发布说明仍残留多余信息 %q:\n%s", forbid, notes)
+		}
+	}
+
+	simpleNotes, err := ExtractReleaseNotes(dir, "v2.7.9")
+	if err != nil {
+		t.Fatalf("ExtractReleaseNotes(v2.7.9) 失败: %v", err)
+	}
+	if simpleNotes != "- 优化挂载速度" {
+		t.Fatalf("纯列表节清洗结果不符合预期: %q", simpleNotes)
+	}
+}

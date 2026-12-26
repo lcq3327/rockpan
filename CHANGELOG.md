@@ -1,6 +1,6 @@
 # RockPan 变更记录（Changelog）
 
-本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范维护，作为每次正式发版前的**硬性门禁校验依据**（由 `tools/release`、`.githooks/post-commit` 与 GitHub Actions `ci-release.yml` 强制核验）与 GitHub Release Notes 正文来源。
+本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范维护，作为每次正式发版前的**硬性门禁校验依据**（由 `tools/release`、`.githooks/post-commit` 与 GitHub Actions `ci-release.yml` 强制核验）；新增版本条目保持精简，GitHub Release 仅经 `tools/release --extract-release-notes` 自动提取面向用户的更新内容（不再拼接源码补丁摘要或内部元数据）。
 
 > **快速回退指引**
 > - 查看已发布标签：`git tag -l --sort=-v:refname`

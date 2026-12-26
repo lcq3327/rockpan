@@ -88,29 +88,30 @@ type BundleSpec struct {
 
 func main() {
 	var (
-		rootFlag             = flag.String("root", ".", "仓库根目录路径")
-		versionFlag          = flag.String("version", "", "发布版本号（缺省读取 ui/src/api/client.ts 中的 APP_RELEASE_VERSION）")
-		outDirFlag           = flag.String("out-dir", "dist", "合规发布包输出目录")
-		syncPatchFlag        = flag.Bool("sync-patch-summary", false, "从 third_party/openlist 生成/更新 patches/SUMMARY.md")
-		buildLocalFlag       = flag.Bool("build-local-bundles", false, "在本机编译并打包 Windows 桌面端与 Linux amd64/arm64 无头端全套合规包")
-		targetsFlag          = flag.String("targets", "all", "配合 --build-local-bundles 指定构建目标（all 或逗号分隔：windows,linux-amd64,linux-arm64）")
-		requireWinFspFlag    = flag.Bool("require-winfsp", false, "编译 Windows 桌面包时强制要求存在 WinFsp Developer SDK (fuse.h)")
-		buildAndroidSOFlag   = flag.Bool("build-android-so", false, "编译 Android c-shared 动态库 librockpan.so 并注入版本与私有 OAuth 变量")
-		androidArchFlag      = flag.String("android-arch", "arm64", "Android 目标架构：arm64 | arm | amd64")
-		androidCCFlag        = flag.String("android-cc", "", "Android NDK clang 路径（缺省读取环境变量 CC）")
-		androidOutFlag       = flag.String("android-out", "", "Android librockpan.so 输出路径（默认 android/app/src/main/jniLibs/<abi>/librockpan.so）")
-		oauthEnvFlag         = flag.String("oauth-env", "", "私有 OAuth 注入配置文件路径（默认尝试读取工作区 .env.release，不存在则跳过）")
-		pkgBinFlag           = flag.String("package-binary", "", "将已编译好的单个产物打包为合规 .zip（配合 --platform 与可选 --sbom-binary）")
-		pkgExtraFlag         = flag.String("extra-binary", "", "可选附加二进制路径（如 Linux 端 rockpan-cli）")
-		platformFlag         = flag.String("platform", "", "目标平台标识（如 windows-amd64 / linux-amd64-headless / android-universal）")
-		sbomBinFlag          = flag.String("sbom-binary", "", "当主产物为 APK 时，指定用于提取 Go BuildInfo 的 librockpan.so 路径")
-		verifyZipFlag        = flag.String("verify-zip", "", "对指定 .zip 发布包执行独立 AGPL-3.0 合规完备性与 SHA256 审计")
-		publishGHFlag        = flag.Bool("publish-github", false, "校验版本并推送分支与版本标签至远端以触发 GitHub Release")
-		checkChangelogFlag   = flag.Bool("check-changelog", false, "校验仓库 CHANGELOG.md 是否包含指定版本的非空变更记录")
-		extractChangelogFlag = flag.String("extract-changelog", "", "提取 CHANGELOG.md 中指定版本的变更记录节写入目标文件（传 - 则输出到 stdout）")
-		remoteFlag           = flag.String("remote", "origin", "配合 --publish-github 使用的 Git 远端名")
-		branchFlag           = flag.String("branch", "main", "配合 --publish-github 推送的目标分支名")
-		forceTagFlag         = flag.Bool("force-tag", false, "允许移动尚未推送到远端的本地已有版本标签至当前 HEAD")
+		rootFlag                = flag.String("root", ".", "仓库根目录路径")
+		versionFlag             = flag.String("version", "", "发布版本号（缺省读取 ui/src/api/client.ts 中的 APP_RELEASE_VERSION）")
+		outDirFlag              = flag.String("out-dir", "dist", "合规发布包输出目录")
+		syncPatchFlag           = flag.Bool("sync-patch-summary", false, "从 third_party/openlist 生成/更新 patches/SUMMARY.md")
+		buildLocalFlag          = flag.Bool("build-local-bundles", false, "在本机编译并打包 Windows 桌面端与 Linux amd64/arm64 无头端全套合规包")
+		targetsFlag             = flag.String("targets", "all", "配合 --build-local-bundles 指定构建目标（all 或逗号分隔：windows,linux-amd64,linux-arm64）")
+		requireWinFspFlag       = flag.Bool("require-winfsp", false, "编译 Windows 桌面包时强制要求存在 WinFsp Developer SDK (fuse.h)")
+		buildAndroidSOFlag      = flag.Bool("build-android-so", false, "编译 Android c-shared 动态库 librockpan.so 并注入版本与私有 OAuth 变量")
+		androidArchFlag         = flag.String("android-arch", "arm64", "Android 目标架构：arm64 | arm | amd64")
+		androidCCFlag           = flag.String("android-cc", "", "Android NDK clang 路径（缺省读取环境变量 CC）")
+		androidOutFlag          = flag.String("android-out", "", "Android librockpan.so 输出路径（默认 android/app/src/main/jniLibs/<abi>/librockpan.so）")
+		oauthEnvFlag            = flag.String("oauth-env", "", "私有 OAuth 注入配置文件路径（默认尝试读取工作区 .env.release，不存在则跳过）")
+		pkgBinFlag              = flag.String("package-binary", "", "将已编译好的单个产物打包为合规 .zip（配合 --platform 与可选 --sbom-binary）")
+		pkgExtraFlag            = flag.String("extra-binary", "", "可选附加二进制路径（如 Linux 端 rockpan-cli）")
+		platformFlag            = flag.String("platform", "", "目标平台标识（如 windows-amd64 / linux-amd64-headless / android-universal）")
+		sbomBinFlag             = flag.String("sbom-binary", "", "当主产物为 APK 时，指定用于提取 Go BuildInfo 的 librockpan.so 路径")
+		verifyZipFlag           = flag.String("verify-zip", "", "对指定 .zip 发布包执行独立 AGPL-3.0 合规完备性与 SHA256 审计")
+		publishGHFlag           = flag.Bool("publish-github", false, "校验版本并推送分支与版本标签至远端以触发 GitHub Release")
+		checkChangelogFlag      = flag.Bool("check-changelog", false, "校验仓库 CHANGELOG.md 是否包含指定版本的非空变更记录")
+		extractChangelogFlag    = flag.String("extract-changelog", "", "提取 CHANGELOG.md 中指定版本的变更记录节写入目标文件（传 - 则输出到 stdout）")
+		extractReleaseNotesFlag = flag.String("extract-release-notes", "", "提取 CHANGELOG.md 中指定版本的精简更新内容供 GitHub Release 使用（传 - 则输出到 stdout）")
+		remoteFlag              = flag.String("remote", "origin", "配合 --publish-github 使用的 Git 远端名")
+		branchFlag              = flag.String("branch", "main", "配合 --publish-github 推送的目标分支名")
+		forceTagFlag            = flag.Bool("force-tag", false, "允许移动尚未推送到远端的本地已有版本标签至当前 HEAD")
 	)
 	flag.Parse()
 
@@ -128,15 +129,16 @@ func main() {
 	}
 
 	extractPath := strings.TrimSpace(*extractChangelogFlag)
-	if !*syncPatchFlag && !*buildLocalFlag && !*buildAndroidSOFlag && *pkgBinFlag == "" && !*publishGHFlag && !*checkChangelogFlag && extractPath == "" {
-		fatalf("请至少指定一项操作：--sync-patch-summary、--build-local-bundles、--build-android-so、--package-binary、--verify-zip、--check-changelog、--extract-changelog 或 --publish-github")
+	extractNotesPath := strings.TrimSpace(*extractReleaseNotesFlag)
+	if !*syncPatchFlag && !*buildLocalFlag && !*buildAndroidSOFlag && *pkgBinFlag == "" && !*publishGHFlag && !*checkChangelogFlag && extractPath == "" && extractNotesPath == "" {
+		fatalf("请至少指定一项操作：--sync-patch-summary、--build-local-bundles、--build-android-so、--package-binary、--verify-zip、--check-changelog、--extract-changelog、--extract-release-notes 或 --publish-github")
 	}
 
 	releaseVer := strings.TrimSpace(*versionFlag)
-	if releaseVer == "" && (*pkgBinFlag != "" || *buildLocalFlag || *buildAndroidSOFlag || *publishGHFlag || *checkChangelogFlag || extractPath != "") {
+	if releaseVer == "" && (*pkgBinFlag != "" || *buildLocalFlag || *buildAndroidSOFlag || *publishGHFlag || *checkChangelogFlag || extractPath != "" || extractNotesPath != "") {
 		releaseVer, err = ResolveRepoReleaseVersion(absRoot)
 		if err != nil {
-			if *publishGHFlag || *checkChangelogFlag || extractPath != "" || !errors.Is(err, os.ErrNotExist) {
+			if *publishGHFlag || *checkChangelogFlag || extractPath != "" || extractNotesPath != "" || !errors.Is(err, os.ErrNotExist) {
 				fatalf("自动解析仓库版本号失败，请显式传入 --version: %v", err)
 			}
 			// 仅当以合成/微型测试仓库运行非发布命令且缺少 ui/src/api/client.ts 时回退历史默认版本号，保持向后兼容。
@@ -167,6 +169,25 @@ func main() {
 				fatalf("写入变更记录文件失败 (%s): %v", extractPath, wErr)
 			}
 			fmt.Printf("✅ 已提取 %s 变更记录至: %s\n", releaseVer, extractPath)
+		}
+	}
+	if extractNotesPath != "" {
+		notes, err := ExtractReleaseNotes(absRoot, releaseVer)
+		if err != nil {
+			fatalf("提取精简发布说明失败 (%s): %v", releaseVer, err)
+		}
+		if extractNotesPath == "-" {
+			fmt.Println(notes)
+		} else {
+			if dir := filepath.Dir(extractNotesPath); dir != "" && dir != "." {
+				if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+					fatalf("创建发布说明输出目录失败 (%s): %v", dir, mkErr)
+				}
+			}
+			if wErr := os.WriteFile(extractNotesPath, []byte(notes+"\n"), 0o644); wErr != nil {
+				fatalf("写入发布说明文件失败 (%s): %v", extractNotesPath, wErr)
+			}
+			fmt.Printf("✅ 已提取 %s 精简发布说明至: %s\n", releaseVer, extractNotesPath)
 		}
 	}
 	if (*checkChangelogFlag || extractPath != "") && !*syncPatchFlag && !*buildLocalFlag && !*buildAndroidSOFlag && *pkgBinFlag == "" && !*publishGHFlag {
@@ -1384,6 +1405,131 @@ func ExtractChangelogSection(repoRoot, version string) (string, error) {
 func ValidateChangelogEntry(repoRoot, version string) error {
 	_, err := ExtractChangelogSection(repoRoot, version)
 	return err
+}
+
+// ExtractReleaseNotes 从 CHANGELOG.md 提取指定版本面向用户的精简更新内容（剔除重复标题、内部元数据与回退模板）。
+func ExtractReleaseNotes(repoRoot, version string) (string, error) {
+	sec, err := ExtractChangelogSection(repoRoot, version)
+	if err != nil {
+		return "", err
+	}
+	return FormatReleaseNotes(sec), nil
+}
+
+// FormatReleaseNotes 清洗版本变更节文本，仅保留用户关心的更新条目。
+func FormatReleaseNotes(section string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(section), "\r\n", "\n")
+	if norm == "" {
+		return ""
+	}
+	lines := strings.Split(norm, "\n")
+	start := 0
+	if strings.HasPrefix(strings.TrimSpace(lines[0]), "## [") {
+		start = 1
+	}
+
+	rawBody := trimBlankAndRuleLines(lines[start:])
+	metaPrefixes := []string{
+		"- **关联提交**",
+		"- **影响范围**",
+		"- **回退锚点**",
+		"- 关联提交",
+		"- 影响范围",
+		"- 回退锚点",
+		"- **Commits**",
+		"- **Impact**",
+		"- **Rollback**",
+	}
+
+	var out []string
+	skipMeta := false
+	skipRollbackSection := false
+	prevBlank := true
+
+	for _, ln := range rawBody {
+		trimmed := strings.TrimSpace(ln)
+		if strings.HasPrefix(trimmed, "### ") {
+			skipMeta = false
+			heading := strings.TrimSpace(strings.TrimPrefix(trimmed, "### "))
+			if heading == "回退指引" || strings.EqualFold(heading, "Rollback") || strings.EqualFold(heading, "Rollback Guide") {
+				skipRollbackSection = true
+				continue
+			}
+			skipRollbackSection = false
+			if !prevBlank && len(out) > 0 {
+				out = append(out, "")
+			}
+			out = append(out, ln)
+			prevBlank = false
+			continue
+		}
+		if skipRollbackSection {
+			continue
+		}
+		if skipMeta {
+			if trimmed == "" {
+				skipMeta = false
+				continue
+			}
+			if strings.HasPrefix(ln, " ") || strings.HasPrefix(ln, "\t") {
+				continue
+			}
+			skipMeta = false
+		}
+
+		isMeta := false
+		for _, p := range metaPrefixes {
+			if strings.HasPrefix(trimmed, p) {
+				isMeta = true
+				break
+			}
+		}
+		if isMeta {
+			skipMeta = true
+			continue
+		}
+
+		if trimmed == "---" {
+			continue
+		}
+		if trimmed == "" {
+			if !prevBlank && len(out) > 0 {
+				out = append(out, "")
+				prevBlank = true
+			}
+			continue
+		}
+		out = append(out, ln)
+		prevBlank = false
+	}
+
+	out = trimBlankAndRuleLines(out)
+	if len(out) == 0 {
+		return strings.TrimSpace(strings.Join(rawBody, "\n"))
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func trimBlankAndRuleLines(lines []string) []string {
+	start := 0
+	for start < len(lines) {
+		t := strings.TrimSpace(lines[start])
+		if t == "" || t == "---" {
+			start++
+			continue
+		}
+		break
+	}
+	end := len(lines)
+	for end > start {
+		t := strings.TrimSpace(lines[end-1])
+		if t == "" || t == "---" {
+			end--
+			continue
+		}
+		break
+	}
+	return lines[start:end]
 }
 
 // PublishGitHubRelease 校验版本、清理状态与标签归属，原子推送分支与版本标签至远端以触发 GitHub Release。
