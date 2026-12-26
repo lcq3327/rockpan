@@ -114,7 +114,7 @@ class RockPanApiClientTest {
                         Triple(
                             200,
                             "OK",
-                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.7.1"}"""
+                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.7.2"}"""
                         )
                     } else {
                         Triple(401, "Unauthorized", """{"error":"unauthorized"}""")
@@ -334,7 +334,7 @@ class RockPanApiClientTest {
                 "/api/vault/master-password" -> Triple(
                     200,
                     "OK",
-                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.7.1"}"""
+                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.7.2"}"""
                 )
 
                 "/api/share/settings" -> if (method == "GET") {
@@ -389,6 +389,12 @@ class RockPanApiClientTest {
                     """{"matched":{"vendor_key":"xiaomi","display_name":"小米 / Redmi","summary":"无限制","steps":["step 1"]},"guides":[{"vendor_key":"xiaomi","display_name":"小米 / Redmi","summary":"无限制","steps":["step 1"]}]}"""
                 )
 
+                "/api/migration/import" -> Triple(
+                    200,
+                    "OK",
+                    """{"conflict_policy":"skip","accounts_restored":3,"accounts_skipped":1,"mounts_restored":2}"""
+                )
+
                 "/api/locked" -> Triple(
                     423,
                     "Locked",
@@ -415,7 +421,7 @@ class RockPanApiClientTest {
         val cli = RockPanApiClient(baseUrl = baseUrl, apiToken = testToken)
         val status = cli.getVaultStatus()
         assertTrue(status.unlocked)
-        assertEquals("v2.7.1", status.appVersion)
+        assertEquals("v2.7.2", status.appVersion)
     }
 
     @Test
@@ -716,5 +722,14 @@ class RockPanApiClientTest {
         val guides = cli.getRomGuides("Xiaomi", "Redmi")
         assertEquals("xiaomi", guides.matched.vendorKey)
         assertEquals(1, guides.guides.size)
+
+        val imported = cli.importMigrationBundle(
+            bundleBytes = "RPBAK_TEST".toByteArray(),
+            passphrase = "strong-password-123",
+            conflictPolicy = "skip"
+        )
+        assertEquals(3, imported.accountsRestored)
+        assertEquals(1, imported.accountsSkipped)
+        assertEquals(2, imported.mountsRestored)
     }
 }

@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：V2.7.1 热修复发布（修复安卓真机启动迁移 `009` 触发 SQLite `disk I/O error (6410)`）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.7.1` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07`（基线 `v2.7.1`）
+- 阶段：V2.7.2 修复发布（修复安卓添加网盘网页登录判死/跳转推广页、短信登录误导、OneDrive 区域错配并新增 `.rpbak` 一键导入）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.7.2` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07`（基线 `v2.7.2`）
 - 待开发卡片：0（Phase 2 `A2-01`～`A2-04` 按需启动）
 - 进行中：无
 - 阻塞：无
@@ -142,3 +142,8 @@
 - 已完成：`core/store/db.go` 新增 `PRAGMA temp_store = MEMORY` 及 Android 私有可写 `PRAGMA temp_store_directory`（`setSQLiteTempStoreDir`）；`core/platform/android/bridge.go` 新增 `ensureProcessTempDir` 在 `store.Open` 前置 `TMPDIR`/`SQLITE_TMPDIR`；`RockPanNative.kt` 在首次加载 `librockpan.so` 前通过 `Os.setenv` 写入私有 `rockpan-tmp`；补齐 Go 回归单测 `TestOpenConfiguresMemoryTempStoreAndTempDirHelper` 与 `TestEnsureProcessTempDirSetsEnvWhenForced` 并全端升版 `v2.7.1`（`versionCode = 271`）
 - 未完成：待远端 CI 构建并发布 `v2.7.1` 签名 APK 后由真机覆盖安装复验
 - 坑：SQLite 扩展错误码 `6410` = `SQLITE_IOERR_GETTEMPPATH`；`modernc.org/libc` 在首次 `NewTLS()` 通过 `sync.Once` 冻结 `Xenviron = os.Environ()`，故必须在 `System.loadLibrary("rockpan")` 之前用 `Os.setenv` 预置 `TMPDIR` / `SQLITE_TMPDIR`；单测中不要在可写 Linux `/tmp` 上覆写全局 `TMPDIR` 指向结束后销毁的 `t.TempDir()`
+
+## v2.7.2 修复安卓添加网盘网页失效与短信误导并新增 `.rpbak` 一键导入 ✅ 2026-12-26
+- 已完成：`qr_sessions.go` 对 `android_webview_login` 未捕获正式凭据改为返回 `202` 保持 `waiting`；`drive_connect_handlers.go` 调整安卓默认方式（百度/移动/联通走 `android_webview_login`，天翼走 `native_qr`）并修正短信通道诚实文案；`LoginWebViewActivity.kt` 默认桌面 Chrome UA（可切换电脑/手机版）、接管弹窗、HTTP 自动升 HTTPS、拦截唤醒 Scheme、增补「我已登录」按钮及 `sessionStorage`/`cookie` 捕获；`AddDrive*` 修复 OneDrive `"cn"`、隐藏百度非 OAuth 配置卡、取消点选强弹 WebView、新增「一键存图并打开 App」与 `.rpbak` 一键导入；补齐 Go/Kotlin 单测并全端升版 `v2.7.2`（`versionCode = 272`）
+- 未完成：待 CI 构建并发布 `v2.7.2` 签名 APK 后由真机实测各网盘登录与 `.rpbak` 导入
+- 坑：① 夸克/UC 在默认 Android Mobile UA 下会 302 跳转下载推广页或 `http://` 链接；② `WebChromeClient.onCreateWindow` 的临时 `popupWebView` 须在 `mainHandler.post` 中销毁避免部分 WebView 回调内重入崩溃；③ 百度开放平台严格校验 `redirect_uri`，动态回环端口在安卓真机易报链接失效

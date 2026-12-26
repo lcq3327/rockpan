@@ -10,6 +10,7 @@ import io.rockpan.app.data.model.DriveConnectProviderDto
 import io.rockpan.app.data.model.DriveConnectSessionDto
 import io.rockpan.app.data.model.DriveConnectStartRequest
 import io.rockpan.app.data.model.DriveConnectVerifyRequest
+import io.rockpan.app.data.model.MigrationImportSummaryDto
 import io.rockpan.app.data.model.OAuthAppSaveRequest
 import io.rockpan.app.data.model.OAuthAppStatusDto
 import kotlinx.coroutines.Job
@@ -45,6 +46,8 @@ data class AddDriveUiState(
     val isBusy: Boolean = false,
     val isSavingOAuth: Boolean = false,
     val isDetectingProxy: Boolean = false,
+    val isImportingBackup: Boolean = false,
+    val importBackupSummary: MigrationImportSummaryDto? = null,
     val showOAuthEditor: Boolean = false,
     val showOAuthFallbackBox: Boolean = false,
     val showOptionalConfig: Boolean = false,
@@ -373,11 +376,12 @@ class AddDriveViewModel(
                 }
                 if (res.connectId.isNotBlank() && (res.state == "waiting" || res.state == "scanned")) {
                     startPolling(res.connectId)
+                    // 仅在用户主动点击「打开官方登录页」(forceRelaunchWebView = true) 时拉起 WebView，避免刚点选网盘就强行跳走打断选方式。
                     if (st.activeMethod == "android_webview_login" &&
+                        forceRelaunchWebView &&
                         res.authUrl.isNotBlank() &&
                         res.deliverUrl.isNotBlank() &&
-                        res.ipcKey.isNotBlank() &&
-                        (forceRelaunchWebView || launchedConnectId != res.connectId)
+                        res.ipcKey.isNotBlank()
                     ) {
                         launchedConnectId = res.connectId
                         _launchWebViewEvents.tryEmit(res)
@@ -506,7 +510,9 @@ class AddDriveViewModel(
         val prov = st.selectedProvider ?: return
         val phone = st.phoneOrUser.trim()
         if (phone.isEmpty() || st.password.isBlank()) {
-            _state.update { it.copy(errorMessage = "请输入绑定的手机号与登录密码以获取验证码") }
+            _state.update {
+                it.copy(errorMessage = "此方式由网盘官方要求校验登录密码，请同时填写手机号与登录密码；若忘记密码可点击下方切换免密网页或扫码登录")
+            }
             return
         }
         viewModelScope.launch {
@@ -805,6 +811,44 @@ class AddDriveViewModel(
         }
     }
 
+    fun importMigrationBackup(
+        bundleBytes: ByteArray,
+        passphrase: String,
+        conflictPolicy: String = "skip"
+    ) {
+        if (passphrase.isBlank()) {
+            _state.update { it.copy(errorMessage = "请输入导出 .rpbak 时设置的备份密码") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isImportingBackup = true, errorMessage = null, infoMessage = null) }
+            try {
+                val summary = apiClient.importMigrationBundle(bundleBytes, passphrase, conflictPolicy)
+                _state.update {
+                    it.copy(
+                        isImportingBackup = false,
+                        importBackupSummary = summary,
+                        infoMessage = "导入成功：恢复 ${summary.accountsRestored} 个网盘账号、${summary.mountsRestored} 个挂载点"
+                    )
+                }
+            } catch (err: RockPanApiException) {
+                if (handleVaultLockIfNeeded(err)) return@launch
+                _state.update { it.copy(isImportingBackup = false, errorMessage = err.message) }
+            } catch (err: Exception) {
+                _state.update {
+                    it.copy(
+                        isImportingBackup = false,
+                        errorMessage = err.message ?: "导入 .rpbak 备份包失败"
+                    )
+                }
+            }
+        }
+    }
+
+    fun consumeImportBackupSummary() {
+        _state.update { it.copy(importBackupSummary = null) }
+    }
+
     fun consumeConnectedResult() {
         _state.update { it.copy(connectedResult = null) }
     }
@@ -894,7 +938,6 @@ class AddDriveViewModel(
     private fun isInteractiveAutoStartMethod(method: String): Boolean {
         return method == "native_qr" ||
             method == "webview_scan" ||
-            method == "android_webview_login" ||
             method == "oauth_browser"
     }
 

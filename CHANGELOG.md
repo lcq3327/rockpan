@@ -10,6 +10,24 @@
 
 ---
 
+## [v2.7.2] - 2026-12-26
+
+- **关联提交**：`v2.7.2` 安卓添加网盘与登录体验专项修复。
+- **影响范围**：Go 登录会话与安卓目录策略（`core/api/qr_sessions.go`、`core/api/drive_connect_handlers.go`、`core/api/drive_connect_handlers_test.go`）、安卓受控网页登录容器（`android/app/src/main/java/io/rockpan/app/LoginWebViewActivity.kt`）、安卓添加网盘向导与 `.rpbak` 导入（`ApiModels.kt`、`RockPanApiClient.kt`、`AddDriveHelpers.kt`、`AddDriveViewModel.kt`、`AddDriveScreen.kt`、`RockPanApp.kt`、`AddDriveHelpersTest.kt`、`RockPanApiClientTest.kt`）及全端版本同步。`third_party/openlist/` 未做任何修改。
+- **回退锚点**：如需回退至上一版本，请检出标签 `v2.7.1`；本次升级不涉及数据库结构变更。
+
+### Fixed
+- **修复安卓网页登录刚打开即被判死失效的问题**：`handleScanIPCDeliver` 在 `android_webview_login` 尚未抓到正式会话凭据（仅上报登录前匿名 Cookie）时不再标为 `error`，改为返回 `HTTP 202 Accepted` 并保持会话 `waiting` 持续等待登录完成。
+- **修复手机 UA 打开夸克/UC 等网盘被重定向至下载推广页或 `http://` 死链的问题**：`LoginWebViewActivity` 默认启用桌面 Chrome UA（支持一键切换电脑/手机版、页面缩放、刷新与「我已登录」手动检测），自动将合法官方 `http://` 跳转升级为 `https://`，静默拦截唤醒 App Scheme，接管 `window.open`/`target="_blank"` 弹窗，并扩展 `localStorage`/`sessionStorage` 及请求头捕获覆盖。
+- **修正百度回调失效与三大运营商“短信登录”误导文案**：安卓端百度首选统一走应用内官方网页登录（不再因开放平台动态回调端口不匹配报错）；天翼默认首选二维码扫码，移动/联通默认首选官方网页免密登录，原「账密 + 短信验证」如实说明需同时填写密码并提供一键切换免密登录入口。
+- **修复 OneDrive 世纪互联区域参数错配**：前端传参由 `"china"` 修正为 Go 端识别的 `"cn"`，并在配置拼装层做归一化兜底。
+
+### Added
+- **新增「从电脑端一键导入（.rpbak）」快捷入口**：选盘页顶部可直接选择电脑端导出的加密备份包并输入密码，一次恢复全部已登录网盘账号与挂载配置。
+- **优化扫码与选盘交互便捷性**：二维码页新增「一键存图并打开 XX App」合流按钮；进入网页登录方式时不再强行弹窗打断选择，百度选网页/扫码时自动隐藏无关的开放平台 OAuth 开发者配置卡。
+
+---
+
 ## [v2.7.1] - 2026-12-25
 
 - **关联提交**：`v2.7.1` 热修复提交。

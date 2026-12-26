@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -22,6 +23,7 @@ import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -53,12 +55,15 @@ class LoginWebViewActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var hostLabel: TextView
     private lateinit var progressBar: ProgressBar
+    private lateinit var uaToggleBtn: Button
 
     private var provider: String = ""
     private var targetUrl: String = ""
     private var deliverUrl: String = ""
     private var ipcKey: String = ""
     private var captureOrigins: List<String> = emptyList()
+    private var isDesktopMode: Boolean = true
+    private var mobileUserAgent: String = ""
     @Volatile
     private var pageUrlCache: String = ""
 
@@ -126,10 +131,18 @@ class LoginWebViewActivity : Activity() {
         }
 
         val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(8), dp(6))
+            setBackgroundColor(headerBg)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(10), dp(8), dp(10))
-            setBackgroundColor(headerBg)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -160,24 +173,108 @@ class LoginWebViewActivity : Activity() {
         titleCol.addView(titleView)
         titleCol.addView(hostLabel)
 
-        val closeBtn = Button(this).apply {
-            text = "取消"
+        val doneBtn = Button(this).apply {
+            text = "我已登录"
             isAllCaps = false
             setTextColor(accentTextColor)
             setBackgroundColor(Color.TRANSPARENT)
             stateListAnimator = null
-            minHeight = dp(44)
+            minHeight = dp(40)
             minWidth = dp(44)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(10), dp(4), dp(8), dp(4))
+            setOnClickListener {
+                hostLabel.text = "正在检测登录状态…"
+                inspectAndDeliverAsync(force = true, responseBody = "", fromUserClick = true)
+            }
+        }
+
+        val closeBtn = Button(this).apply {
+            text = "取消"
+            isAllCaps = false
+            setTextColor(subColor)
+            setBackgroundColor(Color.TRANSPARENT)
+            stateListAnimator = null
+            minHeight = dp(40)
+            minWidth = dp(44)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(8), dp(4), dp(10), dp(4))
             setOnClickListener {
                 setResult(RESULT_CANCELED)
                 finish()
             }
         }
 
-        header.addView(titleCol)
-        header.addView(closeBtn)
+        topRow.addView(titleCol)
+        topRow.addView(doneBtn)
+        topRow.addView(closeBtn)
+
+        val toolRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), dp(4), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val tipView = TextView(this).apply {
+            text = "电脑版页面防跳下载页 · 登录后自动返回"
+            setTextColor(subColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        uaToggleBtn = Button(this).apply {
+            text = "切手机版"
+            isAllCaps = false
+            setTextColor(accentTextColor)
+            setBackgroundColor(Color.TRANSPARENT)
+            stateListAnimator = null
+            minHeight = dp(32)
+            minWidth = dp(40)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            setOnClickListener {
+                if (!this@LoginWebViewActivity::webView.isInitialized) return@setOnClickListener
+                isDesktopMode = !isDesktopMode
+                webView.settings.userAgentString = if (isDesktopMode) DESKTOP_CHROME_UA else mobileUserAgent
+                text = if (isDesktopMode) "切手机版" else "切电脑版"
+                tipView.text = if (isDesktopMode) {
+                    "电脑版页面防跳下载页 · 登录后自动返回"
+                } else {
+                    "已切手机版 · 遇推广页可切回电脑版"
+                }
+                webView.loadUrl(targetUrl)
+            }
+        }
+
+        val refreshBtn = Button(this).apply {
+            text = "刷新"
+            isAllCaps = false
+            setTextColor(accentTextColor)
+            setBackgroundColor(Color.TRANSPARENT)
+            stateListAnimator = null
+            minHeight = dp(32)
+            minWidth = dp(40)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            setOnClickListener {
+                if (this@LoginWebViewActivity::webView.isInitialized) {
+                    webView.reload()
+                }
+            }
+        }
+
+        toolRow.addView(tipView)
+        toolRow.addView(uaToggleBtn)
+        toolRow.addView(refreshBtn)
+
+        header.addView(topRow)
+        header.addView(toolRow)
 
         val headerDivider = View(this).apply {
             setBackgroundColor(dividerColor)
@@ -203,18 +300,55 @@ class LoginWebViewActivity : Activity() {
                 1f
             )
             settings.apply {
+                mobileUserAgent = userAgentString.orEmpty()
+                userAgentString = DESKTOP_CHROME_UA
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = false
                 allowFileAccess = false
                 allowContentAccess = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
             addJavascriptInterface(CaptureJsBridge(), "RockPanCaptureBridge")
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     progressBar.progress = newProgress
-                    progressBar.visibility = if (newProgress in 1..99) android.view.View.VISIBLE else android.view.View.GONE
+                    progressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+                }
+
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    val ctx = view?.context ?: return false
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    val popupWebView = WebView(ctx).apply {
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                subView: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val nextUrl = normalizeOfficialUrl(request?.url?.toString())
+                                if (nextUrl != null && this@LoginWebViewActivity::webView.isInitialized) {
+                                    this@LoginWebViewActivity.webView.loadUrl(nextUrl)
+                                }
+                                mainHandler.post { runCatching { subView?.destroy() } }
+                                return true
+                            }
+                        }
+                    }
+                    transport.webView = popupWebView
+                    resultMsg.sendToTarget()
+                    return true
                 }
             }
             webViewClient = object : WebViewClient() {
@@ -222,8 +356,13 @@ class LoginWebViewActivity : Activity() {
                     view: WebView?,
                     request: WebResourceRequest?
                 ): Boolean {
-                    val uri = request?.url ?: return false
-                    return !isAllowedOfficialHttpsUrl(uri.toString())
+                    val raw = request?.url?.toString() ?: return false
+                    val normalized = normalizeOfficialUrl(raw) ?: return true
+                    if (!normalized.equals(raw, ignoreCase = true)) {
+                        view?.loadUrl(normalized)
+                        return true
+                    }
+                    return false
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
@@ -235,6 +374,7 @@ class LoginWebViewActivity : Activity() {
                     if (!host.isNullOrBlank()) {
                         hostLabel.text = host
                     }
+                    injectSafeCaptureHooks()
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -246,6 +386,17 @@ class LoginWebViewActivity : Activity() {
                     inspectAndDeliverAsync(force = false, responseBody = "")
                 }
 
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame == true) {
+                        hostLabel.text = "页面加载受阻（可点上方刷新或切换电脑/手机版）"
+                    }
+                }
+
                 override fun shouldInterceptRequest(
                     view: WebView?,
                     request: WebResourceRequest?
@@ -254,7 +405,7 @@ class LoginWebViewActivity : Activity() {
                     if (isAllowedOfficialHttpsUrl(reqUrl)) {
                         request.requestHeaders?.forEach { (k, v) ->
                             val low = k.lowercase()
-                            if (low == "authorization" || low == "accesstoken" || low == "access_token") {
+                            if (low == "authorization" || low == "accesstoken" || low == "access_token" || low == "cookie") {
                                 if (v.isNotBlank()) {
                                     reqHeaders[low] = v.trim()
                                 }
@@ -418,6 +569,30 @@ class LoginWebViewActivity : Activity() {
         ).toInt()
     }
 
+    /**
+     * 规范化跳转链接：
+     * - 拦截黑名单域与非 HTTP/HTTPS 的唤醒 App Scheme（避免跳错页或报错）；
+     * - 若遇官方 HTTP 中转跳转，自动升级为 HTTPS 以免被拦截导致白屏/死链。
+     */
+    private fun normalizeOfficialUrl(raw: String?): String? {
+        val clean = raw?.trim() ?: return null
+        val uri = runCatching { Uri.parse(clean) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme != "https" && scheme != "http") return null
+        val host = uri.host?.lowercase()?.trim().orEmpty()
+        if (host.isEmpty()) return null
+        if (host == "oplist.org" || host.endsWith(".oplist.org") ||
+            host == "extscreen.com" || host.endsWith(".extscreen.com")
+        ) {
+            return null
+        }
+        return if (scheme == "http") {
+            uri.buildUpon().scheme("https").build().toString()
+        } else {
+            clean
+        }
+    }
+
     private fun isAllowedOfficialHttpsUrl(raw: String?): Boolean {
         val clean = raw?.trim() ?: return false
         val uri = runCatching { Uri.parse(clean) }.getOrNull() ?: return false
@@ -488,14 +663,26 @@ class LoginWebViewActivity : Activity() {
                   });
                 };
               }
-              try {
-                for (var i = 0; i < localStorage.length; i++) {
-                  var key = localStorage.key(i) || '';
-                  if (key === 'token' || key === 'access_token' || key === 'refresh_token') {
-                    emitBody(localStorage.getItem(key) || '');
+              function scanStorage(store) {
+                try {
+                  if (!store) return;
+                  for (var i = 0; i < store.length; i++) {
+                    var key = String(store.key(i) || '');
+                    var kl = key.toLowerCase();
+                    var val = String(store.getItem(key) || '');
+                    if (kl.indexOf('token') >= 0 || kl.indexOf('auth') >= 0 ||
+                        kl.indexOf('user') >= 0 || kl.indexOf('session') >= 0 ||
+                        kl.indexOf('orches') >= 0 || kl.indexOf('wo') >= 0 ||
+                        kl.indexOf('bizext') >= 0) {
+                      emitBody(val);
+                    } else if (val.length >= 16 && val.length <= 131072) {
+                      emitBody(val);
+                    }
                   }
-                }
-              } catch(_) {}
+                } catch(_) {}
+              }
+              scanStorage(window.localStorage);
+              scanStorage(window.sessionStorage);
             })();
         """.trimIndent()
         webView.evaluateJavascript(script, null)
@@ -539,11 +726,15 @@ class LoginWebViewActivity : Activity() {
         return arr to digestBuilder.toString()
     }
 
-    private fun inspectAndDeliverAsync(force: Boolean, responseBody: String) {
+    private fun inspectAndDeliverAsync(force: Boolean, responseBody: String, fromUserClick: Boolean = false) {
         if (finishedSuccessfully.get()) return
         val currentPageUrl = pageUrlCache.ifEmpty { targetUrl }
         val (cookieArr, digest) = collectCookiesSnapshot(currentPageUrl)
         if (!force && responseBody.isEmpty() && cookieArr.length() == 0 && reqHeaders.isEmpty()) {
+            return
+        }
+        if (fromUserClick && responseBody.isEmpty() && cookieArr.length() == 0 && reqHeaders.isEmpty()) {
+            hostLabel.text = "暂未检测到已登录态，请先完成页面登录再点检测"
             return
         }
         if (!force && responseBody.isEmpty() && digest == lastCookieDigest && pollTickCount % 3 != 0) {
@@ -590,6 +781,12 @@ class LoginWebViewActivity : Activity() {
                     mainHandler.post {
                         setResult(RESULT_OK, Intent().putExtra(EXTRA_PROVIDER, provider))
                         finish()
+                    }
+                } else if (code == HttpURLConnection.HTTP_ACCEPTED && fromUserClick) {
+                    mainHandler.post {
+                        if (!isFinishing && !isDestroyed) {
+                            hostLabel.text = "暂未检测到已登录态，请先完成页面登录再点检测"
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -661,5 +858,7 @@ class LoginWebViewActivity : Activity() {
         const val EXTRA_IPC_KEY = "ipc_key"
         const val EXTRA_CAPTURE_ORIGINS = "capture_origins"
         private const val POLL_INTERVAL_MS = 1200L
+        private const val DESKTOP_CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     }
 }

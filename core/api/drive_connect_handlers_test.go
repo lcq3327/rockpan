@@ -1129,9 +1129,9 @@ func TestDualPlatformCatalogPriorityAndAndroidWebViewLogin(t *testing.T) {
 
 	wantAndroidPrimary := map[string]string{
 		baidu.DriverName:           "android_webview_login",
-		cloud189.PrimaryDriverName: "sms",
-		yun139.DriverName:          "sms",
-		wopan.DriverName:           "sms",
+		cloud189.PrimaryDriverName: "native_qr",
+		yun139.DriverName:          "android_webview_login",
+		wopan.DriverName:           "android_webview_login",
 		gdrive.DriverName:          "oauth_browser",
 		quarkuc.QuarkDriverName:    "android_webview_login",
 		quarkuc.UCDriverName:       "android_webview_login",
@@ -1174,6 +1174,33 @@ func TestDualPlatformCatalogPriorityAndAndroidWebViewLogin(t *testing.T) {
 	_ = json.Unmarshal(startRaw, &startDTO)
 	if startDTO.DeliverURL == "" || startDTO.IPCKey == "" || len(startDTO.CaptureOrigins) == 0 {
 		t.Fatalf("android_webview_login 缺少 IPC 回传信息: %+v", startDTO)
+	}
+
+	// 2.5 先上报仅含匿名 BAIDUID 的未登录快照，必须返回 202 Accepted 且保持会话 waiting 绝不判死。
+	anonPayload, _ := json.Marshal(map[string]any{
+		"native_capture": true,
+		"provider":       baidu.DriverName,
+		"source_url":     "https://pan.baidu.com/",
+		"cookies": []map[string]any{
+			{"name": "BAIDUID", "value": "ANON_ONLY_123456", "domain": ".baidu.com"},
+		},
+	})
+	anonReq, _ := http.NewRequest(http.MethodPost, startDTO.DeliverURL, bytes.NewReader(anonPayload))
+	anonReq.Header.Set("Content-Type", "application/json")
+	anonReq.Header.Set("X-RockPan-IPC", startDTO.IPCKey)
+	anonResp, err := (&http.Client{}).Do(anonReq)
+	if err != nil {
+		t.Fatalf("POST 匿名 android IPC 失败: %v", err)
+	}
+	_ = anonResp.Body.Close()
+	if anonResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("匿名未登录快照期望返回 202 Accepted，实际=%d", anonResp.StatusCode)
+	}
+	_, waitingRaw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/"+startDTO.ConnectID+"/status", nil)
+	var waitingDTO DriveConnectSessionDTO
+	_ = json.Unmarshal(waitingRaw, &waitingDTO)
+	if waitingDTO.State != "waiting" {
+		t.Fatalf("匿名快照后会话必须保持 waiting，实际=%+v", waitingDTO)
 	}
 
 	// 3. 回传百度 Web 登录 BDUSS/STOKEN Cookie，应按 web_cookie 模式加密封存入 Vault。
@@ -1224,7 +1251,7 @@ func TestDualPlatformCatalogPriorityAndAndroidWebViewLogin(t *testing.T) {
 		t.Fatalf("百度 web_cookie 入库字段异常: %+v", addMap)
 	}
 
-	// 4. 配置百度内置 Worker 时，安卓端默认切换为 oauth_browser。
+	// 4. 配置百度内置 Worker 时，安卓端仍优先更稳定的应用内官方网页登录，且备选保留 oauth_browser。
 	restoreWorker := auth.SetOAuthDefaultsForTest(auth.OAuthDefaults{
 		WorkerURL: "https://worker.example.workers.dev",
 		Baidu:     auth.OAuthAppConfig{ClientID: "BD_PUB_CID_999"},
@@ -1233,8 +1260,19 @@ func TestDualPlatformCatalogPriorityAndAndroidWebViewLogin(t *testing.T) {
 	_, andWorkerRaw := callS803API(t, srv, http.MethodGet, "/api/drives/connect/catalog?client=android", nil)
 	var andWorkerCat DriveConnectCatalogResponse
 	_ = json.Unmarshal(andWorkerRaw, &andWorkerCat)
-	if byDriver(andWorkerCat)[baidu.DriverName].PrimaryMethod != "oauth_browser" {
-		t.Fatalf("注入 OAuth Worker 后安卓百度应默认优先 oauth_browser，实际=%s", byDriver(andWorkerCat)[baidu.DriverName].PrimaryMethod)
+	bdProv := byDriver(andWorkerCat)[baidu.DriverName]
+	if bdProv.PrimaryMethod != "android_webview_login" {
+		t.Fatalf("注入 OAuth Worker 后安卓百度应仍优先 android_webview_login，实际=%s", bdProv.PrimaryMethod)
+	}
+	hasOAuthFallback := false
+	for _, fb := range bdProv.FallbackMethods {
+		if fb.Method == "oauth_browser" {
+			hasOAuthFallback = true
+			break
+		}
+	}
+	if !hasOAuthFallback {
+		t.Fatalf("安卓百度备选应包含 oauth_browser: %+v", bdProv.FallbackMethods)
 	}
 }
 

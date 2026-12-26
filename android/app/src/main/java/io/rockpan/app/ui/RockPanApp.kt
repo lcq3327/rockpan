@@ -721,7 +721,13 @@ private fun RockPanReadyShell(
                     }
                     showHint(msg)
                 },
-                onVaultLocked = handleVaultLocked
+                onVaultLocked = handleVaultLocked,
+                onBackupImported = { summary ->
+                    showAddDriveWizard = false
+                    homeViewModel.loadDashboard(isRefresh = true)
+                    filesViewModel.refresh()
+                    showHint("已导入 ${summary.accountsRestored} 个网盘账号、${summary.mountsRestored} 个挂载点")
+                }
             )
         }
     }

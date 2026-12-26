@@ -22,6 +22,7 @@ import io.rockpan.app.data.model.ListDrivesResponseDto
 import io.rockpan.app.data.model.ListMountsResponseDto
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.MediaProgressDto
+import io.rockpan.app.data.model.MigrationImportSummaryDto
 import io.rockpan.app.data.model.MobilePhotoBackupResponseDto
 import io.rockpan.app.data.model.OAuthAppMutationResponseDto
 import io.rockpan.app.data.model.OAuthAppSaveRequest
@@ -788,6 +789,39 @@ class RockPanApiClient(
         val payload = json.encodeToString(req)
         val body = postJson("/api/accounts", payload)
         return json.decodeFromString(body)
+    }
+
+    suspend fun importMigrationBundle(
+        bundleBytes: ByteArray,
+        passphrase: String,
+        conflictPolicy: String = "skip"
+    ): MigrationImportSummaryDto = withContext(Dispatchers.IO) {
+        val url = resolveUrl("/api/migration/import")
+        val importClient = metadataHttpClient.newBuilder()
+            .readTimeout(45, TimeUnit.SECONDS)
+            .callTimeout(45, TimeUnit.SECONDS)
+            .build()
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("passphrase", passphrase)
+            .addFormDataPart("conflict_policy", conflictPolicy)
+            .addFormDataPart(
+                "file",
+                "backup.rpbak",
+                bundleBytes.toRequestBody("application/octet-stream".toMediaType())
+            )
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .post(multipart)
+            .build()
+        importClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw parseApiFailure(resp.code, raw)
+            }
+            json.decodeFromString(raw)
+        }
     }
 
     suspend fun recordRecent(req: QuickAccessUpsertRequestDto) {

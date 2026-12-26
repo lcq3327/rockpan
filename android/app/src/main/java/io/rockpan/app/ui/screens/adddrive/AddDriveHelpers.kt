@@ -84,6 +84,17 @@ fun needsOAuthConfigBeforeConnect(
         activeMethod == "oauth_browser"
 }
 
+fun shouldShowOAuthConfigCard(
+    provider: DriveConnectProviderDto,
+    activeMethod: String
+): Boolean {
+    return when (provider.driver) {
+        "GoogleDrive", "Onedrive", "AliyundriveOpen" -> true
+        "BaiduNetdisk" -> activeMethod == "oauth_browser"
+        else -> false
+    }
+}
+
 fun supportsCloudAppLaunch(driverName: String): Boolean {
     return when (driverName.trim()) {
         "BaiduNetdisk",
@@ -180,8 +191,14 @@ fun buildOneDriveTokenAdditionJson(
     if (cid.isEmpty() || csec.isEmpty() || rt.isEmpty()) {
         return Result.failure(IllegalArgumentException("请完整填写 Client ID、Client Secret 与 Refresh Token"))
     }
+    val normalizedRegion = when (region.trim().lowercase()) {
+        "china", "cn" -> "cn"
+        "us" -> "us"
+        "de" -> "de"
+        else -> "global"
+    }
     val obj = buildJsonObject {
-        put("region", region.trim().ifEmpty { "global" })
+        put("region", normalizedRegion)
         put("client_id", cid)
         put("client_secret", csec)
         put("refresh_token", rt)

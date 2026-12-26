@@ -12,6 +12,7 @@ import io.rockpan.app.ui.screens.adddrive.mergeExtendedProvidersWithWebDav
 import io.rockpan.app.ui.screens.adddrive.needsOAuthConfigBeforeConnect
 import io.rockpan.app.ui.screens.adddrive.parseGoogleOAuthClientJson
 import io.rockpan.app.ui.screens.adddrive.parseManualTokenPayload
+import io.rockpan.app.ui.screens.adddrive.shouldShowOAuthConfigCard
 import io.rockpan.app.ui.screens.adddrive.supportsCloudAppLaunch
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonPrimitive
@@ -128,6 +129,7 @@ class AddDriveHelpersTest {
             siteId = "site-1"
         ).getOrThrow()
         assertEquals("http://localhost", od["redirect_uri"]?.jsonPrimitive?.content)
+        assertEquals("cn", od["region"]?.jsonPrimitive?.content)
         assertEquals("site-1", od["site_id"]?.jsonPrimitive?.content)
 
         val wd = buildWebDavAdditionJson(
@@ -167,5 +169,16 @@ class AddDriveHelpersTest {
         assertTrue(supportsCloudAppLaunch("BaiduNetdisk"))
         assertTrue(supportsCloudAppLaunch("Quark"))
         assertFalse(supportsCloudAppLaunch("WebDav"))
+
+        val baidu = DriveConnectProviderDto(driver = "BaiduNetdisk")
+        val google = DriveConnectProviderDto(driver = "GoogleDrive")
+        val onedrive = DriveConnectProviderDto(driver = "Onedrive")
+        val ali = DriveConnectProviderDto(driver = "AliyundriveOpen")
+        assertFalse(shouldShowOAuthConfigCard(baidu, "android_webview_login"))
+        assertFalse(shouldShowOAuthConfigCard(baidu, "native_qr"))
+        assertTrue(shouldShowOAuthConfigCard(baidu, "oauth_browser"))
+        assertTrue(shouldShowOAuthConfigCard(google, "oauth_browser"))
+        assertTrue(shouldShowOAuthConfigCard(onedrive, "oauth_browser"))
+        assertTrue(shouldShowOAuthConfigCard(ali, "android_webview_login"))
     }
 }

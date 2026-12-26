@@ -931,7 +931,6 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 	caps := auth.CurrentCapabilities()
 	devMode := s.isDeveloperModeEnabled(ctx)
 	baiduApp := s.buildOAuthAppStatusDTO(ctx, baidu.DriverName)
-	baiduOAuthReady := baiduApp.Configured || caps.Baidu.PrivateOAuthReady
 
 	isAndroidClient := false
 	switch strings.ToLower(strings.TrimSpace(clientPlatform)) {
@@ -965,22 +964,13 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 	baiduPrimaryHint := "打开手机「百度网盘 App」扫一扫应用内二维码免填密钥直接绑定（若已配置开放平台应用则自动优先走设备码）"
 	var baiduFallbacks []DriveConnectMethodOption
 	if isAndroidClient {
-		if baiduOAuthReady {
-			baiduPrimaryMethod = "oauth_browser"
-			baiduPrimaryLabel = "浏览器一键授权"
-			baiduPrimaryHint = "跳转手机浏览器一键完成百度账号授权并自动返回挂盘（无需扫本机二维码）"
-			baiduFallbacks = []DriveConnectMethodOption{
-				{Method: "android_webview_login", Label: "应用内网页登录", Hint: "在应用内打开百度官方登录页，使用手机号/短信或账号直接登录"},
-				{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「百度网盘 App」识别登录"},
-			}
-		} else {
-			baiduPrimaryMethod = "android_webview_login"
-			baiduPrimaryLabel = "应用内网页登录"
-			baiduPrimaryHint = "在应用内打开百度官方登录页，使用手机号/短信或账号登录并自动捕获会话（告别扫本机屏幕）"
-			baiduFallbacks = []DriveConnectMethodOption{
-				{Method: "oauth_browser", Label: "网页授权链接", Hint: "配置 OAuth 应用后通过浏览器一键授权或复制授权链接"},
-				{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「百度网盘 App」识别登录"},
-			}
+		// 安卓端统一优先走应用内电脑版官方网页登录（支持手机号免密短信/账号直登，避免开放平台动态回调端口不匹配失效）。
+		baiduPrimaryMethod = "android_webview_login"
+		baiduPrimaryLabel = "官方网页登录（推荐）"
+		baiduPrimaryHint = "在应用内打开百度官方登录页，支持手机号免密短信验证码或账号登录，自动捕获并安全挂载"
+		baiduFallbacks = []DriveConnectMethodOption{
+			{Method: "native_qr", Label: "二维码登录", Hint: "一键存图并打开「百度网盘 App」扫相册识码登录"},
+			{Method: "oauth_browser", Label: "开放平台 OAuth 授权", Hint: "需在百度开放平台精确配置回调地址，否则可能提示链接失效"},
 		}
 	} else {
 		if !baiduApp.Configured && caps.Baidu.Mode == "private_worker" {
@@ -1005,12 +995,12 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 		{Method: "password", Label: "账号密码登录", Hint: "使用天翼账号与密码直登"},
 	}
 	if isAndroidClient {
-		c189Primary = "sms"
-		c189PrimaryLabel = "手机号短信登录"
-		c189PrimaryHint = "在手机端直接输入绑定手机号与短信验证码完成天翼云盘绑定"
+		c189Primary = "native_qr"
+		c189PrimaryLabel = "官方二维码（推荐）"
+		c189PrimaryHint = "一键保存二维码并打开「天翼云盘 App」扫一扫，免记密码快速绑定"
 		c189Fallbacks = []DriveConnectMethodOption{
+			{Method: "sms", Label: "账密 + 短信验证", Hint: "输入天翼绑定手机号与登录密码，若触发新设备风控再输入短信验证码"},
 			{Method: "password", Label: "账号密码登录", Hint: "使用天翼账号与密码直登"},
-			{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「天翼云盘 App」扫一扫"},
 		}
 	}
 
@@ -1021,11 +1011,11 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 		{Method: "sms", Label: "短信验证码", Hint: "使用移动手机号与短信验证码登录"},
 	}
 	if isAndroidClient {
-		y139Primary = "sms"
-		y139PrimaryLabel = "手机号短信登录"
-		y139PrimaryHint = "使用中国移动手机号与短信验证码直接在手机上登录挂载"
+		y139Primary = "android_webview_login"
+		y139PrimaryLabel = "官方网页免密登录（推荐）"
+		y139PrimaryHint = "在应用内打开中国移动云盘官方页面，直接用手机号收短信验证码免密登录"
 		y139Fallbacks = []DriveConnectMethodOption{
-			{Method: "android_webview_login", Label: "应用内网页登录", Hint: "在应用内打开中国移动云盘官方网页直接登录并自动捕获会话"},
+			{Method: "sms", Label: "账密 + 短信验证", Hint: "需同时填写移动手机号与 139 邮箱登录密码，触发校验后再填短信码"},
 		}
 	}
 
@@ -1036,12 +1026,12 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 		{Method: "sms", Label: "短信验证码", Hint: "使用联通手机号与短信验证码登录"},
 	}
 	if isAndroidClient {
-		woPrimary = "sms"
-		woPrimaryLabel = "手机号短信登录"
-		woPrimaryHint = "使用联通手机号与短信验证码直接在手机上完成登录挂载"
+		woPrimary = "android_webview_login"
+		woPrimaryLabel = "官方网页免密登录（推荐）"
+		woPrimaryHint = "在应用内打开联通云盘官方页面，直接用手机号收短信验证码免密登录"
 		woFallbacks = []DriveConnectMethodOption{
-			{Method: "android_webview_login", Label: "应用内网页登录", Hint: "在应用内打开联通云盘官方登录页免密登录"},
-			{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「联通云盘 App」扫码"},
+			{Method: "native_qr", Label: "官方二维码", Hint: "一键存图并打开「联通云盘 App」扫码登录"},
+			{Method: "sms", Label: "账密 + 短信验证", Hint: "需同时填写联通手机号与登录密码以触发短信验证码"},
 		}
 	}
 
@@ -1067,23 +1057,23 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 	if isAndroidClient {
 		quarkPrimary = "android_webview_login"
 		quarkPrimaryLabel = "应用内网页登录"
-		quarkPrimaryHint = "在应用内打开夸克官方网页，通过手机号短信验证后自动完成挂载"
+		quarkPrimaryHint = "应用内电脑版官方登录页，支持手机号短信或扫码登录（防跳转下载页）"
 		quarkFallbacks = []DriveConnectMethodOption{
-			{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「夸克 App」扫码"},
+			{Method: "native_qr", Label: "二维码登录", Hint: "一键存图并打开「夸克 App」扫相册识码登录"},
 		}
 
 		ucPrimary = "android_webview_login"
 		ucPrimaryLabel = "应用内网页登录"
-		ucPrimaryHint = "在应用内打开 UC 官方网页，通过手机号短信验证后自动完成挂载"
+		ucPrimaryHint = "应用内电脑版官方登录页，支持手机号短信或扫码登录（防跳转下载页）"
 		ucFallbacks = []DriveConnectMethodOption{
-			{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「UC 浏览器 App」扫码"},
+			{Method: "native_qr", Label: "二维码登录", Hint: "一键存图并打开「UC 浏览器 App」扫相册识码登录"},
 		}
 
 		aliPrimary = "android_webview_login"
 		aliPrimaryLabel = "应用内网页登录"
-		aliPrimaryHint = "在应用内打开阿里云盘官方登录页使用手机号/短信登录"
+		aliPrimaryHint = "应用内电脑版官方登录页，支持手机号短信或扫码登录"
 		aliFallbacks = []DriveConnectMethodOption{
-			{Method: "native_qr", Label: "二维码（存相册扫码）", Hint: "生成二维码保存相册后在「阿里云盘 App」扫码"},
+			{Method: "native_qr", Label: "二维码登录", Hint: "一键存图并打开「阿里云盘 App」扫相册识码登录"},
 		}
 
 		thunderPrimary = "password"

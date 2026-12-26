@@ -868,3 +868,11 @@ data class RomGuidesResponseDto(
     val matched: RomGuideDto = RomGuideDto(),
     val guides: List<RomGuideDto> = emptyList()
 )
+
+@Serializable
+data class MigrationImportSummaryDto(
+    @SerialName("conflict_policy") val conflictPolicy: String = "skip",
+    @SerialName("accounts_restored") val accountsRestored: Int = 0,
+    @SerialName("accounts_skipped") val accountsSkipped: Int = 0,
+    @SerialName("mounts_restored") val mountsRestored: Int = 0
+)

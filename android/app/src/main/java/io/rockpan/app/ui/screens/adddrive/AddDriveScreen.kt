@@ -45,6 +45,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -99,6 +100,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.auth.AndroidAuthBridge
 import io.rockpan.app.data.model.DriveConnectProviderDto
+import io.rockpan.app.data.model.MigrationImportSummaryDto
 import io.rockpan.app.ui.components.RockPanErrorView
 import io.rockpan.app.ui.components.RockPanLoadingView
 import io.rockpan.app.ui.theme.resolveDriveBrand
@@ -120,7 +122,8 @@ fun AddDriveScreen(
     deepLinkEvents: SharedFlow<Uri>,
     onClose: () -> Unit,
     onConnected: (ConnectedDriveResult) -> Unit,
-    onVaultLocked: () -> Unit
+    onVaultLocked: () -> Unit,
+    onBackupImported: (MigrationImportSummaryDto) -> Unit = {}
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -214,6 +217,46 @@ fun AddDriveScreen(
         }
     }
 
+    var pendingBackupBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var showImportDialog by remember { mutableStateOf(false) }
+    var backupPassphrase by remember { mutableStateOf("") }
+    var backupOverwrite by remember { mutableStateOf(false) }
+
+    val rpbakLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val bytes = stream.readBytes()
+                        if (bytes.isEmpty()) throw IllegalArgumentException("所选备份文件为空")
+                        if (bytes.size > 32 * 1024 * 1024) throw IllegalArgumentException("备份文件超过 32 MiB 限制")
+                        bytes
+                    } ?: throw IllegalStateException("无法读取所选备份文件")
+                }
+            }
+            res.onSuccess { bytes ->
+                pendingBackupBytes = bytes
+                backupPassphrase = ""
+                backupOverwrite = false
+                showImportDialog = true
+            }.onFailure { err ->
+                snackbarHostState.showSnackbar(err.message ?: "读取 .rpbak 文件失败")
+            }
+        }
+    }
+
+    LaunchedEffect(state.importBackupSummary) {
+        val summary = state.importBackupSummary ?: return@LaunchedEffect
+        vm.consumeImportBackupSummary()
+        showImportDialog = false
+        pendingBackupBytes = null
+        backupPassphrase = ""
+        onBackupImported(summary)
+    }
+
     LaunchedEffect(state.connectedResult) {
         val res = state.connectedResult ?: return@LaunchedEffect
         vm.consumeConnectedResult()
@@ -300,6 +343,7 @@ fun AddDriveScreen(
                     isWideLayout = isWideLayout,
                     onToggleExtended = { vm.toggleExtendedExpanded() },
                     onSelectProvider = { vm.selectProvider(it) },
+                    onImportBackupClick = { rpbakLauncher.launch(arrayOf("*/*")) },
                     modifier = bodyModifier
                 )
             }
@@ -352,10 +396,116 @@ fun AddDriveScreen(
                             }
                         }
                     },
+                    onSaveQrAndOpenApp = { dataUrl ->
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                AndroidAuthBridge.saveQRImageToGallery(
+                                    context = context,
+                                    base64DataUrl = dataUrl,
+                                    filename = "rockpan-${prov.driver}-qr.png"
+                                )
+                            }
+                            res.onSuccess {
+                                val launched = AndroidAuthBridge.launchOfficialCloudApp(context, prov.driver)
+                                if (launched) {
+                                    snackbarHostState.showSnackbar("二维码已存相册，请在「${prov.name}」点扫一扫 → 相册选图识别")
+                                } else {
+                                    snackbarHostState.showSnackbar("二维码已存相册；未检测到已安装的「${prov.name}」App，请手动打开扫码")
+                                }
+                            }.onFailure { err ->
+                                snackbarHostState.showSnackbar(err.message ?: "保存二维码失败")
+                            }
+                        }
+                    },
                     modifier = bodyModifier
                 )
             }
         }
+    }
+
+    if (showImportDialog && pendingBackupBytes != null) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!state.isImportingBackup) {
+                    showImportDialog = false
+                    pendingBackupBytes = null
+                    backupPassphrase = ""
+                }
+            },
+            title = { Text("导入电脑端备份 (.rpbak)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "请输入在电脑端导出 .rpbak 时设置的备份密码，确认后将自动恢复全部网盘账号与挂载配置。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = backupPassphrase,
+                        onValueChange = { backupPassphrase = it },
+                        label = { Text("备份密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        enabled = !state.isImportingBackup,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("覆盖同名已有账号", style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = backupOverwrite,
+                            onCheckedChange = { backupOverwrite = it },
+                            enabled = !state.isImportingBackup
+                        )
+                    }
+                    if (!state.errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = state.errorMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val bytes = pendingBackupBytes ?: return@Button
+                        vm.importMigrationBackup(
+                            bundleBytes = bytes,
+                            passphrase = backupPassphrase,
+                            conflictPolicy = if (backupOverwrite) "overwrite" else "skip"
+                        )
+                    },
+                    enabled = !state.isImportingBackup && backupPassphrase.isNotBlank()
+                ) {
+                    if (state.isImportingBackup) {
+                        CircularProgressIndicator(
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    Text("一键导入")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showImportDialog = false
+                        pendingBackupBytes = null
+                        backupPassphrase = ""
+                    },
+                    enabled = !state.isImportingBackup
+                ) {
+                    Text("取消")
+                }
+            }
+        )
     }
 }
 
@@ -367,6 +517,7 @@ private fun ProviderPickerContent(
     isWideLayout: Boolean,
     onToggleExtended: () -> Unit,
     onSelectProvider: (DriveConnectProviderDto) -> Unit,
+    onImportBackupClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -380,6 +531,55 @@ private fun ProviderPickerContent(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+
+        item {
+            Card(
+                onClick = onImportBackupClick,
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Outlined.UploadFile,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "从电脑端一键导入（.rpbak）",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = "已在电脑端登录好网盘？选备份包输密码，一次同步全部账号",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Outlined.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
         }
 
         item {
@@ -567,6 +767,7 @@ private fun ProviderConnectContent(
     onOpenExternalAuth: (String) -> Unit,
     onSaveQr: (String) -> Unit,
     onLaunchOfficialApp: () -> Unit,
+    onSaveQrAndOpenApp: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val methods = remember(provider) { allMethodsForProvider(provider) }
@@ -661,8 +862,8 @@ private fun ProviderConnectContent(
             }
         }
 
-        // 自建 OAuth 应用凭据配置卡
-        if (provider.driver in OAUTH_APP_DRIVERS) {
+        // 自建 OAuth 应用凭据配置卡（仅在需要 OAuth 应用凭据时展示，避免百度网页/扫码登录干扰）
+        if (shouldShowOAuthConfigCard(provider, state.activeMethod)) {
             item {
                 OAuthAppConfigCard(
                     provider = provider,
@@ -682,7 +883,8 @@ private fun ProviderConnectContent(
                     state = state,
                     onRefresh = { vm.startInteractiveFlow() },
                     onSaveQr = onSaveQr,
-                    onLaunchOfficialApp = onLaunchOfficialApp
+                    onLaunchOfficialApp = onLaunchOfficialApp,
+                    onSaveQrAndOpenApp = onSaveQrAndOpenApp
                 )
                 "oauth_browser" -> OAuthBrowserSection(
                     provider = provider,
@@ -691,7 +893,7 @@ private fun ProviderConnectContent(
                     onCopyUrl = onCopyUrl,
                     onOpenExternalAuth = onOpenExternalAuth
                 )
-                "sms" -> SmsLoginSection(state = state, vm = vm)
+                "sms" -> SmsLoginSection(provider = provider, state = state, vm = vm)
                 "password" -> PasswordLoginSection(provider = provider, state = state, vm = vm)
                 "s3_config" -> S3ConfigSection(state = state, vm = vm)
                 "onedrive_token" -> OneDriveTokenSection(state = state, vm = vm)
@@ -834,7 +1036,7 @@ private fun InAppWebViewSection(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "将在受控官方登录页完成认证，仅捕获目标网盘域名会话 Cookie 并通过本机回环一次性令牌交付核心，退出自动清理第三方 Cookie。",
+                text = "将打开电脑版官方登录页（防跳转下载页），支持手机号免密短信验证码或账号登录，完成后自动捕获并安全返回；如未自动返回可点右上角「我已登录」。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -892,7 +1094,8 @@ private fun QrLoginSection(
     state: AddDriveUiState,
     onRefresh: () -> Unit,
     onSaveQr: (String) -> Unit,
-    onLaunchOfficialApp: () -> Unit
+    onLaunchOfficialApp: () -> Unit,
+    onSaveQrAndOpenApp: (String) -> Unit
 ) {
     val sess = state.session
     val qrBitmap = remember(sess?.qrDataUrl) {
@@ -958,27 +1161,43 @@ private fun QrLoginSection(
             }
 
             if (!sess?.qrDataUrl.isNullOrBlank()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+                val canOpenApp = supportsCloudAppLaunch(provider.driver)
+                if (canOpenApp) {
                     Button(
-                        onClick = { onSaveQr(sess!!.qrDataUrl) },
-                        modifier = Modifier.weight(1f)
+                        onClick = { onSaveQrAndOpenApp(sess!!.qrDataUrl) },
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("存到相册")
+                        Text("一键存图并打开 ${provider.name} App")
                     }
-                    if (supportsCloudAppLaunch(provider.driver)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onSaveQr(sess!!.qrDataUrl) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("仅存相册")
+                        }
                         OutlinedButton(
                             onClick = onLaunchOfficialApp,
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("打开 App")
+                            Text("直接打开 App")
                         }
+                    }
+                } else {
+                    Button(
+                        onClick = { onSaveQr(sess!!.qrDataUrl) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("保存二维码到相册")
                     }
                 }
             }
@@ -1012,7 +1231,7 @@ private fun OAuthBrowserSection(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (provider.driver == "Onedrive") {
-                val options = listOf("global" to "国际版", "china" to "世纪互联")
+                val options = listOf("global" to "国际版", "cn" to "世纪互联")
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     options.forEachIndexed { idx, (key, label) ->
                         SegmentedButton(
@@ -1115,11 +1334,18 @@ private fun OAuthBrowserSection(
 
 @Composable
 private fun SmsLoginSection(
+    provider: DriveConnectProviderDto,
     state: AddDriveUiState,
     vm: AddDriveViewModel
 ) {
     var pwdVisible by remember { mutableStateOf(false) }
     val needSms = state.session?.state == "need_sms"
+    val altMethods = remember(provider) { allMethodsForProvider(provider).map { it.method } }
+    val altTarget = when {
+        "android_webview_login" in altMethods -> "android_webview_login" to "忘记密码？改用官方网页免密登录"
+        "native_qr" in altMethods -> "native_qr" to "忘记密码？改用官方二维码扫码登录"
+        else -> null
+    }
 
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -1131,6 +1357,17 @@ private fun SmsLoginSection(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer
+            ) {
+                Text(
+                    text = "提示：此通道由网盘官方要求同时验证手机号与账号登录密码（若触发新设备风控再收短信验证码）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
             OutlinedTextField(
                 value = state.phoneOrUser,
                 onValueChange = { v -> vm.updateForm { it.copy(phoneOrUser = v) } },
@@ -1197,6 +1434,14 @@ private fun SmsLoginSection(
                         Spacer(modifier = Modifier.width(8.dp))
                     }
                     Text("获取短信验证码")
+                }
+            }
+            if (altTarget != null) {
+                TextButton(
+                    onClick = { vm.switchMethod(altTarget.first) },
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) {
+                    Text(altTarget.second)
                 }
             }
         }
@@ -1391,7 +1636,7 @@ private fun OneDriveTokenSection(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            val regions = listOf("global" to "国际版", "china" to "世纪互联")
+            val regions = listOf("global" to "国际版", "cn" to "世纪互联")
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 regions.forEachIndexed { idx, (key, label) ->
                     SegmentedButton(

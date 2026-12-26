@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -797,6 +798,7 @@ func (s *Server) handleScanIPCDeliver(w http.ResponseWriter, r *http.Request, se
 	}
 
 	sess.mu.Lock()
+	sessMode := sess.mode
 	drvName := sess.driverName
 	y139Type := sess.yun139Type
 	useOnline := sess.useOnlineAPI
@@ -814,6 +816,15 @@ func (s *Server) handleScanIPCDeliver(w http.ResponseWriter, r *http.Request, se
 	)
 	if normErr != nil {
 		redMsg := vault.Redact(normErr.Error())
+		// 安卓应用内网页登录刚打开时会频繁上报匿名 Cookie；未抓到正式会话前应保持 waiting 等待用户完成登录，而非把会话判死。
+		if sessMode == "android_webview_login" && !errors.Is(normErr, errs.ErrNeedRelogin) {
+			writeJSON(w, http.StatusAccepted, map[string]any{
+				"ok":      false,
+				"pending": true,
+				"message": "等待在官方页面完成登录",
+			})
+			return
+		}
 		sess.setError(redMsg)
 		writeJSONError(w, http.StatusBadRequest, redMsg)
 		return
