@@ -20,6 +20,7 @@ ui/node_modules/
 *.exe
 *.so
 *.apk
+cmd/rockpan/*.syso
 
 # 运行数据
 /data/

@@ -95,6 +95,7 @@ const props = withDefaults(
     probeRunning?: boolean
     desktopBridgeReady?: boolean
     minimizeToTray?: boolean
+    autoStart?: boolean
     developerMode?: boolean
     initialGroup?: SettingsGroupKey
     initialGroupTick?: number
@@ -113,6 +114,7 @@ const emit = defineEmits<{
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
   vaultChanged: [status: VaultStatusResponse]
   toggleMinimizeToTray: []
+  toggleAutoStart: []
   refreshPreflight: []
   runProbes: []
 }>()
@@ -796,6 +798,21 @@ onUnmounted(() => {
                   :model-value="Boolean(minimizeToTray)"
                   label="切换关闭按钮最小化到系统托盘"
                   @update:model-value="emit('toggleMinimizeToTray')"
+                />
+              </template>
+            </RpRow>
+
+            <RpRow
+              v-if="desktopBridgeReady"
+              title="开机自动启动并静默驻留托盘"
+              subtitle="登录 Windows 后在后台自动启动并恢复已设为自动挂载的网盘盘符"
+              :status-dot="autoStart ? 'ok' : 'idle'"
+            >
+              <template #trailing>
+                <RpSwitch
+                  :model-value="Boolean(autoStart)"
+                  label="切换开机自动启动"
+                  @update:model-value="emit('toggleAutoStart')"
                 />
               </template>
             </RpRow>

@@ -5,17 +5,13 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"os"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 
-	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/version"
 	webview "github.com/webview/webview_go"
 )
@@ -23,19 +19,32 @@ import (
 const (
 	prefKeyMinimizeToTray = "desktop_minimize_to_tray"
 
-	wmNull         = 0x0000
-	wmClose        = 0x0010
-	wmContextMenu  = 0x007B
-	wmLButtonUp    = 0x0202
-	wmLButtonDbl   = 0x0203
-	wmRButtonUp    = 0x0205
-	wmApp          = 0x8000
-	wmTrayIcon     = wmApp + 1
-	wmAppShutdown  = wmApp + 2
+	wmNull            = 0x0000
+	wmSize            = 0x0005
+	wmClose           = 0x0010
+	wmQueryEndSession = 0x0011
+	wmEndSession      = 0x0016
+	wmGetMinMaxInfo   = 0x0024
+	wmContextMenu     = 0x007B
+	wmSetIcon         = 0x0080
+	wmLButtonUp       = 0x0202
+	wmLButtonDbl      = 0x0203
+	wmRButtonUp       = 0x0205
+	wmExitSizeMove    = 0x0232
+	wmApp             = 0x8000
+	wmTrayIcon        = wmApp + 1
+	wmAppShutdown     = wmApp + 2
+	wmAppActivate     = wmApp + 3
 
-	swHide    = 0
-	swShow    = 5
-	swRestore = 9
+	swHide          = 0
+	swShowNormal    = 1
+	swShowMaximized = 3
+	swShow          = 5
+	swRestore       = 9
+
+	sizeRestored  = 0
+	sizeMinimized = 1
+	sizeMaximized = 2
 
 	nimAdd    = 0x00000000
 	nimModify = 0x00000001
@@ -46,28 +55,36 @@ const (
 	nifTip     = 0x00000004
 
 	mfString    = 0x00000000
+	mfGrayed    = 0x00000001
+	mfDisabled  = 0x00000002
 	mfChecked   = 0x00000008
 	mfSeparator = 0x00000800
 
-	tpmRightButton  = 0x0002
-	tpmBottomAlign  = 0x0020
-	tpmNonotify     = 0x0080
-	tpmReturnCmd    = 0x0100
+	tpmRightButton = 0x0002
+	tpmBottomAlign = 0x0020
+	tpmNonotify    = 0x0080
+	tpmReturnCmd   = 0x0100
 
 	swpNoSize     = 0x0001
 	swpNoMove     = 0x0002
+	swpNoZOrder   = 0x0004
+	swpNoActivate = 0x0010
 	swpShowWindow = 0x0040
 
 	hwndTopmost   = ^uintptr(0)
 	hwndNoTopmost = ^uintptr(1)
 	gwlpWndProc   = ^uintptr(3)
 
-	idiApplication = 32512
+	monitorDefaultToNearest = 0x00000002
+	idiApplication          = 32512
 
 	cmdShowMain        = 1001
 	cmdToggleMini      = 1002
 	cmdToggleMinToTray = 1003
 	cmdQuit            = 1004
+	cmdToggleAutoStart = 1005
+	cmdOpenDriveBase   = 2000
+	maxTrayDrives      = 16
 )
 
 var (
@@ -75,30 +92,43 @@ var (
 	shell32  = syscall.NewLazyDLL("shell32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 
-	procRegisterClassExW     = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW      = user32.NewProc("CreateWindowExW")
-	procDestroyWindow        = user32.NewProc("DestroyWindow")
-	procDefWindowProcW       = user32.NewProc("DefWindowProcW")
-	procGetMessageW          = user32.NewProc("GetMessageW")
-	procTranslateMessage     = user32.NewProc("TranslateMessage")
-	procDispatchMessageW     = user32.NewProc("DispatchMessageW")
-	procPostMessageW         = user32.NewProc("PostMessageW")
-	procPostQuitMessage      = user32.NewProc("PostQuitMessage")
-	procShowWindow           = user32.NewProc("ShowWindow")
-	procSetForegroundWindow  = user32.NewProc("SetForegroundWindow")
-	procSetWindowPos         = user32.NewProc("SetWindowPos")
-	procSetWindowLongPtrW    = user32.NewProc("SetWindowLongPtrW")
-	procCallWindowProcW      = user32.NewProc("CallWindowProcW")
-	procLoadIconW            = user32.NewProc("LoadIconW")
-	procCreatePopupMenu      = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW          = user32.NewProc("AppendMenuW")
-	procTrackPopupMenu       = user32.NewProc("TrackPopupMenu")
-	procDestroyMenu          = user32.NewProc("DestroyMenu")
-	procGetCursorPos         = user32.NewProc("GetCursorPos")
-	procRegisterWindowMsgW   = user32.NewProc("RegisterWindowMessageW")
-	procShellNotifyIconW     = shell32.NewProc("Shell_NotifyIconW")
-	procExtractIconW         = shell32.NewProc("ExtractIconW")
-	procGetModuleHandleW     = kernel32.NewProc("GetModuleHandleW")
+	procRegisterClassExW         = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW          = user32.NewProc("CreateWindowExW")
+	procDestroyWindow            = user32.NewProc("DestroyWindow")
+	procDefWindowProcW           = user32.NewProc("DefWindowProcW")
+	procFindWindowW              = user32.NewProc("FindWindowW")
+	procAllowSetForegroundWindow = user32.NewProc("AllowSetForegroundWindow")
+	procGetMessageW              = user32.NewProc("GetMessageW")
+	procTranslateMessage         = user32.NewProc("TranslateMessage")
+	procDispatchMessageW         = user32.NewProc("DispatchMessageW")
+	procPostMessageW             = user32.NewProc("PostMessageW")
+	procSendMessageW             = user32.NewProc("SendMessageW")
+	procPostQuitMessage          = user32.NewProc("PostQuitMessage")
+	procShowWindow               = user32.NewProc("ShowWindow")
+	procSetForegroundWindow      = user32.NewProc("SetForegroundWindow")
+	procSetWindowPos             = user32.NewProc("SetWindowPos")
+	procSetWindowLongPtrW        = user32.NewProc("SetWindowLongPtrW")
+	procCallWindowProcW          = user32.NewProc("CallWindowProcW")
+	procLoadIconW                = user32.NewProc("LoadIconW")
+	procLoadImageW               = user32.NewProc("LoadImageW")
+	procDestroyIcon              = user32.NewProc("DestroyIcon")
+	procCreateIconIndirect       = user32.NewProc("CreateIconIndirect")
+	procCreatePopupMenu          = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW              = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu           = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu              = user32.NewProc("DestroyMenu")
+	procGetCursorPos             = user32.NewProc("GetCursorPos")
+	procRegisterWindowMsgW       = user32.NewProc("RegisterWindowMessageW")
+	procGetWindowPlacement       = user32.NewProc("GetWindowPlacement")
+	procMonitorFromRect          = user32.NewProc("MonitorFromRect")
+	procMonitorFromWindow        = user32.NewProc("MonitorFromWindow")
+	procGetMonitorInfoW          = user32.NewProc("GetMonitorInfoW")
+	procIsIconic                 = user32.NewProc("IsIconic")
+	procIsWindowVisible          = user32.NewProc("IsWindowVisible")
+	procGetDpiForWindow          = user32.NewProc("GetDpiForWindow")
+	procShellNotifyIconW         = shell32.NewProc("Shell_NotifyIconW")
+	procShellExecuteW            = shell32.NewProc("ShellExecuteW")
+	procGetModuleHandleW         = kernel32.NewProc("GetModuleHandleW")
 )
 
 type wndClassExW struct {
@@ -119,6 +149,37 @@ type wndClassExW struct {
 type winPoint struct {
 	x int32
 	y int32
+}
+
+type winRect struct {
+	left   int32
+	top    int32
+	right  int32
+	bottom int32
+}
+
+type winMinMaxInfo struct {
+	ptReserved     winPoint
+	ptMaxSize      winPoint
+	ptMaxPosition  winPoint
+	ptMinTrackSize winPoint
+	ptMaxTrackSize winPoint
+}
+
+type winWindowPlacement struct {
+	length           uint32
+	flags            uint32
+	showCmd          uint32
+	ptMinPosition    winPoint
+	ptMaxPosition    winPoint
+	rcNormalPosition winRect
+}
+
+type winMonitorInfo struct {
+	cbSize    uint32
+	rcMonitor winRect
+	rcWork    winRect
+	dwFlags   uint32
 }
 
 type winMsg struct {
@@ -155,16 +216,7 @@ type notifyIconDataW struct {
 	hBalloonIcon     uintptr
 }
 
-type desktopShellState struct {
-	MiniMode       bool `json:"mini_mode"`
-	MinimizeToTray bool `json:"minimize_to_tray"`
-	TrayReady      bool `json:"tray_ready"`
-}
-
 var (
-	desktopStoreMu sync.RWMutex
-	desktopStore   *store.Store
-
 	activeTrayMu sync.RWMutex
 	activeTray   *desktopTray
 
@@ -172,19 +224,6 @@ var (
 	mainWndProcCallback uintptr
 	trayWndProcCallback uintptr
 )
-
-func configureDesktopHost(st *store.Store) {
-	desktopStoreMu.Lock()
-	desktopStore = st
-	desktopStoreMu.Unlock()
-}
-
-func currentDesktopStore() *store.Store {
-	desktopStoreMu.RLock()
-	st := desktopStore
-	desktopStoreMu.RUnlock()
-	return st
-}
 
 func initWin32Callbacks() {
 	callbackInitOnce.Do(func() {
@@ -201,10 +240,24 @@ type desktopTray struct {
 	trayMu            sync.Mutex
 	trayHWND          uintptr
 	trayIcon          uintptr
+	trayIconOwned     bool
+	trayWindowTitle   string
+	lastTooltip       string
 	taskbarCreatedMsg uint32
+
+	winBigIcon    uintptr
+	winSmallIcon  uintptr
+	winBigOwned   bool
+	winSmallOwned bool
+
+	boundsMu       sync.Mutex
+	savedBounds    windowBounds
+	hasSavedBounds bool
+	saveTimer      *time.Timer
 
 	miniMode       atomic.Bool
 	minimizeToTray atomic.Bool
+	autoStart      atomic.Bool
 	forceQuit      atomic.Bool
 	trayReady      atomic.Bool
 	closed         atomic.Bool
@@ -213,34 +266,47 @@ type desktopTray struct {
 	closeOnce sync.Once
 }
 
-func attachDesktopTray(w webview.WebView) *desktopTray {
+func attachDesktopTray(w webview.WebView, startMinimized bool) *desktopTray {
 	initWin32Callbacks()
+	deps := currentDesktopHost()
+	_, trayTitle := singleInstanceKeys(deps.DataDir)
 
 	t := &desktopTray{
-		w:        w,
-		mainHWND: uintptr(w.Window()),
-		doneCh:   make(chan struct{}),
+		w:               w,
+		mainHWND:        uintptr(w.Window()),
+		trayWindowTitle: trayTitle,
+		doneCh:          make(chan struct{}),
 	}
 
-	if st := currentDesktopStore(); st != nil {
+	if deps.Store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		val, err := st.GetPref(ctx, prefKeyMinimizeToTray)
-		cancel()
-		if err == nil && val == "1" {
+		if val, err := deps.Store.GetPref(ctx, prefKeyMinimizeToTray); err == nil && val == "1" {
 			t.minimizeToTray.Store(true)
 		}
+		if rawBounds, err := deps.Store.GetPref(ctx, prefKeyWindowBounds); err == nil {
+			if parsed, ok := parseWindowBounds(rawBounds); ok {
+				t.savedBounds = parsed
+				t.hasSavedBounds = true
+			}
+		}
+		cancel()
 	}
+	t.autoStart.Store(isAutoStartEnabled())
 
 	activeTrayMu.Lock()
 	activeTray = t
 	activeTrayMu.Unlock()
 
 	if t.mainHWND != 0 {
+		t.winBigIcon, t.winSmallIcon, t.winBigOwned, t.winSmallOwned = applyWindowIcons(t.mainHWND)
+		applyWindowDarkMode(t.mainHWND, detectWindowsSystemDark())
+		t.applyInitialWindowBounds(t.mainHWND, startMinimized)
 		prev, _, _ := procSetWindowLongPtrW.Call(t.mainHWND, gwlpWndProc, mainWndProcCallback)
 		t.prevMainWndProc = prev
 	}
 
 	go t.runTrayLoop()
+	go t.runTooltipLoop()
 	return t
 }
 
@@ -251,12 +317,214 @@ func getActiveTray() *desktopTray {
 	return t
 }
 
+func requestDesktopQuit() {
+	if t := getActiveTray(); t != nil {
+		t.RequestQuit()
+	}
+}
+
+func getMonitorWorkAreaForRect(r winRect) (rect32, bool) {
+	hMon, _, _ := procMonitorFromRect.Call(uintptr(unsafe.Pointer(&r)), monitorDefaultToNearest)
+	if hMon == 0 {
+		return rect32{}, false
+	}
+	return monitorWorkArea(hMon)
+}
+
+func getMonitorWorkAreaForWindow(hwnd uintptr) (rect32, bool) {
+	hMon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultToNearest)
+	if hMon == 0 {
+		return rect32{}, false
+	}
+	return monitorWorkArea(hMon)
+}
+
+func monitorWorkArea(hMon uintptr) (rect32, bool) {
+	var mi winMonitorInfo
+	mi.cbSize = uint32(unsafe.Sizeof(mi))
+	ret, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
+	if ret == 0 {
+		return rect32{}, false
+	}
+	return rect32{
+		Left:   mi.rcWork.left,
+		Top:    mi.rcWork.top,
+		Right:  mi.rcWork.right,
+		Bottom: mi.rcWork.bottom,
+	}, true
+}
+
+func (t *desktopTray) captureNormalBounds(hwnd uintptr) (windowBounds, bool) {
+	if hwnd == 0 {
+		return windowBounds{}, false
+	}
+	var wp winWindowPlacement
+	wp.length = uint32(unsafe.Sizeof(wp))
+	ret, _, _ := procGetWindowPlacement.Call(hwnd, uintptr(unsafe.Pointer(&wp)))
+	if ret == 0 {
+		return windowBounds{}, false
+	}
+	r := wp.rcNormalPosition
+	w := r.right - r.left
+	h := r.bottom - r.top
+	if w <= 0 || h <= 0 {
+		return windowBounds{}, false
+	}
+	b := windowBounds{
+		X:         r.left,
+		Y:         r.top,
+		Width:     w,
+		Height:    h,
+		HasPos:    true,
+		Maximized: wp.showCmd == swShowMaximized,
+	}
+	t.boundsMu.Lock()
+	t.savedBounds = b
+	t.hasSavedBounds = true
+	t.boundsMu.Unlock()
+	return b, true
+}
+
+func (t *desktopTray) persistBoundsNow(b windowBounds) {
+	st := currentDesktopHost().Store
+	if st == nil {
+		return
+	}
+	raw := marshalWindowBounds(b)
+	if raw == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = st.SetPref(ctx, prefKeyWindowBounds, raw)
+	cancel()
+}
+
+func (t *desktopTray) scheduleBoundsSave() {
+	t.boundsMu.Lock()
+	if t.closed.Load() {
+		t.boundsMu.Unlock()
+		return
+	}
+	if t.saveTimer != nil {
+		t.saveTimer.Stop()
+	}
+	t.saveTimer = time.AfterFunc(400*time.Millisecond, func() {
+		if t.closed.Load() {
+			return
+		}
+		t.boundsMu.Lock()
+		has := t.hasSavedBounds
+		b := t.savedBounds
+		t.boundsMu.Unlock()
+		if has {
+			t.persistBoundsNow(b)
+		}
+	})
+	t.boundsMu.Unlock()
+}
+
+func (t *desktopTray) applyInitialWindowBounds(hwnd uintptr, startMinimized bool) {
+	dpi := getWindowDPI(hwnd)
+	t.boundsMu.Lock()
+	has := t.hasSavedBounds
+	b := t.savedBounds
+	t.boundsMu.Unlock()
+
+	if !has {
+		b = windowBounds{
+			Width:  scaleWindowDIP(defaultWindowWidth, dpi),
+			Height: scaleWindowDIP(defaultWindowHeight, dpi),
+			HasPos: false,
+		}
+	}
+
+	var (
+		work rect32
+		ok   bool
+	)
+	if b.HasPos {
+		work, ok = getMonitorWorkAreaForRect(winRect{
+			left:   b.X,
+			top:    b.Y,
+			right:  b.X + b.Width,
+			bottom: b.Y + b.Height,
+		})
+	}
+	if !ok {
+		work, ok = getMonitorWorkAreaForWindow(hwnd)
+	}
+	if ok {
+		b = clampWindowBounds(b, work)
+	}
+
+	t.boundsMu.Lock()
+	t.savedBounds = b
+	t.hasSavedBounds = true
+	t.boundsMu.Unlock()
+
+	flags := uintptr(swpNoZOrder | swpNoActivate)
+	if !startMinimized {
+		flags |= swpShowWindow
+	}
+	_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(b.X), uintptr(b.Y), uintptr(b.Width), uintptr(b.Height), flags)
+	if startMinimized {
+		_, _, _ = procShowWindow.Call(hwnd, swHide)
+	} else if b.Maximized {
+		_, _, _ = procShowWindow.Call(hwnd, swShowMaximized)
+	}
+}
+
 func mainWindowSubclassProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	t := getActiveTray()
-	if t != nil && msg == wmClose {
-		if !t.forceQuit.Load() && t.minimizeToTray.Load() {
-			_, _, _ = procShowWindow.Call(hwnd, swHide)
-			return 0
+	if t != nil {
+		switch msg {
+		case wmClose:
+			if !t.forceQuit.Load() && t.minimizeToTray.Load() {
+				if !t.miniMode.Load() {
+					if b, ok := t.captureNormalBounds(hwnd); ok {
+						go t.persistBoundsNow(b)
+					}
+				}
+				_, _, _ = procShowWindow.Call(hwnd, swHide)
+				return 0
+			}
+		case wmQueryEndSession:
+			return 1
+		case wmEndSession:
+			if wParam != 0 {
+				if !t.miniMode.Load() {
+					if b, ok := t.captureNormalBounds(hwnd); ok {
+						t.persistBoundsNow(b)
+					}
+				}
+				t.RequestQuit()
+				return 0
+			}
+		case wmGetMinMaxInfo:
+			if lParam != 0 {
+				mmi := (*winMinMaxInfo)(ptrFromUintptr(lParam))
+				dpi := getWindowDPI(hwnd)
+				if t.miniMode.Load() {
+					mmi.ptMinTrackSize.x = scaleWindowDIP(300, dpi)
+					mmi.ptMinTrackSize.y = scaleWindowDIP(150, dpi)
+				} else {
+					mmi.ptMinTrackSize.x = scaleWindowDIP(minWindowWidth, dpi)
+					mmi.ptMinTrackSize.y = scaleWindowDIP(minWindowHeight, dpi)
+				}
+				return 0
+			}
+		case wmExitSizeMove:
+			if !t.miniMode.Load() {
+				if _, ok := t.captureNormalBounds(hwnd); ok {
+					t.scheduleBoundsSave()
+				}
+			}
+		case wmSize:
+			if !t.miniMode.Load() && (wParam == sizeRestored || wParam == sizeMaximized) {
+				if _, ok := t.captureNormalBounds(hwnd); ok {
+					t.scheduleBoundsSave()
+				}
+			}
 		}
 	}
 	if t != nil && t.prevMainWndProc != 0 {
@@ -274,15 +542,26 @@ func trayWindowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return ret
 	}
 
-	if msg == wmAppShutdown {
+	switch msg {
+	case wmAppShutdown:
 		t.removeNotifyIcon()
 		_, _, _ = procDestroyWindow.Call(hwnd)
 		_, _, _ = procPostQuitMessage.Call(0)
 		return 0
+	case wmQueryEndSession:
+		return 1
+	case wmEndSession:
+		if wParam != 0 {
+			t.RequestQuit()
+			return 0
+		}
+	case wmAppActivate:
+		t.ShowMainWindow()
+		return 0
 	}
 
 	if t.taskbarCreatedMsg != 0 && msg == t.taskbarCreatedMsg {
-		t.addOrModifyNotifyIcon(nimAdd)
+		t.addOrModifyNotifyIcon(nimAdd, t.buildTooltip())
 		return 0
 	}
 
@@ -308,7 +587,7 @@ func (t *desktopTray) runTrayLoop() {
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	className, _ := syscall.UTF16PtrFromString("RockPanTrayHiddenWnd")
-	wndTitle, _ := syscall.UTF16PtrFromString("RockPanTray")
+	wndTitle, _ := syscall.UTF16PtrFromString(t.trayWindowTitle)
 
 	wcx := wndClassExW{
 		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
@@ -332,14 +611,17 @@ func (t *desktopTray) runTrayLoop() {
 
 	taskbarMsgName, _ := syscall.UTF16PtrFromString("TaskbarCreated")
 	tbMsg, _, _ := procRegisterWindowMsgW.Call(uintptr(unsafe.Pointer(taskbarMsgName)))
+	icon, owned := createBrandHICON(hInst, 32)
 
 	t.trayMu.Lock()
 	t.trayHWND = hwnd
 	t.taskbarCreatedMsg = uint32(tbMsg)
-	t.trayIcon = loadAppTrayIcon(hInst)
+	t.trayIcon = icon
+	t.trayIconOwned = owned
 	t.trayMu.Unlock()
 
-	if t.addOrModifyNotifyIcon(nimAdd) {
+	tip := t.buildTooltip()
+	if t.addOrModifyNotifyIcon(nimAdd, tip) {
 		t.trayReady.Store(true)
 		t.pushStateToWebView()
 	}
@@ -357,26 +639,46 @@ func (t *desktopTray) runTrayLoop() {
 	t.removeNotifyIcon()
 }
 
-func loadAppTrayIcon(hInst uintptr) uintptr {
-	if exePath, err := os.Executable(); err == nil {
-		if exePtr, pErr := syscall.UTF16PtrFromString(exePath); pErr == nil {
-			hIcon, _, _ := procExtractIconW.Call(hInst, uintptr(unsafe.Pointer(exePtr)), 0)
-			if hIcon > 1 {
-				return hIcon
+func (t *desktopTray) runTooltipLoop() {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.doneCh:
+			return
+		case <-ticker.C:
+			if t.trayReady.Load() && !t.closed.Load() {
+				t.refreshTooltip()
 			}
 		}
 	}
-	hDefault, _, _ := procLoadIconW.Call(0, uintptr(idiApplication))
-	return hDefault
 }
 
-func (t *desktopTray) addOrModifyNotifyIcon(action uint32) bool {
+func (t *desktopTray) buildTooltip() string {
+	var mountedCount int
+	if fn := currentDesktopHost().ListActiveMounts; fn != nil {
+		mountedCount = len(fn())
+	}
+	return formatTrayTooltip(version.Current().Version, mountedCount)
+}
+
+func (t *desktopTray) refreshTooltip() {
+	tip := t.buildTooltip()
+	t.trayMu.Lock()
+	unchanged := tip == t.lastTooltip
+	t.trayMu.Unlock()
+	if unchanged {
+		return
+	}
+	t.addOrModifyNotifyIcon(nimModify, tip)
+}
+
+func (t *desktopTray) addOrModifyNotifyIcon(action uint32, tipText string) bool {
 	t.trayMu.Lock()
 	hwnd := t.trayHWND
 	hIcon := t.trayIcon
-	t.trayMu.Unlock()
-
 	if hwnd == 0 {
+		t.trayMu.Unlock()
 		return false
 	}
 
@@ -387,15 +689,15 @@ func (t *desktopTray) addOrModifyNotifyIcon(action uint32) bool {
 	nid.uFlags = nifMessage | nifIcon | nifTip
 	nid.uCallbackMessage = wmTrayIcon
 	nid.hIcon = hIcon
-	tipText := "RockPan — 统一网盘挂载客户端"
-	if ver := strings.TrimSpace(version.Current().Version); ver != "" && ver != "dev" {
-		tipText = fmt.Sprintf("RockPan %s — 统一网盘挂载客户端", ver)
-	}
 	if tip, err := syscall.UTF16FromString(tipText); err == nil {
 		copy(nid.szTip[:len(nid.szTip)-1], tip)
 	}
 
 	ret, _, _ := procShellNotifyIconW.Call(uintptr(action), uintptr(unsafe.Pointer(&nid)))
+	if ret != 0 {
+		t.lastTooltip = tipText
+	}
+	t.trayMu.Unlock()
 	return ret != 0
 }
 
@@ -417,6 +719,8 @@ func (t *desktopTray) removeNotifyIcon() {
 }
 
 func (t *desktopTray) showContextMenu(hwnd uintptr) {
+	t.refreshTooltip()
+
 	menu, _, _ := procCreatePopupMenu.Call()
 	if menu == 0 {
 		return
@@ -425,6 +729,23 @@ func (t *desktopTray) showContextMenu(hwnd uintptr) {
 
 	appendMenuItem(menu, mfString, cmdShowMain, "显示主窗口")
 
+	_, _, _ = procAppendMenuW.Call(menu, uintptr(mfSeparator), 0, 0)
+	var mounts []trayMountItem
+	if fn := currentDesktopHost().ListActiveMounts; fn != nil {
+		mounts = fn()
+	}
+	if len(mounts) > maxTrayDrives {
+		mounts = mounts[:maxTrayDrives]
+	}
+	if len(mounts) == 0 {
+		appendMenuItem(menu, mfString|mfGrayed|mfDisabled, 0, "当前无已挂载盘符")
+	} else {
+		for i, m := range mounts {
+			appendMenuItem(menu, mfString, uintptr(cmdOpenDriveBase+i), formatTrayDriveMenuLabel(m))
+		}
+	}
+
+	_, _, _ = procAppendMenuW.Call(menu, uintptr(mfSeparator), 0, 0)
 	miniFlags := uintptr(mfString)
 	if t.miniMode.Load() {
 		miniFlags |= mfChecked
@@ -436,6 +757,12 @@ func (t *desktopTray) showContextMenu(hwnd uintptr) {
 		minTrayFlags |= mfChecked
 	}
 	appendMenuItem(menu, minTrayFlags, cmdToggleMinToTray, "关闭按钮最小化到托盘")
+
+	autoStartFlags := uintptr(mfString)
+	if t.autoStart.Load() {
+		autoStartFlags |= mfChecked
+	}
+	appendMenuItem(menu, autoStartFlags, cmdToggleAutoStart, "开机自动启动")
 
 	_, _, _ = procAppendMenuW.Call(menu, uintptr(mfSeparator), 0, 0)
 	appendMenuItem(menu, mfString, cmdQuit, "退出 RockPan")
@@ -455,15 +782,20 @@ func (t *desktopTray) showContextMenu(hwnd uintptr) {
 	)
 	_, _, _ = procPostMessageW.Call(hwnd, wmNull, 0, 0)
 
-	switch cmd {
-	case cmdShowMain:
+	switch {
+	case cmd == cmdShowMain:
 		t.ShowMainWindow()
-	case cmdToggleMini:
+	case cmd == cmdToggleMini:
 		t.SetMiniMode(!t.miniMode.Load())
-	case cmdToggleMinToTray:
+	case cmd == cmdToggleMinToTray:
 		t.SetMinimizeToTray(!t.minimizeToTray.Load())
-	case cmdQuit:
+	case cmd == cmdToggleAutoStart:
+		t.SetAutoStart(!t.autoStart.Load())
+	case cmd == cmdQuit:
 		t.RequestQuit()
+	case cmd >= cmdOpenDriveBase && cmd < uintptr(cmdOpenDriveBase+len(mounts)):
+		idx := int(cmd - cmdOpenDriveBase)
+		openDriveInExplorer(mounts[idx].Letter)
 	}
 }
 
@@ -479,6 +811,7 @@ func (t *desktopTray) State() desktopShellState {
 	return desktopShellState{
 		MiniMode:       t.miniMode.Load(),
 		MinimizeToTray: t.minimizeToTray.Load(),
+		AutoStart:      t.autoStart.Load(),
 		TrayReady:      t.trayReady.Load(),
 	}
 }
@@ -489,7 +822,18 @@ func (t *desktopTray) ShowMainWindow() {
 	}
 	t.w.Dispatch(func() {
 		if t.mainHWND != 0 {
-			_, _, _ = procShowWindow.Call(t.mainHWND, swRestore)
+			iconic, _, _ := procIsIconic.Call(t.mainHWND)
+			visible, _, _ := procIsWindowVisible.Call(t.mainHWND)
+			t.boundsMu.Lock()
+			wantMax := !t.miniMode.Load() && t.hasSavedBounds && t.savedBounds.Maximized
+			t.boundsMu.Unlock()
+			if iconic != 0 || visible == 0 {
+				if wantMax {
+					_, _, _ = procShowWindow.Call(t.mainHWND, swShowMaximized)
+				} else {
+					_, _, _ = procShowWindow.Call(t.mainHWND, swRestore)
+				}
+			}
 			_, _, _ = procShowWindow.Call(t.mainHWND, swShow)
 			_, _, _ = procSetForegroundWindow.Call(t.mainHWND)
 		}
@@ -502,30 +846,81 @@ func (t *desktopTray) HideToTray() {
 	}
 	t.w.Dispatch(func() {
 		if t.mainHWND != 0 {
+			if !t.miniMode.Load() {
+				if b, ok := t.captureNormalBounds(t.mainHWND); ok {
+					go t.persistBoundsNow(b)
+				}
+			}
 			_, _, _ = procShowWindow.Call(t.mainHWND, swHide)
 		}
 	})
 }
 
 func (t *desktopTray) SetMiniMode(enable bool) desktopShellState {
-	t.miniMode.Store(enable)
+	prev := t.miniMode.Swap(enable)
 	if !t.closed.Load() && t.w != nil {
 		t.w.Dispatch(func() {
+			if t.mainHWND == 0 {
+				return
+			}
+			dpi := getWindowDPI(t.mainHWND)
 			if enable {
-				t.w.SetSize(356, 176, webview.HintNone)
-				if t.mainHWND != 0 {
-					_, _, _ = procSetWindowPos.Call(t.mainHWND, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
-					_, _, _ = procShowWindow.Call(t.mainHWND, swShow)
-					_, _, _ = procSetForegroundWindow.Call(t.mainHWND)
+				if !prev {
+					if b, ok := t.captureNormalBounds(t.mainHWND); ok {
+						go t.persistBoundsNow(b)
+					}
 				}
+				_, _, _ = procShowWindow.Call(t.mainHWND, swRestore)
+				miniW := scaleWindowDIP(miniWindowWidth, dpi)
+				miniH := scaleWindowDIP(miniWindowHeight, dpi)
+				margin := scaleWindowDIP(24, dpi)
+				work, ok := getMonitorWorkAreaForWindow(t.mainHWND)
+				x, y := int32(0), int32(0)
+				flags := uintptr(swpShowWindow)
+				if ok {
+					x = work.Right - miniW - margin
+					y = work.Bottom - miniH - margin
+					if x < work.Left {
+						x = work.Left
+					}
+					if y < work.Top {
+						y = work.Top
+					}
+				} else {
+					flags |= swpNoMove
+				}
+				_, _, _ = procSetWindowPos.Call(t.mainHWND, hwndTopmost, uintptr(x), uintptr(y), uintptr(miniW), uintptr(miniH), flags)
+				_, _, _ = procShowWindow.Call(t.mainHWND, swShow)
+				_, _, _ = procSetForegroundWindow.Call(t.mainHWND)
 			} else {
-				t.w.SetSize(1240, 760, webview.HintNone)
-				if t.mainHWND != 0 {
-					_, _, _ = procSetWindowPos.Call(t.mainHWND, hwndNoTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+				t.boundsMu.Lock()
+				has := t.hasSavedBounds
+				b := t.savedBounds
+				t.boundsMu.Unlock()
+				if !has {
+					b = windowBounds{
+						Width:  scaleWindowDIP(defaultWindowWidth, dpi),
+						Height: scaleWindowDIP(defaultWindowHeight, dpi),
+					}
+				}
+				work, ok := getMonitorWorkAreaForWindow(t.mainHWND)
+				if b.HasPos {
+					if rw, rok := getMonitorWorkAreaForRect(winRect{left: b.X, top: b.Y, right: b.X + b.Width, bottom: b.Y + b.Height}); rok {
+						work = rw
+						ok = true
+					}
+				}
+				if ok {
+					b = clampWindowBounds(b, work)
+				}
+				_, _, _ = procSetWindowPos.Call(t.mainHWND, hwndNoTopmost, uintptr(b.X), uintptr(b.Y), uintptr(b.Width), uintptr(b.Height), swpShowWindow)
+				if b.Maximized {
+					_, _, _ = procShowWindow.Call(t.mainHWND, swShowMaximized)
+				} else {
 					_, _, _ = procShowWindow.Call(t.mainHWND, swRestore)
 					_, _, _ = procShowWindow.Call(t.mainHWND, swShow)
-					_, _, _ = procSetForegroundWindow.Call(t.mainHWND)
 				}
+				_, _, _ = procSetForegroundWindow.Call(t.mainHWND)
 			}
 		})
 		t.pushStateToWebView()
@@ -535,7 +930,7 @@ func (t *desktopTray) SetMiniMode(enable bool) desktopShellState {
 
 func (t *desktopTray) SetMinimizeToTray(enable bool) desktopShellState {
 	t.minimizeToTray.Store(enable)
-	if st := currentDesktopStore(); st != nil {
+	if st := currentDesktopHost().Store; st != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		val := "0"
 		if enable {
@@ -546,6 +941,22 @@ func (t *desktopTray) SetMinimizeToTray(enable bool) desktopShellState {
 	}
 	t.pushStateToWebView()
 	return t.State()
+}
+
+func (t *desktopTray) SetAutoStart(enable bool) desktopShellState {
+	_ = setAutoStartEnabled(enable)
+	t.autoStart.Store(isAutoStartEnabled())
+	t.pushStateToWebView()
+	return t.State()
+}
+
+func (t *desktopTray) SetThemeDark(dark bool) {
+	if t.closed.Load() || t.w == nil {
+		return
+	}
+	t.w.Dispatch(func() {
+		applyWindowDarkMode(t.mainHWND, dark)
+	})
 }
 
 func (t *desktopTray) RequestQuit() {
@@ -576,6 +987,19 @@ func (t *desktopTray) Close() {
 		t.closed.Store(true)
 		t.forceQuit.Store(true)
 
+		t.boundsMu.Lock()
+		if t.saveTimer != nil {
+			t.saveTimer.Stop()
+			t.saveTimer = nil
+		}
+		t.boundsMu.Unlock()
+
+		if t.mainHWND != 0 && !t.miniMode.Load() {
+			if b, ok := t.captureNormalBounds(t.mainHWND); ok {
+				t.persistBoundsNow(b)
+			}
+		}
+
 		if t.mainHWND != 0 && t.prevMainWndProc != 0 {
 			_, _, _ = procSetWindowLongPtrW.Call(t.mainHWND, gwlpWndProc, t.prevMainWndProc)
 			t.prevMainWndProc = 0
@@ -592,6 +1016,25 @@ func (t *desktopTray) Close() {
 		select {
 		case <-t.doneCh:
 		case <-time.After(2 * time.Second):
+		}
+
+		t.trayMu.Lock()
+		if t.trayIconOwned && t.trayIcon != 0 {
+			_, _, _ = procDestroyIcon.Call(t.trayIcon)
+			t.trayIcon = 0
+			t.trayIconOwned = false
+		}
+		t.trayMu.Unlock()
+
+		if t.winBigOwned && t.winBigIcon != 0 {
+			_, _, _ = procDestroyIcon.Call(t.winBigIcon)
+			t.winBigIcon = 0
+			t.winBigOwned = false
+		}
+		if t.winSmallOwned && t.winSmallIcon != 0 {
+			_, _, _ = procDestroyIcon.Call(t.winSmallIcon)
+			t.winSmallIcon = 0
+			t.winSmallOwned = false
 		}
 
 		activeTrayMu.Lock()

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/lcq3327/rockpan/internal/brandicon"
 )
 
 var (
@@ -379,5 +381,23 @@ func TestValidateAndExtractChangelog(t *testing.T) {
 	}
 	if err := ValidateChangelogEntry(dir, "v2.6.0"); err == nil {
 		t.Fatalf("仅有标题无正文内容的空节必须拦截")
+	}
+}
+
+func TestBrandIconWindowsResourceIntegration(t *testing.T) {
+	ico, err := brandicon.EncodeICO(16, 32, 48, 256)
+	if err != nil {
+		t.Fatalf("EncodeICO 失败: %v", err)
+	}
+	if len(ico) < 100 {
+		t.Fatalf("ICO 字节数异常: %d", len(ico))
+	}
+	manifest := brandicon.WindowsManifestXML("v2.7.2-ci")
+	if !strings.Contains(manifest, "PerMonitorV2") || !strings.Contains(manifest, `version="2.7.2.0"`) {
+		t.Fatalf("manifest 内容不符合预期: %s", manifest)
+	}
+	rc := brandicon.WindowsRCScript("v2.7.2-ci", "rockpan.ico", "rockpan.manifest")
+	if !strings.Contains(rc, `1 ICON "rockpan.ico"`) || !strings.Contains(rc, `1 24 "rockpan.manifest"`) {
+		t.Fatalf("rc 脚本内容不符合预期: %s", rc)
 	}
 }

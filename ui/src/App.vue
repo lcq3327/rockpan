@@ -208,6 +208,7 @@ const miniMode = ref(
     : false
 )
 const minimizeToTray = ref(false)
+const autoStart = ref(false)
 
 const internalDragState = ref<InternalDragPayload | null>(null)
 const driveWorkspaceRef = ref<InstanceType<typeof DriveWorkspaceView> | null>(null)
@@ -257,6 +258,10 @@ const insp = useInspector({
 const darkMql: MediaQueryList | null =
   typeof window !== 'undefined' ? window.matchMedia('(prefers-color-scheme: dark)') : null
 
+function syncDesktopTheme(dark: boolean) {
+  void window.RockPanDesktop?.setThemeDark?.(dark)
+}
+
 function applyTheme(mode: ThemeMode) {
   const root = document.documentElement
   if (mode === 'system') {
@@ -267,11 +272,14 @@ function applyTheme(mode: ThemeMode) {
   localStorage.setItem('rockpan_theme', mode)
   const effectiveDark = mode === 'dark' || (mode === 'system' && Boolean(darkMql?.matches))
   syncAndroidSystemBars(effectiveDark)
+  syncDesktopTheme(effectiveDark)
 }
 
 function handleSystemDarkChange() {
   if (theme.value === 'system') {
-    syncAndroidSystemBars(Boolean(darkMql?.matches))
+    const effectiveDark = Boolean(darkMql?.matches)
+    syncAndroidSystemBars(effectiveDark)
+    syncDesktopTheme(effectiveDark)
   }
 }
 
@@ -323,7 +331,7 @@ watch(
     if (typeof document !== 'undefined') {
       const hasDesktop =
         desktopBridgeReady.value || Boolean((window as Window).RockPanDesktop)
-      document.title = hasDesktop ? '' : `RockPan ${ver} — 统一网盘挂载客户端`
+      document.title = hasDesktop ? 'RockPan' : `RockPan ${ver} — 统一网盘挂载客户端`
     }
   },
   { immediate: true }
@@ -611,6 +619,9 @@ function applyDesktopHostState(st: DesktopHostState) {
   desktopBridgeReady.value = true
   miniMode.value = Boolean(st.mini_mode)
   minimizeToTray.value = Boolean(st.minimize_to_tray)
+  if (typeof st.auto_start === 'boolean') {
+    autoStart.value = st.auto_start
+  }
 }
 
 function handleDesktopStateEvent(ev: Event) {
@@ -644,6 +655,20 @@ async function toggleMinimizeToTray() {
     )
   } catch (err) {
     showBanner('error', err instanceof Error ? err.message : '保存托盘设置失败')
+  }
+}
+
+async function toggleAutoStart() {
+  if (!window.RockPanDesktop?.setAutoStart) return
+  try {
+    const st = await window.RockPanDesktop.setAutoStart(!autoStart.value)
+    applyDesktopHostState(st)
+    showBanner(
+      'info',
+      st.auto_start ? '已开启开机自动启动（登录静默驻留托盘）' : '已关闭开机自动启动'
+    )
+  } catch (err) {
+    showBanner('error', err instanceof Error ? err.message : '保存开机自启设置失败')
   }
 }
 
@@ -1025,7 +1050,12 @@ onMounted(() => {
 
   if (window.RockPanDesktop) {
     void window.RockPanDesktop.getState()
-      .then((st) => applyDesktopHostState(st))
+      .then((st) => {
+        applyDesktopHostState(st)
+        const effectiveDark =
+          theme.value === 'dark' || (theme.value === 'system' && Boolean(darkMql?.matches))
+        syncDesktopTheme(effectiveDark)
+      })
       .catch(() => {})
   }
   if (new URLSearchParams(window.location.search).has('pair_uri')) {
@@ -1444,6 +1474,7 @@ onUnmounted(() => {
               :probe-running="probeRunning"
               :desktop-bridge-ready="desktopBridgeReady"
               :minimize-to-tray="minimizeToTray"
+              :auto-start="autoStart"
               :developer-mode="developerMode"
               :initial-group="settingsInitialGroup"
               :initial-group-tick="settingsInitialGroupTick"
@@ -1452,6 +1483,7 @@ onUnmounted(() => {
               :layout-mode="layoutMode"
               @update:developer-mode="(v) => (developerMode = v)"
               @toggle-minimize-to-tray="toggleMinimizeToTray"
+              @toggle-auto-start="toggleAutoStart"
               @refresh-preflight="loadAll"
               @run-probes="handleRunProbesFromBanner"
               @notify="showBanner"

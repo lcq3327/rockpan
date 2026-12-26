@@ -260,7 +260,7 @@ jobs:
           GOFLAGS: "-p=2"
         run: |
           $ErrorActionPreference = 'Stop'
-          go test -mod=readonly -tags winfsp -race -count=1 ./core/platform/windows/... ./core/gw/...
+          go test -mod=readonly -tags winfsp -race -count=1 ./core/platform/windows/... ./core/gw/... ./cmd/rockpan/... ./internal/brandicon/...
           $zip = Get-ChildItem -Path 'dist\RockPan-*-windows-amd64.zip' | Select-Object -First 1
           if (-not $zip) { throw 'Windows release zip not found under dist/' }
           $extractDir = Join-Path $env:RUNNER_TEMP 'rockpan-win-smoke'

@@ -12,9 +12,12 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/api"
@@ -61,21 +64,25 @@ func registerSlice1Adapters() {
 }
 
 func main() {
+	enableHighDPI()
+
 	defaultData := filepath.Join(os.TempDir(), "rockpan-desktop")
 	if appData := os.Getenv("LOCALAPPDATA"); appData != "" {
 		defaultData = filepath.Join(appData, "RockPan")
 	}
 
 	var (
-		dataDir     string
-		gwAddr      string
-		smokeTest   bool
-		loginHelper bool
-		showVer     bool
+		dataDir        string
+		gwAddr         string
+		smokeTest      bool
+		startMinimized bool
+		loginHelper    bool
+		showVer        bool
 	)
 	flag.StringVar(&dataDir, "data-dir", defaultData, "本地加密数据库与暂存目录")
 	flag.StringVar(&gwAddr, "gw-addr", gw.DefaultListenAddr, "本机 WebDAV 网关监听地址")
 	flag.BoolVar(&smokeTest, "smoke-test", false, "无窗口自检全栈启动、内嵌 UI 与鉴权 API 后立即退出")
+	flag.BoolVar(&startMinimized, "minimized", false, "启动后隐藏主窗口并驻留系统托盘（常用于开机自启）")
 	flag.BoolVar(&loginHelper, "login-helper", false, "内部子进程模式：运行独立隔离的官方扫码登录 WebView2 窗口")
 	flag.BoolVar(&showVer, "version", false, "打印版本与源码提交信息后退出")
 	flag.Parse()
@@ -93,16 +100,26 @@ func main() {
 		return
 	}
 
-	if err := runApp(dataDir, gwAddr, smokeTest); err != nil {
+	if err := runApp(dataDir, gwAddr, smokeTest, startMinimized); err != nil {
 		fmt.Fprintf(os.Stderr, "RockPan 启动失败: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func runApp(dataDir, gwAddr string, smokeTest bool) error {
+func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool) error {
 	registerSlice1Adapters()
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
+	}
+	if !smokeTest {
+		releaseLock, alreadyRunning, lockErr := acquireSingleInstance(dataDir)
+		if lockErr != nil {
+			fmt.Fprintf(os.Stderr, "警告：初始化单实例锁失败，继续启动: %v\n", lockErr)
+		} else if alreadyRunning {
+			return nil
+		} else {
+			defer releaseLock()
+		}
 	}
 	stageDir := filepath.Join(dataDir, "staging")
 	if err := os.MkdirAll(stageDir, 0o700); err != nil {
@@ -223,15 +240,10 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 			defer cancel()
 			apiSrv.RestoreLANGateway(autoCtx)
 			mounts, listErr := st.ListMounts(autoCtx)
-			if listErr == nil {
-				for _, m := range mounts {
-					if autoCtx.Err() != nil {
-						break
-					}
-					if m.AutoMount {
-						_ = apiSrv.ActivateMount(autoCtx, m)
-					}
-				}
+			if listErr != nil {
+				logger.Warn("startup list mounts failed", "error", listErr)
+			} else {
+				runParallelAutoMount(autoCtx, mounts, 4, 25*time.Second, apiSrv.ActivateMount, logger)
 			}
 			apiSrv.RestoreTempShareMounts(autoCtx)
 			apiSrv.RestorePairedPeerMounts(autoCtx)
@@ -305,9 +317,78 @@ func runApp(dataDir, gwAddr string, smokeTest bool) error {
 		return runSmokeVerify(apiSrv)
 	}
 
-	configureDesktopHost(st)
-	// 清空原生顶部标题栏文字，避免与侧栏品牌图标及版本号视觉重叠；系统托盘与应用内侧栏仍保留完整版本信息。
-	return runDesktopWebView("", apiSrv.LaunchURL())
+	configureDesktopHost(desktopHostDeps{
+		Store:   st,
+		DataDir: dataDir,
+		ListActiveMounts: func() []trayMountItem {
+			if plat == nil {
+				return nil
+			}
+			active := plat.ListActiveMounts()
+			if len(active) == 0 {
+				return nil
+			}
+			mountMap := make(map[string]store.Mount)
+			accMap := make(map[string]store.Account)
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			if ms, err := st.ListMounts(ctx); err == nil {
+				for _, m := range ms {
+					mountMap[m.ID] = m
+				}
+			}
+			if accs, err := st.ListAccounts(ctx); err == nil {
+				for _, a := range accs {
+					accMap[a.ID] = a
+				}
+			}
+			cancel()
+
+			items := make([]trayMountItem, 0, len(active))
+			for _, am := range active {
+				if strings.TrimSpace(am.Letter) == "" {
+					continue
+				}
+				label := ""
+				if m, ok := mountMap[am.MountID]; ok {
+					if a, aok := accMap[m.AccountID]; aok && strings.TrimSpace(a.Label) != "" {
+						label = a.Label
+					} else if strings.TrimSpace(m.VFSPath) != "" {
+						label = m.VFSPath
+					}
+				}
+				if label == "" {
+					label = am.VFSPath
+				}
+				items = append(items, trayMountItem{
+					Letter:  am.Letter,
+					Label:   label,
+					Backend: am.Backend,
+				})
+			}
+			sort.Slice(items, func(i, j int) bool {
+				return items[i].Letter < items[j].Letter
+			})
+			return items
+		},
+	})
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	sigDone := make(chan struct{})
+	defer func() {
+		signal.Stop(sigCh)
+		close(sigDone)
+	}()
+	go func() {
+		select {
+		case <-sigCh:
+			requestDesktopQuit()
+		case <-sigDone:
+		}
+	}()
+
+	// 保留非空 Win32 窗口标题供任务栏、Alt+Tab 与任务管理器识别；原生顶栏文字仍由 WTNCA_NOCAPTION 隐藏。
+	return runDesktopWebView(desktopWindowTitle(), apiSrv.LaunchURL(), startMinimized)
 }
 
 func runSmokeVerify(apiSrv *api.Server) error {

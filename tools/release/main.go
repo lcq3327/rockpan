@@ -29,6 +29,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/lcq3327/rockpan/internal/brandicon"
 )
 
 const (
@@ -86,29 +88,29 @@ type BundleSpec struct {
 
 func main() {
 	var (
-		rootFlag           = flag.String("root", ".", "仓库根目录路径")
-		versionFlag        = flag.String("version", "", "发布版本号（缺省读取 ui/src/api/client.ts 中的 APP_RELEASE_VERSION）")
-		outDirFlag         = flag.String("out-dir", "dist", "合规发布包输出目录")
-		syncPatchFlag      = flag.Bool("sync-patch-summary", false, "从 third_party/openlist 生成/更新 patches/SUMMARY.md")
-		buildLocalFlag     = flag.Bool("build-local-bundles", false, "在本机编译并打包 Windows 桌面端与 Linux amd64/arm64 无头端全套合规包")
-		targetsFlag        = flag.String("targets", "all", "配合 --build-local-bundles 指定构建目标（all 或逗号分隔：windows,linux-amd64,linux-arm64）")
-		requireWinFspFlag  = flag.Bool("require-winfsp", false, "编译 Windows 桌面包时强制要求存在 WinFsp Developer SDK (fuse.h)")
-		buildAndroidSOFlag = flag.Bool("build-android-so", false, "编译 Android c-shared 动态库 librockpan.so 并注入版本与私有 OAuth 变量")
-		androidArchFlag    = flag.String("android-arch", "arm64", "Android 目标架构：arm64 | arm | amd64")
-		androidCCFlag      = flag.String("android-cc", "", "Android NDK clang 路径（缺省读取环境变量 CC）")
-		androidOutFlag     = flag.String("android-out", "", "Android librockpan.so 输出路径（默认 android/app/src/main/jniLibs/<abi>/librockpan.so）")
-		oauthEnvFlag       = flag.String("oauth-env", "", "私有 OAuth 注入配置文件路径（默认尝试读取工作区 .env.release，不存在则跳过）")
-		pkgBinFlag         = flag.String("package-binary", "", "将已编译好的单个产物打包为合规 .zip（配合 --platform 与可选 --sbom-binary）")
-		pkgExtraFlag       = flag.String("extra-binary", "", "可选附加二进制路径（如 Linux 端 rockpan-cli）")
-		platformFlag       = flag.String("platform", "", "目标平台标识（如 windows-amd64 / linux-amd64-headless / android-universal）")
-		sbomBinFlag        = flag.String("sbom-binary", "", "当主产物为 APK 时，指定用于提取 Go BuildInfo 的 librockpan.so 路径")
+		rootFlag             = flag.String("root", ".", "仓库根目录路径")
+		versionFlag          = flag.String("version", "", "发布版本号（缺省读取 ui/src/api/client.ts 中的 APP_RELEASE_VERSION）")
+		outDirFlag           = flag.String("out-dir", "dist", "合规发布包输出目录")
+		syncPatchFlag        = flag.Bool("sync-patch-summary", false, "从 third_party/openlist 生成/更新 patches/SUMMARY.md")
+		buildLocalFlag       = flag.Bool("build-local-bundles", false, "在本机编译并打包 Windows 桌面端与 Linux amd64/arm64 无头端全套合规包")
+		targetsFlag          = flag.String("targets", "all", "配合 --build-local-bundles 指定构建目标（all 或逗号分隔：windows,linux-amd64,linux-arm64）")
+		requireWinFspFlag    = flag.Bool("require-winfsp", false, "编译 Windows 桌面包时强制要求存在 WinFsp Developer SDK (fuse.h)")
+		buildAndroidSOFlag   = flag.Bool("build-android-so", false, "编译 Android c-shared 动态库 librockpan.so 并注入版本与私有 OAuth 变量")
+		androidArchFlag      = flag.String("android-arch", "arm64", "Android 目标架构：arm64 | arm | amd64")
+		androidCCFlag        = flag.String("android-cc", "", "Android NDK clang 路径（缺省读取环境变量 CC）")
+		androidOutFlag       = flag.String("android-out", "", "Android librockpan.so 输出路径（默认 android/app/src/main/jniLibs/<abi>/librockpan.so）")
+		oauthEnvFlag         = flag.String("oauth-env", "", "私有 OAuth 注入配置文件路径（默认尝试读取工作区 .env.release，不存在则跳过）")
+		pkgBinFlag           = flag.String("package-binary", "", "将已编译好的单个产物打包为合规 .zip（配合 --platform 与可选 --sbom-binary）")
+		pkgExtraFlag         = flag.String("extra-binary", "", "可选附加二进制路径（如 Linux 端 rockpan-cli）")
+		platformFlag         = flag.String("platform", "", "目标平台标识（如 windows-amd64 / linux-amd64-headless / android-universal）")
+		sbomBinFlag          = flag.String("sbom-binary", "", "当主产物为 APK 时，指定用于提取 Go BuildInfo 的 librockpan.so 路径")
 		verifyZipFlag        = flag.String("verify-zip", "", "对指定 .zip 发布包执行独立 AGPL-3.0 合规完备性与 SHA256 审计")
 		publishGHFlag        = flag.Bool("publish-github", false, "校验版本并推送分支与版本标签至远端以触发 GitHub Release")
 		checkChangelogFlag   = flag.Bool("check-changelog", false, "校验仓库 CHANGELOG.md 是否包含指定版本的非空变更记录")
 		extractChangelogFlag = flag.String("extract-changelog", "", "提取 CHANGELOG.md 中指定版本的变更记录节写入目标文件（传 - 则输出到 stdout）")
 		remoteFlag           = flag.String("remote", "origin", "配合 --publish-github 使用的 Git 远端名")
-		branchFlag         = flag.String("branch", "main", "配合 --publish-github 推送的目标分支名")
-		forceTagFlag       = flag.Bool("force-tag", false, "允许移动尚未推送到远端的本地已有版本标签至当前 HEAD")
+		branchFlag           = flag.String("branch", "main", "配合 --publish-github 推送的目标分支名")
+		forceTagFlag         = flag.Bool("force-tag", false, "允许移动尚未推送到远端的本地已有版本标签至当前 HEAD")
 	)
 	flag.Parse()
 
@@ -544,6 +546,47 @@ func detectWinFspIncludeDirFrom(cpath string, extraCandidates []string) string {
 	return ""
 }
 
+func prepareWindowsResourceSyso(repoRoot, tmpBuild, ver string) (func(), error) {
+	windresBin := ""
+	for _, candidate := range []string{"windres", "x86_64-w64-mingw32-windres"} {
+		if p, err := exec.LookPath(candidate); err == nil {
+			windresBin = p
+			break
+		}
+	}
+	if windresBin == "" {
+		fmt.Println("⚠️ 未检测到 windres，跳过 Windows PE 图标与 DPI 清单 .syso 嵌入（运行时仍自动启用高 DPI 与托盘图标）")
+		return func() {}, nil
+	}
+
+	resDir := filepath.Join(tmpBuild, "winres")
+	if err := os.MkdirAll(resDir, 0o755); err != nil {
+		return nil, fmt.Errorf("创建 Windows 资源临时目录失败: %w", err)
+	}
+	icoBytes, err := brandicon.EncodeICO(16, 32, 48, 256)
+	if err != nil {
+		return nil, fmt.Errorf("生成 RockPan ICO 失败: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(resDir, "rockpan.ico"), icoBytes, 0o644); err != nil {
+		return nil, fmt.Errorf("写入 rockpan.ico 失败: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(resDir, "rockpan.manifest"), []byte(brandicon.WindowsManifestXML(ver)), 0o644); err != nil {
+		return nil, fmt.Errorf("写入 rockpan.manifest 失败: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(resDir, "rockpan.rc"), []byte(brandicon.WindowsRCScript(ver, "rockpan.ico", "rockpan.manifest")), 0o644); err != nil {
+		return nil, fmt.Errorf("写入 rockpan.rc 失败: %w", err)
+	}
+
+	sysoPath := filepath.Join(repoRoot, "cmd", "rockpan", "rsrc_windows_amd64.syso")
+	if out, err := runCmd(resDir, nil, windresBin, "-F", "pe-x86-64", "-i", "rockpan.rc", "-o", sysoPath, "-O", "coff"); err != nil {
+		return nil, fmt.Errorf("调用 windres 生成 Windows .syso 失败: %v\n%s", err, out)
+	}
+	fmt.Printf("🎨 已通过 %s 嵌入 Windows PE 图标、PerMonitorV2 清单与版本资源\n", filepath.Base(windresBin))
+	return func() {
+		_ = os.Remove(sysoPath)
+	}, nil
+}
+
 func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC, targetsRaw string, requireWinFsp bool, oauth OAuthBuildConfig) ([]string, error) {
 	buildWindows, linuxArches, err := parseBundleTargets(targetsRaw, runtime.GOOS)
 	if err != nil {
@@ -581,8 +624,14 @@ func buildStandardLocalBundles(repoRoot, outDir, ver, commit, builtUTC, targetsR
 			fmt.Println("⚠️ 未检测到 WinFsp Developer SDK (fuse.h)，将以纯 WebDAV 兼容模式编译 RockPan.exe")
 		}
 		winExe := filepath.Join(tmpBuild, "RockPan.exe")
+		cleanupRes, resErr := prepareWindowsResourceSyso(repoRoot, tmpBuild, ver)
+		if resErr != nil {
+			return nil, resErr
+		}
 		buildArgs = append(buildArgs, "-ldflags", "-H=windowsgui "+baseLD, "-o", winExe, "./cmd/rockpan")
-		if out, err := runCmd(repoRoot, winEnv, goBin, buildArgs...); err != nil {
+		out, err := runCmd(repoRoot, winEnv, goBin, buildArgs...)
+		cleanupRes()
+		if err != nil {
 			return nil, fmt.Errorf("编译 Windows RockPan.exe 失败: %v\n%s", err, redactBuildSecrets(out, oauth))
 		}
 

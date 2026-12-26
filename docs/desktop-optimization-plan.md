@@ -1,0 +1,41 @@
+# RockPan 桌面端优化路线图（D-01 ～ D-06）
+
+> **架构原则**：维持轻量 Go + Vue 3 WebView2 单可执行文件方案（参见 `DECISIONS.md` `D-019`），不引入 Wails/Tailwind 或与 AGPL-3.0 冲突的依赖（`D-009`）。`third_party/openlist/` 严格保持只读。
+
+## P0（当前迭代 → 发布 `v2.8.0`）
+
+### D-01 Windows 原生桌面壳基线
+- 单实例命名互斥锁（按 `dataDir` 隔离哈希）与二次启动唤醒已有窗口。
+- `PerMonitorV2` 高 DPI 感知（进程启动 API + PE 清单双保险）、品牌图标（PE 内嵌 `.ico` + 运行时 RGBA `CreateIconIndirect` 回退 + `DestroyIcon` 释放）与资源版本信息。
+- 深浅色原生标题栏随前端主题及系统主题实时同步（`DwmSetWindowAttribute` 20/19）。
+- 保留 `WTNCA_NOCAPTION | WTNCA_NODRAWICON` 干净顶栏的同时，恢复任务栏、Alt+Tab 与任务管理器的非空窗口标题（`RockPan` / `RockPan <ver>`）。
+- 窗口几何位置与最大化状态持久化（`desktop_window_bounds_v1`），按当前显示器工作区裁剪防止离屏丢失；增加最小尺寸限制（`860×560`）；完善迷你网速窗进出时的位置/尺寸恢复。
+- 支持 `--minimized` 静默托盘启动参数与 `HKCU\...\Run` 开机自启注册表项，在设置页提供开关。
+- 动态系统托盘菜单（已挂载盘符列表一键在资源管理器打开、实时盘符计数悬停提示、迷你窗/关闭进托盘/开机自启开关）及 `WM_QUERYENDSESSION`/`WM_ENDSESSION` + `SIGINT`/`SIGTERM` 优雅退出。
+- 启动期自动挂载改为有界并发（并发上限 4、单挂载 25s 超时、失败仅记警告），避免单盘离线阻塞其余盘符。
+
+### D-02 WinFsp 读写安全与性能
+- 修复 `Open` 将 `O_RDWR` 错路由至 `Create()` 导致无 `O_TRUNC` 清空已有文件的问题。
+- 修复 `promoteToRandomFileLocked` 在 `curSize > 0` 时返回 `fuseEIO`（影响 Office/ZIP/MP4 写头）。
+- `randFile` `Release()` 改为直接通过 `VFS.PutStream` 流式上传，消除二次 `.part` 临时拷贝放大。
+- 移除 `core/vfs/staging.go` 中未被消费的 MD5+SHA1+SHA256 三重哈希开销。
+- 将分块 LRU + `singleflight` 预读缓存下沉至 `core/vfs`，统一服务 WinFsp/FUSE/WebDAV，并支持直链 401/403/EOF 自动刷新。
+- 为 `core/vfs/cache.go` 增加有界 LRU 容量上限并减少不必要的深拷贝。
+- 改进 `detectWinFsp()`（注册表 `InstallDir` 与 `winfsp-a64.dll`）、`Statfs` 真实配额报告及按挂载 `Profile` 调优 WinFsp 缓存 TTL。
+
+## P1（后续迭代）
+
+### D-03 Windows 资源管理器与桌面深度集成
+- 资源管理器右键菜单 / `SendTo` 快捷上传、文件拖拽导出与原生系统对话框集成。
+- 盘符快捷操作菜单与 WebView2 用户数据目录及浏览器启动参数治理。
+
+### D-04 桌面端界面与交互打磨
+- 桌面宽屏布局密度、快捷键体系、传输与挂载状态快捷栏及多标签页响应体验优化。
+
+## P2（长期演进）
+
+### D-05 传输、缓存与媒体播放加速
+- 自适应并发调度、全局/单任务限速以及本机媒体代理缓冲优化。
+
+### D-06 分发、自更新与诊断体验
+- WinFsp 一键安装向导、便携版 `.exe` 应用内自更新流程以及脱敏诊断包导出。

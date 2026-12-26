@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：V2.7.2 修复发布（修复安卓添加网盘网页登录判死/跳转推广页、短信登录误导、OneDrive 区域错配并新增 `.rpbak` 一键导入）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.7.2` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07`（基线 `v2.7.2`）
-- 待开发卡片：0（Phase 2 `A2-01`～`A2-04` 按需启动）
+- 阶段：桌面端优化 P0（完成 `D-01` Windows 原生桌面壳基线，CI 预构建 `v2.7.2-ci`；下一步 `D-02` → 发布 `v2.8.0`）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.7.2` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`（基线 `v2.7.2`）
+- 待开发卡片：桌面端路线图 `D-02`～`D-06`（见 `docs/desktop-optimization-plan.md`）
 - 进行中：无
 - 阻塞：无
 
@@ -147,3 +147,8 @@
 - 已完成：`qr_sessions.go` 对 `android_webview_login` 未捕获正式凭据改为返回 `202` 保持 `waiting`；`drive_connect_handlers.go` 调整安卓默认方式（百度/移动/联通走 `android_webview_login`，天翼走 `native_qr`）并修正短信通道诚实文案；`LoginWebViewActivity.kt` 默认桌面 Chrome UA（可切换电脑/手机版）、接管弹窗、HTTP 自动升 HTTPS、拦截唤醒 Scheme、增补「我已登录」按钮及 `sessionStorage`/`cookie` 捕获；`AddDrive*` 修复 OneDrive `"cn"`、隐藏百度非 OAuth 配置卡、取消点选强弹 WebView、新增「一键存图并打开 App」与 `.rpbak` 一键导入；补齐 Go/Kotlin 单测并全端升版 `v2.7.2`（`versionCode = 272`）
 - 未完成：待 CI 构建并发布 `v2.7.2` 签名 APK 后由真机实测各网盘登录与 `.rpbak` 导入
 - 坑：① 夸克/UC 在默认 Android Mobile UA 下会 302 跳转下载推广页或 `http://` 链接；② `WebChromeClient.onCreateWindow` 的临时 `popupWebView` 须在 `mainHandler.post` 中销毁避免部分 WebView 回调内重入崩溃；③ 百度开放平台严格校验 `redirect_uri`，动态回环端口在安卓真机易报链接失效
+
+## D-01 Windows 原生桌面壳基线 ✅ 2026-12-26
+- 已完成：归档桌面端路线图 `docs/desktop-optimization-plan.md`；新增无依赖品牌图标/ICO/PE 清单包 `internal/brandicon/` 并接入 `tools/release/main.go`（`windres` 自动嵌入 `.syso`，`.gitignore` 忽略 `cmd/rockpan/*.syso`）；补齐单实例互斥锁与跨实例唤醒（`single_instance*.go`）、`PerMonitorV2` 高 DPI 与 `CreateIconIndirect` 图标回退/释放、深浅色标题栏同步（`shell_windows.go`）、任务栏非空标题与 `desktop_window_bounds_v1` 几何/最小尺寸/迷你窗恢复（`window_state.go`）、`--minimized` 与 `HKCU\...\Run` 开机自启及设置开关（`autostart*.go`、`App.vue`、`SettingsView.vue`）、动态托盘盘符菜单与 `WM_QUERYENDSESSION`/`WM_ENDSESSION`+信号优雅退出（`tray_windows.go`、`main.go`）、有界并发自动挂载（`automount.go`），并将 `./cmd/rockpan/... ./internal/brandicon/...` 纳入 Windows CI `-race` 校验
+- 未完成：下一步执行 `D-02`（WinFsp 读写安全与性能），完成后升版 `v2.8.0` 发布正式 Release
+- 坑：① `filepath.Clean` 在 Linux 下不识别 `\` 为路径分隔符，归一化 Windows 路径生成单实例互斥锁哈希须先将 `\` 替换为 `/` 再 `path.Clean`；② 桌面端保持非空 Win32 标题与 `document.title`（由 `WTNCA_NOCAPTION | WTNCA_NODRAWICON` 仅隐藏顶栏绘制），可同时兼顾干净顶栏与任务栏/Alt+Tab 识别；③ 本机无 MinGW/WebView2，`cmd/rockpan/*_windows.go` 必须经 GitHub Actions `windows-latest` `build-windows` 任务实编与 `-race` 验收

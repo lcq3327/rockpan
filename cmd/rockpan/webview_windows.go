@@ -11,7 +11,7 @@ import (
 )
 
 // hideWindowCaptionTextAndIcon 通过 uxtheme SetWindowThemeAttribute 隐藏原生顶栏标题与图标，
-// 同时完整保留原生窗口边框、拖拽与最小化/最大化/关闭按钮。
+// 同时完整保留原生窗口边框、拖拽与最小化/最大化/关闭按钮（任务栏/Alt+Tab 仍显示非空标题）。
 func hideWindowCaptionTextAndIcon(hwnd unsafe.Pointer) {
 	if hwnd == nil {
 		return
@@ -42,17 +42,17 @@ func hideWindowCaptionTextAndIcon(hwnd unsafe.Pointer) {
 	)
 }
 
-func runDesktopWebView(title, targetURL string) error {
+func runDesktopWebView(title, targetURL string, startMinimized bool) error {
 	w := webview.New(false)
 	if w == nil {
 		return errors.New("无法初始化 Windows WebView2 运行时窗口，请确认系统已安装 Microsoft Edge WebView2 Runtime")
 	}
 	defer w.Destroy()
 	w.SetTitle(title)
-	w.SetSize(1240, 760, webview.HintNone)
+	w.SetSize(int(defaultWindowWidth), int(defaultWindowHeight), webview.HintNone)
 	hideWindowCaptionTextAndIcon(w.Window())
 
-	tray := attachDesktopTray(w)
+	tray := attachDesktopTray(w, startMinimized)
 	defer tray.Close()
 
 	_ = w.Bind("__rockpanDesktopGetState", func() desktopShellState {
@@ -63,6 +63,12 @@ func runDesktopWebView(title, targetURL string) error {
 	})
 	_ = w.Bind("__rockpanDesktopSetMinimizeToTray", func(enable bool) desktopShellState {
 		return tray.SetMinimizeToTray(enable)
+	})
+	_ = w.Bind("__rockpanDesktopSetAutoStart", func(enable bool) desktopShellState {
+		return tray.SetAutoStart(enable)
+	})
+	_ = w.Bind("__rockpanDesktopSetThemeDark", func(dark bool) {
+		tray.SetThemeDark(dark)
 	})
 	_ = w.Bind("__rockpanDesktopHideToTray", func() {
 		tray.HideToTray()
@@ -75,11 +81,16 @@ func runDesktopWebView(title, targetURL string) error {
 		getState: () => window.__rockpanDesktopGetState(),
 		setMiniMode: (enable) => window.__rockpanDesktopSetMiniMode(Boolean(enable)),
 		setMinimizeToTray: (enable) => window.__rockpanDesktopSetMinimizeToTray(Boolean(enable)),
+		setAutoStart: (enable) => window.__rockpanDesktopSetAutoStart(Boolean(enable)),
+		setThemeDark: (dark) => window.__rockpanDesktopSetThemeDark(Boolean(dark)),
 		hideToTray: () => window.__rockpanDesktopHideToTray(),
 		quit: () => window.__rockpanDesktopQuit()
 	};`)
 
 	w.Navigate(targetURL)
+	if startMinimized && w.Window() != nil {
+		_, _, _ = procShowWindow.Call(uintptr(w.Window()), swHide)
+	}
 	w.Run()
 	return nil
 }

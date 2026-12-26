@@ -598,6 +598,7 @@ export interface AndroidHostBridge {
 export interface DesktopHostState {
   mini_mode: boolean
   minimize_to_tray: boolean
+  auto_start?: boolean
   tray_ready: boolean
 }
 
@@ -605,6 +606,8 @@ export interface DesktopHostBridge {
   getState: () => Promise<DesktopHostState>
   setMiniMode: (enable: boolean) => Promise<DesktopHostState>
   setMinimizeToTray: (enable: boolean) => Promise<DesktopHostState>
+  setAutoStart?: (enable: boolean) => Promise<DesktopHostState>
+  setThemeDark?: (dark: boolean) => Promise<void>
   hideToTray: () => Promise<void>
   quit: () => Promise<void>
 }
