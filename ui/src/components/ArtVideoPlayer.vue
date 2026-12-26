@@ -304,7 +304,11 @@ async function initPlayer(targetOpt?: VideoQualityOption) {
     autoSize: false,
     playsInline: true,
     lang: 'zh-cn',
-    theme: '#2563eb',
+    theme:
+      typeof document !== 'undefined'
+        ? getComputedStyle(document.documentElement).getPropertyValue('--color-accent').trim() ||
+          undefined
+        : undefined,
     subtitle: props.subtitleUrl
       ? {
           url: props.subtitleUrl,
@@ -496,7 +500,7 @@ defineExpose({
   min-height: 20rem;
   border-radius: var(--radius-md);
   overflow: hidden;
-  background-color: #000;
+  background-color: var(--color-bg-base);
 }
 
 .rp-art-bar {
