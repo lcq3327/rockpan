@@ -10,6 +10,32 @@
 
 ---
 
+## [v2.8.0] - 2026-12-26
+
+- **关联提交**：`b3af0dc`（`D-01` Windows 原生桌面壳基线）及本次 `v2.8.0` 提交（`D-02` WinFsp/FUSE 读写安全修复、统一 VFS 分块预读缓存与 P0 正式发版）。
+- **影响范围**：Windows 桌面壳与资源打包（`internal/brandicon/`、`cmd/rockpan/`、`tools/release/main.go`、`ui/src/{App.vue,api/client.ts,views/SettingsView.vue}`）、统一 VFS 与网关（`core/vfs/{staging,cache,chunk_cache,vfs}.go`、`core/gw/davfs.go`）、Windows WinFsp 与 Linux FUSE 平台适配（`core/platform/windows/{winfsp_fs,winfsp_host_fuse,winfsp_options,manager}.go`、`core/platform/linux/{fuse_fs,fuse_host_cgo}.go`）及全端版本同步。`third_party/openlist/` 未做任何修改。
+- **回退锚点**：如需回退至上一稳定版本，请检出标签 `v2.7.2`；本次升级不涉及数据库结构变更。
+
+### Added
+- **Windows 原生桌面壳基线（`D-01`，`b3af0dc`）**：
+  - 按数据目录隔离的命名互斥锁防重开，二次启动自动唤醒已在运行或收进托盘的窗口。
+  - `PerMonitorV2` 高 DPI 感知（进程启动 API 与 PE 清单双保险）、纯 Go 抗锯齿品牌图标与版本属性嵌入（`windres` 自动编译 `.syso`，并保留运行时 `CreateIconIndirect` 回退与 `DestroyIcon` 释放）。
+  - 深浅色原生标题栏实时同步（`DwmSetWindowAttribute` 20/19）；在保持顶栏干净不重叠的同时恢复任务栏、Alt+Tab 与任务管理器的 `RockPan` 标题。
+  - 持久化窗口位置、尺寸与最大化状态并按多屏工作区自动裁剪防离屏，新增最小尺寸限制与迷你网速窗恢复。
+  - 新增 `--minimized` 静默托盘启动参数、`HKCU\...\Run` 开机自启注册表项及「设置 → 常规」开关；托盘菜单动态列出已挂载盘符并支持一键在资源管理器打开、悬停提示实时显示盘符数；支持 `WM_QUERYENDSESSION`/`WM_ENDSESSION` 与信号优雅卸载；启动自动挂载改为有界并发（并发上限 4、单盘 25s 超时）。
+- **统一 VFS 分块 LRU + `singleflight` 预读缓存与真实容量报告（`D-02`）**：
+  - 新增跨 WinFsp / FUSE / WebDAV 共享的 2 MiB 分块 / 64 MiB 上限 LRU 读缓存，支持并发同块请求合并、连续顺序读异步预读、直链失效/过期（401/403/404/提前 EOF）自动续期重试与写后强一致失效。
+  - `dirCache` 增加有界 LRU 容量上限（2048 目录 / 100000 条目），避免长期运行内存无限增长。
+  - WinFsp 与 Linux FUSE 的 `Statfs` 改为报告带 60s 缓存的真实网盘配额（无配额时回退 1 PiB 虚拟容量）；WinFsp 按挂载场景档自动调优 `attr_timeout`/`entry_timeout`/`negative_timeout`。
+  - 增强 `detectWinFsp()`：优先读取注册表 `SOFTWARE\WinFsp` 与 `WOW6432Node\WinFsp` 的 `InstallDir`，并按架构支持 `winfsp-a64.dll`（ARM64）/ `winfsp-x86.dll` / `winfsp-x64.dll`。
+
+### Fixed
+- **修复 WinFsp / FUSE `O_RDWR` 打开误截断已有文件的问题**：按真实 POSIX 标志位（`O_ACCMODE`、`O_TRUNC`、`O_CREAT`、`O_APPEND`）区分读写与截断；缺少 `O_TRUNC` 时不再清空原文件，未发生写入的 `O_RDWR` 句柄关闭时亦不触发无意义上传。
+- **修复顺序写入后回跳修补文件头失败（Office / ZIP / MP4）**：`WriteHandle` 新增 `Abort()` 与 O(1) `DetachToFile()`，允许 `curSize > 0` 无损切换随机读写临时文件。
+- **消除二次暂存拷贝放大与冗余三重哈希**：随机写临时文件 `Release()` 改为直接通过 `VFS.PutStream` 流式上传，并移除 `core/vfs/staging.go` 中未被消费的 MD5+SHA1+SHA256 计算开销。
+
+---
+
 ## [v2.7.2] - 2026-12-26
 
 - **关联提交**：`v2.7.2` 安卓添加网盘与登录体验专项修复。

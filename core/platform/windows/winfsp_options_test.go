@@ -8,7 +8,10 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/lcq3327/rockpan/core/driver/fakedriver"
 	"github.com/lcq3327/rockpan/core/platform"
+	"github.com/lcq3327/rockpan/core/store"
+	"github.com/lcq3327/rockpan/core/vfs"
 )
 
 func TestBuildWinFspMountOptions(t *testing.T) {
@@ -59,5 +62,30 @@ func TestBuildWinFspMountOptions(t *testing.T) {
 	gbkOpts := buildWinFspMountOptions(platform.MountRequest{VolumeName: gbk})
 	if !strings.Contains(strings.Join(gbkOpts, "|"), "volname=百度网盘") {
 		t.Fatalf("GBK volname 未无损还原: %v", gbkOpts)
+	}
+
+	// 5. 按挂载场景档调优 WinFsp 内核属性缓存 TTL。
+	cases := []struct {
+		prof         string
+		a, e, n      int
+		wantOptToken string
+	}{
+		{vfs.ProfileTransfer, 0, 0, 0, "attr_timeout=0,entry_timeout=0,negative_timeout=0"},
+		{vfs.ProfileObsidian, 2, 2, 1, "attr_timeout=2,entry_timeout=2,negative_timeout=1"},
+		{vfs.ProfileStream, 5, 5, 2, "attr_timeout=5,entry_timeout=5,negative_timeout=2"},
+		{vfs.ProfileDocs, 10, 10, 2, "attr_timeout=10,entry_timeout=10,negative_timeout=2"},
+		{vfs.ProfileBackup, 10, 10, 2, "attr_timeout=10,entry_timeout=10,negative_timeout=2"},
+	}
+	for _, tc := range cases {
+		a, e, n := winFspCacheTimeoutsForProfile(tc.prof)
+		if a != tc.a || e != tc.e || n != tc.n {
+			t.Fatalf("profile=%s timeouts=(%d,%d,%d) want=(%d,%d,%d)", tc.prof, a, e, n, tc.a, tc.e, tc.n)
+		}
+		v := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+		_ = v.Mount(store.Mount{ID: "m-" + tc.prof, AccountID: "acc", VFSPath: "/p", Profile: tc.prof}, fakedriver.New("acc", "Fake", nil))
+		pOpts := buildWinFspMountOptions(platform.MountRequest{VFS: v, VFSPath: "/p", VolumeName: "Test"})
+		if !strings.Contains(strings.Join(pOpts, "|"), tc.wantOptToken) {
+			t.Fatalf("profile=%s missing %q in opts=%v", tc.prof, tc.wantOptToken, pOpts)
+		}
 	}
 }

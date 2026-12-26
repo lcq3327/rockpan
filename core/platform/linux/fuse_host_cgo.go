@@ -25,12 +25,20 @@ var _ fuse.FileSystemInterface = (*cgofuseHostAdapter)(nil)
 
 func (a *cgofuseHostAdapter) Statfs(_ string, stat *fuse.Statfs_t) int {
 	const blockSize = 4096
-	const totalBlocks = (1 << 50) / blockSize // 1 PiB 64 位虚拟容量，确保 >4GB 写入不被预检拦截
+	totalBytes, freeBytes := a.core.Statfs()
+	blocks := totalBytes / blockSize
+	if blocks == 0 {
+		blocks = 1
+	}
+	freeBlocks := freeBytes / blockSize
+	if freeBlocks > blocks {
+		freeBlocks = blocks
+	}
 	stat.Bsize = blockSize
 	stat.Frsize = blockSize
-	stat.Blocks = totalBlocks
-	stat.Bfree = totalBlocks / 2
-	stat.Bavail = totalBlocks / 2
+	stat.Blocks = blocks
+	stat.Bfree = freeBlocks
+	stat.Bavail = freeBlocks
 	stat.Namemax = 255
 	return fuseOK
 }
@@ -73,11 +81,12 @@ func (a *cgofuseHostAdapter) Readdir(path string, fill func(name string, stat *f
 }
 
 func (a *cgofuseHostAdapter) Open(path string, flags int) (int, uint64) {
-	if flags&(fuse.O_WRONLY|fuse.O_RDWR|fuse.O_CREAT|fuse.O_TRUNC) != 0 {
-		fh, rc := a.core.Create(path)
-		return rc, fh
-	}
-	fh, rc := a.core.Open(path)
+	accMode := flags & fuse.O_ACCMODE
+	writable := accMode == fuse.O_WRONLY || accMode == fuse.O_RDWR
+	truncate := flags&fuse.O_TRUNC != 0
+	create := flags&fuse.O_CREAT != 0
+	appendMode := flags&fuse.O_APPEND != 0
+	fh, rc := a.core.OpenWithFlags(path, writable, truncate, create, appendMode)
 	return rc, fh
 }
 
@@ -122,9 +131,9 @@ func (a *cgofuseHostAdapter) Rename(oldpath string, newpath string) int {
 	return a.core.Rename(oldpath, newpath)
 }
 
-func (a *cgofuseHostAdapter) Chmod(_ string, _ uint32) int              { return fuseOK }
-func (a *cgofuseHostAdapter) Chown(_ string, _ uint32, _ uint32) int    { return fuseOK }
-func (a *cgofuseHostAdapter) Utimens(_ string, _ []fuse.Timespec) int   { return fuseOK }
+func (a *cgofuseHostAdapter) Chmod(_ string, _ uint32) int            { return fuseOK }
+func (a *cgofuseHostAdapter) Chown(_ string, _ uint32, _ uint32) int  { return fuseOK }
+func (a *cgofuseHostAdapter) Utimens(_ string, _ []fuse.Timespec) int { return fuseOK }
 
 func fillFuseStat(dst *fuse.Stat_t, src NativeAttr) {
 	dst.Mode = src.Mode

@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：桌面端优化 P0（完成 `D-01` Windows 原生桌面壳基线，CI 预构建 `v2.7.2-ci`；下一步 `D-02` → 发布 `v2.8.0`）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.7.2` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`（基线 `v2.7.2`）
-- 待开发卡片：桌面端路线图 `D-02`～`D-06`（见 `docs/desktop-optimization-plan.md`）
+- 阶段：桌面端优化 P0 收官发版 `v2.8.0`（完成 `D-01` Windows 原生桌面壳基线 + `D-02` WinFsp 读写安全与统一分块预读缓存）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.8.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-02`（基线 `v2.8.0`）
+- 待开发卡片：桌面端路线图 `D-03`～`D-06`（见 `docs/desktop-optimization-plan.md`）
 - 进行中：无
 - 阻塞：无
 
@@ -152,3 +152,8 @@
 - 已完成：归档桌面端路线图 `docs/desktop-optimization-plan.md`；新增无依赖品牌图标/ICO/PE 清单包 `internal/brandicon/` 并接入 `tools/release/main.go`（`windres` 自动嵌入 `.syso`，`.gitignore` 忽略 `cmd/rockpan/*.syso`）；补齐单实例互斥锁与跨实例唤醒（`single_instance*.go`）、`PerMonitorV2` 高 DPI 与 `CreateIconIndirect` 图标回退/释放、深浅色标题栏同步（`shell_windows.go`）、任务栏非空标题与 `desktop_window_bounds_v1` 几何/最小尺寸/迷你窗恢复（`window_state.go`）、`--minimized` 与 `HKCU\...\Run` 开机自启及设置开关（`autostart*.go`、`App.vue`、`SettingsView.vue`）、动态托盘盘符菜单与 `WM_QUERYENDSESSION`/`WM_ENDSESSION`+信号优雅退出（`tray_windows.go`、`main.go`）、有界并发自动挂载（`automount.go`），并将 `./cmd/rockpan/... ./internal/brandicon/...` 纳入 Windows CI `-race` 校验
 - 未完成：下一步执行 `D-02`（WinFsp 读写安全与性能），完成后升版 `v2.8.0` 发布正式 Release
 - 坑：① `filepath.Clean` 在 Linux 下不识别 `\` 为路径分隔符，归一化 Windows 路径生成单实例互斥锁哈希须先将 `\` 替换为 `/` 再 `path.Clean`；② 桌面端保持非空 Win32 标题与 `document.title`（由 `WTNCA_NOCAPTION | WTNCA_NODRAWICON` 仅隐藏顶栏绘制），可同时兼顾干净顶栏与任务栏/Alt+Tab 识别；③ 本机无 MinGW/WebView2，`cmd/rockpan/*_windows.go` 必须经 GitHub Actions `windows-latest` `build-windows` 任务实编与 `-race` 验收
+
+## D-02 WinFsp 读写安全、分块预读缓存与 v2.8.0 正式发布 ✅ 2026-12-26
+- 已完成：优化 `core/vfs/staging.go`（移除冗余三重哈希，新增 `Abort()` / O(1) `DetachToFile()`）与 `core/vfs/cache.go`（2048 目录 / 100000 条目有界 LRU）；新增 `core/vfs/chunk_cache.go`（2 MiB 分块 / 64 MiB 上限 LRU + `singleflight` + 顺序预读 + 过期直链/提前 EOF 自动续期）并接入 `vfs.go`、`core/gw/davfs.go` 与双平台文件系统桥；修复 `core/platform/{windows,linux}` `O_RDWR` 误截断、`curSize > 0` 回写文件头失败、`Release()` 二次暂存拷贝，新增缓存 `Statfs` 配额、场景档缓存 TTL（`winfsp_options.go`）及注册表/ARM64 `detectWinFspFrom`；全端升版 `v2.8.0`（`versionCode = 280`）并补齐 `CHANGELOG.md`
+- 未完成：待远端 CI 矩阵全绿并正式发布 GitHub Release `v2.8.0`；后续按需进入 P1（`D-03` / `D-04`）
+- 坑：① `chunk_cache` 读取短返回响应（如测试桩仅返 4 KiB 或上游限长）时必须跳过 LRU 入库并在偏移未覆盖时回退精确偏移 Range，避免污染缓存或截断高偏移读取；② `O_RDWR` 无 `O_TRUNC` 打开未产生修改时必须保持 `dirty=false`，`Release()` 仅关闭句柄不得触发上传；③ `cgofuse` 的 `O_ACCMODE` 仅用于提取读/写/读写模式，`O_TRUNC` 与 `O_CREAT` 需独立判位

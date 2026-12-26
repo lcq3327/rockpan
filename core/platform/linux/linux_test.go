@@ -269,3 +269,144 @@ func TestLinuxFUSEFileSystemOver4GBSeekAndWrite(t *testing.T) {
 		t.Fatalf("只读模式 Create 必须返回 EROFS (%d)，实际: %d", fuseEROFS, roRC)
 	}
 }
+
+type quotaMockDriver struct {
+	*fakedriver.FakeDriver
+	total int64
+	used  int64
+}
+
+func (q *quotaMockDriver) Quota(_ context.Context) (driver.QuotaInfo, error) {
+	return driver.QuotaInfo{Total: q.total, Used: q.used}, nil
+}
+
+func TestLinuxFUSEOpenWithFlagsSafetyPromoteAndStatfs(t *testing.T) {
+	ctx := context.Background()
+	var putCount int
+	qDrv := &quotaMockDriver{
+		FakeDriver: fakedriver.New("acc-rw", "Fake", nil),
+		total:      100 << 30,
+		used:       25 << 30,
+	}
+	_ = qDrv.Put(ctx, "/", "orig.txt", bytes.NewReader([]byte("0123456789")), 10, time.Now())
+	qDrv.SetFaultHook(func(op, _ string) error {
+		if op == "put" {
+			putCount++
+		}
+		return nil
+	})
+
+	v := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	if err := v.Mount(store.Mount{
+		ID:        "m-rw",
+		AccountID: "acc-rw",
+		VFSPath:   "/rw",
+		Profile:   vfs.ProfileDocs,
+	}, qDrv); err != nil {
+		t.Fatal(err)
+	}
+	fs := NewVFSFileSystem(v, "/rw", false)
+
+	// 1. O_RDWR 无 O_TRUNC 打开后仅读取并关闭：不得清空文件，也不得触发无效上传。
+	fh, rc := fs.OpenWithFlags("/orig.txt", true, false, false, false)
+	if rc != fuseOK {
+		t.Fatalf("O_RDWR open failed: %d", rc)
+	}
+	buf := make([]byte, 10)
+	if n := fs.ReadAt(fh, buf, 0); n != 10 || string(buf) != "0123456789" {
+		t.Fatalf("O_RDWR read mismatch: n=%d got=%q", n, string(buf))
+	}
+	if rc := fs.Release(fh); rc != fuseOK {
+		t.Fatalf("O_RDWR release failed: %d", rc)
+	}
+	if putCount != 0 {
+		t.Fatalf("untouched O_RDWR handle must not upload, putCount=%d", putCount)
+	}
+
+	// 2. O_RDWR 无 O_TRUNC 局部改写中间字节 + 同句柄回读 + Release 保留前后缀。
+	fh, rc = fs.OpenWithFlags("/orig.txt", true, false, false, false)
+	if rc != fuseOK {
+		t.Fatalf("O_RDWR patch open failed: %d", rc)
+	}
+	if n := fs.WriteAt(fh, []byte("ABCD"), 3); n != 4 {
+		t.Fatalf("middle patch WriteAt failed: %d", n)
+	}
+	check := make([]byte, 10)
+	if n := fs.ReadAt(fh, check, 0); n != 10 || string(check) != "012ABCD789" {
+		t.Fatalf("same-handle read-after-write mismatch: n=%d got=%q", n, string(check))
+	}
+	if rc := fs.Release(fh); rc != fuseOK {
+		t.Fatalf("O_RDWR patch release failed: %d", rc)
+	}
+	rfh, rc := fs.Open("/orig.txt")
+	if rc != fuseOK {
+		t.Fatalf("reopen failed: %d", rc)
+	}
+	if n := fs.ReadAt(rfh, check, 0); n != 10 || string(check) != "012ABCD789" {
+		t.Fatalf("persisted patched content mismatch: n=%d got=%q", n, string(check))
+	}
+	_ = fs.Release(rfh)
+
+	// 3. O_APPEND 追加写到文件末尾。
+	afh, rc := fs.OpenWithFlags("/orig.txt", true, false, false, true)
+	if rc != fuseOK {
+		t.Fatalf("O_APPEND open failed: %d", rc)
+	}
+	if n := fs.WriteAt(afh, []byte("XYZ"), 0); n != 3 {
+		t.Fatalf("O_APPEND write failed: %d", n)
+	}
+	if rc := fs.Release(afh); rc != fuseOK {
+		t.Fatalf("O_APPEND release failed: %d", rc)
+	}
+	entApp, err := v.Stat(ctx, "/rw/orig.txt")
+	if err != nil || entApp.Size != 13 {
+		t.Fatalf("O_APPEND size mismatch: ent=%+v err=%v", entApp, err)
+	}
+
+	// 4. 顺序写 curSize > 0 后回跳偏移 0 修补文件头（Office/ZIP/MP4 关键场景）。
+	zfh, rc := fs.Create("/archive.zip")
+	if rc != fuseOK {
+		t.Fatalf("Create archive.zip failed: %d", rc)
+	}
+	if n := fs.WriteAt(zfh, []byte("XXXX_PAYLOAD"), 0); n != 12 {
+		t.Fatalf("initial seq write failed: %d", n)
+	}
+	if n := fs.WriteAt(zfh, []byte("PK03"), 0); n != 4 {
+		t.Fatalf("header patch after seq write (curSize>0) failed: %d", n)
+	}
+	if rc := fs.Release(zfh); rc != fuseOK {
+		t.Fatalf("Release patched archive.zip failed: %d", rc)
+	}
+	zrfh, _ := fs.Open("/archive.zip")
+	zbuf := make([]byte, 12)
+	if n := fs.ReadAt(zrfh, zbuf, 0); n != 12 || string(zbuf) != "PK03_PAYLOAD" {
+		t.Fatalf("patched archive.zip content mismatch: n=%d got=%q", n, string(zbuf))
+	}
+	_ = fs.Release(zrfh)
+
+	// 5. 路径级 Truncate(size > 0) 截断已有文件。
+	if rc := fs.Truncate("/archive.zip", 4, 0); rc != fuseOK {
+		t.Fatalf("path-based Truncate(4) failed: %d", rc)
+	}
+	tEnt, err := v.Stat(ctx, "/rw/archive.zip")
+	if err != nil || tEnt.Size != 4 {
+		t.Fatalf("truncated size mismatch: ent=%+v err=%v", tEnt, err)
+	}
+
+	// 6. Statfs 优先报告驱动真实配额，无配额时回退 1 PiB 虚拟容量。
+	total, free := fs.Statfs()
+	if total != uint64(100<<30) || free != uint64(75<<30) {
+		t.Fatalf("expected real quota (100GiB, 75GiB), got (%d, %d)", total, free)
+	}
+	noQDrv := &quotaMockDriver{
+		FakeDriver: fakedriver.New("acc-noq", "Fake", nil),
+		total:      0,
+		used:       0,
+	}
+	vNoQ := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	_ = vNoQ.Mount(store.Mount{ID: "m-noq", AccountID: "acc-noq", VFSPath: "/noq", Profile: vfs.ProfileStream}, noQDrv)
+	totalFB, freeFB := NewVFSFileSystem(vNoQ, "/noq", false).Statfs()
+	if totalFB != fallbackStatfsTotal || freeFB != fallbackStatfsFree {
+		t.Fatalf("expected fallback 1PiB quota, got (%d, %d)", totalFB, freeFB)
+	}
+}

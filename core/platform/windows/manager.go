@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -30,12 +32,12 @@ func init() {
 }
 
 const (
-	resourceTypeDisk              = 0x00000001
-	errorAlreadyAssigned          = 85
-	errorDeviceAlreadyRemembered  = 1202
-	errorNoNetOrBadPath           = 1203
-	errorBadNetName               = 67
-	errorWorkstationNotStarted    = 2138
+	resourceTypeDisk             = 0x00000001
+	errorAlreadyAssigned         = 85
+	errorDeviceAlreadyRemembered = 1202
+	errorNoNetOrBadPath          = 1203
+	errorBadNetName              = 67
+	errorWorkstationNotStarted   = 2138
 )
 
 var (
@@ -762,12 +764,53 @@ func asErrno(err error, target *syscall.Errno) bool {
 }
 
 func detectWinFsp() (bool, string) {
-	for _, p := range []string{
-		`C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll`,
-		`C:\Program Files\WinFsp\bin\winfsp-x64.dll`,
+	var dirs []string
+	for _, keyPath := range []string{
+		`SOFTWARE\WinFsp`,
+		`SOFTWARE\WOW6432Node\WinFsp`,
 	} {
-		if _, err := os.Stat(p); err == nil {
-			return true, p
+		if installDir, ok := readRegString(registry.LOCAL_MACHINE, keyPath, "InstallDir"); ok {
+			if trimmed := strings.TrimSpace(installDir); trimmed != "" {
+				dirs = append(dirs, trimmed)
+			}
+		}
+	}
+	dirs = append(dirs,
+		`C:\Program Files (x86)\WinFsp`,
+		`C:\Program Files\WinFsp`,
+	)
+	return detectWinFspFrom(dirs, runtime.GOARCH, os.Stat)
+}
+
+func detectWinFspFrom(installDirs []string, goarch string, statFn func(string) (os.FileInfo, error)) (bool, string) {
+	if statFn == nil {
+		statFn = os.Stat
+	}
+	var dlls []string
+	switch strings.ToLower(strings.TrimSpace(goarch)) {
+	case "arm64":
+		dlls = []string{"winfsp-a64.dll", "winfsp-x64.dll"}
+	case "386":
+		dlls = []string{"winfsp-x86.dll"}
+	default:
+		dlls = []string{"winfsp-x64.dll"}
+	}
+	seen := make(map[string]bool, len(installDirs))
+	for _, rawDir := range installDirs {
+		dir := strings.TrimRight(strings.TrimSpace(rawDir), `\/`)
+		if dir == "" {
+			continue
+		}
+		key := strings.ToLower(dir)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		for _, dll := range dlls {
+			candidate := filepath.Join(dir, "bin", dll)
+			if fi, err := statFn(candidate); err == nil && (fi == nil || !fi.IsDir()) {
+				return true, candidate
+			}
 		}
 	}
 	return false, ""

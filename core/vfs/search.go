@@ -809,9 +809,13 @@ func (v *VFS) searchMountDirCache(b MountBinding, scopeVFS string, tokens []stri
 		cloudDir string
 		entries  []driver.Entry
 	}
-	v.cache.mu.RLock()
+	v.cache.mu.Lock()
 	var dirs []snapshotDir
-	for k, item := range v.cache.items {
+	for k, elem := range v.cache.items {
+		if elem == nil {
+			continue
+		}
+		item := elem.Value.(*dirCacheItem)
 		if !strings.HasPrefix(k, prefixKey) || !now.Before(item.expiresAt) {
 			continue
 		}
@@ -820,7 +824,7 @@ func (v *VFS) searchMountDirCache(b MountBinding, scopeVFS string, tokens []stri
 		copy(cp, item.entries)
 		dirs = append(dirs, snapshotDir{cloudDir: cloudDir, entries: cp})
 	}
-	v.cache.mu.RUnlock()
+	v.cache.mu.Unlock()
 
 	var hits []SearchHit
 	for _, d := range dirs {

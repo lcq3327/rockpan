@@ -21,14 +21,21 @@ type cgofuseHostAdapter struct {
 var _ fuse.FileSystemInterface = (*cgofuseHostAdapter)(nil)
 
 func (a *cgofuseHostAdapter) Statfs(_ string, stat *fuse.Statfs_t) int {
-	// 向 Windows 资源管理器报告充裕的 64 位虚拟容量（1 PiB），避免拷贝 >4GB 大文件前被容量预检拦截。
 	const blockSize = 4096
-	const totalBlocks = (1 << 50) / blockSize
+	totalBytes, freeBytes := a.core.Statfs()
+	blocks := totalBytes / blockSize
+	if blocks == 0 {
+		blocks = 1
+	}
+	freeBlocks := freeBytes / blockSize
+	if freeBlocks > blocks {
+		freeBlocks = blocks
+	}
 	stat.Bsize = blockSize
 	stat.Frsize = blockSize
-	stat.Blocks = totalBlocks
-	stat.Bfree = totalBlocks / 2
-	stat.Bavail = totalBlocks / 2
+	stat.Blocks = blocks
+	stat.Bfree = freeBlocks
+	stat.Bavail = freeBlocks
 	stat.Namemax = 255
 	return fuseOK
 }
@@ -71,11 +78,12 @@ func (a *cgofuseHostAdapter) Readdir(path string, fill func(name string, stat *f
 }
 
 func (a *cgofuseHostAdapter) Open(path string, flags int) (int, uint64) {
-	if flags&(fuse.O_WRONLY|fuse.O_RDWR|fuse.O_CREAT|fuse.O_TRUNC) != 0 {
-		fh, rc := a.core.Create(path)
-		return rc, fh
-	}
-	fh, rc := a.core.Open(path)
+	accMode := flags & fuse.O_ACCMODE
+	writable := accMode == fuse.O_WRONLY || accMode == fuse.O_RDWR
+	truncate := flags&fuse.O_TRUNC != 0
+	create := flags&fuse.O_CREAT != 0
+	appendMode := flags&fuse.O_APPEND != 0
+	fh, rc := a.core.OpenWithFlags(path, writable, truncate, create, appendMode)
 	return rc, fh
 }
 

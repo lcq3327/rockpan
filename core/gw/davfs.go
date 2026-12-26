@@ -189,13 +189,13 @@ func retryOnRateLimit[T any](ctx context.Context, baseDelay time.Duration, fn fu
 
 // davFS 将 *vfs.VFS 适配为 golang.org/x/net/webdav.FileSystem。
 type davFS struct {
-	vfs            *vfs.VFS
+	vfs              *vfs.VFS
 	exposeSourceCode bool
-	sourceContent  []byte
-	sourceModTime  time.Time
-	retryBaseDelay time.Duration
-	statFlights    flightGroup[davFileInfo]
-	listFlights    flightGroup[[]driver.Entry]
+	sourceContent    []byte
+	sourceModTime    time.Time
+	retryBaseDelay   time.Duration
+	statFlights      flightGroup[davFileInfo]
+	listFlights      flightGroup[[]driver.Entry]
 }
 
 func newDAVFS(v *vfs.VFS, exposeSourceCode bool, retryBaseDelay time.Duration) *davFS {
@@ -559,11 +559,11 @@ type davLazyReadFile struct {
 	path   string
 	info   davFileInfo
 	offset int64
-	rc     io.ReadCloser
+	reader *vfs.CachedFileReader
 }
 
-func (f *davLazyReadFile) Stat() (os.FileInfo, error)     { return f.info, nil }
-func (f *davLazyReadFile) Write([]byte) (int, error)      { return 0, os.ErrPermission }
+func (f *davLazyReadFile) Stat() (os.FileInfo, error)         { return f.info, nil }
+func (f *davLazyReadFile) Write([]byte) (int, error)          { return 0, os.ErrPermission }
 func (f *davLazyReadFile) Readdir(int) ([]os.FileInfo, error) { return nil, os.ErrInvalid }
 
 func (f *davLazyReadFile) Seek(offset int64, whence int) (int64, error) {
@@ -581,13 +581,7 @@ func (f *davLazyReadFile) Seek(offset int64, whence int) (int64, error) {
 	if next < 0 {
 		return 0, os.ErrInvalid
 	}
-	if next != f.offset {
-		if f.rc != nil {
-			_ = f.rc.Close()
-			f.rc = nil
-		}
-		f.offset = next
-	}
+	f.offset = next
 	return f.offset, nil
 }
 
@@ -595,26 +589,29 @@ func (f *davLazyReadFile) Read(p []byte) (int, error) {
 	if f.offset >= f.info.size {
 		return 0, io.EOF
 	}
-	if f.rc == nil {
-		lk, _, err := f.vfs.ResolveLink(f.ctx, f.path, nil)
-		if err != nil {
-			return 0, toOSErr(err)
-		}
-		rc, err := lk.OpenRange(f.ctx, f.offset, -1)
-		if err != nil {
-			return 0, toOSErr(err)
-		}
-		f.rc = rc
+	if f.reader == nil {
+		f.reader = f.vfs.NewCachedFileReader(f.path, driver.Entry{
+			Name:    f.info.name,
+			Size:    f.info.size,
+			ModTime: f.info.modTime,
+			Hash:    f.info.hash,
+		})
 	}
-	n, err := f.rc.Read(p)
+	n, err := f.reader.ReadAt(f.ctx, p, f.offset)
 	f.offset += int64(n)
-	return n, err
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return n, io.EOF
+		}
+		return n, toOSErr(err)
+	}
+	return n, nil
 }
 
 func (f *davLazyReadFile) Close() error {
-	if f.rc != nil {
-		err := f.rc.Close()
-		f.rc = nil
+	if f.reader != nil {
+		err := f.reader.Close()
+		f.reader = nil
 		return err
 	}
 	return nil
@@ -625,11 +622,11 @@ type davVirtualReadFile struct {
 	reader *bytes.Reader
 }
 
-func (f *davVirtualReadFile) Stat() (os.FileInfo, error)     { return f.info, nil }
-func (f *davVirtualReadFile) Write([]byte) (int, error)      { return 0, os.ErrPermission }
+func (f *davVirtualReadFile) Stat() (os.FileInfo, error)         { return f.info, nil }
+func (f *davVirtualReadFile) Write([]byte) (int, error)          { return 0, os.ErrPermission }
 func (f *davVirtualReadFile) Readdir(int) ([]os.FileInfo, error) { return nil, os.ErrInvalid }
-func (f *davVirtualReadFile) Close() error                   { return nil }
-func (f *davVirtualReadFile) Read(p []byte) (int, error)     { return f.reader.Read(p) }
+func (f *davVirtualReadFile) Close() error                       { return nil }
+func (f *davVirtualReadFile) Read(p []byte) (int, error)         { return f.reader.Read(p) }
 func (f *davVirtualReadFile) Seek(offset int64, whence int) (int64, error) {
 	return f.reader.Seek(offset, whence)
 }

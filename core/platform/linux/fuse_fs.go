@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 	"os"
 	stdpath "path"
 	"strings"
@@ -35,6 +34,11 @@ const (
 	fuseModeDir   = 0o040000
 	fuseModeReg   = 0o100000
 	metaCallLimit = 30 * time.Second
+
+	fallbackStatfsTotal uint64 = 1 << 50
+	fallbackStatfsFree  uint64 = 1 << 49
+	statfsCacheTTL             = 60 * time.Second
+	hydrateBufSize             = 2 * 1024 * 1024
 )
 
 // NativeAttr 表示与具体 cgo 类型解耦的 64 位 POSIX 文件属性（Size 为 int64，天然支持 >4GB 大文件）。
@@ -48,34 +52,23 @@ type NativeAttr struct {
 }
 
 type openReadState struct {
-	mu      sync.Mutex
 	vfsPath string
-	size    int64
-	link    *driver.ResolvedLink
-	stream  io.ReadCloser
-	curOff  int64
-	cancel  context.CancelFunc
-}
-
-func (r *openReadState) closeStreamLocked() {
-	if r.stream != nil {
-		_ = r.stream.Close()
-		r.stream = nil
-	}
-	if r.cancel != nil {
-		r.cancel()
-		r.cancel = nil
-	}
+	reader  *vfs.CachedFileReader
 }
 
 type openWriteState struct {
-	mu       sync.Mutex
-	vfsPath  string
-	seqW     *vfs.WriteHandle // 顺序流式直写句柄（单次落盘，零双份拷贝）
-	wCancel  context.CancelFunc
-	randFile *os.File // 仅在发生非顺序随机偏移写入或 Truncate 时启用的 64 位稀疏临时文件
-	curSize  int64
-	closed   bool
+	mu           sync.Mutex
+	vfsPath      string
+	seqW         *vfs.WriteHandle // 顺序流式直写句柄（单次落盘，零双份拷贝）
+	wCancel      context.CancelFunc
+	randFile     *os.File              // 非顺序随机偏移写入、读写修改或 Truncate 时启用
+	reader       *vfs.CachedFileReader // 用于 O_RDWR 未写前惰性读取及首次写入前拉取原内容
+	existingSize int64
+	curSize      int64
+	hydrated     bool
+	dirty        bool
+	appendMode   bool
+	closed       bool
 }
 
 // VFSFileSystem 将 core/vfs.VFS 挂载路径映射为支持 >4GB 64 位顺序/随机读写的 POSIX 用户态文件系统。
@@ -87,6 +80,11 @@ type VFSFileSystem struct {
 	gid      uint32
 
 	fhSeq atomic.Uint64
+
+	quotaMu      sync.Mutex
+	quotaTotal   uint64
+	quotaFree    uint64
+	quotaExpires time.Time
 
 	mu     sync.RWMutex
 	reads  map[uint64]*openReadState
@@ -135,6 +133,38 @@ func (fs *VFSFileSystem) fullVFSPath(rel string) string {
 	return stdpath.Join(fs.rootPath, strings.TrimPrefix(cleanRel, "/"))
 }
 
+// Statfs 返回带 60s 缓存的真实网盘配额（字节），若驱动未提供配额则回退 1 PiB 虚拟容量。
+func (fs *VFSFileSystem) Statfs() (totalBytes, freeBytes uint64) {
+	now := time.Now()
+	fs.quotaMu.Lock()
+	if fs.quotaTotal > 0 && now.Before(fs.quotaExpires) {
+		t, f := fs.quotaTotal, fs.quotaFree
+		fs.quotaMu.Unlock()
+		return t, f
+	}
+	fs.quotaMu.Unlock()
+
+	if fs.vfs != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		q, err := fs.vfs.Quota(ctx, fs.rootPath)
+		cancel()
+		if err == nil && q.Total > 0 {
+			total := uint64(q.Total)
+			var free uint64
+			if q.Used < q.Total {
+				free = uint64(q.Total - max(int64(0), q.Used))
+			}
+			fs.quotaMu.Lock()
+			fs.quotaTotal = total
+			fs.quotaFree = free
+			fs.quotaExpires = time.Now().Add(statfsCacheTTL)
+			fs.quotaMu.Unlock()
+			return total, free
+		}
+	}
+	return fallbackStatfsTotal, fallbackStatfsFree
+}
+
 // Getattr 查询文件或目录 64 位属性；若文件处于打开写入态则实时返回当前缓冲长度。
 func (fs *VFSFileSystem) Getattr(relPath string, fh uint64) (NativeAttr, int) {
 	if fh != 0 && fh != ^uint64(0) {
@@ -178,14 +208,46 @@ func (fs *VFSFileSystem) ReadDir(relPath string) ([]driver.Entry, int) {
 	return entries, fuseOK
 }
 
-// Open 打开只读句柄（惰性延迟到首次 ReadAt 才请求远端直链/中继流）。
-func (fs *VFSFileSystem) Open(relPath string) (uint64, int) {
-	ctx, cancel := context.WithTimeout(context.Background(), metaCallLimit)
-	defer cancel()
-
+// OpenWithFlags 按真实 POSIX 标志位安全打开只读/只写/读写/追加句柄：
+// 绝不在缺少 O_TRUNC 时误截断已有文件，且未产生写入的 O_RDWR 句柄关闭时不触发无意义上传。
+func (fs *VFSFileSystem) OpenWithFlags(relPath string, writable, truncate, createIfMissing, appendMode bool) (uint64, int) {
 	target := fs.fullVFSPath(relPath)
+
+	if !writable && !truncate && !createIfMissing {
+		ctx, cancel := context.WithTimeout(context.Background(), metaCallLimit)
+		ent, err := fs.vfs.Stat(ctx, target)
+		cancel()
+		if err != nil {
+			return ^uint64(0), mapVFSErrToErrno(err)
+		}
+		if ent.IsDir {
+			return ^uint64(0), fuseEISDIR
+		}
+		fh := fs.fhSeq.Add(1)
+		fs.mu.Lock()
+		fs.reads[fh] = &openReadState{
+			vfsPath: target,
+			reader:  fs.vfs.NewCachedFileReader(target, ent),
+		}
+		fs.mu.Unlock()
+		return fh, fuseOK
+	}
+
+	if fs.readOnly {
+		return ^uint64(0), fuseEROFS
+	}
+
+	if truncate {
+		return fs.openTruncatedWrite(target, appendMode)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), metaCallLimit)
 	ent, err := fs.vfs.Stat(ctx, target)
+	cancel()
 	if err != nil {
+		if errors.Is(err, errs.ErrNotFound) && createIfMissing {
+			return fs.openTruncatedWrite(target, appendMode)
+		}
 		return ^uint64(0), mapVFSErrToErrno(err)
 	}
 	if ent.IsDir {
@@ -194,15 +256,46 @@ func (fs *VFSFileSystem) Open(relPath string) (uint64, int) {
 
 	fh := fs.fhSeq.Add(1)
 	fs.mu.Lock()
-	fs.reads[fh] = &openReadState{
-		vfsPath: target,
-		size:    ent.Size,
+	fs.writes[fh] = &openWriteState{
+		vfsPath:      target,
+		reader:       fs.vfs.NewCachedFileReader(target, ent),
+		existingSize: ent.Size,
+		curSize:      ent.Size,
+		hydrated:     false,
+		dirty:        false,
+		appendMode:   appendMode,
 	}
 	fs.mu.Unlock()
 	return fh, fuseOK
 }
 
-// ReadAt 按 64 位偏移读取字节（支持 >4GB 超大视频任意位置拖动与连续顺序流复用）。
+func (fs *VFSFileSystem) openTruncatedWrite(target string, appendMode bool) (uint64, int) {
+	writeCtx, writeCancel := context.WithCancel(context.Background())
+	wh, err := fs.vfs.OpenWrite(writeCtx, target)
+	if err != nil {
+		writeCancel()
+		return ^uint64(0), mapVFSErrToErrno(err)
+	}
+	fh := fs.fhSeq.Add(1)
+	fs.mu.Lock()
+	fs.writes[fh] = &openWriteState{
+		vfsPath:    target,
+		seqW:       wh,
+		wCancel:    writeCancel,
+		hydrated:   true,
+		dirty:      true,
+		appendMode: appendMode,
+	}
+	fs.mu.Unlock()
+	return fh, fuseOK
+}
+
+// Open 打开只读句柄（惰性延迟到首次 ReadAt 才请求远端直链/中继流）。
+func (fs *VFSFileSystem) Open(relPath string) (uint64, int) {
+	return fs.OpenWithFlags(relPath, false, false, false, false)
+}
+
+// ReadAt 按 64 位偏移读取字节（共享 2 MiB 分块 LRU 缓存、singleflight 去重与自动直链续期）。
 func (fs *VFSFileSystem) ReadAt(fh uint64, buf []byte, offset int64) int {
 	if offset < 0 {
 		return fuseEINVAL
@@ -212,94 +305,74 @@ func (fs *VFSFileSystem) ReadAt(fh uint64, buf []byte, offset int64) int {
 	}
 
 	fs.mu.RLock()
-	rs, ok := fs.reads[fh]
+	rs, isR := fs.reads[fh]
+	ws, isW := fs.writes[fh]
 	fs.mu.RUnlock()
-	if !ok {
+
+	if isR && rs != nil {
+		n, err := rs.reader.ReadAt(context.Background(), buf, offset)
+		if n > 0 {
+			return n
+		}
+		if errors.Is(err, io.EOF) {
+			return 0
+		}
+		return mapVFSErrToErrno(err)
+	}
+
+	if !isW || ws == nil {
 		return fuseEBADF
 	}
 
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-
-	if offset >= rs.size {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	if ws.closed {
+		return fuseEBADF
+	}
+	if offset >= ws.curSize {
 		return 0
 	}
-	if rs.link == nil {
-		metaCtx, metaCancel := context.WithTimeout(context.Background(), metaCallLimit)
-		lk, _, err := fs.vfs.ResolveLink(metaCtx, rs.vfsPath, make(http.Header))
-		metaCancel()
-		if err != nil {
-			return mapVFSErrToErrno(err)
-		}
-		rs.link = lk
-		if lk.ContentLength > 0 {
-			rs.size = lk.ContentLength
-		}
-	}
-
-	if rs.stream == nil || rs.curOff != offset {
-		rs.closeStreamLocked()
-		streamCtx, streamCancel := context.WithCancel(context.Background())
-		rc, err := rs.link.OpenRange(streamCtx, offset, -1)
-		if err != nil {
-			streamCancel()
-			return mapVFSErrToErrno(err)
-		}
-		rs.stream = rc
-		rs.cancel = streamCancel
-		rs.curOff = offset
-	}
-
 	want := len(buf)
-	if remain := rs.size - offset; int64(want) > remain {
+	if remain := ws.curSize - offset; int64(want) > remain {
 		want = int(remain)
 	}
 
-	totalRead := 0
-	for totalRead < want {
-		n, err := rs.stream.Read(buf[totalRead:want])
+	if !ws.dirty && ws.reader != nil {
+		n, err := ws.reader.ReadAt(context.Background(), buf[:want], offset)
 		if n > 0 {
-			totalRead += n
-			rs.curOff += int64(n)
+			return n
 		}
-		if err != nil {
-			rs.closeStreamLocked()
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if totalRead > 0 {
-				return totalRead
-			}
+		if errors.Is(err, io.EOF) {
+			return 0
+		}
+		return mapVFSErrToErrno(err)
+	}
+	if ws.randFile != nil {
+		n, err := ws.randFile.ReadAt(buf[:want], offset)
+		if n > 0 || errors.Is(err, io.EOF) {
+			return n
+		}
+		return fuseEIO
+	}
+	if ws.seqW != nil {
+		if ws.curSize == 0 {
+			return 0
+		}
+		if err := fs.promoteToRandomFileLocked(ws); err != nil {
 			return fuseEIO
 		}
+		n, err := ws.randFile.ReadAt(buf[:want], offset)
+		if n > 0 || errors.Is(err, io.EOF) {
+			return n
+		}
+		return fuseEIO
 	}
-	return totalRead
+	return 0
 }
 
 // Create 创建或截断打开一个可写文件句柄（支持 >4GB 大文件流式写入）。
 func (fs *VFSFileSystem) Create(relPath string) (uint64, int) {
-	if fs.readOnly {
-		return ^uint64(0), fuseEROFS
-	}
-	// VFS.OpenWrite 在 Release()->Close() 时执行最终网盘上传，ctx 必须存活至句柄关闭。
-	writeCtx, writeCancel := context.WithCancel(context.Background())
-
-	target := fs.fullVFSPath(relPath)
-	wh, err := fs.vfs.OpenWrite(writeCtx, target)
-	if err != nil {
-		writeCancel()
-		return ^uint64(0), mapVFSErrToErrno(err)
-	}
-
-	fh := fs.fhSeq.Add(1)
-	fs.mu.Lock()
-	fs.writes[fh] = &openWriteState{
-		vfsPath: target,
-		seqW:    wh,
-		wCancel: writeCancel,
-	}
-	fs.mu.Unlock()
-	return fh, fuseOK
+	return fs.OpenWithFlags(relPath, true, true, true, false)
 }
 
 // WriteAt 在 64 位偏移写入字节：顺序写直通 VFS.WriteHandle，非顺序写自动切换本地 64 位稀疏文件缓冲。
@@ -326,10 +399,14 @@ func (fs *VFSFileSystem) WriteAt(fh uint64, data []byte, offset int64) int {
 	if ws.closed {
 		return fuseEBADF
 	}
+	if ws.appendMode {
+		offset = ws.curSize
+	}
 
-	if ws.randFile == nil && offset == ws.curSize {
+	if ws.randFile == nil && ws.seqW != nil && offset == ws.curSize {
 		n, err := ws.seqW.Write(data)
 		ws.curSize += int64(n)
+		ws.dirty = true
 		if err != nil {
 			return fuseEIO
 		}
@@ -339,6 +416,7 @@ func (fs *VFSFileSystem) WriteAt(fh uint64, data []byte, offset int64) int {
 	if err := fs.promoteToRandomFileLocked(ws); err != nil {
 		return fuseEIO
 	}
+	ws.dirty = true
 	n, err := ws.randFile.WriteAt(data, offset)
 	if end := offset + int64(n); end > ws.curSize {
 		ws.curSize = end
@@ -365,7 +443,22 @@ func (fs *VFSFileSystem) Truncate(relPath string, size int64, fh uint64) int {
 		if ok {
 			ws.mu.Lock()
 			defer ws.mu.Unlock()
-			if size == 0 && ws.curSize == 0 && ws.randFile == nil {
+			if ws.closed {
+				return fuseEBADF
+			}
+			if size == 0 && ws.randFile == nil && ws.seqW == nil {
+				rf, err := fs.createRandomTempFile()
+				if err != nil {
+					return fuseEIO
+				}
+				ws.randFile = rf
+				ws.hydrated = true
+				ws.curSize = 0
+				ws.dirty = true
+				return fuseOK
+			}
+			if size == 0 && ws.curSize == 0 && ws.seqW != nil && ws.randFile == nil {
+				ws.dirty = true
 				return fuseOK
 			}
 			if err := fs.promoteToRandomFileLocked(ws); err != nil {
@@ -375,6 +468,7 @@ func (fs *VFSFileSystem) Truncate(relPath string, size int64, fh uint64) int {
 				return fuseEIO
 			}
 			ws.curSize = size
+			ws.dirty = true
 			return fuseOK
 		}
 	}
@@ -386,40 +480,101 @@ func (fs *VFSFileSystem) Truncate(relPath string, size int64, fh uint64) int {
 		}
 		return fs.Release(newFH)
 	}
-	return fuseENOSYS
+	tmpFH, rc := fs.OpenWithFlags(relPath, true, false, false, false)
+	if rc != fuseOK {
+		return rc
+	}
+	trc := fs.Truncate(relPath, size, tmpFH)
+	rrc := fs.Release(tmpFH)
+	if trc != fuseOK {
+		return trc
+	}
+	return rrc
+}
+
+func (fs *VFSFileSystem) createRandomTempFile() (*os.File, error) {
+	stageDir := ""
+	if fs.vfs != nil {
+		stageDir = fs.vfs.StagingDir()
+	}
+	if stageDir != "" {
+		if err := os.MkdirAll(stageDir, 0o700); err != nil {
+			stageDir = ""
+		}
+	}
+	rf, err := os.CreateTemp(stageDir, "rockpan-fuse-rand-*.part")
+	if err != nil {
+		return nil, err
+	}
+	_ = os.Chmod(rf.Name(), 0o600)
+	return rf, nil
 }
 
 func (fs *VFSFileSystem) promoteToRandomFileLocked(ws *openWriteState) error {
-	defer func() {
-		if ws.wCancel != nil {
-			ws.wCancel()
-			ws.wCancel = nil
-		}
-	}()
-
 	if ws.randFile != nil {
 		return nil
 	}
-	if ws.curSize > 0 {
-		return errors.New("cannot switch non-empty sequential stream without re-buffering")
-	}
 	if ws.seqW != nil {
+		f, sz, err := ws.seqW.DetachToFile()
 		if ws.wCancel != nil {
 			ws.wCancel()
 			ws.wCancel = nil
 		}
-		_ = ws.seqW.Close()
 		ws.seqW = nil
+		if err != nil {
+			return err
+		}
+		ws.randFile = f
+		ws.curSize = sz
+		ws.hydrated = true
+		return nil
 	}
-	rf, err := os.CreateTemp("", "rockpan-fuse-rand-*.part")
+
+	rf, err := fs.createRandomTempFile()
 	if err != nil {
 		return err
 	}
+	if !ws.hydrated && ws.existingSize > 0 && ws.reader != nil {
+		buf := make([]byte, hydrateBufSize)
+		var off int64
+		for off < ws.existingSize {
+			want := len(buf)
+			if rem := ws.existingSize - off; int64(want) > rem {
+				want = int(rem)
+			}
+			n, rErr := ws.reader.ReadAt(context.Background(), buf[:want], off)
+			if n > 0 {
+				if _, wErr := rf.WriteAt(buf[:n], off); wErr != nil {
+					rfPath := rf.Name()
+					_ = rf.Close()
+					_ = os.Remove(rfPath)
+					return wErr
+				}
+				off += int64(n)
+			}
+			if rErr != nil {
+				if errors.Is(rErr, io.EOF) {
+					break
+				}
+				rfPath := rf.Name()
+				_ = rf.Close()
+				_ = os.Remove(rfPath)
+				return rErr
+			}
+			if n == 0 {
+				break
+			}
+		}
+		if off > ws.curSize {
+			ws.curSize = off
+		}
+	}
 	ws.randFile = rf
+	ws.hydrated = true
 	return nil
 }
 
-// Release 关闭句柄并在写句柄结束时提交完整数据流到远端驱动。
+// Release 关闭句柄并在写句柄已修改时通过 PutStream 直接流式提交到远端驱动（零二次拷贝）。
 func (fs *VFSFileSystem) Release(fh uint64) int {
 	fs.mu.Lock()
 	rs, isR := fs.reads[fh]
@@ -433,9 +588,9 @@ func (fs *VFSFileSystem) Release(fh uint64) int {
 	fs.mu.Unlock()
 
 	if isR && rs != nil {
-		rs.mu.Lock()
-		rs.closeStreamLocked()
-		rs.mu.Unlock()
+		if rs.reader != nil {
+			_ = rs.reader.Close()
+		}
 		return fuseOK
 	}
 	if !isW || ws == nil {
@@ -449,6 +604,10 @@ func (fs *VFSFileSystem) Release(fh uint64) int {
 	}
 	ws.closed = true
 
+	if ws.reader != nil {
+		_ = ws.reader.Close()
+		ws.reader = nil
+	}
 	defer func() {
 		if ws.wCancel != nil {
 			ws.wCancel()
@@ -456,24 +615,39 @@ func (fs *VFSFileSystem) Release(fh uint64) int {
 		}
 	}()
 
-	if ws.randFile != nil {
-		rfPath := ws.randFile.Name()
-		defer func() {
+	if !ws.dirty {
+		if ws.seqW != nil {
+			_ = ws.seqW.Abort()
+			ws.seqW = nil
+		}
+		if ws.randFile != nil {
+			rfPath := ws.randFile.Name()
 			_ = ws.randFile.Close()
 			_ = os.Remove(rfPath)
+			ws.randFile = nil
+		}
+		return fuseOK
+	}
+
+	if ws.randFile != nil {
+		rf := ws.randFile
+		rfPath := rf.Name()
+		ws.randFile = nil
+		defer func() {
+			_ = rf.Close()
+			_ = os.Remove(rfPath)
 		}()
-		if _, err := ws.randFile.Seek(0, io.SeekStart); err != nil {
+		if _, err := rf.Seek(0, io.SeekStart); err != nil {
 			return fuseEIO
 		}
-		wh, err := fs.vfs.OpenWrite(context.Background(), ws.vfsPath)
-		if err != nil {
-			return mapVFSErrToErrno(err)
-		}
-		if _, err := io.Copy(wh, io.LimitReader(ws.randFile, ws.curSize)); err != nil {
-			_ = wh.Close()
-			return fuseEIO
-		}
-		if err := wh.Close(); err != nil {
+		if err := fs.vfs.PutStream(
+			context.Background(),
+			ws.vfsPath,
+			io.LimitReader(rf, ws.curSize),
+			ws.curSize,
+			time.Now(),
+			true,
+		); err != nil {
 			return mapVFSErrToErrno(err)
 		}
 		return fuseOK

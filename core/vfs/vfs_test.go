@@ -3,6 +3,9 @@ package vfs
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -265,5 +268,91 @@ func TestDirCacheLookupChildO1AndExpiry(t *testing.T) {
 	}
 	if _, ok := c.get("/vault", "/"); ok {
 		t.Fatalf("过期驱逐后 dirCache.get 也应返回 false")
+	}
+}
+
+func TestDirCacheBoundedLRUEviction(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	c := newDirCacheWithLimits(func() time.Time { return now }, 2, 5)
+
+	c.set("/m", "/d1", []driver.Entry{{Name: "a"}, {Name: "b"}}, time.Minute)
+	c.set("/m", "/d2", []driver.Entry{{Name: "c"}, {Name: "d"}}, time.Minute)
+	// 访问 /d1 刷新其 LRU 热度，后续插入 /d3 应优先淘汰最久未用的 /d2。
+	if _, ok := c.lookupChild("/m", "/d1", "a"); !ok {
+		t.Fatal("expected /d1/a hit")
+	}
+	c.set("/m", "/d3", []driver.Entry{{Name: "e"}}, time.Minute)
+	if _, ok := c.get("/m", "/d2"); ok {
+		t.Fatal("expected LRU entry /d2 to be evicted when maxDirs=2 exceeded")
+	}
+	if _, ok := c.get("/m", "/d1"); !ok {
+		t.Fatal("expected recently accessed /d1 to stay cached")
+	}
+
+	// 验证 maxEntries=5 上限触发淘汰（先插入 4 项，再插入 3 项总计 7 > 5）。
+	c.set("/m", "/big", []driver.Entry{{Name: "1"}, {Name: "2"}, {Name: "3"}, {Name: "4"}}, time.Minute)
+	if c.totalEntries > 5 {
+		t.Fatalf("expected totalEntries <= 5 after eviction, got %d", c.totalEntries)
+	}
+	c.invalidateSubtree("/m", "/")
+	if c.totalEntries != 0 || len(c.items) != 0 || c.lruList.Len() != 0 {
+		t.Fatalf("expected clean cache after mount invalidation: entries=%d items=%d list=%d", c.totalEntries, len(c.items), c.lruList.Len())
+	}
+}
+
+func TestWriteHandleAbortAndDetachToFile(t *testing.T) {
+	stageDir := t.TempDir()
+	var committed atomic.Bool
+
+	// 1. Abort 必须清理 .part 且不调用 commitFn。
+	whAbort, err := newWriteHandle(stageDir, "abort.bin", func(_ io.Reader, _ int64, _ FileHashes, _ time.Time) error {
+		committed.Store(true)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	abortPath := whAbort.partPath
+	_, _ = whAbort.Write([]byte("temp-bytes"))
+	if err := whAbort.Abort(); err != nil {
+		t.Fatalf("Abort failed: %v", err)
+	}
+	if committed.Load() {
+		t.Fatal("Abort must never invoke commitFn")
+	}
+	if _, err := os.Stat(abortPath); !os.IsNotExist(err) {
+		t.Fatalf("expected aborted .part removed, stat err=%v", err)
+	}
+
+	// 2. DetachToFile 必须零拷贝移交文件句柄且不调用 commitFn、不删除文件。
+	whDetach, err := newWriteHandle(stageDir, "detach.bin", func(_ io.Reader, _ int64, _ FileHashes, _ time.Time) error {
+		committed.Store(true)
+		return fmt.Errorf("should not commit")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = whDetach.Write([]byte("hello-detach"))
+	f, sz, err := whDetach.DetachToFile()
+	if err != nil || f == nil || sz != 12 {
+		t.Fatalf("DetachToFile unexpected result: f=%v sz=%d err=%v", f, sz, err)
+	}
+	defer func() {
+		name := f.Name()
+		_ = f.Close()
+		_ = os.Remove(name)
+	}()
+	if committed.Load() {
+		t.Fatal("DetachToFile must never invoke commitFn")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(f)
+	if err != nil || string(got) != "hello-detach" {
+		t.Fatalf("detached file content mismatch: got=%q err=%v", string(got), err)
+	}
+	if _, _, err := whDetach.DetachToFile(); err == nil {
+		t.Fatal("second DetachToFile must fail with os.ErrClosed")
 	}
 }

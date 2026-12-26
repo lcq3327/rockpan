@@ -390,12 +390,12 @@ func TestTokenWebDAVTargetsAndWNetDiagnosisBranches(t *testing.T) {
 	err67 := syscall.Errno(errorBadNetName)
 	err1203 := syscall.Errno(errorNoNetOrBadPath)
 	cases := []struct {
-		name     string
-		httpErr  error
-		uncErr   error
-		snap     wnetDiagSnapshot
-		wantIs   error
-		wantSub  string
+		name    string
+		httpErr error
+		uncErr  error
+		snap    wnetDiagSnapshot
+		wantIs  error
+		wantSub string
 	}{
 		{
 			name:    "letter_in_use",
@@ -525,4 +525,80 @@ func TestPreflightReportWinFspHonestyAndBasicAuthInfo(t *testing.T) {
 	if repMiss.Ready {
 		t.Fatalf("缺失 WebClient 与 WinFsp 时 Ready 必须为 false: %+v", repMiss)
 	}
+}
+
+func TestDetectWinFspFromRegistryAndArch(t *testing.T) {
+	wantArm := filepath.Join(`D:\Custom\WinFsp`, "bin", "winfsp-a64.dll")
+	ok, got := detectWinFspFrom([]string{`D:\Custom\WinFsp\`, `C:\Program Files (x86)\WinFsp`}, "arm64", func(p string) (os.FileInfo, error) {
+		if p == wantArm {
+			return nil, nil
+		}
+		return nil, os.ErrNotExist
+	})
+	if !ok || got != wantArm {
+		t.Fatalf("arm64 custom InstallDir detection failed: ok=%v got=%q want=%q", ok, got, wantArm)
+	}
+
+	wantAmd := filepath.Join(`C:\Program Files (x86)\WinFsp`, "bin", "winfsp-x64.dll")
+	ok, got = detectWinFspFrom([]string{`C:\Program Files (x86)\WinFsp`}, "amd64", func(p string) (os.FileInfo, error) {
+		if p == wantAmd {
+			return nil, nil
+		}
+		return nil, os.ErrNotExist
+	})
+	if !ok || got != wantAmd {
+		t.Fatalf("amd64 fallback detection failed: ok=%v got=%q want=%q", ok, got, wantAmd)
+	}
+}
+
+func TestWinFspOpenWithFlagsSafetyAndHeaderPatch(t *testing.T) {
+	ctx := context.Background()
+	var putCount int
+	drv := fakedriver.New("acc-wf-rw", "Fake", nil)
+	_ = drv.Put(ctx, "/", "doc.bin", bytes.NewReader([]byte("0123456789")), 10, time.Now())
+	drv.SetFaultHook(func(op, _ string) error {
+		if op == "put" {
+			putCount++
+		}
+		return nil
+	})
+
+	v := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	if err := v.Mount(store.Mount{ID: "m-wfrw", AccountID: "acc-wf-rw", VFSPath: "/wf", Profile: vfs.ProfileDocs}, drv); err != nil {
+		t.Fatal(err)
+	}
+	fs := NewVFSFileSystem(v, "/wf", false)
+
+	// O_RDWR 无 O_TRUNC 只读关闭不得破坏原文件或上传。
+	fh, rc := fs.OpenWithFlags("/doc.bin", true, false, false, false)
+	if rc != fuseOK {
+		t.Fatalf("OpenWithFlags failed: %d", rc)
+	}
+	buf := make([]byte, 10)
+	if n := fs.ReadAt(fh, buf, 0); n != 10 || string(buf) != "0123456789" {
+		t.Fatalf("O_RDWR read mismatch: n=%d got=%q", n, string(buf))
+	}
+	_ = fs.Release(fh)
+	if putCount != 0 {
+		t.Fatalf("untouched O_RDWR must not upload, putCount=%d", putCount)
+	}
+
+	// 顺序写 curSize > 0 后回写偏移 0 修补头部必须成功。
+	zfh, rc := fs.Create("/office.docx")
+	if rc != fuseOK {
+		t.Fatalf("Create office.docx failed: %d", rc)
+	}
+	_ = fs.WriteAt(zfh, []byte("____BODY"), 0)
+	if n := fs.WriteAt(zfh, []byte("PK03"), 0); n != 4 {
+		t.Fatalf("header patch after seq write failed: %d", n)
+	}
+	if rc := fs.Release(zfh); rc != fuseOK {
+		t.Fatalf("Release office.docx failed: %d", rc)
+	}
+	rfh, _ := fs.Open("/office.docx")
+	out := make([]byte, 8)
+	if n := fs.ReadAt(rfh, out, 0); n != 8 || string(out) != "PK03BODY" {
+		t.Fatalf("office.docx content mismatch: n=%d got=%q", n, string(out))
+	}
+	_ = fs.Release(rfh)
 }

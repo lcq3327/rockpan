@@ -7,8 +7,8 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	stdpath "path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +23,7 @@ import (
 type Config struct {
 	StagingDir string
 	Now        func() time.Time
+	ReadCache  *ChunkCacheConfig
 }
 
 // MountBinding 表示一个已激活的挂载点绑定项。
@@ -42,6 +43,7 @@ type VFS struct {
 	nowFn      func() time.Time
 	bootTime   time.Time
 	cache      *dirCache
+	readCache  *ChunkReadCache
 
 	mu           sync.RWMutex
 	mounts       map[string]MountBinding // key 为规范化挂载路径（如 "/baidu"）
@@ -58,14 +60,52 @@ func New(cfg Config) *VFS {
 	if stageDir == "" {
 		stageDir = filepath.Join(os.TempDir(), "rockpan-vfs-staging")
 	}
+	var rcCfg ChunkCacheConfig
+	if cfg.ReadCache != nil {
+		rcCfg = *cfg.ReadCache
+	}
 	return &VFS{
 		stagingDir:   stageDir,
 		nowFn:        nowFn,
 		bootTime:     nowFn(),
 		cache:        newDirCache(nowFn),
+		readCache:    NewChunkReadCache(rcCfg),
 		mounts:       make(map[string]MountBinding),
 		placeholders: make(map[string]zeroBytePlaceholder),
 	}
+}
+
+// ReadCache 返回当前 VFS 共享的分块预读缓存实例。
+func (v *VFS) ReadCache() *ChunkReadCache {
+	if v == nil {
+		return nil
+	}
+	return v.readCache
+}
+
+// Quota 查询指定挂载点或全局聚合根的真实存储空间配额（字节）。
+func (v *VFS) Quota(ctx context.Context, vfsPath string) (driver.QuotaInfo, error) {
+	if v == nil {
+		return driver.QuotaInfo{}, errs.Wrap(errs.ErrNotSupported, "vfs", "quota", nil)
+	}
+	cleanP := cleanVFSPath(vfsPath)
+	if cleanP == "/" {
+		var total, used int64
+		for _, b := range v.ListMounts() {
+			if q, err := b.Driver.Quota(ctx); err == nil && q.Total > 0 {
+				total += q.Total
+				if q.Used > 0 {
+					used += q.Used
+				}
+			}
+		}
+		return driver.QuotaInfo{Total: total, Used: used}, nil
+	}
+	binding, _, err := v.Resolve(cleanP)
+	if err != nil {
+		return driver.QuotaInfo{}, err
+	}
+	return binding.Driver.Quota(ctx)
 }
 
 // Mount 注册或替换一个挂载路径（仅允许一级非空挂载路径如 "/baidu"，以保证虚拟根目录枚举清晰）。
@@ -97,6 +137,7 @@ func (v *VFS) Mount(m store.Mount, drv driver.FSDriver) error {
 	v.mounts[mp] = MountBinding{Mount: m, Driver: drv}
 	v.mu.Unlock()
 	v.cache.invalidateMount(mp)
+	v.readCache.InvalidatePrefix(mp)
 	return nil
 }
 
@@ -142,6 +183,7 @@ func (v *VFS) Unmount(vfsPath string) {
 	}
 	v.mu.Unlock()
 	v.cache.invalidateMount(mp)
+	v.readCache.InvalidatePrefix(mp)
 }
 
 // ListMounts 返回当前所有激活挂载点的快照（按挂载路径升序）。
@@ -407,12 +449,14 @@ func (v *VFS) OpenWrite(ctx context.Context, vfsPath string) (*WriteHandle, erro
 			if size == 0 && errors.Is(putErr, errs.ErrNotSupported) {
 				v.setPlaceholder(mp, cloudPath, modTime)
 				v.cache.invalidateSubtree(mp, parentCloudDir)
+				v.readCache.InvalidatePath(cleanP)
 				return nil
 			}
 			return putErr
 		}
 		v.deletePlaceholder(mp, cloudPath)
 		v.cache.invalidateSubtree(mp, parentCloudDir)
+		v.readCache.InvalidatePath(cleanP)
 		return nil
 	})
 }
@@ -463,6 +507,7 @@ func (v *VFS) Remove(ctx context.Context, vfsPath string) error {
 	if _, had := v.getPlaceholder(mp, cloudPath); had {
 		v.deletePlaceholder(mp, cloudPath)
 		v.cache.invalidateSubtree(mp, stdpath.Dir(cloudPath))
+		v.readCache.InvalidatePath(cleanP)
 		return nil
 	}
 	if err := binding.Driver.Remove(ctx, cloudPath); err != nil {
@@ -470,6 +515,7 @@ func (v *VFS) Remove(ctx context.Context, vfsPath string) error {
 	}
 	v.deletePlaceholder(mp, cloudPath)
 	v.cache.invalidateSubtree(mp, stdpath.Dir(cloudPath))
+	v.readCache.InvalidatePath(cleanP)
 	return nil
 }
 
@@ -529,6 +575,8 @@ func (v *VFS) MoveOrRename(ctx context.Context, oldVFSPath, newVFSPath string) e
 	}
 	v.deletePlaceholder(mp, srcCloud)
 	v.cache.invalidateSubtree(mp, srcDir)
+	v.readCache.InvalidatePath(cleanOld)
+	v.readCache.InvalidatePath(cleanNew)
 	if dstDir != srcDir {
 		v.cache.invalidateSubtree(mp, dstDir)
 	}
@@ -556,6 +604,7 @@ func (v *VFS) InvalidatePath(vfsPath string) {
 		if v.cache != nil {
 			v.cache.invalidateSubtree(binding.Mount.VFSPath, cloudPath)
 		}
+		v.readCache.InvalidatePath(cleanP)
 		if inv, ok := UnwrapDriver(binding.Driver).(driver.PathCacheInvalidator); ok && inv != nil {
 			inv.InvalidatePathCache(cloudPath)
 		}
@@ -579,6 +628,7 @@ func (v *VFS) InvalidatePathWithParent(vfsPath string) {
 				v.cache.invalidateSubtree(binding.Mount.VFSPath, parentCloud)
 			}
 		}
+		v.readCache.InvalidatePath(cleanP)
 		if inv, ok := UnwrapDriver(binding.Driver).(driver.PathCacheInvalidator); ok && inv != nil {
 			inv.InvalidatePathCache(cloudPath)
 			if parentCloud != cloudPath {
@@ -665,6 +715,7 @@ func (v *VFS) PutStream(
 	if putErr == nil {
 		v.deletePlaceholder(mp, cloudPath)
 		v.cache.invalidateSubtree(mp, parentCloud)
+		v.readCache.InvalidatePath(cleanP)
 		return nil
 	}
 	if size == 0 && errors.Is(putErr, errs.ErrNotSupported) {
@@ -673,6 +724,7 @@ func (v *VFS) PutStream(
 		}
 		v.setPlaceholder(mp, cloudPath, modTime)
 		v.cache.invalidateSubtree(mp, parentCloud)
+		v.readCache.InvalidatePath(cleanP)
 		return nil
 	}
 	return putErr

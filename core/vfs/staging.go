@@ -1,19 +1,14 @@
 package vfs
 
 import (
-	"crypto/md5"
-	"crypto/sha1"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
-	"hash"
 	"io"
 	"os"
 	"sync"
 	"time"
 )
 
-// FileHashes 记录写入暂存期间同步流式计算的三类摘要（供秒传与 ETag 校验复用）。
+// FileHashes 保留写入暂存回调的摘要结构签名（向后兼容调用方，VFS 暂存默认跳过冗余三重哈希计算）。
 type FileHashes struct {
 	MD5    string
 	SHA1   string
@@ -31,10 +26,6 @@ type WriteHandle struct {
 	name     string
 	modTime  time.Time
 	size     int64
-	md5h     hash.Hash
-	sha1h    hash.Hash
-	sha256h  hash.Hash
-	multiW   io.Writer
 	commitFn CommitFunc
 	closed   bool
 }
@@ -49,20 +40,11 @@ func newWriteHandle(stagingDir, displayName string, commitFn CommitFunc) (*Write
 	}
 	_ = os.Chmod(f.Name(), 0o600)
 
-	hMD5 := md5.New()
-	hSHA1 := sha1.New()
-	hSHA256 := sha256.New()
-	mw := io.MultiWriter(f, hMD5, hSHA1, hSHA256)
-
 	return &WriteHandle{
 		file:     f,
 		partPath: f.Name(),
 		name:     displayName,
 		modTime:  time.Now(),
-		md5h:     hMD5,
-		sha1h:    hSHA1,
-		sha256h:  hSHA256,
-		multiW:   mw,
 		commitFn: commitFn,
 	}, nil
 }
@@ -73,7 +55,7 @@ func (w *WriteHandle) Write(p []byte) (int, error) {
 	if w.closed {
 		return 0, os.ErrClosed
 	}
-	n, err := w.multiW.Write(p)
+	n, err := w.file.Write(p)
 	w.size += int64(n)
 	return n, err
 }
@@ -119,6 +101,46 @@ func (w *WriteHandle) Stat() (os.FileInfo, error) {
 	}, nil
 }
 
+// Abort 幂等中止本次暂存写入，关闭并删除本地 .part 文件且绝不触发远端上传回调。
+func (w *WriteHandle) Abort() error {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil
+	}
+	w.closed = true
+	f := w.file
+	partPath := w.partPath
+	w.file = nil
+	w.commitFn = nil
+	w.mu.Unlock()
+
+	var closeErr error
+	if f != nil {
+		closeErr = f.Close()
+	}
+	if partPath != "" {
+		_ = os.Remove(partPath)
+	}
+	return closeErr
+}
+
+// DetachToFile 在 O(1) 时间内将已写入的本地 .part 文件句柄与长度移交调用方管理，不复制字节也不触发上传回调。
+func (w *WriteHandle) DetachToFile() (*os.File, int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.file == nil {
+		return nil, 0, os.ErrClosed
+	}
+	w.closed = true
+	f := w.file
+	sz := w.size
+	w.file = nil
+	w.partPath = ""
+	w.commitFn = nil
+	return f, sz, nil
+}
+
 // Close 将 .part 文件回绕到头部流式上传至网盘，无论成败均删除本地 .part 临时文件。
 func (w *WriteHandle) Close() error {
 	w.mu.Lock()
@@ -131,24 +153,28 @@ func (w *WriteHandle) Close() error {
 	partPath := w.partPath
 	sz := w.size
 	mt := w.modTime
-	hashes := FileHashes{
-		MD5:    hex.EncodeToString(w.md5h.Sum(nil)),
-		SHA1:   hex.EncodeToString(w.sha1h.Sum(nil)),
-		SHA256: hex.EncodeToString(w.sha256h.Sum(nil)),
-	}
 	commitFn := w.commitFn
+	w.file = nil
+	w.commitFn = nil
 	w.mu.Unlock()
 
 	defer func() {
-		_ = f.Close()
-		_ = os.Remove(partPath)
+		if f != nil {
+			_ = f.Close()
+		}
+		if partPath != "" {
+			_ = os.Remove(partPath)
+		}
 	}()
 
+	if f == nil {
+		return nil
+	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	if commitFn != nil {
-		return commitFn(f, sz, hashes, mt)
+		return commitFn(f, sz, FileHashes{}, mt)
 	}
 	return nil
 }
