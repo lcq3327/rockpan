@@ -293,9 +293,24 @@ data class DriveEntryStatDto(
 )
 
 @Serializable
+data class VideoQualityOptionDto(
+    val id: String = "",
+    val label: String = "",
+    val url: String = "",
+    val type: String = "native",
+    @SerialName("is_default") val isDefault: Boolean = false
+)
+
+@Serializable
 data class DriveStreamUrlResponseDto(
     val ok: Boolean = false,
     @SerialName("stream_url") val streamUrl: String = "",
+    @SerialName("proxy_stream_url") val proxyStreamUrl: String = "",
+    val driver: String = "",
+    @SerialName("hls_auto_url") val hlsAutoUrl: String = "",
+    @SerialName("remux_hls_url") val remuxHlsUrl: String = "",
+    @SerialName("ffmpeg_available") val ffmpegAvailable: Boolean = false,
+    val qualities: List<VideoQualityOptionDto> = emptyList(),
     @SerialName("mime_type") val mimeType: String = "",
     @SerialName("file_name") val fileName: String = "",
     val size: Long = 0L,

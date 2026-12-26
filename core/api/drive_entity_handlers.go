@@ -18,6 +18,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/guard"
+	"github.com/lcq3327/rockpan/core/gw"
 	"github.com/lcq3327/rockpan/core/platform"
 	"github.com/lcq3327/rockpan/core/share"
 	"github.com/lcq3327/rockpan/core/store"
@@ -1958,11 +1959,111 @@ func (s *Server) handleDriveStreamURL(w http.ResponseWriter, r *http.Request, dr
 	}
 
 	streamURL := s.cfg.StreamSigner.SignStreamURL(fullVFSPath, 2*time.Hour)
+	proxyStreamURL := streamURL + "?proxy=1"
 	fileName := stdpath.Base(relPath)
 	mimeType, mediaKind, inlineSupported := classifyStreamMedia(fileName)
+
+	var drvName string
+	if binding, _, resErr := s.cfg.VFS.Resolve(fullVFSPath); resErr == nil && binding.Driver != nil {
+		if inner := vfs.UnwrapDriver(binding.Driver); inner != nil {
+			drvName = inner.DriverName()
+		}
+	}
+
+	type videoQualityOptionDTO struct {
+		ID        string `json:"id"`
+		Label     string `json:"label"`
+		URL       string `json:"url"`
+		Type      string `json:"type"`
+		IsDefault bool   `json:"is_default,omitempty"`
+	}
+
+	var (
+		hlsAutoURL      string
+		remuxHLSURL     string
+		ffmpegAvailable bool
+		qualities       = make([]videoQualityOptionDTO, 0, 7)
+	)
+	if mediaKind == "video" {
+		origOpt := videoQualityOptionDTO{
+			ID:    "original",
+			Label: "原画",
+			URL:   proxyStreamURL,
+			Type:  "native",
+		}
+		if vSigner, ok := s.cfg.StreamSigner.(VideoStreamURLSigner); ok {
+			if s.cfg.VFS.SupportsCloudVideoStreams(fullVFSPath) {
+				hlsAutoURL = vSigner.SignHLSURL(fullVFSPath, "auto", 2*time.Hour)
+				qualities = append(qualities, videoQualityOptionDTO{
+					ID:    "auto",
+					Label: "云端自动",
+					URL:   hlsAutoURL,
+					Type:  "hls",
+				})
+				if drvName == "BaiduNetdisk" {
+					for _, q := range []struct {
+						id    string
+						label string
+					}{
+						{id: "1080p", label: "1080P"},
+						{id: "720p", label: "720P"},
+						{id: "480p", label: "480P"},
+					} {
+						qualities = append(qualities, videoQualityOptionDTO{
+							ID:    q.id,
+							Label: q.label,
+							URL:   vSigner.SignHLSURL(fullVFSPath, q.id, 2*time.Hour),
+							Type:  "hls",
+						})
+					}
+				}
+			}
+			if gw.DetectFFmpeg(s.currentFFmpegPath()) != "" {
+				ffmpegAvailable = true
+				remuxHLSURL = vSigner.SignRemuxURL(fullVFSPath, "copy", 2*time.Hour)
+				qualities = append(qualities,
+					videoQualityOptionDTO{
+						ID:    "remux",
+						Label: "兼容封装",
+						URL:   remuxHLSURL,
+						Type:  "hls",
+					},
+					videoQualityOptionDTO{
+						ID:    "remux_h264",
+						Label: "兼容转码",
+						URL:   vSigner.SignRemuxURL(fullVFSPath, "h264", 2*time.Hour),
+						Type:  "hls",
+					},
+				)
+			}
+		}
+		qualities = append([]videoQualityOptionDTO{origOpt}, qualities...)
+
+		defaultID := "original"
+		if !inlineSupported {
+			if hlsAutoURL != "" {
+				defaultID = "auto"
+			} else if remuxHLSURL != "" {
+				defaultID = "remux"
+			}
+		}
+		for i := range qualities {
+			if qualities[i].ID == defaultID {
+				qualities[i].IsDefault = true
+				break
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
 		"stream_url":       streamURL,
+		"proxy_stream_url": proxyStreamURL,
+		"driver":           drvName,
+		"hls_auto_url":     hlsAutoURL,
+		"remux_hls_url":    remuxHLSURL,
+		"ffmpeg_available": ffmpegAvailable,
+		"qualities":        qualities,
 		"mime_type":        mimeType,
 		"file_name":        fileName,
 		"size":             ent.Size,

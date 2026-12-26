@@ -1,13 +1,18 @@
 package io.rockpan.app
 
+import io.rockpan.app.data.model.DriveStreamUrlResponseDto
+import io.rockpan.app.data.model.VideoQualityOptionDto
 import io.rockpan.app.ui.screens.preview.PreviewKind
 import io.rockpan.app.ui.screens.preview.clampPlaybackSpeed
 import io.rockpan.app.ui.screens.preview.classifyPreviewKind
 import io.rockpan.app.ui.screens.preview.formatMediaDuration
 import io.rockpan.app.ui.screens.preview.formatSpeedLabel
+import io.rockpan.app.ui.screens.preview.isHlsStream
 import io.rockpan.app.ui.screens.preview.isPreviewableFile
 import io.rockpan.app.ui.screens.preview.nextPlaybackSpeed
 import io.rockpan.app.ui.screens.preview.normalizedResumePositionSec
+import io.rockpan.app.ui.screens.preview.pickFallbackVideoQuality
+import io.rockpan.app.ui.screens.preview.pickInitialVideoQuality
 import io.rockpan.app.ui.screens.preview.shouldSaveResumeProgress
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -64,5 +69,29 @@ class MediaPreviewHelpersTest {
         assertEquals(0.0, normalizedResumePositionSec(116.0, 120.0), 0.001)
         assertEquals(42.5, normalizedResumePositionSec(42.5, 120.0), 0.001)
         assertEquals(0.0, normalizedResumePositionSec(-3.0, 120.0), 0.001)
+    }
+
+    @Test
+    fun `picks initial and fallback video qualities and detects HLS`() {
+        assertTrue(isHlsStream("http://127.0.0.1:8730/s-hls/exp/sig/auto/a.mp4/index.m3u8"))
+        assertTrue(isHlsStream("http://127.0.0.1:8730/stream", type = "hls"))
+        assertFalse(isHlsStream("http://127.0.0.1:8730/s/exp/sig/a.mp4?proxy=1", type = "native"))
+
+        val qOrig = VideoQualityOptionDto("original", "原画", "http://127.0.0.1:8730/s/a.mp4?proxy=1", "native", isDefault = true)
+        val qAuto = VideoQualityOptionDto("auto", "云端自动", "http://127.0.0.1:8730/s-hls/auto/index.m3u8", "hls")
+        val qRemux = VideoQualityOptionDto("remux", "兼容封装", "http://127.0.0.1:8730/s-remux/copy/index.m3u8", "hls")
+        val dto = DriveStreamUrlResponseDto(
+            ok = true,
+            streamUrl = "http://127.0.0.1:8730/s/a.mp4",
+            proxyStreamUrl = "http://127.0.0.1:8730/s/a.mp4?proxy=1",
+            qualities = listOf(qOrig, qAuto, qRemux)
+        )
+        assertEquals("original", pickInitialVideoQuality(dto)?.id)
+        assertEquals("auto", pickFallbackVideoQuality(dto.qualities, "original", setOf("original"))?.id)
+        assertEquals("remux", pickFallbackVideoQuality(dto.qualities, "auto", setOf("original", "auto"))?.id)
+        assertEquals(null, pickFallbackVideoQuality(dto.qualities, "remux", setOf("original", "auto", "remux")))
+
+        val legacy = DriveStreamUrlResponseDto(ok = true, streamUrl = "http://127.0.0.1:8730/s/old.mp4")
+        assertEquals("http://127.0.0.1:8730/s/old.mp4", pickInitialVideoQuality(legacy)?.url)
     }
 }

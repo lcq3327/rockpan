@@ -1,6 +1,6 @@
 // 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
 
-export const APP_RELEASE_VERSION = 'v2.8.0'
+export const APP_RELEASE_VERSION = 'v2.9.0'
 
 export interface PreflightItem {
   key: string
@@ -481,6 +481,8 @@ export interface ExternalBridgeSettings {
   has_rpc_secret: boolean
   default_dir: string
   player_path: string
+  ffmpeg_path?: string
+  detected_ffmpeg?: string
   detected_players: DetectedPlayerItem[]
   presets: ExternalRPCPresetItem[]
   os: string
@@ -1427,6 +1429,7 @@ export const api = {
     clear_rpc_secret?: boolean
     default_dir?: string
     player_path?: string
+    ffmpeg_path?: string
   }): Promise<ExternalBridgeSettings> {
     return requestJSON('/api/external/settings', {
       method: 'POST',
@@ -2441,9 +2444,23 @@ export interface SaveDriveTextResponse {
   mod_time: number
 }
 
+export interface VideoQualityOption {
+  id: string
+  label: string
+  url: string
+  type: 'native' | 'hls'
+  is_default?: boolean
+}
+
 export interface DriveStreamURLResponse {
   ok: boolean
   stream_url: string
+  proxy_stream_url?: string
+  driver?: string
+  hls_auto_url?: string
+  remux_hls_url?: string
+  ffmpeg_available?: boolean
+  qualities?: VideoQualityOption[]
   mime_type: string
   file_name: string
   size: number

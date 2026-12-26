@@ -11,7 +11,10 @@
     "test:a11y": "node ./scripts/a11y-check.mjs"
   },
   "dependencies": {
+    "artplayer": "^5.4.0",
+    "hls.js": "^1.7.5",
     "lucide-vue-next": "^0.475.0",
+    "mpegts.js": "^1.8.2",
     "vue": "^3.5.13"
   },
   "devDependencies": {

@@ -210,3 +210,127 @@ func TestWebSessionDriverOperationsOffline(t *testing.T) {
 		t.Fatalf("errno=-6 应映射为 ErrNeedRelogin，实际=%v", qErr)
 	}
 }
+
+func TestWebSessionDriverMultiMirrorFallbackAndHLS(t *testing.T) {
+	t.Parallel()
+
+	var mirror2Hit atomic.Bool
+	var mock *httptest.Server
+	var mirror2 *httptest.Server
+
+	mirror2 = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != baiduPCSStreamUA || !strings.Contains(r.Header.Get("Cookie"), "BDUSS=bd_u2") {
+			http.Error(w, "missing headers after redirect", http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("Accept-Encoding") != "identity" {
+			http.Error(w, "missing identity encoding", http.StatusBadRequest)
+			return
+		}
+		mirror2Hit.Store(true)
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("OK-M2"))
+	}))
+	defer mirror2.Close()
+
+	var streamMode atomic.Int32
+	mock = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/quota":
+			_, _ = w.Write([]byte(`{"errno":0,"total":1000,"used":10}`))
+		case "/api/list":
+			_, _ = w.Write([]byte(`{"errno":0,"list":[{"fs_id":201,"path":"/movie.mp4","server_filename":"movie.mp4","size":10,"isdir":0,"server_mtime":1700000200}]}`))
+		case "/rest/2.0/pcs/file":
+			if r.URL.Query().Get("method") == "locatedownload" {
+				payload := `{"urls":[{"url":"` + mock.URL + `/m1-bad"},{"url":"` + mock.URL + `/m2-redir"}]}`
+				_, _ = w.Write([]byte(payload))
+				return
+			}
+			http.Error(w, "fallback fail", http.StatusInternalServerError)
+		case "/m1-bad":
+			http.Error(w, "mirror 1 rejected", http.StatusForbidden)
+		case "/m2-redir":
+			http.Redirect(w, r, mirror2.URL+"/final", http.StatusFound)
+		case "/api/streaming":
+			if r.Header.Get("User-Agent") != webQRBrowserUA {
+				http.Error(w, "bad ua", http.StatusForbidden)
+				return
+			}
+			switch streamMode.Load() {
+			case 0:
+				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+				_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n"))
+			case 1:
+				_, _ = w.Write([]byte(`{"errno":-6,"errmsg":"expired"}`))
+			default:
+				_, _ = w.Write([]byte(`{"errno":31066,"errmsg":"not transcoded"}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mock.Close()
+
+	Register()
+	spec, _ := driver.LookupAdapter(DriverName)
+	rawJSON, _ := json.Marshal(map[string]any{
+		"auth_mode":             "web_cookie",
+		"bduss":                 "bd_u2",
+		"stoken":                "st_u2",
+		"bdstoken":              "bds_u2",
+		"pan_base_url":          mock.URL,
+		"pcs_download_base_url": mock.URL,
+		"pcs_upload_base_url":   mock.URL,
+	})
+	cleanJSON, err := spec.SanitizeAddition(string(rawJSON), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drv, handled, err := spec.InstantiateCustom(context.Background(), driver.CustomDriverDeps{
+		Account:               store.Account{ID: "acc-bd-m2", Driver: DriverName},
+		SanitizedAdditionJSON: cleanJSON,
+		HTTPClient:            mock.Client(),
+		Runner:                guard.NewRunner(guard.Config{AccountID: "acc-bd-m2", DriverName: DriverName}),
+		IdleTimeout:           5 * time.Second,
+	})
+	if !handled || err != nil {
+		t.Fatal(err)
+	}
+	defer drv.Close(context.Background())
+
+	ctx := context.Background()
+	lk, err := drv.ResolveLink(ctx, "/movie.mp4", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := lk.OpenRange(ctx, 0, 5)
+	if err != nil {
+		t.Fatalf("多镜像与跨主机重定向保留 Header 读取失败: %v", err)
+	}
+	body, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if !mirror2Hit.Load() || string(body) != "OK-M2" {
+		t.Fatalf("期望命中镜像 2 并返回 OK-M2，实际=%q hit=%v", string(body), mirror2Hit.Load())
+	}
+
+	vsp, ok := drv.(driver.VideoStreamProvider)
+	if !ok {
+		t.Fatalf("webSessionDriver 应实现 VideoStreamProvider")
+	}
+	variants, err := vsp.ListVideoStreams(ctx, "/movie.mp4")
+	if err != nil || len(variants) != 3 || variants[0].Quality != "1080p" {
+		t.Fatalf("ListVideoStreams 返回异常: %+v err=%v", variants, err)
+	}
+	pl, base, _, err := variants[0].LazyFetch(ctx)
+	if err != nil || !strings.HasPrefix(pl, "#EXTM3U") || !strings.Contains(base, "/api/streaming") {
+		t.Fatalf("HLS 列表拉取异常: pl=%q base=%q err=%v", pl, base, err)
+	}
+	streamMode.Store(1)
+	if _, _, _, err := variants[0].LazyFetch(ctx); !errors.Is(err, errs.ErrNeedRelogin) {
+		t.Fatalf("errno=-6 期望 ErrNeedRelogin，实际=%v", err)
+	}
+	streamMode.Store(2)
+	if _, _, _, err := variants[0].LazyFetch(ctx); !errors.Is(err, errs.ErrNotSupported) {
+		t.Fatalf("其余 errno 期望 ErrNotSupported，实际=%v", err)
+	}
+}

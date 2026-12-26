@@ -29,6 +29,12 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
+# Media3 HLS 与 Jellyfin FFmpeg 软解扩展保留规则
+-keep class androidx.media3.exoplayer.hls.** { *; }
+-keep class androidx.media3.decoder.ffmpeg.** { *; }
+-dontwarn androidx.media3.decoder.ffmpeg.**
+-dontwarn org.jellyfin.media3.**
+
 # OkHttp / Okio / 常见可选 TLS 实现告警抑制
 -dontwarn okhttp3.**
 -dontwarn okio.**

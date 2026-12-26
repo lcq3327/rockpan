@@ -32,10 +32,23 @@ var lanCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 const (
 	// DefaultListenAddr 默认仅绑定本机回环 8730 端口（D-007 / D-013）。
-	DefaultListenAddr = "127.0.0.1:8730"
-	mountCapPrefix    = "/dav/"
-	relayBufSize      = 1024 * 1024 // 1 MiB 流式拷贝缓冲池，禁止整文件读入内存
+	DefaultListenAddr     = "127.0.0.1:8730"
+	mountCapPrefix        = "/dav/"
+	relayBufSize          = 1024 * 1024 // 1 MiB 流式拷贝缓冲池，禁止整文件读入内存
+	maxPooledStreamReader = 64
+	pooledReaderIdleTTL   = 5 * time.Minute
 )
+
+type pooledStreamReader struct {
+	key        string
+	reader     *vfs.CachedFileReader
+	linkURL    string
+	linkPolicy driver.LinkPolicy
+	linkHasHdr bool
+	linkSize   int64
+	linkExp    time.Time
+	lastAccess time.Time
+}
 
 var relayBufPool = sync.Pool{
 	New: func() any {
@@ -140,6 +153,11 @@ type Server struct {
 	httpSrv         *http.Server
 	ln              net.Listener
 
+	readerMu   sync.Mutex
+	readers    map[string]*pooledStreamReader
+	hlsState   *hlsProxyState
+	remuxState *remuxManager
+
 	lanMu  sync.RWMutex
 	lanSrv *Server
 }
@@ -234,6 +252,9 @@ func NewServer(cfg Config) (*Server, error) {
 			LockSystem: lockSys,
 		},
 		tokenDAVHandler: tokenHandler,
+		readers:         make(map[string]*pooledStreamReader),
+		hlsState:        newHLSProxyState(cfg.AllowTestRedirectHTTP),
+		remuxState:      newRemuxManager(),
 	}
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
@@ -255,9 +276,20 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Close 优雅停止主网关与可能开启的局域网子网关监听。
+// Close 优雅停止主网关与可能开启的局域网子网关监听，并清理分块读句柄与 FFmpeg 转码会话。
 func (s *Server) Close(ctx context.Context) error {
 	_ = s.DisableLAN(ctx)
+	if s.remuxState != nil {
+		s.remuxState.closeAll()
+	}
+	s.readerMu.Lock()
+	for k, pr := range s.readers {
+		if pr.reader != nil {
+			_ = pr.reader.Close()
+		}
+		delete(s.readers, k)
+	}
+	s.readerMu.Unlock()
 	if s.httpSrv == nil {
 		return nil
 	}
@@ -446,9 +478,33 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. HMAC 签名直连流旁路：/s/<exp>/<sig>/<vfsPath...>
+	// 2. HMAC 签名直连流旁路：/s/<exp>/<sig>/<vfsPath...>、/s-hls/...、/s-hls-seg/...、/s-remux/...
 	if strings.HasPrefix(r.URL.Path, "/s/") {
+		if applyLoopbackCORS(w, r) {
+			return
+		}
 		s.handleSignedStream(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/s-hls/") {
+		if applyLoopbackCORS(w, r) {
+			return
+		}
+		s.handleSignedHLSPlaylist(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/s-hls-seg/") {
+		if applyLoopbackCORS(w, r) {
+			return
+		}
+		s.handleHLSSegment(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/s-remux/") {
+		if applyLoopbackCORS(w, r) {
+			return
+		}
+		s.handleSignedRemux(w, r)
 		return
 	}
 
@@ -630,6 +686,46 @@ func (s *Server) handleSignedStream(w http.ResponseWriter, r *http.Request) {
 	s.serveFileContent(w, r, cleanVFSPath, ent)
 }
 
+func (s *Server) getPooledReader(vfsPath string, ent driver.Entry) *pooledStreamReader {
+	key := fmt.Sprintf("%s|%d|%d|%s", vfsPath, ent.Size, ent.ModTime.UnixNano(), ent.Hash)
+	now := time.Now()
+	s.readerMu.Lock()
+	defer s.readerMu.Unlock()
+	if pr, ok := s.readers[key]; ok {
+		pr.lastAccess = now
+		return pr
+	}
+	if len(s.readers) >= maxPooledStreamReader {
+		for k, pr := range s.readers {
+			if now.Sub(pr.lastAccess) > pooledReaderIdleTTL {
+				_ = pr.reader.Close()
+				delete(s.readers, k)
+			}
+		}
+	}
+	if len(s.readers) >= maxPooledStreamReader {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, pr := range s.readers {
+			if oldestKey == "" || pr.lastAccess.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = pr.lastAccess
+			}
+		}
+		if oldestKey != "" {
+			_ = s.readers[oldestKey].reader.Close()
+			delete(s.readers, oldestKey)
+		}
+	}
+	pr := &pooledStreamReader{
+		key:        key,
+		reader:     s.cfg.VFS.NewCachedFileReader(vfsPath, ent),
+		lastAccess: now,
+	}
+	s.readers[key] = pr
+	return pr
+}
+
 func (s *Server) serveFileContent(w http.ResponseWriter, r *http.Request, vfsPath string, ent driver.Entry) {
 	preETag := computeEntryETag(ent)
 	if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" {
@@ -647,30 +743,65 @@ func (s *Server) serveFileContent(w http.ResponseWriter, r *http.Request, vfsPat
 		}
 	}
 
-	lk, binding, err := s.cfg.VFS.ResolveLink(r.Context(), vfsPath, r.Header)
+	binding, _, err := s.cfg.VFS.Resolve(vfsPath)
 	if err != nil {
 		http.Error(w, err.Error(), errs.HTTPStatus(err))
 		return
 	}
 
-	totalSize := ent.Size
-	if lk.ContentLength > 0 {
-		totalSize = lk.ContentLength
-	}
-
+	forceProxy := r.URL.Query().Get("proxy") == "1"
 	// 按挂载点生效的场景配置档决定分流策略（obsidian 强制 proxy 保 ETag；stream/docs/transfer 默认优先 302）。
 	linkMode := vfs.EffectiveLinkMode(binding.Mount.Profile, binding.Mount.LinkMode)
-	canRedirect := linkMode != "proxy" &&
-		lk.URL != "" &&
-		len(lk.Header) == 0 &&
-		lk.Policy != driver.LinkMustProxy &&
-		(linkMode == "redirect" || lk.Policy == driver.LinkAuto)
+	if forceProxy {
+		linkMode = "proxy"
+	}
 
-	if canRedirect {
-		if ValidateRedirectURL(lk.URL, s.cfg.AllowTestRedirectHTTP) == nil {
-			http.Redirect(w, r, lk.URL, http.StatusFound)
-			return
+	totalSize := ent.Size
+	pr := s.getPooledReader(vfsPath, ent)
+	if linkMode != "proxy" {
+		now := time.Now()
+		s.readerMu.Lock()
+		cachedValid := pr.linkExp.After(now) && pr.linkURL != ""
+		linkURL := pr.linkURL
+		linkPolicy := pr.linkPolicy
+		linkHasHdr := pr.linkHasHdr
+		linkSize := pr.linkSize
+		s.readerMu.Unlock()
+
+		if !cachedValid {
+			lk, _, resErr := s.cfg.VFS.ResolveLink(r.Context(), vfsPath, r.Header)
+			if resErr != nil {
+				http.Error(w, resErr.Error(), errs.HTTPStatus(resErr))
+				return
+			}
+			linkURL = lk.URL
+			linkPolicy = lk.Policy
+			linkHasHdr = len(lk.Header) > 0
+			linkSize = lk.ContentLength
+			s.readerMu.Lock()
+			pr.linkURL = linkURL
+			pr.linkPolicy = linkPolicy
+			pr.linkHasHdr = linkHasHdr
+			pr.linkSize = linkSize
+			pr.linkExp = now.Add(vfs.DefaultReadLinkTTL)
+			s.readerMu.Unlock()
 		}
+		if linkSize > 0 {
+			totalSize = linkSize
+		}
+
+		canRedirect := linkURL != "" &&
+			!linkHasHdr &&
+			linkPolicy != driver.LinkMustProxy &&
+			(linkMode == "redirect" || linkPolicy == driver.LinkAuto)
+		if canRedirect {
+			if ValidateRedirectURL(linkURL, s.cfg.AllowTestRedirectHTTP) == nil {
+				http.Redirect(w, r, linkURL, http.StatusFound)
+				return
+			}
+		}
+	} else if sz := pr.reader.Size(); sz > 0 {
+		totalSize = sz
 	}
 
 	w.Header().Set("Accept-Ranges", "bytes")
@@ -719,12 +850,25 @@ func (s *Server) serveFileContent(w http.ResponseWriter, r *http.Request, vfsPat
 		return
 	}
 
-	rc, err := lk.OpenRange(r.Context(), start, length)
-	if err != nil {
-		http.Error(w, err.Error(), errs.HTTPStatus(err))
+	// 通过共享 CachedFileReader（2 MiB LRU + singleflight + 顺序预读 + 失效自动重签直链）流式输出。
+	const readSlice int64 = 256 * 1024
+	bufPtr := relayBufPool.Get().(*[]byte)
+	defer relayBufPool.Put(bufPtr)
+	buf := *bufPtr
+	if int64(len(buf)) > readSlice {
+		buf = buf[:readSlice]
+	}
+
+	// 先读取首块再写状态头，确保上游失败时仍能准确返回错误状态码而非半截 200。
+	firstWant := length
+	if firstWant > int64(len(buf)) {
+		firstWant = int64(len(buf))
+	}
+	n, readErr := pr.reader.ReadAt(r.Context(), buf[:firstWant], start)
+	if n == 0 && readErr != nil && !errors.Is(readErr, io.EOF) {
+		http.Error(w, readErr.Error(), errs.HTTPStatus(readErr))
 		return
 	}
-	defer rc.Close()
 
 	if isPartial {
 		w.WriteHeader(http.StatusPartialContent)
@@ -732,9 +876,50 @@ func (s *Server) serveFileContent(w http.ResponseWriter, r *http.Request, vfsPat
 		w.WriteHeader(http.StatusOK)
 	}
 
-	bufPtr := relayBufPool.Get().(*[]byte)
-	defer relayBufPool.Put(bufPtr)
-	_, _ = io.CopyBuffer(w, io.LimitReader(rc, length), *bufPtr)
+	var sent int64
+	if n > 0 {
+		if _, wErr := w.Write(buf[:n]); wErr != nil {
+			return
+		}
+		sent += int64(n)
+	}
+	for sent < length && readErr == nil {
+		want := length - sent
+		if want > int64(len(buf)) {
+			want = int64(len(buf))
+		}
+		n, readErr = pr.reader.ReadAt(r.Context(), buf[:want], start+sent)
+		if n > 0 {
+			if _, wErr := w.Write(buf[:n]); wErr != nil {
+				return
+			}
+			sent += int64(n)
+		}
+		if n == 0 {
+			break
+		}
+	}
+}
+
+func applyLoopbackCORS(w http.ResponseWriter, r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		if u, err := url.Parse(origin); err == nil {
+			sch := strings.ToLower(u.Scheme)
+			if (sch == "http" || sch == "https") && isLoopbackHost(u.Hostname()) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Range, Content-Type, Authorization")
+				w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag")
+			}
+		}
+	}
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	return false
 }
 
 func parseSingleByteRange(rangeHeader string, size int64) (start int64, end int64, ok bool) {

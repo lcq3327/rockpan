@@ -93,11 +93,13 @@ type webSessionDriver struct {
 }
 
 var (
-	_ driver.FSDriver           = (*webSessionDriver)(nil)
-	_ driver.Copier             = (*webSessionDriver)(nil)
-	_ driver.Searcher           = (*webSessionDriver)(nil)
-	_ driver.CapabilityReporter = (*webSessionDriver)(nil)
-	_ driver.RouteUpdater       = (*webSessionDriver)(nil)
+	_ driver.FSDriver                   = (*webSessionDriver)(nil)
+	_ driver.Copier                     = (*webSessionDriver)(nil)
+	_ driver.Searcher                   = (*webSessionDriver)(nil)
+	_ driver.CapabilityReporter         = (*webSessionDriver)(nil)
+	_ driver.RouteUpdater               = (*webSessionDriver)(nil)
+	_ driver.VideoStreamProvider        = (*webSessionDriver)(nil)
+	_ driver.VideoStreamSupportReporter = (*webSessionDriver)(nil)
 )
 
 func instantiateCustomBaiduDriver(ctx context.Context, deps driver.CustomDriverDeps) (driver.FSDriver, bool, error) {
@@ -717,6 +719,126 @@ func (d *webSessionDriver) Search(ctx context.Context, dirPath, keyword string, 
 	return out, nil
 }
 
+func (d *webSessionDriver) SupportsVideoStreams() bool { return true }
+
+func (d *webSessionDriver) ListVideoStreams(ctx context.Context, relPath string) ([]driver.VideoStreamVariant, error) {
+	cleanRel := cleanBaiduRelPath(relPath)
+	ent, err := d.Stat(ctx, cleanRel)
+	if err != nil {
+		return nil, err
+	}
+	if ent.IsDir {
+		return nil, errs.Wrap(errs.ErrIsDir, DriverName, "video_streams", nil)
+	}
+	cloudPath := d.toCloudPath(cleanRel)
+	specs := []struct {
+		quality string
+		label   string
+		streamT string
+	}{
+		{quality: "1080p", label: "1080P", streamT: "M3U8_AUTO_1080"},
+		{quality: "720p", label: "720P", streamT: "M3U8_AUTO_720"},
+		{quality: "480p", label: "480P", streamT: "M3U8_AUTO_480"},
+	}
+	out := make([]driver.VideoStreamVariant, 0, len(specs))
+	for _, sp := range specs {
+		streamType := sp.streamT
+		out = append(out, driver.VideoStreamVariant{
+			Quality: sp.quality,
+			Label:   sp.label,
+			Format:  "hls",
+			LazyFetch: func(callCtx context.Context) (string, string, http.Header, error) {
+				return d.fetchStreamingM3U8(callCtx, cleanRel, cloudPath, streamType)
+			},
+		})
+	}
+	return out, nil
+}
+
+func (d *webSessionDriver) fetchStreamingM3U8(ctx context.Context, cleanRel, cloudPath, streamType string) (string, string, http.Header, error) {
+	var (
+		playlist string
+		baseURL  string
+		outHdr   http.Header
+	)
+	err := d.runner.DoMeta(ctx, "video_stream", cleanRel, func(callCtx context.Context) error {
+		rCtx := driver.WithAccountRoute(callCtx, d.currentRoute())
+		q := url.Values{}
+		q.Set("path", cloudPath)
+		q.Set("app_id", baiduWebAppID)
+		q.Set("isplayer", "1")
+		q.Set("check_blue", "1")
+		q.Set("type", streamType)
+		q.Set("clienttype", "0")
+		q.Set("channel", "chunlei")
+		q.Set("web", "1")
+		if tok := d.currentBDSToken(rCtx); tok != "" {
+			q.Set("bdstoken", tok)
+		}
+
+		reqURL := d.panBaseURL + "/api/streaming?" + q.Encode()
+		req, reqErr := http.NewRequestWithContext(rCtx, http.MethodGet, reqURL, nil)
+		if reqErr != nil {
+			return errs.Wrap(errs.ErrNetwork, DriverName, "video_stream", reqErr)
+		}
+		ckHdr := d.sessionCookieHeader()
+		req.Header.Set("User-Agent", webQRBrowserUA)
+		req.Header.Set("Referer", d.panBaseURL+"/disk/main")
+		req.Header.Set("Cookie", ckHdr)
+		req.Header.Set("Accept", "application/vnd.apple.mpegurl, application/x-mpegURL, text/plain, */*")
+		req.Header.Set("Accept-Encoding", "identity")
+
+		cli := driver.NewRedirectHeaderPreservingClient(d.httpCli, ".baidu.com", ".baidupcs.com")
+		resp, doErr := cli.Do(req)
+		if doErr != nil {
+			return errs.WrapWithDetail(errs.ErrNetwork, DriverName, "video_stream", "streaming_failed", d.redactMsg(doErr.Error()), doErr)
+		}
+		raw, rdErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		_ = resp.Body.Close()
+		if rdErr != nil {
+			return errs.Wrap(errs.ErrNetwork, DriverName, "video_stream", rdErr)
+		}
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return errs.WrapWithDetail(errs.ErrNeedRelogin, DriverName, "video_stream", "auth_invalid", "百度网盘登录态已失效，请重新扫码", nil)
+		case http.StatusTooManyRequests:
+			return errs.WrapWithDetail(errs.ErrRateLimited, DriverName, "video_stream", "rate_limited", "百度网盘转码接口触发限流", nil)
+		}
+		if resp.StatusCode >= 400 {
+			return errs.WrapWithDetail(errs.ErrNotSupported, DriverName, "video_stream", "streaming_unavailable", fmt.Sprintf("云端转码流暂不可用 (HTTP %d)", resp.StatusCode), nil)
+		}
+
+		body := strings.TrimSpace(string(raw))
+		if strings.HasPrefix(body, "#EXTM3U") {
+			playlist = body
+			if resp.Request != nil && resp.Request.URL != nil {
+				baseURL = resp.Request.URL.String()
+			} else {
+				baseURL = reqURL
+			}
+			outHdr = make(http.Header)
+			outHdr.Set("User-Agent", webQRBrowserUA)
+			outHdr.Set("Referer", d.panBaseURL+"/disk/main")
+			outHdr.Set("Cookie", ckHdr)
+			outHdr.Set("Accept-Encoding", "identity")
+			return nil
+		}
+
+		var errProbe struct {
+			ErrNo  int    `json:"errno"`
+			ErrMsg string `json:"errmsg"`
+		}
+		if json.Unmarshal(raw, &errProbe) == nil && errProbe.ErrNo != 0 {
+			if errProbe.ErrNo == -6 || errProbe.ErrNo == -62 || errProbe.ErrNo == 111 {
+				return d.mapBaiduErrno("video_stream", errProbe.ErrNo, errProbe.ErrMsg)
+			}
+			return errs.WrapWithDetail(errs.ErrNotSupported, DriverName, "video_stream", fmt.Sprintf("streaming_errno_%d", errProbe.ErrNo), fmt.Sprintf("云端转码暂不可用 (%d)", errProbe.ErrNo), nil)
+		}
+		return errs.WrapWithDetail(errs.ErrNotSupported, DriverName, "video_stream", "invalid_m3u8", "未返回有效 M3U8 播放列表", nil)
+	})
+	return playlist, baseURL, outHdr, err
+}
+
 func (d *webSessionDriver) ResolveLink(ctx context.Context, relPath string, _ http.Header) (*driver.ResolvedLink, error) {
 	cleanRel := cleanBaiduRelPath(relPath)
 	ent, err := d.Stat(ctx, cleanRel)
@@ -729,7 +851,7 @@ func (d *webSessionDriver) ResolveLink(ctx context.Context, relPath string, _ ht
 	cloudPath := d.toCloudPath(cleanRel)
 	ckHdr := d.sessionCookieHeader()
 
-	var resolvedURL string
+	var candidates []string
 	err = d.runner.DoMeta(ctx, "link", cleanRel, func(callCtx context.Context) error {
 		rCtx := driver.WithAccountRoute(callCtx, d.currentRoute())
 		q := url.Values{}
@@ -745,6 +867,7 @@ func (d *webSessionDriver) ResolveLink(ctx context.Context, relPath string, _ ht
 		req.Header.Set("User-Agent", baiduPCSStreamUA)
 		req.Header.Set("Cookie", ckHdr)
 		req.Header.Set("Accept", "application/json, */*")
+		req.Header.Set("Accept-Encoding", "identity")
 
 		resp, doErr := d.httpCli.Do(req)
 		if doErr != nil {
@@ -768,22 +891,41 @@ func (d *webSessionDriver) ResolveLink(ctx context.Context, relPath string, _ ht
 				if locatePayload.ErrorCode == 31045 || locatePayload.ErrorCode == 31029 {
 					return errs.WrapWithDetail(errs.ErrNeedRelogin, DriverName, "link", "pcs_auth_invalid", "百度网盘登录态已失效，请重新扫码", nil)
 				}
+				seen := make(map[string]struct{}, len(locatePayload.URLs)+1)
+				var httpsURLs, httpURLs []string
 				for _, u := range locatePayload.URLs {
-					if strings.HasPrefix(u.URL, "http://") || strings.HasPrefix(u.URL, "https://") {
-						resolvedURL = u.URL
-						break
+					rawU := strings.TrimSpace(u.URL)
+					if _, dup := seen[rawU]; dup {
+						continue
+					}
+					if strings.HasPrefix(rawU, "https://") {
+						seen[rawU] = struct{}{}
+						httpsURLs = append(httpsURLs, rawU)
+					} else if strings.HasPrefix(rawU, "http://") {
+						seen[rawU] = struct{}{}
+						httpURLs = append(httpURLs, rawU)
 					}
 				}
+				candidates = append(candidates, httpsURLs...)
+				candidates = append(candidates, httpURLs...)
 			}
 		}
 
-		// 回退到官方 PCS 直链 download 端点（依赖官方 User-Agent 与 BDUSS Cookie 由本机网关中继）。
-		if resolvedURL == "" {
-			dq := url.Values{}
-			dq.Set("method", "download")
-			dq.Set("app_id", baiduWebAppID)
-			dq.Set("path", cloudPath)
-			resolvedURL = d.pcsDownloadBaseURL + "/rest/2.0/pcs/file?" + dq.Encode()
+		// 追加官方 PCS 直链 download 端点作为最终兜底镜像（依赖官方 User-Agent 与 BDUSS Cookie 由本机网关中继）。
+		dq := url.Values{}
+		dq.Set("method", "download")
+		dq.Set("app_id", baiduWebAppID)
+		dq.Set("path", cloudPath)
+		fallbackURL := d.pcsDownloadBaseURL + "/rest/2.0/pcs/file?" + dq.Encode()
+		found := false
+		for _, c := range candidates {
+			if c == fallbackURL {
+				found = true
+				break
+			}
+		}
+		if !found {
+			candidates = append(candidates, fallbackURL)
 		}
 		return nil
 	})
@@ -791,61 +933,86 @@ func (d *webSessionDriver) ResolveLink(ctx context.Context, relPath string, _ ht
 		return nil, err
 	}
 
+	resolvedURL := candidates[0]
 	hdr := make(http.Header)
 	hdr.Set("User-Agent", baiduPCSStreamUA)
 	hdr.Set("Cookie", ckHdr)
 	hdr.Set("Referer", d.panBaseURL+"/")
+	hdr.Set("Accept-Encoding", "identity")
 
+	candsCopy := append([]string(nil), candidates...)
 	return &driver.ResolvedLink{
 		URL:           resolvedURL,
 		Header:        hdr,
 		Policy:        driver.LinkMustProxy,
 		ContentLength: ent.Size,
 		OpenRange: func(streamCtx context.Context, start, length int64) (io.ReadCloser, error) {
-			return d.openRange(streamCtx, resolvedURL, hdr, start, length)
+			return d.openRangeCandidates(streamCtx, candsCopy, hdr, start, length)
 		},
 	}, nil
 }
 
-func (d *webSessionDriver) openRange(ctx context.Context, targetURL string, hdr http.Header, start, length int64) (io.ReadCloser, error) {
-	streamCtx, cancel := context.WithCancel(driver.WithAccountRoute(ctx, d.currentRoute()))
-	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		cancel()
-		return nil, errs.Wrap(errs.ErrNetwork, DriverName, "range_read", err)
+func (d *webSessionDriver) openRangeCandidates(ctx context.Context, candidates []string, hdr http.Header, start, length int64) (io.ReadCloser, error) {
+	if len(candidates) == 0 {
+		return nil, errs.Wrap(errs.ErrNotFound, DriverName, "range_read", errors.New("no download candidate url"))
 	}
-	for k, vals := range hdr {
-		for _, v := range vals {
-			req.Header.Add(k, v)
+	cli := driver.NewRedirectHeaderPreservingClient(d.httpCli, ".baidu.com", ".baidupcs.com")
+	var lastErr error
+	for idx, targetURL := range candidates {
+		streamCtx, cancel := context.WithCancel(driver.WithAccountRoute(ctx, d.currentRoute()))
+		req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			cancel()
+			lastErr = errs.Wrap(errs.ErrNetwork, DriverName, "range_read", err)
+			continue
 		}
-	}
-	if start > 0 || length >= 0 {
-		if length > 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
-		} else if start > 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
+		for k, vals := range hdr {
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
 		}
-	}
-	resp, err := d.httpCli.Do(req)
-	if err != nil {
-		cancel()
-		return nil, errs.WrapWithDetail(errs.ErrNetwork, DriverName, "range_read", "stream_failed", d.redactMsg(err.Error()), err)
-	}
-	if resp.StatusCode >= 400 {
+		if req.Header.Get("Accept-Encoding") == "" {
+			req.Header.Set("Accept-Encoding", "identity")
+		}
+		if start > 0 || length >= 0 {
+			if length > 0 {
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
+			} else if start > 0 {
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
+			}
+		}
+		resp, err := cli.Do(req)
+		if err != nil {
+			cancel()
+			if ctx.Err() != nil {
+				return nil, errs.Wrap(errs.ErrCanceled, DriverName, "range_read", ctx.Err())
+			}
+			lastErr = errs.WrapWithDetail(errs.ErrNetwork, DriverName, "range_read", "stream_failed", d.redactMsg(err.Error()), err)
+			continue
+		}
+		if resp.StatusCode < 400 {
+			return guard.NewIdleTimeoutReadCloser(resp.Body, cancel, DriverName, d.idleTimeout), nil
+		}
+		code := resp.StatusCode
 		_ = resp.Body.Close()
 		cancel()
-		switch resp.StatusCode {
+
+		switch code {
 		case http.StatusNotFound:
-			return nil, errs.Wrap(errs.ErrNotFound, DriverName, "range_read", errors.New("upstream 404"))
+			lastErr = errs.Wrap(errs.ErrNotFound, DriverName, "range_read", errors.New("upstream 404"))
 		case http.StatusUnauthorized, http.StatusForbidden:
-			return nil, errs.Wrap(errs.ErrNeedRelogin, DriverName, "range_read", errors.New("upstream auth failed"))
+			lastErr = errs.Wrap(errs.ErrNeedRelogin, DriverName, "range_read", errors.New("upstream auth failed"))
 		case http.StatusTooManyRequests:
-			return nil, errs.Wrap(errs.ErrRateLimited, DriverName, "range_read", errors.New("upstream 429"))
+			lastErr = errs.Wrap(errs.ErrRateLimited, DriverName, "range_read", errors.New("upstream 429"))
 		default:
-			return nil, errs.Wrap(errs.ErrNetwork, DriverName, "range_read", fmt.Errorf("upstream HTTP %d", resp.StatusCode))
+			lastErr = errs.Wrap(errs.ErrNetwork, DriverName, "range_read", fmt.Errorf("upstream HTTP %d", code))
+		}
+		retryable := code == http.StatusForbidden || code == http.StatusNotFound || code == http.StatusTooManyRequests || code >= 500
+		if !retryable || idx == len(candidates)-1 {
+			return nil, lastErr
 		}
 	}
-	return guard.NewIdleTimeoutReadCloser(resp.Body, cancel, DriverName, d.idleTimeout), nil
+	return nil, lastErr
 }
 
 func (d *webSessionDriver) Put(ctx context.Context, dstDirPath, name string, r io.Reader, size int64, modTime time.Time) error {

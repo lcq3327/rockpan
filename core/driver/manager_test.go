@@ -161,3 +161,64 @@ func TestFakeDriverCRUDAndRangeRead(t *testing.T) {
 		t.Fatalf("Range 读取期望 456789，实际: %q", string(got))
 	}
 }
+
+func TestParseVideoPreviewVariantsAndRedirectHeaderPreservation(t *testing.T) {
+	// 1. 阿里云盘 live_transcoding_task_list 通用解析（按清晰度降序并过滤未完成任务）
+	aliRaw := map[string]any{
+		"video_preview_play_info": map[string]any{
+			"live_transcoding_task_list": []any{
+				map[string]any{"template_id": "SD", "status": "finished", "url": "https://cdn.alipan.com/sd.m3u8"},
+				map[string]any{"template_id": "FHD", "status": "finished", "url": "https://cdn.alipan.com/fhd.m3u8"},
+				map[string]any{"template_id": "QHD", "status": "running", "url": "https://cdn.alipan.com/qhd.m3u8"},
+				map[string]any{"template_id": "HD", "status": "finished", "url": "https://cdn.alipan.com/hd.m3u8"},
+			},
+		},
+	}
+	aliVars := driver.ParseVideoPreviewVariants(aliRaw)
+	if len(aliVars) != 3 || aliVars[0].Quality != "1080p" || aliVars[1].Quality != "720p" || aliVars[2].Quality != "540p" {
+		t.Fatalf("阿里云盘转码列表解析异常: %+v", aliVars)
+	}
+
+	// 2. 移动云盘 139Yun 通用字段解析
+	y139Raw := map[string]any{
+		"videoPreviewInfos": []any{
+			map[string]any{"definition": "720p", "playUrl": "https://yun.139.com/video/720.m3u8"},
+			map[string]any{"definition": "1080p", "playUrl": "https://yun.139.com/video/1080.m3u8"},
+		},
+	}
+	y139Vars := driver.ParseVideoPreviewVariants(y139Raw)
+	if len(y139Vars) != 2 || y139Vars[0].Quality != "1080p" || y139Vars[1].Format != "hls" {
+		t.Fatalf("139Yun 视频预览解析异常: %+v", y139Vars)
+	}
+
+	// 3. 跨域名重定向保留 User-Agent/Referer/Range/Accept-Encoding，Cookie/Authorization 遵循域边界
+	var gotUA, gotRange, gotAuth, gotCookie string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotRange = r.Header.Get("Range")
+		gotAuth = r.Header.Get("Authorization")
+		gotCookie = r.Header.Get("Cookie")
+		w.WriteHeader(http.StatusPartialContent)
+	}))
+	defer target.Close()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/cdn", http.StatusFound)
+	}))
+	defer origin.Close()
+
+	cli := driver.NewRedirectHeaderPreservingClient(origin.Client())
+	req, _ := http.NewRequest(http.MethodGet, origin.URL+"/start", nil)
+	req.Header.Set("User-Agent", "RockPan-Stream/1.0")
+	req.Header.Set("Range", "bytes=0-99")
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Cookie", "sid=abc")
+	resp, err := cli.Do(req)
+	if err != nil {
+		t.Fatalf("重定向请求失败: %v", err)
+	}
+	_ = resp.Body.Close()
+	if gotUA != "RockPan-Stream/1.0" || gotRange != "bytes=0-99" || gotAuth != "Bearer tok" || gotCookie != "sid=abc" {
+		t.Fatalf("同源/回环重定向头保留异常: ua=%q range=%q auth=%q cookie=%q", gotUA, gotRange, gotAuth, gotCookie)
+	}
+}

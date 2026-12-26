@@ -47,6 +47,13 @@ type StreamURLSigner interface {
 	SignStreamURL(vfsPath string, ttl time.Duration) string
 }
 
+// VideoStreamURLSigner 为支持云端 HLS 代理与本机 FFmpeg 按需封装/转码的可选网关扩展接口。
+type VideoStreamURLSigner interface {
+	SignHLSURL(vfsPath, quality string, ttl time.Duration) string
+	SignRemuxURL(vfsPath, mode string, ttl time.Duration) string
+	SetFFmpegPath(path string)
+}
+
 // Config 配置本机 UI 桥接与静态资源服务。
 type Config struct {
 	ListenAddr         string // 默认 "127.0.0.1:0"
@@ -238,6 +245,7 @@ func (s *Server) Start() error {
 		return err
 	}
 	s.ln = ln
+	s.syncExternalFFmpegPath()
 	s.startSearchIndexer()
 	go func() {
 		_ = s.httpSrv.Serve(ln)

@@ -2,11 +2,13 @@ package driver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	stdpath "path"
 	"sort"
 	"strconv"
@@ -514,6 +516,355 @@ type managedDriver struct {
 	objCache map[string]rockpanfacade.Obj
 }
 
+var (
+	_ VideoStreamProvider        = (*managedDriver)(nil)
+	_ VideoStreamSupportReporter = (*managedDriver)(nil)
+)
+
+func (d *managedDriver) SupportsVideoStreams() bool {
+	switch d.drvName {
+	case "BaiduNetdisk", "AliyundriveOpen", "Aliyundrive", "139Yun":
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *managedDriver) redirectCookieDomains() []string {
+	switch d.drvName {
+	case "BaiduNetdisk":
+		return []string{".baidu.com", ".baidupcs.com"}
+	default:
+		return nil
+	}
+}
+
+func (d *managedDriver) ListVideoStreams(ctx context.Context, relPath string) ([]VideoStreamVariant, error) {
+	cleanP := cleanRelPath(relPath)
+	if d.drvName == "BaiduNetdisk" {
+		return d.listBaiduOAuthVideoStreams(ctx, cleanP)
+	}
+	otherDrv, ok := d.raw.(rockpanfacade.Other)
+	if !ok {
+		return nil, nil
+	}
+	var out []VideoStreamVariant
+	err := d.runner.DoMeta(ctx, "video_streams", cleanP, func(callCtx context.Context) error {
+		rCtx := WithAccountRoute(callCtx, d.currentRoute())
+		obj, err := d.resolveObjUnlocked(rCtx, cleanP)
+		if err != nil {
+			return err
+		}
+		if obj.IsDir() {
+			return errs.Wrap(errs.ErrIsDir, d.drvName, "video_streams", nil)
+		}
+		res, oErr := otherDrv.Other(rCtx, rockpanfacade.OtherArgs{
+			Obj:    obj,
+			Method: "video_preview",
+		})
+		if oErr != nil {
+			return nil
+		}
+		out = ParseVideoPreviewVariants(res)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (d *managedDriver) listBaiduOAuthVideoStreams(ctx context.Context, cleanP string) ([]VideoStreamVariant, error) {
+	var (
+		accessToken string
+		rootFolder  string
+	)
+	err := d.runner.DoMeta(ctx, "video_streams", cleanP, func(callCtx context.Context) error {
+		rCtx := WithAccountRoute(callCtx, d.currentRoute())
+		obj, err := d.resolveObjUnlocked(rCtx, cleanP)
+		if err != nil {
+			return err
+		}
+		if obj.IsDir() {
+			return errs.Wrap(errs.ErrIsDir, d.drvName, "video_streams", nil)
+		}
+		var cfg struct {
+			AccessToken    string `json:"access_token"`
+			RootFolderPath string `json:"root_folder_path"`
+		}
+		if st := d.raw.GetStorage(); st != nil && strings.TrimSpace(st.Addition) != "" {
+			_ = json.Unmarshal([]byte(st.Addition), &cfg)
+		}
+		if cfg.AccessToken == "" {
+			if add := d.raw.GetAddition(); add != nil {
+				if rawBytes, mErr := json.Marshal(add); mErr == nil {
+					_ = json.Unmarshal(rawBytes, &cfg)
+				}
+			}
+		}
+		accessToken = strings.TrimSpace(cfg.AccessToken)
+		rootFolder = cleanRelPath(cfg.RootFolderPath)
+		return nil
+	})
+	if err != nil || accessToken == "" {
+		return nil, err
+	}
+	cloudPath := cleanP
+	if rootFolder != "/" {
+		cloudPath = stdpath.Join(rootFolder, strings.TrimPrefix(cleanP, "/"))
+	}
+	specs := []struct {
+		quality string
+		label   string
+		streamT string
+	}{
+		{quality: "1080p", label: "1080P", streamT: "M3U8_AUTO_1080"},
+		{quality: "720p", label: "720P", streamT: "M3U8_AUTO_720"},
+		{quality: "480p", label: "480P", streamT: "M3U8_AUTO_480"},
+	}
+	out := make([]VideoStreamVariant, 0, len(specs))
+	for _, sp := range specs {
+		streamType := sp.streamT
+		tok := accessToken
+		out = append(out, VideoStreamVariant{
+			Quality: sp.quality,
+			Label:   sp.label,
+			Format:  "hls",
+			LazyFetch: func(callCtx context.Context) (string, string, http.Header, error) {
+				return d.fetchBaiduOAuthM3U8(callCtx, cleanP, cloudPath, tok, streamType)
+			},
+		})
+	}
+	return out, nil
+}
+
+func (d *managedDriver) fetchBaiduOAuthM3U8(ctx context.Context, cleanP, cloudPath, accessToken, streamType string) (string, string, http.Header, error) {
+	var (
+		playlist string
+		baseURL  string
+		outHdr   http.Header
+	)
+	err := d.runner.DoMeta(ctx, "video_stream", cleanP, func(callCtx context.Context) error {
+		rCtx := WithAccountRoute(callCtx, d.currentRoute())
+		q := url.Values{}
+		q.Set("method", "streaming")
+		q.Set("access_token", accessToken)
+		q.Set("path", cloudPath)
+		q.Set("type", streamType)
+		reqURL := "https://pan.baidu.com/rest/2.0/xpan/file?" + q.Encode()
+		req, reqErr := http.NewRequestWithContext(rCtx, http.MethodGet, reqURL, nil)
+		if reqErr != nil {
+			return errs.Wrap(errs.ErrNetwork, d.drvName, "video_stream", reqErr)
+		}
+		req.Header.Set("User-Agent", "pan.baidu.com")
+		req.Header.Set("Accept-Encoding", "identity")
+		cli := NewRedirectHeaderPreservingClient(d.httpCli, ".baidu.com", ".baidupcs.com")
+		resp, doErr := cli.Do(req)
+		if doErr != nil {
+			return errs.Wrap(errs.ErrNetwork, d.drvName, "video_stream", doErr)
+		}
+		raw, rdErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		_ = resp.Body.Close()
+		if rdErr != nil {
+			return errs.Wrap(errs.ErrNetwork, d.drvName, "video_stream", rdErr)
+		}
+		if resp.StatusCode >= 400 {
+			return errs.Wrap(errs.ErrNotSupported, d.drvName, "video_stream", fmt.Errorf("HTTP %d", resp.StatusCode))
+		}
+		body := strings.TrimSpace(string(raw))
+		if !strings.HasPrefix(body, "#EXTM3U") {
+			return errs.WrapWithDetail(errs.ErrNotSupported, d.drvName, "video_stream", "invalid_m3u8", "百度开放平台未返回有效 M3U8", nil)
+		}
+		playlist = body
+		if resp.Request != nil && resp.Request.URL != nil {
+			baseURL = resp.Request.URL.String()
+		} else {
+			baseURL = reqURL
+		}
+		outHdr = make(http.Header)
+		outHdr.Set("User-Agent", "pan.baidu.com")
+		outHdr.Set("Accept-Encoding", "identity")
+		return nil
+	})
+	return playlist, baseURL, outHdr, err
+}
+
+// ParseVideoPreviewVariants 通用解析上游 OpenList Other("video_preview") 响应（覆盖阿里云盘、移动云盘等）。
+func ParseVideoPreviewVariants(raw any) []VideoStreamVariant {
+	if raw == nil {
+		return nil
+	}
+	var payload []byte
+	switch v := raw.(type) {
+	case []byte:
+		payload = v
+	case json.RawMessage:
+		payload = v
+	case string:
+		payload = []byte(v)
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil
+		}
+		payload = b
+	}
+	var decoded any
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		return nil
+	}
+
+	seen := make(map[string]struct{})
+	var out []VideoStreamVariant
+	addVariant := func(quality, label, rawURL string) {
+		u := strings.TrimSpace(rawURL)
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			return
+		}
+		if _, dup := seen[u]; dup {
+			return
+		}
+		seen[u] = struct{}{}
+		q := normalizeStreamQuality(quality)
+		if label == "" {
+			label = qualityDisplayLabel(q)
+		}
+		format := "hls"
+		lu := strings.ToLower(u)
+		if !strings.Contains(lu, "m3u8") && (strings.Contains(lu, ".mp4") && !strings.Contains(lu, "live_transcoding")) {
+			format = "mp4"
+		}
+		out = append(out, VideoStreamVariant{
+			Quality: q,
+			Label:   label,
+			Format:  format,
+			URL:     u,
+		})
+	}
+
+	var walk func(node any)
+	walk = func(node any) {
+		switch x := node.(type) {
+		case map[string]any:
+			if list, ok := x["live_transcoding_task_list"].([]any); ok {
+				for _, it := range list {
+					m, ok := it.(map[string]any)
+					if !ok {
+						continue
+					}
+					status, _ := m["status"].(string)
+					if status != "" && !strings.EqualFold(status, "finished") {
+						continue
+					}
+					tid, _ := m["template_id"].(string)
+					u, _ := m["url"].(string)
+					if u != "" {
+						addVariant(tid, "", u)
+					}
+				}
+			}
+			for _, key := range []string{"playUrl", "play_url", "m3u8", "hlsUrl", "hls_url", "videoUrl", "video_url", "url"} {
+				if s, ok := x[key].(string); ok && strings.TrimSpace(s) != "" {
+					q, _ := x["template_id"].(string)
+					if q == "" {
+						q, _ = x["quality"].(string)
+					}
+					if q == "" {
+						q, _ = x["definition"].(string)
+					}
+					if q == "" {
+						q, _ = x["resolution"].(string)
+					}
+					addVariant(q, "", s)
+				}
+			}
+			for _, key := range []string{"video_preview_play_info", "data", "videoPreviewInfos", "list", "items", "transcodingList", "streamList"} {
+				if child, ok := x[key]; ok {
+					walk(child)
+				}
+			}
+		case []any:
+			for _, it := range x {
+				walk(it)
+			}
+		}
+	}
+	walk(decoded)
+
+	sort.SliceStable(out, func(i, j int) bool {
+		return streamQualityRank(out[i].Quality) > streamQualityRank(out[j].Quality)
+	})
+	return out
+}
+
+func normalizeStreamQuality(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	switch s {
+	case "UHD", "4K", "2160", "2160P":
+		return "2160p"
+	case "QHD", "2K", "1440", "1440P":
+		return "1440p"
+	case "FHD", "1080", "1080P", "M3U8_AUTO_1080":
+		return "1080p"
+	case "HD", "720", "720P", "M3U8_AUTO_720":
+		return "720p"
+	case "SD", "540", "540P":
+		return "540p"
+	case "480", "480P", "M3U8_AUTO_480":
+		return "480p"
+	case "LD", "360", "360P":
+		return "360p"
+	case "":
+		return "auto"
+	default:
+		return strings.ToLower(s)
+	}
+}
+
+func qualityDisplayLabel(q string) string {
+	switch q {
+	case "2160p":
+		return "4K"
+	case "1440p":
+		return "2K"
+	case "1080p":
+		return "1080P"
+	case "720p":
+		return "720P"
+	case "540p":
+		return "540P"
+	case "480p":
+		return "480P"
+	case "360p":
+		return "360P"
+	default:
+		return "自动"
+	}
+}
+
+func streamQualityRank(q string) int {
+	switch q {
+	case "2160p":
+		return 2160
+	case "1440p":
+		return 1440
+	case "1080p":
+		return 1080
+	case "720p":
+		return 720
+	case "540p":
+		return 540
+	case "480p":
+		return 480
+	case "360p":
+		return 360
+	case "auto":
+		return 100
+	default:
+		return 1
+	}
+}
+
 func (d *managedDriver) currentRoute() AccountRoute {
 	d.routeMu.RLock()
 	r := d.route
@@ -657,6 +1008,9 @@ func (d *managedDriver) openLinkRange(ctx context.Context, lk *rockpanfacade.Lin
 			req.Header.Add(k, v)
 		}
 	}
+	if req.Header.Get("Accept-Encoding") == "" {
+		req.Header.Set("Accept-Encoding", "identity")
+	}
 	if start > 0 || length >= 0 {
 		if length > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
@@ -665,7 +1019,8 @@ func (d *managedDriver) openLinkRange(ctx context.Context, lk *rockpanfacade.Lin
 		}
 	}
 
-	resp, err := d.httpCli.Do(req)
+	cli := NewRedirectHeaderPreservingClient(d.httpCli, d.redirectCookieDomains()...)
+	resp, err := cli.Do(req)
 	if err != nil {
 		cancel()
 		return nil, mapDriverErr(d.drvName, "range_read", d.spec, err)

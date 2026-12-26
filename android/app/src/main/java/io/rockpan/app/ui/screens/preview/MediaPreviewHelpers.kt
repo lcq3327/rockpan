@@ -1,5 +1,8 @@
 package io.rockpan.app.ui.screens.preview
 
+import io.rockpan.app.data.model.DriveStreamUrlResponseDto
+import io.rockpan.app.data.model.VideoQualityOptionDto
+
 /**
  * 纯原生媒体预览分类（与 Go 核心 classifyPreviewFile 规则对齐，严禁脚本型格式内联渲染）。
  */
@@ -132,4 +135,52 @@ fun normalizedResumePositionSec(positionSec: Double, durationSec: Double): Doubl
     }
     if (positionSec / durationSec >= 0.96) return 0.0
     return positionSec.coerceAtLeast(0.0)
+}
+
+fun isHlsStream(url: String, type: String = ""): Boolean {
+    if (type.equals("hls", ignoreCase = true)) return true
+    val lower = url.lowercase()
+    return lower.contains(".m3u8") || lower.contains("/s-hls/") || lower.contains("/s-remux/")
+}
+
+fun normalizedVideoQualities(stream: DriveStreamUrlResponseDto): List<VideoQualityOptionDto> {
+    if (stream.qualities.isNotEmpty()) {
+        return stream.qualities.filter { it.url.isNotBlank() }
+    }
+    val fallbackUrl = stream.proxyStreamUrl.ifBlank { stream.streamUrl }
+    if (fallbackUrl.isBlank()) return emptyList()
+    return listOf(
+        VideoQualityOptionDto(
+            id = "original",
+            label = "原画",
+            url = fallbackUrl,
+            type = if (isHlsStream(fallbackUrl)) "hls" else "native",
+            isDefault = true
+        )
+    )
+}
+
+fun pickInitialVideoQuality(stream: DriveStreamUrlResponseDto): VideoQualityOptionDto? {
+    val list = normalizedVideoQualities(stream)
+    if (list.isEmpty()) return null
+    return list.firstOrNull { it.isDefault }
+        ?: list.firstOrNull { it.id == "original" }
+        ?: list.first()
+}
+
+fun pickFallbackVideoQuality(
+    qualities: List<VideoQualityOptionDto>,
+    currentId: String,
+    attemptedIds: Set<String>
+): VideoQualityOptionDto? {
+    val priority = listOf("original", "auto", "1080p", "720p", "480p", "remux", "remux_h264")
+    val ordered = buildList {
+        priority.forEach { pid ->
+            qualities.firstOrNull { it.id == pid }?.let(::add)
+        }
+        qualities.forEach { q ->
+            if (none { it.id == q.id }) add(q)
+        }
+    }
+    return ordered.firstOrNull { it.id != currentId && it.id !in attemptedIds }
 }

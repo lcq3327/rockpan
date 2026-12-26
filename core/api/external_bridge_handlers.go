@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/gw"
 	"github.com/lcq3327/rockpan/core/share"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
@@ -43,6 +44,7 @@ type externalBridgeEnvelope struct {
 	RPCEndpoint     string `json:"rpc_endpoint"`
 	DefaultDir      string `json:"default_dir,omitempty"`
 	PlayerPath      string `json:"player_path,omitempty"`
+	FFmpegPath      string `json:"ffmpeg_path,omitempty"`
 	SecretCipherB64 string `json:"secret_cipher_b64,omitempty"`
 	SecretNonceB64  string `json:"secret_nonce_b64,omitempty"`
 	UpdatedAt       int64  `json:"updated_at,omitempty"`
@@ -68,6 +70,8 @@ type ExternalBridgeSettingsDTO struct {
 	HasRPCSecret    bool                `json:"has_rpc_secret"`
 	DefaultDir      string              `json:"default_dir"`
 	PlayerPath      string              `json:"player_path"`
+	FFmpegPath      string              `json:"ffmpeg_path"`
+	DetectedFFmpeg  string              `json:"detected_ffmpeg"`
 	DetectedPlayers []DetectedPlayer    `json:"detected_players"`
 	Presets         []ExternalRPCPreset `json:"presets"`
 	OS              string              `json:"os"`
@@ -139,10 +143,44 @@ func (s *Server) toExternalSettingsDTO(env externalBridgeEnvelope) ExternalBridg
 		HasRPCSecret:    env.SecretCipherB64 != "" && env.SecretNonceB64 != "",
 		DefaultDir:      env.DefaultDir,
 		PlayerPath:      env.PlayerPath,
+		FFmpegPath:      env.FFmpegPath,
+		DetectedFFmpeg:  gw.DetectFFmpeg(env.FFmpegPath),
 		DetectedPlayers: players,
 		Presets:         defaultExternalPresets(),
 		OS:              runtime.GOOS,
 	}
+}
+
+func (s *Server) syncExternalFFmpegPath() {
+	if s == nil || s.cfg.Store == nil {
+		return
+	}
+	vSigner, ok := s.cfg.StreamSigner.(VideoStreamURLSigner)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if env, err := s.loadExternalBridgeEnvelope(ctx); err == nil {
+		vSigner.SetFFmpegPath(env.FFmpegPath)
+	}
+}
+
+func (s *Server) currentFFmpegPath() string {
+	if s == nil {
+		return ""
+	}
+	if s.cfg.Gateway != nil {
+		return s.cfg.Gateway.FFmpegPath()
+	}
+	if s.cfg.Store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if env, err := s.loadExternalBridgeEnvelope(ctx); err == nil {
+			return env.FFmpegPath
+		}
+	}
+	return ""
 }
 
 func validateRPCEndpoint(raw string) (string, error) {
@@ -210,6 +248,7 @@ func (s *Server) handleSaveExternalSettings(w http.ResponseWriter, r *http.Reque
 		ClearRPCSecret bool   `json:"clear_rpc_secret"`
 		DefaultDir     string `json:"default_dir"`
 		PlayerPath     string `json:"player_path"`
+		FFmpegPath     string `json:"ffmpeg_path"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "参数格式非法")
@@ -226,6 +265,11 @@ func (s *Server) handleSaveExternalSettings(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	ffmpegPath, err := validateOptionalPlayerPath(req.FFmpegPath)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, strings.ReplaceAll(err.Error(), "播放器", "FFmpeg "))
+		return
+	}
 
 	prev, err := s.loadExternalBridgeEnvelope(ctx)
 	if err != nil {
@@ -237,6 +281,7 @@ func (s *Server) handleSaveExternalSettings(w http.ResponseWriter, r *http.Reque
 		RPCEndpoint: ep,
 		DefaultDir:  strings.TrimSpace(req.DefaultDir),
 		PlayerPath:  playerPath,
+		FFmpegPath:  ffmpegPath,
 		UpdatedAt:   time.Now().Unix(),
 	}
 
@@ -271,6 +316,9 @@ func (s *Server) handleSaveExternalSettings(w http.ResponseWriter, r *http.Reque
 	if err := s.cfg.Store.SetPref(ctx, prefExternalBridgeSettings, string(rawJSON)); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if vSigner, ok := s.cfg.StreamSigner.(VideoStreamURLSigner); ok {
+		vSigner.SetFFmpegPath(next.FFmpegPath)
 	}
 
 	s.RecordAuditEvent("", "external", "save_settings", "/", 0, nil, ep)

@@ -56,6 +56,8 @@ const extHasSecret = ref(false)
 const extClearSecret = ref(false)
 const extDefaultDir = ref('')
 const extPlayerPath = ref('')
+const extFFmpegPath = ref('')
+const extDetectedFFmpeg = ref('')
 const extDetectedPlayers = ref<DetectedPlayerItem[]>([])
 const extPresets = ref<ExternalRPCPresetItem[]>([
   { id: 'motrix', label: 'Motrix 默认 (16800)', rpc_endpoint: 'http://127.0.0.1:16800/jsonrpc' },
@@ -113,6 +115,8 @@ async function loadExternalBridgeSettings() {
     extHasSecret.value = res.has_rpc_secret
     extDefaultDir.value = res.default_dir || ''
     extPlayerPath.value = res.player_path || ''
+    extFFmpegPath.value = res.ffmpeg_path || ''
+    extDetectedFFmpeg.value = res.detected_ffmpeg || ''
     extDetectedPlayers.value = res.detected_players || []
     if (res.presets && res.presets.length > 0) {
       extPresets.value = res.presets
@@ -211,7 +215,8 @@ async function handleSaveExternalBridge() {
       rpc_secret: extSecret.value.trim() || undefined,
       clear_rpc_secret: extClearSecret.value,
       default_dir: extDefaultDir.value.trim(),
-      player_path: extPlayerPath.value.trim()
+      player_path: extPlayerPath.value.trim(),
+      ffmpeg_path: extFFmpegPath.value.trim()
     })
     extEndpoint.value = res.rpc_endpoint
     extHasSecret.value = res.has_rpc_secret
@@ -219,6 +224,8 @@ async function handleSaveExternalBridge() {
     extClearSecret.value = false
     extDefaultDir.value = res.default_dir
     extPlayerPath.value = res.player_path
+    extFFmpegPath.value = res.ffmpeg_path || ''
+    extDetectedFFmpeg.value = res.detected_ffmpeg || ''
     extDetectedPlayers.value = res.detected_players || []
     emit('notify', 'success', '外部下载器与播放器配置已保存（密钥已加密入保险箱）')
   } catch (err) {
@@ -588,6 +595,26 @@ onMounted(() => {
             placeholder="留空自动探测本机 PotPlayer / VLC / MPV"
           />
         </div>
+      </div>
+
+      <div v-if="extOS !== 'android'" class="rp-pair-panel__field">
+        <label class="rp-label" for="ext-ffmpeg-path">
+          FFmpeg 可执行文件路径（可选）
+          <span v-if="extDetectedFFmpeg" class="rp-secret-badge">已检测到可用 FFmpeg</span>
+        </label>
+        <input
+          id="ext-ffmpeg-path"
+          v-model="extFFmpegPath"
+          class="rp-input rp-input--mono"
+          placeholder="留空自动探测 PATH / WinGet / Program Files 中的 ffmpeg（用于 MKV/AVI 兼容封装）"
+        />
+        <span class="rp-hint" :style="{ fontSize: 'var(--text-caption)', color: 'var(--color-label-secondary)' }">
+          {{
+            extDetectedFFmpeg
+              ? `当前生效：${extDetectedFFmpeg}`
+              : '未检测到 FFmpeg：内置播放器仍支持直链与云端转码流，安装 FFmpeg 后可自动封装 MKV/AVI/AC3 等格式'
+          }}
+        </span>
       </div>
 
       <div v-if="extOS !== 'android' && extDetectedPlayers.length > 0" class="rp-ext-presets">

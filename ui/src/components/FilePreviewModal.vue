@@ -50,6 +50,7 @@ import {
 } from '../utils/mediaPrefs'
 import { renderSafeMarkdown } from '../utils/safeMarkdown'
 import ArchiveExtractSheet from './ArchiveExtractSheet.vue'
+import ArtVideoPlayer from './ArtVideoPlayer.vue'
 import {
   Archive as RpArxIcon,
   ArrowLeft as RpArxBackIcon,
@@ -178,6 +179,7 @@ const mediaVolume = ref(readCachedMediaPrefs().volume)
 const autoPlayNext = ref(readCachedMediaPrefs().auto_play_next)
 const preferredSubLang = ref(readCachedMediaPrefs().subtitle_lang)
 const mediaElRef = ref<HTMLMediaElement | null>(null)
+const artPlayerRef = ref<InstanceType<typeof ArtVideoPlayer> | null>(null)
 const subTracks = ref<DriveSubtitleTrackDTO[]>([])
 const activeSubPath = ref('')
 const activeSubUrl = ref('')
@@ -813,11 +815,20 @@ function handleImageWheel(event: WheelEvent) {
   adjustImageZoom(step)
 }
 
+function getActiveMediaEl(): HTMLMediaElement | null {
+  if (mediaKindLabel.value === 'video') {
+    return artPlayerRef.value?.getVideoEl() ?? null
+  }
+  return mediaElRef.value
+}
+
 function setMediaPlaybackRate(rate: number) {
   playbackRate.value = rate
-  if (mediaElRef.value) {
-    mediaElRef.value.playbackRate = rate
+  const el = getActiveMediaEl()
+  if (el) {
+    el.playbackRate = rate
   }
+  artPlayerRef.value?.setPlaybackRate(rate)
   void saveMediaPrefs({ playback_rate: rate })
 }
 
@@ -831,7 +842,7 @@ function toggleAutoPlayNext() {
 
 function handleMediaVolumeChange() {
   if (applyingInitialMediaPrefs) return
-  const el = mediaElRef.value
+  const el = getActiveMediaEl()
   if (!el || !Number.isFinite(el.volume)) return
   const nextVol = Math.round(el.volume * 1000) / 1000
   if (Math.abs(nextVol - mediaVolume.value) < 0.005) return
@@ -846,14 +857,10 @@ function handleMediaVolumeChange() {
 }
 
 async function togglePictureInPicture() {
-  const el = mediaElRef.value
-  if (!el || mediaKindLabel.value !== 'video') return
-  const vid = el as HTMLVideoElement
+  if (mediaKindLabel.value !== 'video') return
   try {
-    if (typeof document !== 'undefined' && document.pictureInPictureElement === vid) {
-      await document.exitPictureInPicture()
-    } else if (typeof vid.requestPictureInPicture === 'function') {
-      await vid.requestPictureInPicture()
+    if (artPlayerRef.value) {
+      await artPlayerRef.value.togglePiP()
     } else {
       emit('notify', 'error', '当前运行环境不支持画中画模式')
     }
@@ -935,7 +942,7 @@ async function selectSubtitleTrack(subPath: string, seqSnap = loadSeq, persistPr
 }
 
 function handleMediaLoadedMetadata() {
-  const el = mediaElRef.value
+  const el = getActiveMediaEl()
   if (!el) return
   applyingInitialMediaPrefs = true
   el.playbackRate = playbackRate.value
@@ -962,7 +969,7 @@ function handleMediaTimeUpdate() {
 }
 
 function handleMediaEnded() {
-  const el = mediaElRef.value
+  const el = getActiveMediaEl()
   const ent = currentEntry.value
   if (!el || !props.driveId || !ent || !streamInfo.value) return
   const dur = Number.isFinite(el.duration) ? el.duration : el.currentTime
@@ -993,7 +1000,7 @@ function handleMediaEnded() {
 }
 
 function restartMediaFromZero() {
-  const el = mediaElRef.value
+  const el = getActiveMediaEl()
   const ent = currentEntry.value
   cancelAutoPlayCountdown()
   resumedNotice.value = false
@@ -1015,7 +1022,7 @@ function restartMediaFromZero() {
 }
 
 async function flushMediaProgress(force: boolean) {
-  const el = mediaElRef.value
+  const el = getActiveMediaEl()
   const drvId = props.driveId
   const entPath = currentEntry.value?.path
   if (previewKind.value !== 'media' || !streamInfo.value || !el || !drvId || !entPath) {
@@ -1045,9 +1052,15 @@ async function flushMediaProgress(force: boolean) {
   }
 }
 
-function onMediaPlaybackError() {
+function onMediaPlaybackError(customMsg?: string) {
   mediaPlayError.value =
-    '当前内置播放器不支持此文件封装或编码，可点击下方「使用系统播放器播放」或「边下边播」继续观看。'
+    customMsg ||
+    '当前内置播放器不支持此文件封装或编码，可点击下方「系统播放器」或「边下边播」继续观看。'
+}
+
+function onPlayerAutoFallback(info: { fromId: string; toId: string; label: string }) {
+  mediaPlayError.value = ''
+  emit('notify', 'info', `播放通道不可用，已自动切换至「${info.label}」`)
 }
 
 function enterEditMode() {
@@ -1312,15 +1325,16 @@ function handleKeydown(event: KeyboardEvent) {
       return
     }
   }
-  if (event.key === ' ' && previewKind.value === 'media' && mediaElRef.value) {
+  const activeMedia = getActiveMediaEl()
+  if (event.key === ' ' && previewKind.value === 'media' && activeMedia) {
     if (activeTag === 'button' || activeTag === 'a') return
     event.preventDefault()
-    if (mediaElRef.value.paused) {
-      void mediaElRef.value.play().catch(() => {
+    if (activeMedia.paused) {
+      void activeMedia.play().catch(() => {
         onMediaPlaybackError()
       })
     } else {
-      mediaElRef.value.pause()
+      activeMedia.pause()
     }
     return
   }
@@ -1783,7 +1797,13 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-else-if="previewKind === 'media' && streamInfo" class="rp-preview__media-wrap">
-            <template v-if="streamInfo.inline_supported || forceInlineMedia">
+            <template
+              v-if="
+                streamInfo.inline_supported ||
+                forceInlineMedia ||
+                (mediaKindLabel === 'video' && (streamInfo.qualities?.length ?? 0) > 0)
+              "
+            >
               <div v-if="resumedNotice" class="rp-preview__resume-bar" role="status">
                 <span class="rp-tabular">已从上次播放位置 {{ formatTimeSec(appliedResumeSec) }} 续播</span>
                 <button
@@ -1832,7 +1852,7 @@ onBeforeUnmount(() => {
                 </div>
                 <audio
                   ref="mediaElRef"
-                  :src="streamInfo.stream_url"
+                  :src="streamInfo.proxy_stream_url || streamInfo.stream_url"
                   controls
                   preload="metadata"
                   class="rp-preview__audio"
@@ -1842,38 +1862,31 @@ onBeforeUnmount(() => {
                   @volumechange="handleMediaVolumeChange"
                   @pause="flushMediaProgress(true)"
                   @ended="handleMediaEnded"
-                  @error="onMediaPlaybackError"
+                  @error="onMediaPlaybackError()"
                 />
               </div>
 
               <div v-else class="rp-preview__video-stage">
-                <video
-                  ref="mediaElRef"
-                  :src="streamInfo.stream_url"
-                  controls
-                  playsinline
-                  preload="metadata"
-                  class="rp-preview__video"
-                  :aria-label="`内置视频播放器: ${currentEntry.name}`"
+                <ArtVideoPlayer
+                  ref="artPlayerRef"
+                  :file-name="currentEntry.name"
+                  :mime-type="streamInfo.mime_type"
+                  :stream-url="streamInfo.proxy_stream_url || streamInfo.stream_url"
+                  :qualities="streamInfo.qualities"
+                  :playback-rate="playbackRate"
+                  :volume="mediaVolume"
+                  :subtitle-url="activeSubUrl"
+                  :subtitle-label="activeSubLabel || '外挂字幕'"
+                  :subtitle-lang="activeSubLang || 'zh'"
                   @loadedmetadata="handleMediaLoadedMetadata"
                   @timeupdate="handleMediaTimeUpdate"
                   @volumechange="handleMediaVolumeChange"
-                  @enterpictureinpicture="isInPiP = true"
-                  @leavepictureinpicture="isInPiP = false"
+                  @pip-change="isInPiP = $event"
                   @pause="flushMediaProgress(true)"
                   @ended="handleMediaEnded"
                   @error="onMediaPlaybackError"
-                >
-                  <track
-                    v-if="activeSubUrl"
-                    :key="activeSubPath"
-                    kind="subtitles"
-                    :src="activeSubUrl"
-                    :label="activeSubLabel || '外挂字幕'"
-                    :srclang="activeSubLang || 'zh'"
-                    default
-                  />
-                </video>
+                  @fallback="onPlayerAutoFallback"
+                />
               </div>
 
               <div class="rp-preview__media-toolbar">

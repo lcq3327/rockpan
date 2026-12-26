@@ -18,6 +18,13 @@ export default defineConfig({
           if (normalized.includes('/node_modules/vue/') || normalized.includes('/node_modules/@vue/')) {
             return 'vendor-vue'
           }
+          if (
+            normalized.includes('/node_modules/artplayer/') ||
+            normalized.includes('/node_modules/hls.js/') ||
+            normalized.includes('/node_modules/mpegts.js/')
+          ) {
+            return 'vendor-player'
+          }
           return undefined
         }
       }

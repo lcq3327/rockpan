@@ -3,8 +3,11 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,6 +66,120 @@ type FSDriver interface {
 	Put(ctx context.Context, dstDirPath, name string, r io.Reader, size int64, modTime time.Time) error
 	Quota(ctx context.Context) (QuotaInfo, error)
 	Close(ctx context.Context) error
+}
+
+// VideoStreamVariant 描述单个云端视频转码/HLS 清晰度变体，支持预取或延迟拉取 M3U8 播放列表。
+type VideoStreamVariant struct {
+	Quality   string
+	Label     string
+	Format    string // "hls" | "mp4"
+	URL       string
+	Header    http.Header
+	Playlist  string
+	BaseURL   string
+	LazyFetch func(ctx context.Context) (playlist string, baseURL string, hdr http.Header, err error)
+}
+
+// VideoStreamProvider 为支持云端 HLS/多清晰度视频转码流的驱动可选扩展接口。
+type VideoStreamProvider interface {
+	ListVideoStreams(ctx context.Context, relPath string) ([]VideoStreamVariant, error)
+}
+
+// VideoStreamSupportReporter 允许驱动零网络成本声明自身是否具备云端转码流能力。
+type VideoStreamSupportReporter interface {
+	SupportsVideoStreams() bool
+}
+
+// NewRedirectHeaderPreservingClient 构造在跨域名 302 重定向时保留关键流媒体请求头的 HTTP 客户端副本。
+// 始终保留 User-Agent/Referer/Range/Accept-Encoding/Accept；Authorization 仅限同源、同主域或回环保留；
+// Cookie 仅限同源、同主域、回环或显式允许的 cookieDomains 后缀保留。
+func NewRedirectHeaderPreservingClient(base *http.Client, cookieDomains ...string) *http.Client {
+	var cli http.Client
+	if base != nil {
+		cli = *base
+	}
+	origCheck := cli.CheckRedirect
+	cli.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if origCheck != nil {
+			if err := origCheck(req, via); err != nil {
+				return err
+			}
+		}
+		if len(via) == 0 {
+			return nil
+		}
+		initial := via[0]
+		for _, hdrName := range []string{"User-Agent", "Referer", "Range", "Accept-Encoding", "Accept"} {
+			if req.Header.Get(hdrName) == "" {
+				if val := initial.Header.Get(hdrName); val != "" {
+					req.Header.Set(hdrName, val)
+				}
+			}
+		}
+		reqHost := strings.ToLower(req.URL.Hostname())
+		initHost := strings.ToLower(initial.URL.Hostname())
+		sameOrParent := sameHostOrParentDomain(reqHost, initHost)
+		if req.Header.Get("Authorization") == "" && sameOrParent {
+			if val := initial.Header.Get("Authorization"); val != "" {
+				req.Header.Set("Authorization", val)
+			}
+		}
+		if req.Header.Get("Cookie") == "" && (sameOrParent || matchesDomainSuffix(reqHost, cookieDomains)) {
+			if val := initial.Header.Get("Cookie"); val != "" {
+				req.Header.Set("Cookie", val)
+			}
+		}
+		return nil
+	}
+	return &cli
+}
+
+func sameHostOrParentDomain(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if isLoopbackHostName(a) && isLoopbackHostName(b) {
+		return true
+	}
+	if net.ParseIP(a) != nil || net.ParseIP(b) != nil {
+		return false
+	}
+	ap := strings.Split(a, ".")
+	bp := strings.Split(b, ".")
+	if len(ap) < 2 || len(bp) < 2 {
+		return false
+	}
+	return ap[len(ap)-1] == bp[len(bp)-1] && ap[len(ap)-2] == bp[len(bp)-2]
+}
+
+func isLoopbackHostName(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func matchesDomainSuffix(host string, domains []string) bool {
+	if host == "" {
+		return false
+	}
+	for _, raw := range domains {
+		bare := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), ".")
+		if bare == "" {
+			continue
+		}
+		if host == bare || strings.HasSuffix(host, "."+bare) {
+			return true
+		}
+	}
+	return false
 }
 
 // Searcher 为支持云盘原生关键词检索的驱动可选扩展接口（S7-04 跨盘聚合搜索优先调用；未实现时自动降级本地索引/缓存）。

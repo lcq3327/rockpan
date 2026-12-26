@@ -40,8 +40,10 @@ import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.AspectRatio
+import androidx.compose.material.icons.outlined.Audiotrack
 import androidx.compose.material.icons.outlined.BrightnessHigh
 import androidx.compose.material.icons.outlined.Forward10
+import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material.icons.outlined.Replay10
@@ -92,8 +94,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -103,6 +108,7 @@ import io.rockpan.app.data.api.RockPanApiException
 import io.rockpan.app.data.model.DriveFileEntryDto
 import io.rockpan.app.data.model.DriveSubtitleTrackDto
 import io.rockpan.app.data.model.MediaPrefsDto
+import io.rockpan.app.data.model.VideoQualityOptionDto
 import io.rockpan.app.data.transfer.AndroidFileBridge
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.utils.formatMiddleEllipsis
@@ -159,8 +165,16 @@ fun VideoPlayerScreen(
     var isLoadingStream by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var streamUrl by remember { mutableStateOf("") }
+    var availableQualities by remember { mutableStateOf<List<VideoQualityOptionDto>>(emptyList()) }
+    var activeQuality by remember { mutableStateOf<VideoQualityOptionDto?>(null) }
+    var attemptedQualityIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var streamAttemptSeq by remember { mutableIntStateOf(0) }
+    var streamReadyForAttempt by remember { mutableStateOf(false) }
+    var embeddedAudioTracks by remember { mutableStateOf<List<EmbeddedTrackItem>>(emptyList()) }
+    var embeddedTextTracks by remember { mutableStateOf<List<EmbeddedTrackItem>>(emptyList()) }
     var subtitles by remember { mutableStateOf<List<DriveSubtitleTrackDto>>(emptyList()) }
     var selectedSubtitle by remember { mutableStateOf<DriveSubtitleTrackDto?>(null) }
+    var selectedEmbeddedSubKey by remember { mutableStateOf<String?>(null) }
     var mediaPrefs by remember { mutableStateOf(MediaPrefsDto()) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
 
@@ -173,6 +187,8 @@ fun VideoPlayerScreen(
 
     var controlsVisible by remember { mutableStateOf(true) }
     var showSpeedMenu by remember { mutableStateOf(false) }
+    var showQualityMenu by remember { mutableStateOf(false) }
+    var showAudioTrackMenu by remember { mutableStateOf(false) }
     var showSubtitleMenu by remember { mutableStateOf(false) }
     var zoomCrop by remember { mutableStateOf(false) }
     var isLandscape by remember { mutableStateOf(false) }
@@ -191,11 +207,14 @@ fun VideoPlayerScreen(
 
     val exoPlayer = remember(context, apiClient) {
         val dataSourceFactory = OkHttpDataSource.Factory(apiClient.streamingHttpClient)
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setEnableDecoderFallback(true)
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
-        ExoPlayer.Builder(context)
+        ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
@@ -213,10 +232,18 @@ fun VideoPlayerScreen(
         }
     }
 
-    fun buildMediaItem(url: String, entry: DriveFileEntryDto, subTrack: DriveSubtitleTrackDto?): MediaItem {
+    fun buildMediaItem(
+        url: String,
+        entry: DriveFileEntryDto,
+        subTrack: DriveSubtitleTrackDto?,
+        streamType: String = ""
+    ): MediaItem {
         val builder = MediaItem.Builder()
             .setMediaId("$driveId:${entry.path}")
             .setUri(Uri.parse(url))
+        if (isHlsStream(url, streamType)) {
+            builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
         if (subTrack != null) {
             val subUrl = apiClient.buildSubtitleUrl(driveId, subTrack.path)
             val subCfg = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUrl))
@@ -234,6 +261,33 @@ fun VideoPlayerScreen(
         hudIcon = kind
         hudLabel = label
         hudProgress = progress
+    }
+
+    fun trySwitchToFallback(reasonFallbackMsg: String): Boolean {
+        val cur = activeQuality ?: return false
+        val nextAttempted = attemptedQualityIds + cur.id
+        attemptedQualityIds = nextAttempted
+        val nextOpt = pickFallbackVideoQuality(availableQualities, cur.id, nextAttempted)
+            ?: return false
+        if (!AndroidFileBridge.isLoopbackHttpUrl(nextOpt.url)) {
+            return false
+        }
+        val resumeMs = exoPlayer.currentPosition.coerceAtLeast(positionMs)
+        activeQuality = nextOpt
+        streamUrl = nextOpt.url
+        errorMessage = null
+        isBuffering = true
+        streamReadyForAttempt = false
+        streamAttemptSeq += 1
+        exoPlayer.setMediaItem(buildMediaItem(nextOpt.url, currentEntry, selectedSubtitle, nextOpt.type), resumeMs)
+        exoPlayer.setPlaybackSpeed(playbackSpeed)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+        showTransientHud(GestureHudKind.SEEK, "已自动切换至「${nextOpt.label}」")
+        if (reasonFallbackMsg.isNotBlank()) {
+            // keep HUD non-blocking
+        }
+        return true
     }
 
     LaunchedEffect(hudLabel) {
@@ -257,6 +311,9 @@ fun VideoPlayerScreen(
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) {
+                    streamReadyForAttempt = true
+                }
                 val dur = exoPlayer.duration
                 if (dur > 0L) durationMs = dur
                 if (playbackState == Player.STATE_ENDED &&
@@ -268,9 +325,52 @@ fun VideoPlayerScreen(
                 }
             }
 
+            override fun onTracksChanged(tracks: Tracks) {
+                val audioList = mutableListOf<EmbeddedTrackItem>()
+                val textList = mutableListOf<EmbeddedTrackItem>()
+                tracks.groups.forEachIndexed { gIdx, group ->
+                    when (group.type) {
+                        C.TRACK_TYPE_AUDIO -> {
+                            for (tIdx in 0 until group.length) {
+                                val fmt = group.getTrackFormat(tIdx)
+                                val lang = fmt.language.orEmpty()
+                                val label = buildEmbeddedTrackLabel(fmt.label, lang, audioList.size + 1, "音轨")
+                                audioList += EmbeddedTrackItem(
+                                    key = "a:$gIdx:$tIdx",
+                                    group = group,
+                                    trackIndex = tIdx,
+                                    label = label,
+                                    selected = group.isTrackSelected(tIdx)
+                                )
+                            }
+                        }
+
+                        C.TRACK_TYPE_TEXT -> {
+                            for (tIdx in 0 until group.length) {
+                                val fmt = group.getTrackFormat(tIdx)
+                                val lang = fmt.language.orEmpty()
+                                val label = buildEmbeddedTrackLabel(fmt.label, lang, textList.size + 1, "内封字幕")
+                                textList += EmbeddedTrackItem(
+                                    key = "t:$gIdx:$tIdx",
+                                    group = group,
+                                    trackIndex = tIdx,
+                                    label = label,
+                                    selected = group.isTrackSelected(tIdx)
+                                )
+                            }
+                        }
+                    }
+                }
+                embeddedAudioTracks = audioList
+                embeddedTextTracks = textList
+            }
+
             override fun onPlayerError(error: PlaybackException) {
-                errorMessage = error.localizedMessage ?: "视频解码或播放失败，可尝试外部播放器"
-                isBuffering = false
+                val rawMsg = error.localizedMessage ?: "视频解码或播放失败，可尝试外部播放器"
+                if (!trySwitchToFallback(rawMsg)) {
+                    errorMessage = rawMsg
+                    isBuffering = false
+                }
             }
         }
         exoPlayer.addListener(listener)
@@ -304,8 +404,15 @@ fun VideoPlayerScreen(
         isLoadingStream = true
         errorMessage = null
         streamUrl = ""
+        availableQualities = emptyList()
+        activeQuality = null
+        attemptedQualityIds = emptySet()
+        streamReadyForAttempt = false
+        embeddedAudioTracks = emptyList()
+        embeddedTextTracks = emptyList()
         subtitles = emptyList()
         selectedSubtitle = null
+        selectedEmbeddedSubKey = null
         positionMs = 0L
         durationMs = 0L
         isBuffering = true
@@ -332,11 +439,16 @@ fun VideoPlayerScreen(
                 )
             }
 
-            if (!AndroidFileBridge.isLoopbackHttpUrl(loaded.stream.streamUrl)) {
-                throw IllegalArgumentException("已拦截非本机安全视频流地址")
-            }
+            val qualities = normalizedVideoQualities(loaded.stream)
+                .filter { AndroidFileBridge.isLoopbackHttpUrl(it.url) }
+            val initialOpt = pickInitialVideoQuality(loaded.stream)
+                ?.takeIf { AndroidFileBridge.isLoopbackHttpUrl(it.url) }
+                ?: qualities.firstOrNull()
+                ?: throw IllegalArgumentException("已拦截非本机安全视频流地址")
 
-            streamUrl = loaded.stream.streamUrl
+            availableQualities = qualities
+            activeQuality = initialOpt
+            streamUrl = initialOpt.url
             subtitles = loaded.subtitles
             mediaPrefs = loaded.prefs
             playbackSpeed = clampPlaybackSpeed(loaded.prefs.playbackRate.toFloat())
@@ -347,7 +459,8 @@ fun VideoPlayerScreen(
             }
             selectedSubtitle = autoSub
 
-            exoPlayer.setMediaItem(buildMediaItem(loaded.stream.streamUrl, currentEntry, autoSub))
+            streamAttemptSeq += 1
+            exoPlayer.setMediaItem(buildMediaItem(initialOpt.url, currentEntry, autoSub, initialOpt.type))
             exoPlayer.setPlaybackSpeed(playbackSpeed)
             exoPlayer.prepare()
             if (loaded.progressSec >= 3.0) {
@@ -389,12 +502,66 @@ fun VideoPlayerScreen(
         }
     }
 
+    // 12 秒起播超时看门狗：原画卡死或无法起播时自动切换云端 HLS / FFmpeg 封装兜底
+    LaunchedEffect(streamAttemptSeq, isLoadingStream, errorMessage) {
+        if (isLoadingStream || errorMessage != null || activeQuality == null || streamReadyForAttempt) {
+            return@LaunchedEffect
+        }
+        delay(12_000L)
+        if (!streamReadyForAttempt && errorMessage == null) {
+            trySwitchToFallback("视频加载超时，可尝试外部播放器打开")
+        }
+    }
+
     // 控制条 4 秒自动隐藏
-    LaunchedEffect(controlsVisible, isPlaying, showSpeedMenu, showSubtitleMenu) {
-        if (controlsVisible && isPlaying && !showSpeedMenu && !showSubtitleMenu) {
+    LaunchedEffect(controlsVisible, isPlaying, showSpeedMenu, showQualityMenu, showAudioTrackMenu, showSubtitleMenu) {
+        if (controlsVisible && isPlaying && !showSpeedMenu && !showQualityMenu && !showAudioTrackMenu && !showSubtitleMenu) {
             delay(4_000L)
             controlsVisible = false
         }
+    }
+
+    fun switchQuality(option: VideoQualityOptionDto) {
+        showQualityMenu = false
+        if (option.id == activeQuality?.id) return
+        if (!AndroidFileBridge.isLoopbackHttpUrl(option.url)) return
+        val resumeMs = exoPlayer.currentPosition.coerceAtLeast(positionMs)
+        val wasPlaying = exoPlayer.playWhenReady
+        attemptedQualityIds = attemptedQualityIds - option.id
+        activeQuality = option
+        streamUrl = option.url
+        errorMessage = null
+        isBuffering = true
+        streamReadyForAttempt = false
+        streamAttemptSeq += 1
+        exoPlayer.setMediaItem(buildMediaItem(option.url, currentEntry, selectedSubtitle, option.type), resumeMs)
+        exoPlayer.setPlaybackSpeed(playbackSpeed)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = wasPlaying
+        showTransientHud(GestureHudKind.SEEK, "画质：${option.label}")
+    }
+
+    fun selectEmbeddedAudioTrack(item: EmbeddedTrackItem) {
+        showAudioTrackMenu = false
+        val override = TrackSelectionOverride(item.group.mediaTrackGroup, listOf(item.trackIndex))
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setOverrideForType(override)
+            .build()
+        showTransientHud(GestureHudKind.VOLUME, "音轨：${item.label}")
+    }
+
+    fun selectEmbeddedSubtitleTrack(item: EmbeddedTrackItem) {
+        showSubtitleMenu = false
+        selectedSubtitle = null
+        selectedEmbeddedSubKey = item.key
+        val override = TrackSelectionOverride(item.group.mediaTrackGroup, listOf(item.trackIndex))
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setOverrideForType(override)
+            .build()
+        showTransientHud(GestureHudKind.SUBTITLE, item.label)
     }
 
     fun switchSubtitle(track: DriveSubtitleTrackDto?) {
@@ -403,13 +570,22 @@ fun VideoPlayerScreen(
         val resumeMs = exoPlayer.currentPosition.coerceAtLeast(0L)
         val wasPlaying = exoPlayer.playWhenReady
         selectedSubtitle = track
-        exoPlayer.setMediaItem(buildMediaItem(streamUrl, currentEntry, track), resumeMs)
+        selectedEmbeddedSubKey = null
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, track == null)
+            .build()
+        exoPlayer.setMediaItem(
+            buildMediaItem(streamUrl, currentEntry, track, activeQuality?.type.orEmpty()),
+            resumeMs
+        )
         exoPlayer.setPlaybackSpeed(playbackSpeed)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = wasPlaying
         showTransientHud(
             GestureHudKind.SUBTITLE,
-            track?.label?.ifBlank { track.name } ?: "已关闭外挂字幕"
+            track?.label?.ifBlank { track.name } ?: "已关闭字幕"
         )
     }
 
@@ -720,13 +896,85 @@ fun VideoPlayerScreen(
                             )
                         }
                     }
-                    if (subtitles.isNotEmpty()) {
+                    if (availableQualities.size > 1) {
+                        Box {
+                            Surface(
+                                onClick = { showQualityMenu = true },
+                                color = Color.White.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.HighQuality,
+                                        contentDescription = "清晰度",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = activeQuality?.label ?: "原画",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showQualityMenu,
+                                onDismissRequest = { showQualityMenu = false }
+                            ) {
+                                availableQualities.forEach { opt ->
+                                    val active = activeQuality?.id == opt.id
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                opt.label,
+                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                            )
+                                        },
+                                        onClick = { switchQuality(opt) }
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
+                    if (embeddedAudioTracks.size > 1) {
+                        Box {
+                            IconButton(onClick = { showAudioTrackMenu = true }) {
+                                Icon(
+                                    Icons.Outlined.Audiotrack,
+                                    contentDescription = "切换音轨",
+                                    tint = Color.White
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showAudioTrackMenu,
+                                onDismissRequest = { showAudioTrackMenu = false }
+                            ) {
+                                embeddedAudioTracks.forEach { track ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                track.label,
+                                                fontWeight = if (track.selected) FontWeight.SemiBold else FontWeight.Normal
+                                            )
+                                        },
+                                        onClick = { selectEmbeddedAudioTrack(track) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (subtitles.isNotEmpty() || embeddedTextTracks.isNotEmpty()) {
                         Box {
                             IconButton(onClick = { showSubtitleMenu = true }) {
                                 Icon(
                                     Icons.Outlined.Subtitles,
-                                    contentDescription = "外挂字幕",
-                                    tint = if (selectedSubtitle != null) Color(0xFF7AB8FF) else Color.White
+                                    contentDescription = "字幕",
+                                    tint = if (selectedSubtitle != null || selectedEmbeddedSubKey != null) Color(0xFF7AB8FF) else Color.White
                                 )
                             }
                             DropdownMenu(
@@ -737,7 +985,7 @@ fun VideoPlayerScreen(
                                     text = {
                                         Text(
                                             "关闭字幕",
-                                            fontWeight = if (selectedSubtitle == null) FontWeight.SemiBold else FontWeight.Normal
+                                            fontWeight = if (selectedSubtitle == null && selectedEmbeddedSubKey == null) FontWeight.SemiBold else FontWeight.Normal
                                         )
                                     },
                                     onClick = { switchSubtitle(null) }
@@ -752,6 +1000,18 @@ fun VideoPlayerScreen(
                                             )
                                         },
                                         onClick = { switchSubtitle(track) }
+                                    )
+                                }
+                                embeddedTextTracks.forEach { track ->
+                                    val active = selectedEmbeddedSubKey == track.key || (selectedSubtitle == null && track.selected)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                track.label,
+                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                            )
+                                        },
+                                        onClick = { selectEmbeddedSubtitleTrack(track) }
                                     )
                                 }
                             }
@@ -976,6 +1236,25 @@ private enum class GestureHudKind {
     VOLUME,
     SEEK,
     SUBTITLE
+}
+
+private data class EmbeddedTrackItem(
+    val key: String,
+    val group: Tracks.Group,
+    val trackIndex: Int,
+    val label: String,
+    val selected: Boolean
+)
+
+private fun buildEmbeddedTrackLabel(rawLabel: String?, lang: String, index: Int, fallbackPrefix: String): String {
+    val cleanLabel = rawLabel?.trim().orEmpty()
+    val cleanLang = lang.trim()
+    return when {
+        cleanLabel.isNotBlank() && cleanLang.isNotBlank() -> "$cleanLabel ($cleanLang)"
+        cleanLabel.isNotBlank() -> cleanLabel
+        cleanLang.isNotBlank() -> "$fallbackPrefix $index ($cleanLang)"
+        else -> "$fallbackPrefix $index"
+    }
 }
 
 private data class LoadedVideoBundle(

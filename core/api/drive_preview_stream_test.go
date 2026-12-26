@@ -227,11 +227,20 @@ func TestDriveStreamURLSignAndClassification(t *testing.T) {
 		var dto struct {
 			OK              bool   `json:"ok"`
 			StreamURL       string `json:"stream_url"`
+			ProxyStreamURL  string `json:"proxy_stream_url"`
+			Driver          string `json:"driver"`
 			MIMEType        string `json:"mime_type"`
 			FileName        string `json:"file_name"`
 			Size            int64  `json:"size"`
 			MediaKind       string `json:"media_kind"`
 			InlineSupported bool   `json:"inline_supported"`
+			Qualities       []struct {
+				ID        string `json:"id"`
+				Label     string `json:"label"`
+				URL       string `json:"url"`
+				Type      string `json:"type"`
+				IsDefault bool   `json:"is_default"`
+			} `json:"qualities"`
 		}
 		if err := json.Unmarshal(raw, &dto); err != nil {
 			t.Fatal(err)
@@ -241,6 +250,12 @@ func TestDriveStreamURLSignAndClassification(t *testing.T) {
 		}
 		if !strings.HasPrefix(dto.StreamURL, gwSrv.BaseURL()+"/s/") {
 			t.Fatalf("stream_url 必须指向本机签名流 %s/s/...，实际=%s", gwSrv.BaseURL(), dto.StreamURL)
+		}
+		if dto.ProxyStreamURL != dto.StreamURL+"?proxy=1" {
+			t.Fatalf("proxy_stream_url 期望=%s?proxy=1，实际=%s", dto.StreamURL, dto.ProxyStreamURL)
+		}
+		if tc.wantKind == "video" && len(dto.Qualities) == 0 {
+			t.Fatalf("视频流必须返回至少包含原画的 qualities 列表: %+v", dto)
 		}
 		if tc.path == "/movie.mp4" {
 			signedMP4URL = dto.StreamURL

@@ -420,6 +420,60 @@ func (v *VFS) ResolveLink(ctx context.Context, vfsPath string, clientHeader http
 	return lk, binding, nil
 }
 
+// SupportsCloudVideoStreams 零网络开销判断指定 VFS 文件所属驱动是否可能提供云端 HLS/转码视频流（加密文件恒返回 false）。
+func (v *VFS) SupportsCloudVideoStreams(vfsPath string) bool {
+	if v == nil {
+		return false
+	}
+	cleanP := cleanVFSPath(vfsPath)
+	if cleanP == "/" {
+		return false
+	}
+	binding, cloudPath, err := v.Resolve(cleanP)
+	if err != nil || cleanP == binding.Mount.VFSPath {
+		return false
+	}
+	if cd, ok := binding.Driver.(*CryptDriver); ok && cd != nil && cd.InScope(cloudPath) {
+		return false
+	}
+	inner := UnwrapDriver(binding.Driver)
+	if _, ok := inner.(driver.VideoStreamProvider); !ok {
+		return false
+	}
+	if rep, ok := inner.(driver.VideoStreamSupportReporter); ok {
+		return rep.SupportsVideoStreams()
+	}
+	return true
+}
+
+// ResolveVideoStreams 解析指定虚拟视频文件的云端 HLS/多清晰度变体列表；客户端加密路径始终返回 nil。
+func (v *VFS) ResolveVideoStreams(ctx context.Context, vfsPath string) ([]driver.VideoStreamVariant, MountBinding, error) {
+	cleanP := cleanVFSPath(vfsPath)
+	if cleanP == "/" {
+		return nil, MountBinding{}, errs.Wrap(errs.ErrIsDir, "vfs", "video_streams", nil)
+	}
+	binding, cloudPath, err := v.Resolve(cleanP)
+	if err != nil {
+		return nil, MountBinding{}, err
+	}
+	if cleanP == binding.Mount.VFSPath {
+		return nil, MountBinding{}, errs.Wrap(errs.ErrIsDir, "vfs", "video_streams", nil)
+	}
+	if cd, ok := binding.Driver.(*CryptDriver); ok && cd != nil && cd.InScope(cloudPath) {
+		return nil, binding, nil
+	}
+	inner := UnwrapDriver(binding.Driver)
+	vsp, ok := inner.(driver.VideoStreamProvider)
+	if !ok {
+		return nil, binding, nil
+	}
+	variants, err := vsp.ListVideoStreams(ctx, cloudPath)
+	if err != nil {
+		return nil, binding, err
+	}
+	return variants, binding, nil
+}
+
 // OpenWrite 创建本地 .part 写入暂存句柄，在 Close() 时提交至远端驱动并立即失效父目录缓存。
 func (v *VFS) OpenWrite(ctx context.Context, vfsPath string) (*WriteHandle, error) {
 	cleanP := cleanVFSPath(vfsPath)

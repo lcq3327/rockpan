@@ -1,0 +1,469 @@
+package gw
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/errs"
+)
+
+const (
+	hlsSegRegistryMaxEntries = 4096
+	hlsSegRegistryTTL        = 30 * time.Minute
+	hlsPlaylistCacheMax      = 128
+	hlsPlaylistCacheTTL      = 90 * time.Second
+	hlsMaxPlaylistBytes      = 2 * 1024 * 1024
+)
+
+var reM3U8AttrURI = regexp.MustCompile(`URI="([^"]+)"`)
+
+type hlsSegEntry struct {
+	targetURL string
+	header    http.Header
+	createdAt time.Time
+	expiresAt time.Time
+}
+
+type hlsPlaylistCacheEntry struct {
+	content   string
+	expiresAt time.Time
+}
+
+type hlsProxyState struct {
+	mu            sync.Mutex
+	segments      map[string]hlsSegEntry
+	playlists     map[string]hlsPlaylistCacheEntry
+	httpCli       *http.Client
+	allowLoopback bool
+}
+
+func newHLSProxyState(allowLoopback bool) *hlsProxyState {
+	return &hlsProxyState{
+		segments:      make(map[string]hlsSegEntry),
+		playlists:     make(map[string]hlsPlaylistCacheEntry),
+		httpCli:       &http.Client{Timeout: 60 * time.Second},
+		allowLoopback: allowLoopback,
+	}
+}
+
+func (h *hlsProxyState) registerSegment(absURL string, hdr http.Header) string {
+	now := time.Now()
+	tokBytes := make([]byte, 16)
+	_, _ = rand.Read(tokBytes)
+	token := hex.EncodeToString(tokBytes)
+
+	hdrCopy := make(http.Header, len(hdr))
+	for k, vals := range hdr {
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		hdrCopy[k] = cp
+	}
+
+	h.mu.Lock()
+	if len(h.segments) >= hlsSegRegistryMaxEntries {
+		for k, v := range h.segments {
+			if !now.Before(v.expiresAt) {
+				delete(h.segments, k)
+			}
+		}
+	}
+	if len(h.segments) >= hlsSegRegistryMaxEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range h.segments {
+			if oldestKey == "" || v.createdAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.createdAt
+			}
+		}
+		if oldestKey != "" {
+			delete(h.segments, oldestKey)
+		}
+	}
+	h.segments[token] = hlsSegEntry{
+		targetURL: absURL,
+		header:    hdrCopy,
+		createdAt: now,
+		expiresAt: now.Add(hlsSegRegistryTTL),
+	}
+	h.mu.Unlock()
+	return token
+}
+
+func (h *hlsProxyState) lookupSegment(token string) (hlsSegEntry, bool) {
+	now := time.Now()
+	h.mu.Lock()
+	entry, ok := h.segments[token]
+	if ok && !now.Before(entry.expiresAt) {
+		delete(h.segments, token)
+		ok = false
+	}
+	h.mu.Unlock()
+	return entry, ok
+}
+
+func (h *hlsProxyState) getPlaylist(key string) (string, bool) {
+	now := time.Now()
+	h.mu.Lock()
+	entry, ok := h.playlists[key]
+	if ok && !now.Before(entry.expiresAt) {
+		delete(h.playlists, key)
+		ok = false
+	}
+	h.mu.Unlock()
+	return entry.content, ok
+}
+
+func (h *hlsProxyState) putPlaylist(key, content string) {
+	now := time.Now()
+	h.mu.Lock()
+	if len(h.playlists) >= hlsPlaylistCacheMax {
+		for k, v := range h.playlists {
+			if !now.Before(v.expiresAt) {
+				delete(h.playlists, k)
+			}
+		}
+	}
+	if len(h.playlists) >= hlsPlaylistCacheMax {
+		for k := range h.playlists {
+			delete(h.playlists, k)
+			break
+		}
+	}
+	h.playlists[key] = hlsPlaylistCacheEntry{
+		content:   content,
+		expiresAt: now.Add(hlsPlaylistCacheTTL),
+	}
+	h.mu.Unlock()
+}
+
+// SignHLSURL 签发受 HMAC 保护的云端 HLS M3U8 代理地址（URL 以 /index.m3u8 结尾以便播放器直接识别）。
+func (s *Server) SignHLSURL(vfsPath, quality string, ttl time.Duration) string {
+	if ttl <= 0 {
+		ttl = 2 * time.Hour
+	}
+	cleanP := normalizeReqPath(vfsPath)
+	cleanQ := strings.ToLower(strings.TrimSpace(quality))
+	if cleanQ == "" {
+		cleanQ = "auto"
+	}
+	exp := strconv.FormatInt(time.Now().Add(ttl).Unix(), 10)
+	sig := s.computeHLSHMAC("hls", exp, cleanQ, cleanP)
+
+	segs := strings.Split(strings.TrimPrefix(cleanP, "/"), "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return fmt.Sprintf("%s/s-hls/%s/%s/%s/%s/index.m3u8", s.BaseURL(), exp, sig, url.PathEscape(cleanQ), strings.Join(segs, "/"))
+}
+
+func (s *Server) computeHLSHMAC(kind, expStr, mode, cleanVFSPath string) string {
+	mac := hmac.New(sha256.New, s.hmacKey)
+	_, _ = mac.Write([]byte(kind + "\n" + expStr + "\n" + mode + "\n" + cleanVFSPath))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// RewriteM3U8Playlist 将 M3U8 播放列表中的分片地址及 KEY/MAP/MEDIA 属性 URI 统一改写为本地代理地址。
+func RewriteM3U8Playlist(playlist, baseURL string, registerURL func(absURL string) string) string {
+	var parsedBase *url.URL
+	if strings.TrimSpace(baseURL) != "" {
+		parsedBase, _ = url.Parse(strings.TrimSpace(baseURL))
+	}
+	resolve := func(rawRef string) string {
+		ref := strings.TrimSpace(rawRef)
+		if ref == "" {
+			return ref
+		}
+		if parsedRef, err := url.Parse(ref); err == nil {
+			if parsedRef.Scheme != "" {
+				return registerURL(parsedRef.String())
+			}
+			if parsedBase != nil {
+				return registerURL(parsedBase.ResolveReference(parsedRef).String())
+			}
+		}
+		return registerURL(ref)
+	}
+
+	normalized := strings.ReplaceAll(playlist, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			out = append(out, "")
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			if strings.Contains(trimmed, `URI="`) {
+				line = reM3U8AttrURI.ReplaceAllStringFunc(trimmed, func(match string) string {
+					sub := reM3U8AttrURI.FindStringSubmatch(match)
+					if len(sub) < 2 {
+						return match
+					}
+					return `URI="` + resolve(sub[1]) + `"`
+				})
+				out = append(out, line)
+				continue
+			}
+			out = append(out, trimmed)
+			continue
+		}
+		out = append(out, resolve(trimmed))
+	}
+	return strings.Join(out, "\n")
+}
+
+func (s *Server) handleSignedHLSPlaylist(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	trimmed := strings.TrimPrefix(r.URL.Path, "/s-hls/")
+	parts := strings.SplitN(trimmed, "/", 4)
+	if len(parts) < 4 {
+		http.Error(w, "Bad HLS URL", http.StatusBadRequest)
+		return
+	}
+	expStr, sigHex, rawQuality, rawRest := parts[0], parts[1], parts[2], parts[3]
+	quality, err := url.PathUnescape(rawQuality)
+	if err != nil {
+		http.Error(w, "Bad Quality", http.StatusBadRequest)
+		return
+	}
+	quality = strings.ToLower(strings.TrimSpace(quality))
+	rawRest = strings.TrimSuffix(rawRest, "/index.m3u8")
+	cleanVFSPath := normalizeReqPath("/" + rawRest)
+
+	expUnix, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || time.Now().Unix() > expUnix {
+		http.Error(w, "HLS Link Expired", http.StatusForbidden)
+		return
+	}
+	expectedSig := s.computeHLSHMAC("hls", expStr, quality, cleanVFSPath)
+	if subtle.ConstantTimeCompare([]byte(strings.ToLower(sigHex)), []byte(expectedSig)) != 1 {
+		http.Error(w, "Invalid HLS Signature", http.StatusForbidden)
+		return
+	}
+
+	cacheKey := cleanVFSPath + "|" + quality
+	if cached, ok := s.hlsState.getPlaylist(cacheKey); ok {
+		writeM3U8Response(w, r, cached)
+		return
+	}
+
+	variants, _, err := s.cfg.VFS.ResolveVideoStreams(r.Context(), cleanVFSPath)
+	if err != nil {
+		http.Error(w, err.Error(), errs.HTTPStatus(err))
+		return
+	}
+	if len(variants) == 0 {
+		http.Error(w, "No Cloud Video Streams Available", http.StatusNotFound)
+		return
+	}
+
+	ordered := orderHLSVariants(variants, quality)
+	var lastErr error
+	for _, v := range ordered {
+		playlist, baseURL, hdr, fetchErr := s.resolveVariantPlaylist(r, v)
+		if fetchErr != nil {
+			lastErr = fetchErr
+			continue
+		}
+		if !strings.HasPrefix(strings.TrimSpace(playlist), "#EXTM3U") {
+			continue
+		}
+		rewritten := RewriteM3U8Playlist(playlist, baseURL, func(absURL string) string {
+			tok := s.hlsState.registerSegment(absURL, hdr)
+			return s.BaseURL() + "/s-hls-seg/" + tok
+		})
+		s.hlsState.putPlaylist(cacheKey, rewritten)
+		writeM3U8Response(w, r, rewritten)
+		return
+	}
+	if lastErr != nil {
+		http.Error(w, lastErr.Error(), errs.HTTPStatus(lastErr))
+		return
+	}
+	http.Error(w, "Cloud HLS Stream Unavailable", http.StatusNotFound)
+}
+
+func orderHLSVariants(variants []driver.VideoStreamVariant, wanted string) []driver.VideoStreamVariant {
+	if wanted == "" || wanted == "auto" {
+		return variants
+	}
+	var matched, rest []driver.VideoStreamVariant
+	for _, v := range variants {
+		if strings.EqualFold(v.Quality, wanted) {
+			matched = append(matched, v)
+		} else {
+			rest = append(rest, v)
+		}
+	}
+	if len(matched) > 0 {
+		return matched
+	}
+	return rest
+}
+
+func (s *Server) resolveVariantPlaylist(r *http.Request, v driver.VideoStreamVariant) (string, string, http.Header, error) {
+	if strings.TrimSpace(v.Playlist) != "" {
+		return v.Playlist, v.BaseURL, v.Header, nil
+	}
+	if v.LazyFetch != nil {
+		return v.LazyFetch(r.Context())
+	}
+	if strings.TrimSpace(v.URL) == "" {
+		return "", "", nil, errs.Wrap(errs.ErrNotFound, "gw", "hls_variant", nil)
+	}
+	u, err := url.Parse(strings.TrimSpace(v.URL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", "", nil, errs.Wrap(errs.ErrOutboundBlocked, "gw", "hls_variant", err)
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", "", nil, err
+	}
+	for k, vals := range v.Header {
+		for _, val := range vals {
+			req.Header.Add(k, val)
+		}
+	}
+	if req.Header.Get("Accept-Encoding") == "" {
+		req.Header.Set("Accept-Encoding", "identity")
+	}
+	cli := driver.NewRedirectHeaderPreservingClient(s.hlsState.httpCli, ".baidu.com", ".baidupcs.com")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return "", "", nil, err
+	}
+	raw, rdErr := io.ReadAll(io.LimitReader(resp.Body, hlsMaxPlaylistBytes))
+	_ = resp.Body.Close()
+	if rdErr != nil {
+		return "", "", nil, rdErr
+	}
+	if resp.StatusCode >= 400 {
+		return "", "", nil, errs.Wrap(errs.ErrNotSupported, "gw", "hls_variant", fmt.Errorf("upstream HTTP %d", resp.StatusCode))
+	}
+	finalBase := u.String()
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalBase = resp.Request.URL.String()
+	}
+	return string(raw), finalBase, v.Header, nil
+}
+
+func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	token := strings.TrimPrefix(r.URL.Path, "/s-hls-seg/")
+	token = strings.TrimSpace(token)
+	if token == "" || strings.Contains(token, "/") {
+		http.Error(w, "Bad Segment Token", http.StatusBadRequest)
+		return
+	}
+	entry, ok := s.hlsState.lookupSegment(token)
+	if !ok {
+		http.Error(w, "Segment Token Expired", http.StatusForbidden)
+		return
+	}
+	u, err := url.Parse(entry.targetURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		http.Error(w, "Bad Segment URL", http.StatusBadRequest)
+		return
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, u.String(), nil)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	for k, vals := range entry.header {
+		for _, val := range vals {
+			req.Header.Add(k, val)
+		}
+	}
+	if req.Header.Get("Accept-Encoding") == "" {
+		req.Header.Set("Accept-Encoding", "identity")
+	}
+	if rng := strings.TrimSpace(r.Header.Get("Range")); rng != "" {
+		req.Header.Set("Range", rng)
+	}
+
+	cli := driver.NewRedirectHeaderPreservingClient(s.hlsState.httpCli, ".baidu.com", ".baidupcs.com")
+	resp, err := cli.Do(req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	isNestedM3U8 := resp.StatusCode == http.StatusOK &&
+		r.Method == http.MethodGet &&
+		(strings.Contains(strings.ToLower(u.Path), ".m3u8") || strings.Contains(ct, "mpegurl"))
+
+	if isNestedM3U8 {
+		raw, rdErr := io.ReadAll(io.LimitReader(resp.Body, hlsMaxPlaylistBytes))
+		if rdErr != nil {
+			http.Error(w, rdErr.Error(), http.StatusBadGateway)
+			return
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if strings.HasPrefix(trimmed, "#EXTM3U") {
+			finalBase := u.String()
+			if resp.Request != nil && resp.Request.URL != nil {
+				finalBase = resp.Request.URL.String()
+			}
+			rewritten := RewriteM3U8Playlist(trimmed, finalBase, func(absURL string) string {
+				tok := s.hlsState.registerSegment(absURL, entry.header)
+				return s.BaseURL() + "/s-hls-seg/" + tok
+			})
+			writeM3U8Response(w, r, rewritten)
+			return
+		}
+		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(raw)
+		return
+	}
+
+	for _, hdrName := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
+		if v := resp.Header.Get(hdrName); v != "" {
+			w.Header().Set(hdrName, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
+	bufPtr := relayBufPool.Get().(*[]byte)
+	defer relayBufPool.Put(bufPtr)
+	_, _ = io.CopyBuffer(w, resp.Body, *bufPtr)
+}
+
+func writeM3U8Response(w http.ResponseWriter, r *http.Request, body string) {
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.WriteString(w, body)
+}
