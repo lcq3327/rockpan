@@ -455,3 +455,14 @@ func TestExtractReleaseNotes(t *testing.T) {
 		t.Fatalf("纯列表节清洗结果不符合预期: %q", simpleNotes)
 	}
 }
+
+func TestBuildReadmeTxtAndroidTVABIGuidance(t *testing.T) {
+	arm64Text := buildReadmeTxt("v2.12.0", "android-tv-arm64-v8a", []string{"RockPan-v2.12.0-android-tv-arm64-v8a.apk"})
+	if !strings.Contains(arm64Text, "64 位 ARM") || !strings.Contains(arm64Text, "推荐绝大多数现代电视/盒子") {
+		t.Fatalf("arm64 TV README 缺少预期指引:\n%s", arm64Text)
+	}
+	arm32Text := buildReadmeTxt("v2.12.0", "android-tv-armeabi-v7a", []string{"RockPan-v2.12.0-android-tv-armeabi-v7a.apk"})
+	if !strings.Contains(arm32Text, "32 位 ARM") || !strings.Contains(arm32Text, "兼容老款 32 位盒子/电视棒") {
+		t.Fatalf("armeabi-v7a TV README 缺少预期指引:\n%s", arm32Text)
+	}
+}

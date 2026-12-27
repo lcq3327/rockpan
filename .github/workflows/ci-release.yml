@@ -458,14 +458,15 @@ jobs:
           VER="${{ needs.verify-gate.outputs.release_version }}"
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
           APK_PHONE="RockPan-${VER}-android-universal.apk"
-          APK_TV="RockPan-${VER}-android-tv.apk"
+          APK_TV_ARM64="RockPan-${VER}-android-tv-arm64-v8a.apk"
+          APK_TV_ARM32="RockPan-${VER}-android-tv-armeabi-v7a.apk"
 
           gradle -p android :core:testDebugUnitTest :app:testDebugUnitTest :tv:testDebugUnitTest
 
           if [ -n "${ANDROID_KEYSTORE_B64}" ]; then
             gradle -p android :app:assembleRelease :tv:assembleRelease
             printf '%s' "${ANDROID_KEYSTORE_B64}" | base64 -d > /tmp/rockpan-release.jks
-            trap 'rm -f /tmp/rockpan-release.jks /tmp/rockpan-phone-aligned.apk /tmp/rockpan-tv-aligned.apk' EXIT
+            trap 'rm -f /tmp/rockpan-release.jks /tmp/rockpan-phone-aligned.apk /tmp/rockpan-tv-arm64-aligned.apk /tmp/rockpan-tv-arm32-aligned.apk' EXIT
             BUILD_TOOLS="${SDK_ROOT}/build-tools/34.0.0"
 
             "${BUILD_TOOLS}/zipalign" -f -p 4 android/app/build/outputs/apk/release/app-release-unsigned.apk /tmp/rockpan-phone-aligned.apk
@@ -479,20 +480,49 @@ jobs:
             rm -f "${APK_PHONE}.idsig"
             "${BUILD_TOOLS}/apksigner" verify --verbose "${APK_PHONE}"
 
-            "${BUILD_TOOLS}/zipalign" -f -p 4 android/tv/build/outputs/apk/release/tv-release-unsigned.apk /tmp/rockpan-tv-aligned.apk
+            "${BUILD_TOOLS}/zipalign" -f -p 4 android/tv/build/outputs/apk/release/tv-arm64-v8a-release-unsigned.apk /tmp/rockpan-tv-arm64-aligned.apk
             "${BUILD_TOOLS}/apksigner" sign \
               --ks /tmp/rockpan-release.jks \
               --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
               --ks-key-alias "${ANDROID_KEY_ALIAS}" \
               --key-pass "env:ANDROID_KEY_PASSWORD" \
-              --out "${APK_TV}" \
-              /tmp/rockpan-tv-aligned.apk
-            rm -f "${APK_TV}.idsig"
-            "${BUILD_TOOLS}/apksigner" verify --verbose "${APK_TV}"
+              --out "${APK_TV_ARM64}" \
+              /tmp/rockpan-tv-arm64-aligned.apk
+            rm -f "${APK_TV_ARM64}.idsig"
+            "${BUILD_TOOLS}/apksigner" verify --verbose "${APK_TV_ARM64}"
+
+            "${BUILD_TOOLS}/zipalign" -f -p 4 android/tv/build/outputs/apk/release/tv-armeabi-v7a-release-unsigned.apk /tmp/rockpan-tv-arm32-aligned.apk
+            "${BUILD_TOOLS}/apksigner" sign \
+              --ks /tmp/rockpan-release.jks \
+              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              --out "${APK_TV_ARM32}" \
+              /tmp/rockpan-tv-arm32-aligned.apk
+            rm -f "${APK_TV_ARM32}.idsig"
+            "${BUILD_TOOLS}/apksigner" verify --verbose "${APK_TV_ARM32}"
           else
             gradle -p android :app:assembleDebug :tv:assembleDebug
             cp android/app/build/outputs/apk/debug/app-debug.apk "${APK_PHONE}"
-            cp android/tv/build/outputs/apk/debug/tv-debug.apk "${APK_TV}"
+            cp android/tv/build/outputs/apk/debug/tv-arm64-v8a-debug.apk "${APK_TV_ARM64}"
+            cp android/tv/build/outputs/apk/debug/tv-armeabi-v7a-debug.apk "${APK_TV_ARM32}"
+          fi
+
+          # 校验分架构 TV APK 原生库严格隔离
+          ARM64_LIST="$(unzip -l "${APK_TV_ARM64}")"
+          echo "${ARM64_LIST}" | grep -q "lib/arm64-v8a/librockpan.so"
+          echo "${ARM64_LIST}" | grep -q "lib/arm64-v8a/libffmpegJNI.so"
+          if echo "${ARM64_LIST}" | grep -qE "lib/(armeabi-v7a|x86_64)/"; then
+            echo "ERROR: ${APK_TV_ARM64} leaked unexpected ABI libraries" >&2
+            exit 1
+          fi
+
+          ARM32_LIST="$(unzip -l "${APK_TV_ARM32}")"
+          echo "${ARM32_LIST}" | grep -q "lib/armeabi-v7a/librockpan.so"
+          echo "${ARM32_LIST}" | grep -q "lib/armeabi-v7a/libffmpegJNI.so"
+          if echo "${ARM32_LIST}" | grep -qE "lib/(arm64-v8a|x86_64)/"; then
+            echo "ERROR: ${APK_TV_ARM32} leaked unexpected ABI libraries" >&2
+            exit 1
           fi
 
           go run ./tools/release \
@@ -506,14 +536,23 @@ jobs:
           go run ./tools/release \
             --sync-patch-summary \
             --version "${VER}" \
-            --platform "android-tv" \
-            --package-binary "${APK_TV}" \
+            --platform "android-tv-arm64-v8a" \
+            --package-binary "${APK_TV_ARM64}" \
             --sbom-binary android/app/src/main/jniLibs/arm64-v8a/librockpan.so \
+            --out-dir dist
+
+          go run ./tools/release \
+            --sync-patch-summary \
+            --version "${VER}" \
+            --platform "android-tv-armeabi-v7a" \
+            --package-binary "${APK_TV_ARM32}" \
+            --sbom-binary android/app/src/main/jniLibs/armeabi-v7a/librockpan.so \
             --out-dir dist
 
           mkdir -p dist
           mv "${APK_PHONE}" "dist/${APK_PHONE}"
-          mv "${APK_TV}" "dist/${APK_TV}"
+          mv "${APK_TV_ARM64}" "dist/${APK_TV_ARM64}"
+          mv "${APK_TV_ARM32}" "dist/${APK_TV_ARM32}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -527,13 +566,23 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: bundle-android-tv
-          path: dist/RockPan-*-android-tv.zip
+          name: bundle-android-tv-arm64-v8a
+          path: dist/RockPan-*-android-tv-arm64-v8a.zip
 
       - uses: actions/upload-artifact@v4
         with:
-          name: apk-android-tv
-          path: dist/RockPan-*-android-tv.apk
+          name: apk-android-tv-arm64-v8a
+          path: dist/RockPan-*-android-tv-arm64-v8a.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-android-tv-armeabi-v7a
+          path: dist/RockPan-*-android-tv-armeabi-v7a.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-android-tv-armeabi-v7a
+          path: dist/RockPan-*-android-tv-armeabi-v7a.apk
 
   publish-release:
     name: Publish Verified AGPL-3.0 Release

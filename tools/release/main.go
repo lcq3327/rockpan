@@ -1234,8 +1234,16 @@ func buildReadmeTxt(version, platformSlug string, binaries []string) string {
 		quickLines = append(quickLines, "- 命令行辅助工具：运行 rockpan-cli --help 查看加密建号与诊断子命令。")
 	}
 	if hasAPK {
-		if strings.Contains(strings.ToLower(platformSlug), "android-tv") {
-			quickLines = append(quickLines, "- Android TV 客户端：在电视或盒子上安装归档内 APK，使用遥控器通过大屏扫码或局域网导入 .rpbak 登录网盘看片。")
+		slugLower := strings.ToLower(platformSlug)
+		if strings.Contains(slugLower, "android-tv") {
+			switch {
+			case strings.Contains(slugLower, "arm64-v8a"):
+				quickLines = append(quickLines, "- Android TV 客户端（64 位 ARM，推荐绝大多数现代电视/盒子）：安装归档内 APK，使用遥控器通过大屏扫码或局域网导入 .rpbak 登录网盘看片。")
+			case strings.Contains(slugLower, "armeabi-v7a"):
+				quickLines = append(quickLines, "- Android TV 客户端（32 位 ARM，兼容老款 32 位盒子/电视棒，也可在 64 位电视上运行）：安装归档内 APK，使用遥控器通过大屏扫码或局域网导入 .rpbak 登录网盘看片。")
+			default:
+				quickLines = append(quickLines, "- Android TV 客户端：在电视或盒子上安装归档内 APK，使用遥控器通过大屏扫码或局域网导入 .rpbak 登录网盘看片。")
+			}
 		} else {
 			quickLines = append(quickLines, "- Android 客户端：在手机上安装归档内 APK 文件，启用系统“文件”应用中的 RockPan SAF 文档提供程序。")
 		}

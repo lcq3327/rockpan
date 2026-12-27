@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：Android TV 细节打磨与发版 `v2.11.0`（完成 `TV-01` + `TV-02`）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.11.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-02` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-02`（基线 `v2.11.0`）
+- 阶段：Android TV 分架构打包与发版 `v2.12.0`（完成 `TV-01`～`TV-03`）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.12.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-02` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-03`（基线 `v2.12.0`）
 - 待开发卡片：桌面端路线图 `D-03`～`D-06`（见 `docs/desktop-optimization-plan.md`）
 - 进行中：无
 - 阻塞：无
@@ -172,3 +172,8 @@
 - 已完成：Go 后端新增 `media.meta.v1` 持久化与 `GET /api/media/meta`（保留完播时长、`completed` 状态与非加密 `poster_path`，`handleSaveMediaProgress` 扩展可选 `poster_path` 并过滤加密作用域）、`PUT /api/quick-access/favorites/order`（支持重排可见项且完整保留隐藏加密/文件收藏）并补齐单测；Android `:core` 同步 DTO/客户端方法并修复 `saveMediaPrefs` 错用 `POST` 导致 HTTP 405 的 bug（单测锁定 `PUT`）；`:tv` 新增 `TvPrefsStore` 与 `naturalCompare`/`parseTvVideoTitle`/`findTvPosterForVideo`/`formatTvRemainingText`/排序与开机自动定位纯函数，升级首页「继续观看」16:9 海报卡片（完整选集拉取与长按菜单）及「常看目录」排序管理面板、网盘页海报网格/列表双视图与自动滚动高亮、播放器选集时长/已看百分比及自动连播开关、设置页「客厅体验偏好」与动态版本号；全端同步 `v2.11.0` / `versionCode = 2110` 与 `CHANGELOG.md`
 - 未完成：待本轮本地校验、推送 `origin main` 后确认远端 CI 6/6 全绿与 `v2.11.0` Release 产物上线
 - 坑：① `core/api/p5_router.go` 对 `/api/media/prefs` 仅接受 `GET`/`PUT`，历史 `:core` `saveMediaPrefs` 误调 `postJson` 导致电视与手机端倍速/连播偏好保存均会 405；② `PUT /api/quick-access/favorites/order` 必须按原顺序保留未在请求中出现的隐藏加密/文件收藏，避免客厅端重排误删手机/桌面端收藏
+
+## TV-03 安卓 TV 分架构拆分打包（arm64-v8a / armeabi-v7a）与 v2.12.0 发布 ✅ 2026-12-27
+- 已完成：`android/tv/build.gradle.kts` 移除 `ndk.abiFilters` 并启用 `splits.abi`（`arm64-v8a` / `armeabi-v7a`，`isUniversalApk = false`，保留默认 `useLegacyPackaging = false` 与统一 `versionCode = 2120`）；`.github/workflows/ci-release.yml` 独立对齐签名两个 TV APK、经 `unzip -l` 严格校验原生库零跨架构泄漏、按匹配 ABI `librockpan.so` 生成 AGPL-3.0 合规 `.zip` 并上传 4 份 TV 产物（`:app` 保持通用包不变）；`tools/release/main.go` `buildReadmeTxt` 区分 64 位/32 位 TV 选包指引并补单测；全端同步 `v2.12.0` / `versionCode = 2120`、`CHANGELOG.md`
+- 未完成：待本轮本地校验、推送 `origin main` 后确认远端 CI 6/6 全绿与 `v2.12.0` 10 项 Release 产物上线
+- 坑：AGP 8.x 禁止 `ndk.abiFilters` 与 `splits.abi.isEnable = true` 共存，必须移除 `defaultConfig.ndk`；两侧 TV 分包沿用统一 `versionCode = 2120`，避免多版本码与未来补丁版（`2121`）发生冲突
