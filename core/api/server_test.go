@@ -5521,3 +5521,185 @@ func TestAndroidNativeClientAuth(t *testing.T) {
 	}
 }
 
+func TestBatchMountDrivesAPI(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "batch_mount.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	memSeal, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := vault.New(memSeal)
+	env, err := v.InitNew("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := driver.NewManager(driver.ManagerConfig{DataDir: tmp, TempDir: tmp, Store: st, Vault: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vfsInst := vfs.New(vfs.Config{StagingDir: filepath.Join(tmp, "vfs")})
+	gwSrv, err := gw.NewServer(gw.Config{ListenAddr: "127.0.0.1:0", VFS: vfsInst})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gwSrv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer gwSrv.Close(ctx)
+
+	plat := newS801MockPlatform()
+	acc1 := store.Account{ID: "acc-batch-1", Driver: "BaiduNetdisk", Label: "批量盘1", PrimaryDriver: "BaiduNetdisk", Status: "ok"}
+	acc2 := store.Account{ID: "acc-batch-2", Driver: "Quark", Label: "批量盘2", PrimaryDriver: "Quark", Status: "ok"}
+	for _, acc := range []store.Account{acc1, acc2} {
+		c, n, sErr := v.SealCredential(acc.ID, []byte(`{"token":"mock"}`))
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		if sErr := st.SaveAccountWithCredential(ctx, acc, store.Credential{AccountID: acc.ID, Cipher: c, Nonce: n}); sErr != nil {
+			t.Fatal(sErr)
+		}
+		mgr.RegisterCustomDriver(acc.ID, fakedriver.New(acc.ID, acc.Driver, nil))
+	}
+	if err := st.SaveMount(ctx, store.Mount{
+		ID:        "mnt-batch-1",
+		AccountID: acc1.ID,
+		VFSPath:   "/batch-1",
+		Letter:    "W:",
+		Profile:   "stream",
+		AutoMount: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMount(ctx, store.Mount{
+		ID:        "mnt-batch-2",
+		AccountID: acc2.ID,
+		VFSPath:   "/batch-2",
+		Letter:    "",
+		Profile:   "stream",
+		AutoMount: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      v,
+		DriverMgr:  mgr,
+		VFS:        vfsInst,
+		Gateway:    gwSrv,
+		Platform:   plat,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{Timeout: 5 * time.Second}
+	doJSON := func(method, path string, body any) (int, []byte) {
+		var r io.Reader
+		if body != nil {
+			b, mErr := json.Marshal(body)
+			if mErr != nil {
+				t.Fatal(mErr)
+			}
+			r = bytes.NewReader(b)
+		}
+		req, nErr := http.NewRequest(method, srv.BaseURL()+path, r)
+		if nErr != nil {
+			t.Fatal(nErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "android-native")
+		req.Header.Set("Content-Type", "application/json")
+		resp, dErr := cli.Do(req)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+
+	// GET -> 405, 非法 action -> 400
+	if code, _ := doJSON(http.MethodGet, "/api/drives/mount-batch", nil); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET mount-batch 期望 405，实际 %d", code)
+	}
+	if code, _ := doJSON(http.MethodPost, "/api/drives/mount-batch", map[string]any{"action": "bogus"}); code != http.StatusBadRequest {
+		t.Fatalf("非法 action 期望 400，实际 %d", code)
+	}
+
+	// 仅挂载 auto_mount=true
+	code, raw := doJSON(http.MethodPost, "/api/drives/mount-batch", map[string]any{
+		"action":          "mount_all",
+		"only_auto_mount": true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("mount_all(auto) 期望 200，实际 %d: %s", code, string(raw))
+	}
+	var r1 BatchMountResult
+	if err := json.Unmarshal(raw, &r1); err != nil {
+		t.Fatal(err)
+	}
+	if r1.Succeeded != 1 || r1.Skipped != 1 || r1.Failed != 0 {
+		t.Fatalf("mount_all(auto) 统计异常: %+v", r1)
+	}
+
+	// 再次全量挂载：已挂载的跳过，未挂载的补齐并自动分配不冲突盘符
+	code2, raw2 := doJSON(http.MethodPost, "/api/drives/mount-batch", map[string]any{
+		"action":          "mount_all",
+		"only_auto_mount": false,
+	})
+	if code2 != http.StatusOK {
+		t.Fatalf("mount_all(all) 期望 200，实际 %d: %s", code2, string(raw2))
+	}
+	var r2 BatchMountResult
+	if err := json.Unmarshal(raw2, &r2); err != nil {
+		t.Fatal(err)
+	}
+	if r2.Succeeded != 1 || r2.Skipped != 1 || r2.Failed != 0 {
+		t.Fatalf("mount_all(all) 统计异常: %+v", r2)
+	}
+	if got := plat.ListActiveMounts(); len(got) != 2 || strings.EqualFold(got[0].Letter, got[1].Letter) {
+		t.Fatalf("期望 2 个不冲突盘符，实际 %+v", got)
+	}
+
+	// 一键全部卸载（同步卸载平台与 VFS）
+	code3, raw3 := doJSON(http.MethodPost, "/api/drives/mount-batch", map[string]any{
+		"action": "unmount_all",
+	})
+	if code3 != http.StatusOK {
+		t.Fatalf("unmount_all 期望 200，实际 %d: %s", code3, string(raw3))
+	}
+	var r3 BatchMountResult
+	if err := json.Unmarshal(raw3, &r3); err != nil {
+		t.Fatal(err)
+	}
+	if r3.Succeeded != 2 || r3.Failed != 0 {
+		t.Fatalf("unmount_all 期望卸载 2 个盘符，实际 %+v", r3)
+	}
+	if got := plat.ListActiveMounts(); len(got) != 0 {
+		t.Fatalf("期望平台已全部卸载，实际 %+v", got)
+	}
+	if got := vfsInst.ListMounts(); len(got) != 0 {
+		t.Fatalf("期望 VFS 已全部卸载，实际 %+v", got)
+	}
+}
+

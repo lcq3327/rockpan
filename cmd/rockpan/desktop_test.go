@@ -182,3 +182,70 @@ func TestRunParallelAutoMount(t *testing.T) {
 		t.Fatalf("expected no mounts after canceled ctx, got ok=%d bad=%d", okC, badC)
 	}
 }
+
+func TestWebView2EnvAndShellIntegrationHelpers(t *testing.T) {
+	dir, args := resolveWebView2Env("/tmp/rockpan-data", "", "")
+	if dir != filepath.Join("/tmp/rockpan-data", "webview2") {
+		t.Fatalf("unexpected webview2 user data dir: %q", dir)
+	}
+	if !strings.Contains(args, "--disable-background-timer-throttling") {
+		t.Fatalf("expected background throttling flag in default args, got %q", args)
+	}
+
+	dirOv, argsOv := resolveWebView2Env("/tmp/rockpan-data", "/custom/wv2", "--proxy-server=http://127.0.0.1:7890")
+	if dirOv != "/custom/wv2" || argsOv != "--proxy-server=http://127.0.0.1:7890" {
+		t.Fatalf("explicit env overrides must be preserved: (%q, %q)", dirOv, argsOv)
+	}
+
+	exe := `C:\Program Files\RockPan\RockPan.exe`
+	cmd := formatShellUploadCommand(exe)
+	if !strings.Contains(cmd, `--upload "%1"`) {
+		t.Fatalf("unexpected shell upload cmd: %q", cmd)
+	}
+	if !matchesShellUploadCommand(cmd, exe) {
+		t.Fatalf("expected shell upload command match")
+	}
+	if !matchesShellUploadCommand(`"c:/program files/rockpan/rockpan.exe" --upload "%1"`, exe) {
+		t.Fatalf("expected case/slash-insensitive shell upload match")
+	}
+	if matchesShellUploadCommand(`"C:\Other\RockPan.exe" --upload "%1"`, exe) {
+		t.Fatalf("expected moved exe not to match")
+	}
+	if matchesShellUploadCommand(formatAutoStartCommand(exe), exe) {
+		t.Fatalf("autostart command without --upload must not match shell upload")
+	}
+}
+
+func TestUploadIPCInboxAndTooltipStats(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := enqueuePendingUploadPaths(dataDir, []string{"/a/one.txt", " ", "/a/one.txt", "/b/dir"}); err != nil {
+		t.Fatalf("enqueue first batch failed: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := enqueuePendingUploadPaths(dataDir, []string{"/b/dir", "/c/two.mp4"}); err != nil {
+		t.Fatalf("enqueue second batch failed: %v", err)
+	}
+
+	got := drainPendingUploadPaths(dataDir, 5*time.Minute)
+	want := []string{"/a/one.txt", "/b/dir", "/c/two.mp4"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("drain mismatch: got=%v want=%v", got, want)
+	}
+	// 再次消费应为空（文件已清理）
+	if again := drainPendingUploadPaths(dataDir, 5*time.Minute); len(again) != 0 {
+		t.Fatalf("expected empty inbox after drain, got %v", again)
+	}
+
+	// 验证传输速率提示与 120 字符裁剪
+	tip := formatTrayTooltipWithStats("v2.13.0", 2, trayTransferStats{
+		ActiveCount: 3,
+		DownloadBPS: 12 * 1024 * 1024,
+		UploadBPS:   512 * 1024,
+	})
+	if !strings.Contains(tip, "2 盘") || !strings.Contains(tip, "传输(3)") || !strings.Contains(tip, "MB/s") {
+		t.Fatalf("unexpected active tooltip: %q", tip)
+	}
+	if len([]rune(formatTrayTooltipWithStats(strings.Repeat("x", 200), 2, trayTransferStats{ActiveCount: 1, DownloadBPS: 2048}))) > 120 {
+		t.Fatalf("tooltip with stats exceeded 120 runes")
+	}
+}

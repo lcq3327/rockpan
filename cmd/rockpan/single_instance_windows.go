@@ -12,7 +12,7 @@ import (
 
 const allowSetForegroundAny = ^uintptr(0)
 
-func notifyExistingInstance(trayWindowTitle string) {
+func notifyExistingInstance(trayWindowTitle string, hasUpload bool) {
 	classPtr, err := syscall.UTF16PtrFromString("RockPanTrayHiddenWnd")
 	if err != nil {
 		return
@@ -27,11 +27,15 @@ func notifyExistingInstance(trayWindowTitle string) {
 		uintptr(unsafe.Pointer(titlePtr)),
 	)
 	if hwnd != 0 {
-		_, _, _ = procPostMessageW.Call(hwnd, wmAppActivate, 0, 0)
+		msg := uintptr(wmAppActivate)
+		if hasUpload {
+			msg = uintptr(wmAppUpload)
+		}
+		_, _, _ = procPostMessageW.Call(hwnd, msg, 0, 0)
 	}
 }
 
-func acquireSingleInstance(dataDir string) (release func(), alreadyRunning bool, err error) {
+func acquireSingleInstance(dataDir string, hasUpload bool) (release func(), alreadyRunning bool, err error) {
 	mutexName, trayTitle := singleInstanceKeys(dataDir)
 	namePtr, err := xwindows.UTF16PtrFromString(mutexName)
 	if err != nil {
@@ -43,7 +47,7 @@ func acquireSingleInstance(dataDir string) (release func(), alreadyRunning bool,
 			if h != 0 {
 				_ = xwindows.CloseHandle(h)
 			}
-			notifyExistingInstance(trayTitle)
+			notifyExistingInstance(trayTitle, hasUpload)
 			return func() {}, true, nil
 		}
 		return func() {}, false, err

@@ -13,8 +13,8 @@ android {
         applicationId = "io.rockpan.tv"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2120
-        versionName = "2.12.0"
+        versionCode = 2130
+        versionName = "2.13.0"
     }
 
     splits {

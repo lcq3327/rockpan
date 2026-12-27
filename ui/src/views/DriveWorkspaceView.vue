@@ -79,6 +79,7 @@ const props = withDefaults(
     gatewayAddr: string
     layoutMode: 'desktop' | 'tablet' | 'phone'
     loadingDrives?: boolean
+    batchMountBusy?: boolean
     appVersion?: string
     clipboard: CloudClipboardState | null
     internalDrag: InternalDragPayload | null
@@ -86,6 +87,7 @@ const props = withDefaults(
   {
     mountIssueHint: null,
     loadingDrives: false,
+    batchMountBusy: false,
     appVersion: APP_RELEASE_VERSION
   }
 )
@@ -94,6 +96,8 @@ const emit = defineEmits<{
   openAddDrive: [driver?: string]
   openDriveSettings: [driveId: string]
   openDedupe: []
+  mountAll: []
+  unmountAll: []
   mobileSelectionChange: [active: boolean]
   openDrawer: []
   reload: []
@@ -615,6 +619,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         :gateway-addr="gatewayAddr"
         :layout-mode="layoutMode"
         :loading-drives="loadingDrives"
+        :batch-mount-busy="batchMountBusy"
         :clipboard="clipboard"
         :internal-drag="internalDrag"
         @focus-pane="tabs.setFocusedPane('left')"
@@ -634,6 +639,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         @open-folder-diff="openFolderDiffTool"
         @open-batch-rename="openBatchRenameTool"
         @open-trash="showTrashSheet = true"
+        @mount-all="emit('mountAll')"
+        @unmount-all="emit('unmountAll')"
         @mobile-selection-change="(v) => emit('mobileSelectionChange', v)"
         @open-drawer="emit('openDrawer')"
         @reload="emit('reload')"
@@ -667,6 +674,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         :gateway-addr="gatewayAddr"
         :layout-mode="layoutMode"
         :loading-drives="loadingDrives"
+        :batch-mount-busy="batchMountBusy"
         :clipboard="clipboard"
         :internal-drag="internalDrag"
         @focus-pane="tabs.setFocusedPane('right')"
@@ -686,6 +694,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         @open-folder-diff="openFolderDiffTool"
         @open-batch-rename="openBatchRenameTool"
         @open-trash="showTrashSheet = true"
+        @mount-all="emit('mountAll')"
+        @unmount-all="emit('unmountAll')"
         @mobile-selection-change="(v) => emit('mobileSelectionChange', v)"
         @open-drawer="emit('openDrawer')"
         @reload="emit('reload')"

@@ -18,6 +18,7 @@ import (
 
 const (
 	prefKeyMinimizeToTray = "desktop_minimize_to_tray"
+	prefKeyAlwaysOnTop    = "desktop_always_on_top"
 
 	wmNull            = 0x0000
 	wmSize            = 0x0005
@@ -35,6 +36,7 @@ const (
 	wmTrayIcon        = wmApp + 1
 	wmAppShutdown     = wmApp + 2
 	wmAppActivate     = wmApp + 3
+	wmAppUpload       = wmApp + 4
 
 	swHide          = 0
 	swShowNormal    = 1
@@ -78,13 +80,18 @@ const (
 	monitorDefaultToNearest = 0x00000002
 	idiApplication          = 32512
 
-	cmdShowMain        = 1001
-	cmdToggleMini      = 1002
-	cmdToggleMinToTray = 1003
-	cmdQuit            = 1004
-	cmdToggleAutoStart = 1005
-	cmdOpenDriveBase   = 2000
-	maxTrayDrives      = 16
+	cmdShowMain          = 1001
+	cmdToggleMini        = 1002
+	cmdToggleMinToTray   = 1003
+	cmdQuit              = 1004
+	cmdToggleAutoStart   = 1005
+	cmdOpenTransfers     = 1006
+	cmdMountAll          = 1007
+	cmdUnmountAll        = 1008
+	cmdOpenDataDir       = 1009
+	cmdToggleAlwaysOnTop = 1010
+	cmdOpenDriveBase     = 2000
+	maxTrayDrives        = 16
 )
 
 var (
@@ -258,6 +265,8 @@ type desktopTray struct {
 	miniMode       atomic.Bool
 	minimizeToTray atomic.Bool
 	autoStart      atomic.Bool
+	alwaysOnTop    atomic.Bool
+	explorerMenu   atomic.Bool
 	forceQuit      atomic.Bool
 	trayReady      atomic.Bool
 	closed         atomic.Bool
@@ -283,6 +292,9 @@ func attachDesktopTray(w webview.WebView, startMinimized bool) *desktopTray {
 		if val, err := deps.Store.GetPref(ctx, prefKeyMinimizeToTray); err == nil && val == "1" {
 			t.minimizeToTray.Store(true)
 		}
+		if val, err := deps.Store.GetPref(ctx, prefKeyAlwaysOnTop); err == nil && val == "1" {
+			t.alwaysOnTop.Store(true)
+		}
 		if rawBounds, err := deps.Store.GetPref(ctx, prefKeyWindowBounds); err == nil {
 			if parsed, ok := parseWindowBounds(rawBounds); ok {
 				t.savedBounds = parsed
@@ -292,6 +304,7 @@ func attachDesktopTray(w webview.WebView, startMinimized bool) *desktopTray {
 		cancel()
 	}
 	t.autoStart.Store(isAutoStartEnabled())
+	t.explorerMenu.Store(isExplorerContextMenuEnabled())
 
 	activeTrayMu.Lock()
 	activeTray = t
@@ -301,6 +314,9 @@ func attachDesktopTray(w webview.WebView, startMinimized bool) *desktopTray {
 		t.winBigIcon, t.winSmallIcon, t.winBigOwned, t.winSmallOwned = applyWindowIcons(t.mainHWND)
 		applyWindowDarkMode(t.mainHWND, detectWindowsSystemDark())
 		t.applyInitialWindowBounds(t.mainHWND, startMinimized)
+		if t.alwaysOnTop.Load() {
+			applyWindowAlwaysOnTop(t.mainHWND, true)
+		}
 		prev, _, _ := procSetWindowLongPtrW.Call(t.mainHWND, gwlpWndProc, mainWndProcCallback)
 		t.prevMainWndProc = prev
 	}
@@ -558,6 +574,10 @@ func trayWindowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmAppActivate:
 		t.ShowMainWindow()
 		return 0
+	case wmAppUpload:
+		t.ShowMainWindow()
+		t.dispatchPendingUploads()
+		return 0
 	}
 
 	if t.taskbarCreatedMsg != 0 && msg == t.taskbarCreatedMsg {
@@ -640,7 +660,7 @@ func (t *desktopTray) runTrayLoop() {
 }
 
 func (t *desktopTray) runTooltipLoop() {
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -655,11 +675,16 @@ func (t *desktopTray) runTooltipLoop() {
 }
 
 func (t *desktopTray) buildTooltip() string {
+	deps := currentDesktopHost()
 	var mountedCount int
-	if fn := currentDesktopHost().ListActiveMounts; fn != nil {
-		mountedCount = len(fn())
+	if deps.ListActiveMounts != nil {
+		mountedCount = len(deps.ListActiveMounts())
 	}
-	return formatTrayTooltip(version.Current().Version, mountedCount)
+	var stats trayTransferStats
+	if deps.GetTransferStats != nil {
+		stats = deps.GetTransferStats()
+	}
+	return formatTrayTooltipWithStats(version.Current().Version, mountedCount, stats)
 }
 
 func (t *desktopTray) refreshTooltip() {
@@ -728,11 +753,13 @@ func (t *desktopTray) showContextMenu(hwnd uintptr) {
 	defer procDestroyMenu.Call(menu)
 
 	appendMenuItem(menu, mfString, cmdShowMain, "显示主窗口")
+	appendMenuItem(menu, mfString, cmdOpenTransfers, "打开传输队列")
 
 	_, _, _ = procAppendMenuW.Call(menu, uintptr(mfSeparator), 0, 0)
+	deps := currentDesktopHost()
 	var mounts []trayMountItem
-	if fn := currentDesktopHost().ListActiveMounts; fn != nil {
-		mounts = fn()
+	if deps.ListActiveMounts != nil {
+		mounts = deps.ListActiveMounts()
 	}
 	if len(mounts) > maxTrayDrives {
 		mounts = mounts[:maxTrayDrives]
@@ -744,8 +771,23 @@ func (t *desktopTray) showContextMenu(hwnd uintptr) {
 			appendMenuItem(menu, mfString, uintptr(cmdOpenDriveBase+i), formatTrayDriveMenuLabel(m))
 		}
 	}
+	if deps.MountAll != nil {
+		appendMenuItem(menu, mfString, cmdMountAll, "一键挂载全部自动挂载盘")
+	}
+	if deps.UnmountAll != nil && len(mounts) > 0 {
+		appendMenuItem(menu, mfString, cmdUnmountAll, "一键断开全部盘符")
+	}
 
 	_, _, _ = procAppendMenuW.Call(menu, uintptr(mfSeparator), 0, 0)
+	if deps.DataDir != "" {
+		appendMenuItem(menu, mfString, cmdOpenDataDir, "打开本地数据目录")
+	}
+	topFlags := uintptr(mfString)
+	if t.alwaysOnTop.Load() {
+		topFlags |= mfChecked
+	}
+	appendMenuItem(menu, topFlags, cmdToggleAlwaysOnTop, "主窗口始终置顶")
+
 	miniFlags := uintptr(mfString)
 	if t.miniMode.Load() {
 		miniFlags |= mfChecked
@@ -785,6 +827,29 @@ func (t *desktopTray) showContextMenu(hwnd uintptr) {
 	switch {
 	case cmd == cmdShowMain:
 		t.ShowMainWindow()
+	case cmd == cmdOpenTransfers:
+		t.ShowMainWindow()
+		t.pushNavigateToWebView("transfers")
+	case cmd == cmdMountAll:
+		if deps.MountAll != nil {
+			go func() {
+				_, _ = deps.MountAll()
+				t.refreshTooltip()
+				t.pushDrivesChangedToWebView()
+			}()
+		}
+	case cmd == cmdUnmountAll:
+		if deps.UnmountAll != nil {
+			go func() {
+				_ = deps.UnmountAll()
+				t.refreshTooltip()
+				t.pushDrivesChangedToWebView()
+			}()
+		}
+	case cmd == cmdOpenDataDir:
+		t.OpenDataDir()
+	case cmd == cmdToggleAlwaysOnTop:
+		t.SetAlwaysOnTop(!t.alwaysOnTop.Load())
 	case cmd == cmdToggleMini:
 		t.SetMiniMode(!t.miniMode.Load())
 	case cmd == cmdToggleMinToTray:
@@ -809,10 +874,12 @@ func appendMenuItem(menu, flags, id uintptr, text string) {
 
 func (t *desktopTray) State() desktopShellState {
 	return desktopShellState{
-		MiniMode:       t.miniMode.Load(),
-		MinimizeToTray: t.minimizeToTray.Load(),
-		AutoStart:      t.autoStart.Load(),
-		TrayReady:      t.trayReady.Load(),
+		MiniMode:            t.miniMode.Load(),
+		MinimizeToTray:      t.minimizeToTray.Load(),
+		AutoStart:           t.autoStart.Load(),
+		AlwaysOnTop:         t.alwaysOnTop.Load(),
+		ExplorerContextMenu: t.explorerMenu.Load(),
+		TrayReady:           t.trayReady.Load(),
 	}
 }
 
@@ -913,7 +980,11 @@ func (t *desktopTray) SetMiniMode(enable bool) desktopShellState {
 				if ok {
 					b = clampWindowBounds(b, work)
 				}
-				_, _, _ = procSetWindowPos.Call(t.mainHWND, hwndNoTopmost, uintptr(b.X), uintptr(b.Y), uintptr(b.Width), uintptr(b.Height), swpShowWindow)
+				restoreZ := hwndNoTopmost
+				if t.alwaysOnTop.Load() {
+					restoreZ = hwndTopmost
+				}
+				_, _, _ = procSetWindowPos.Call(t.mainHWND, restoreZ, uintptr(b.X), uintptr(b.Y), uintptr(b.Width), uintptr(b.Height), swpShowWindow)
 				if b.Maximized {
 					_, _, _ = procShowWindow.Call(t.mainHWND, swShowMaximized)
 				} else {
@@ -948,6 +1019,92 @@ func (t *desktopTray) SetAutoStart(enable bool) desktopShellState {
 	t.autoStart.Store(isAutoStartEnabled())
 	t.pushStateToWebView()
 	return t.State()
+}
+
+func (t *desktopTray) SetAlwaysOnTop(enable bool) desktopShellState {
+	t.alwaysOnTop.Store(enable)
+	if st := currentDesktopHost().Store; st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		val := "0"
+		if enable {
+			val = "1"
+		}
+		_ = st.SetPref(ctx, prefKeyAlwaysOnTop, val)
+		cancel()
+	}
+	if !t.closed.Load() && t.w != nil && !t.miniMode.Load() {
+		t.w.Dispatch(func() {
+			applyWindowAlwaysOnTop(t.mainHWND, enable)
+		})
+	}
+	t.pushStateToWebView()
+	return t.State()
+}
+
+func (t *desktopTray) SetExplorerContextMenu(enable bool) desktopShellState {
+	_ = setExplorerContextMenuEnabled(enable)
+	t.explorerMenu.Store(isExplorerContextMenuEnabled())
+	t.pushStateToWebView()
+	return t.State()
+}
+
+func (t *desktopTray) OpenDataDir() {
+	if dir := currentDesktopHost().DataDir; dir != "" {
+		openLocalFolderInExplorer(dir)
+	}
+}
+
+func (t *desktopTray) OpenDriveLetter(letter string) {
+	openDriveInExplorer(letter)
+}
+
+func (t *desktopTray) ConsumePendingUploads() []string {
+	return drainPendingUploadPaths(currentDesktopHost().DataDir, defaultUploadIPCMaxAge)
+}
+
+func (t *desktopTray) dispatchPendingUploads() {
+	if t.closed.Load() || t.w == nil {
+		return
+	}
+	paths := t.ConsumePendingUploads()
+	if len(paths) == 0 {
+		return
+	}
+	raw, err := json.Marshal(struct {
+		Paths []string `json:"paths"`
+	}{Paths: paths})
+	if err != nil {
+		return
+	}
+	script := `window.dispatchEvent(new CustomEvent('rockpan:desktop-upload-paths',{detail:` + string(raw) + `}));`
+	t.w.Dispatch(func() {
+		t.w.Eval(script)
+	})
+}
+
+func (t *desktopTray) pushNavigateToWebView(nav string) {
+	if t.closed.Load() || t.w == nil {
+		return
+	}
+	raw, err := json.Marshal(struct {
+		Nav string `json:"nav"`
+	}{Nav: nav})
+	if err != nil {
+		return
+	}
+	script := `window.dispatchEvent(new CustomEvent('rockpan:desktop-navigate',{detail:` + string(raw) + `}));`
+	t.w.Dispatch(func() {
+		t.w.Eval(script)
+	})
+}
+
+func (t *desktopTray) pushDrivesChangedToWebView() {
+	if t.closed.Load() || t.w == nil {
+		return
+	}
+	t.w.Dispatch(func() {
+		t.w.Eval(`window.dispatchEvent(new CustomEvent('rockpan:desktop-drives-changed'));`)
+	})
 }
 
 func (t *desktopTray) SetThemeDark(dark bool) {

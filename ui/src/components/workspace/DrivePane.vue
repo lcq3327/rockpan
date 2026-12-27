@@ -112,12 +112,14 @@ const props = withDefaults(
     gatewayAddr: string
     layoutMode: 'desktop' | 'tablet' | 'phone'
     loadingDrives?: boolean
+    batchMountBusy?: boolean
     clipboard: CloudClipboardState | null
     internalDrag: InternalDragPayload | null
   }>(),
   {
     mountIssueHint: null,
-    loadingDrives: false
+    loadingDrives: false,
+    batchMountBusy: false
   }
 )
 
@@ -139,6 +141,8 @@ const emit = defineEmits<{
   openFolderDiff: []
   openBatchRename: []
   openTrash: []
+  mountAll: []
+  unmountAll: []
   mobileSelectionChange: [active: boolean]
   openDrawer: []
   reload: []
@@ -2269,6 +2273,7 @@ onUnmounted(() => {
       :internal-drag="ops.internalDrag.value"
       :is-mount-busy="ops.isMountBusy"
       :loading="loadingDrives"
+      :batch-mount-busy="batchMountBusy"
       :pane-label="paneLabelPrefix"
       :favorites="quickAccess.favorites.value"
       :recents="quickAccess.recents.value"
@@ -2281,6 +2286,8 @@ onUnmounted(() => {
       @open-folder-diff="emit('openFolderDiff')"
       @open-batch-rename="emit('openBatchRename')"
       @open-trash="emit('openTrash')"
+      @mount-all="emit('mountAll')"
+      @unmount-all="emit('unmountAll')"
       @search-jump="handleSearchJump"
       @notify="(t, m) => emit('notify', t, m)"
       @open-quick-access="jumpToQuickAccess"

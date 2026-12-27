@@ -265,3 +265,37 @@ func openDriveInExplorer(letter string) {
 		swShowNormal,
 	)
 }
+
+func openLocalFolderInExplorer(dir string) {
+	clean := strings.TrimSpace(dir)
+	if clean == "" {
+		return
+	}
+	openPtr, err := syscall.UTF16PtrFromString("open")
+	if err != nil {
+		return
+	}
+	dirPtr, err := syscall.UTF16PtrFromString(clean)
+	if err != nil {
+		return
+	}
+	_, _, _ = procShellExecuteW.Call(
+		0,
+		uintptr(unsafe.Pointer(openPtr)),
+		uintptr(unsafe.Pointer(dirPtr)),
+		0,
+		0,
+		swShowNormal,
+	)
+}
+
+func applyWindowAlwaysOnTop(hwnd uintptr, enable bool) {
+	if hwnd == 0 {
+		return
+	}
+	zOrder := hwndNoTopmost
+	if enable {
+		zOrder = hwndTopmost
+	}
+	_, _, _ = procSetWindowPos.Call(hwnd, zOrder, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+}

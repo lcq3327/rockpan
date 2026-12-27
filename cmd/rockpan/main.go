@@ -63,6 +63,20 @@ func registerSlice1Adapters() {
 	driver.MarkSlice1Initialized()
 }
 
+type stringListFlag []string
+
+func (f *stringListFlag) String() string {
+	return strings.Join(*f, ",")
+}
+
+func (f *stringListFlag) Set(val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed != "" {
+		*f = append(*f, trimmed)
+	}
+	return nil
+}
+
 func main() {
 	enableHighDPI()
 
@@ -78,6 +92,7 @@ func main() {
 		startMinimized bool
 		loginHelper    bool
 		showVer        bool
+		uploadPaths    stringListFlag
 	)
 	flag.StringVar(&dataDir, "data-dir", defaultData, "本地加密数据库与暂存目录")
 	flag.StringVar(&gwAddr, "gw-addr", gw.DefaultListenAddr, "本机 WebDAV 网关监听地址")
@@ -85,6 +100,7 @@ func main() {
 	flag.BoolVar(&startMinimized, "minimized", false, "启动后隐藏主窗口并驻留系统托盘（常用于开机自启）")
 	flag.BoolVar(&loginHelper, "login-helper", false, "内部子进程模式：运行独立隔离的官方扫码登录 WebView2 窗口")
 	flag.BoolVar(&showVer, "version", false, "打印版本与源码提交信息后退出")
+	flag.Var(&uploadPaths, "upload", "从资源管理器右键快速上传指定的本地文件或文件夹（可重复传入）")
 	flag.Parse()
 
 	if showVer {
@@ -100,19 +116,24 @@ func main() {
 		return
 	}
 
-	if err := runApp(dataDir, gwAddr, smokeTest, startMinimized); err != nil {
+	if err := runApp(dataDir, gwAddr, smokeTest, startMinimized, uploadPaths); err != nil {
 		fmt.Fprintf(os.Stderr, "RockPan 启动失败: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool) error {
+func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths []string) error {
 	registerSlice1Adapters()
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
 	}
+	if len(uploadPaths) > 0 && !smokeTest {
+		if err := enqueuePendingUploadPaths(dataDir, uploadPaths); err != nil {
+			fmt.Fprintf(os.Stderr, "警告：写入待上传队列失败: %v\n", err)
+		}
+	}
 	if !smokeTest {
-		releaseLock, alreadyRunning, lockErr := acquireSingleInstance(dataDir)
+		releaseLock, alreadyRunning, lockErr := acquireSingleInstance(dataDir, len(uploadPaths) > 0)
 		if lockErr != nil {
 			fmt.Fprintf(os.Stderr, "警告：初始化单实例锁失败，继续启动: %v\n", lockErr)
 		} else if alreadyRunning {
@@ -369,6 +390,44 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool) error {
 				return items[i].Letter < items[j].Letter
 			})
 			return items
+		},
+		GetTransferStats: func() trayTransferStats {
+			if xferEng == nil || st == nil {
+				return trayTransferStats{}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			tasks, err := st.ListXferTasks(ctx, 200)
+			cancel()
+			if err != nil {
+				return trayTransferStats{}
+			}
+			_, sum := xferEng.SnapshotTelemetry(tasks)
+			return trayTransferStats{
+				ActiveCount: sum.ActiveDownloads + sum.ActiveUploads,
+				DownloadBPS: sum.TotalDownloadBPS,
+				UploadBPS:   sum.TotalUploadBPS,
+			}
+		},
+		MountAll: func() (int, int) {
+			if apiSrv == nil || !v.IsUnlocked() {
+				return 0, 0
+			}
+			ctx, cancel := context.WithTimeout(appCtx, 60*time.Second)
+			defer cancel()
+			res, err := apiSrv.BatchMountDrives(ctx, "mount_all", true)
+			if err != nil {
+				return res.Succeeded, res.Failed + 1
+			}
+			return res.Succeeded, res.Failed
+		},
+		UnmountAll: func() int {
+			if apiSrv == nil {
+				return 0
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			res, _ := apiSrv.BatchMountDrives(ctx, "unmount_all", false)
+			return res.Succeeded
 		},
 	})
 

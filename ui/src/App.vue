@@ -70,7 +70,7 @@ import RpTabBar from './components/RpTabBar.vue'
 import type { InternalDragPayload } from './components/RpVirtualFileList.vue'
 const DedupeCleanupView = defineAsyncComponent(() => import('./views/DedupeCleanupView.vue'))
 import DriveWorkspaceView from './views/DriveWorkspaceView.vue'
-import type { SettingsGroupKey, ThemeMode } from './views/SettingsView.vue'
+import type { DensityMode, SettingsGroupKey, ThemeMode } from './views/SettingsView.vue'
 const SettingsView = defineAsyncComponent(() => import('./views/SettingsView.vue'))
 const ShareView = defineAsyncComponent(() => import('./views/ShareView.vue'))
 const TransfersBackupView = defineAsyncComponent(() => import('./views/TransfersBackupView.vue'))
@@ -82,6 +82,9 @@ export interface IncomingShareIntent extends ShareTriggerPayload {
 const activeNav = ref<NavKey>('drives')
 const loading = ref(false)
 const theme = ref<ThemeMode>((localStorage.getItem('rockpan_theme') as ThemeMode) || 'system')
+const density = ref<DensityMode>(
+  localStorage.getItem('rockpan_density') === 'compact' ? 'compact' : 'comfortable'
+)
 
 const drives = ref<DriveEntityDTO[]>([])
 const driveTree = useDriveTree()
@@ -209,6 +212,15 @@ const miniMode = ref(
 )
 const minimizeToTray = ref(false)
 const autoStart = ref(false)
+const alwaysOnTop = ref(false)
+const explorerContextMenu = ref(false)
+const batchMountBusy = ref(false)
+
+const desktopUploadPaths = ref<string[]>([])
+const desktopUploadDriveId = ref('')
+const desktopUploadDir = ref('/')
+const desktopUploadConflict = ref<'rename' | 'skip' | 'overwrite'>('rename')
+const desktopUploadBusy = ref(false)
 
 const internalDragState = ref<InternalDragPayload | null>(null)
 const driveWorkspaceRef = ref<InstanceType<typeof DriveWorkspaceView> | null>(null)
@@ -284,6 +296,17 @@ function handleSystemDarkChange() {
 }
 
 watch(theme, (val) => applyTheme(val), { immediate: true })
+
+watch(
+  density,
+  (mode) => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-density', mode)
+    }
+    localStorage.setItem('rockpan_density', mode)
+  },
+  { immediate: true }
+)
 
 watch(sidebarCollapsed, (c) => {
   localStorage.setItem('rockpan_sidebar_collapsed', c ? '1' : '0')
@@ -622,6 +645,12 @@ function applyDesktopHostState(st: DesktopHostState) {
   if (typeof st.auto_start === 'boolean') {
     autoStart.value = st.auto_start
   }
+  if (typeof st.always_on_top === 'boolean') {
+    alwaysOnTop.value = st.always_on_top
+  }
+  if (typeof st.explorer_context_menu === 'boolean') {
+    explorerContextMenu.value = st.explorer_context_menu
+  }
 }
 
 function handleDesktopStateEvent(ev: Event) {
@@ -629,6 +658,196 @@ function handleDesktopStateEvent(ev: Event) {
   if (custom.detail) {
     applyDesktopHostState(custom.detail)
   }
+}
+
+function handleDesktopNavigateEvent(ev: Event) {
+  const custom = ev as CustomEvent<{ nav?: string }>
+  const nav = custom.detail?.nav
+  if (
+    nav === 'drives' ||
+    nav === 'transfers' ||
+    nav === 'share' ||
+    nav === 'dedupe' ||
+    nav === 'settings'
+  ) {
+    selectNav(nav)
+  }
+}
+
+function handleDesktopDrivesChangedEvent() {
+  void loadAll()
+}
+
+function openDesktopUploadSheet(paths: string[]) {
+  const cleaned = paths.map((p) => p.trim()).filter(Boolean)
+  if (cleaned.length === 0) return
+  if (miniMode.value) {
+    void toggleMiniMode(false)
+  }
+  const merged = Array.from(new Set([...desktopUploadPaths.value, ...cleaned]))
+  desktopUploadPaths.value = merged
+  const writable = drives.value.filter((d) => !d.is_temp_share && !d.read_only)
+  if (!desktopUploadDriveId.value || !writable.some((d) => d.id === desktopUploadDriveId.value)) {
+    const loc = workspaceLocation.value
+    const preferred =
+      loc.kind === 'drive' && writable.some((d) => d.id === loc.driveId)
+        ? loc.driveId
+        : writable[0]?.id || ''
+    desktopUploadDriveId.value = preferred
+    desktopUploadDir.value = loc.kind === 'drive' && loc.driveId === preferred ? loc.path || '/' : '/'
+  }
+}
+
+watch(drives, (list) => {
+  if (desktopUploadPaths.value.length === 0) return
+  const writable = list.filter((d) => !d.is_temp_share && !d.read_only)
+  if (!desktopUploadDriveId.value || !writable.some((d) => d.id === desktopUploadDriveId.value)) {
+    const loc = workspaceLocation.value
+    const preferred =
+      loc.kind === 'drive' && writable.some((d) => d.id === loc.driveId)
+        ? loc.driveId
+        : writable[0]?.id || ''
+    desktopUploadDriveId.value = preferred
+    if (preferred) {
+      desktopUploadDir.value = loc.kind === 'drive' && loc.driveId === preferred ? loc.path || '/' : '/'
+    }
+  }
+})
+
+function handleDesktopUploadPathsEvent(ev: Event) {
+  const custom = ev as CustomEvent<{ paths?: string[] }>
+  if (Array.isArray(custom.detail?.paths)) {
+    openDesktopUploadSheet(custom.detail.paths)
+  }
+}
+
+async function consumePendingDesktopUploads() {
+  if (!window.RockPanDesktop?.consumePendingUploads) return
+  try {
+    const paths = await window.RockPanDesktop.consumePendingUploads()
+    if (Array.isArray(paths) && paths.length > 0) {
+      openDesktopUploadSheet(paths)
+    }
+  } catch {
+    // 忽略非桌面环境消费失败
+  }
+}
+
+async function handleConfirmDesktopUpload() {
+  if (desktopUploadBusy.value || desktopUploadPaths.value.length === 0) return
+  const targetDriveId = desktopUploadDriveId.value
+  if (!targetDriveId) {
+    showBanner('warn', '请先选择目标网盘')
+    return
+  }
+  desktopUploadBusy.value = true
+  try {
+    const relDir = (desktopUploadDir.value || '/').trim() || '/'
+    const target = await api.resolveDriveWriteTarget(targetDriveId, relDir)
+    const batch = await api.createXferBatch({
+      account_id: target.target_account_id,
+      direction: 'upload',
+      local_paths: desktopUploadPaths.value,
+      target_vfs_dir: target.target_vfs_dir,
+      on_conflict: desktopUploadConflict.value
+    })
+    desktopUploadPaths.value = []
+    showBanner('success', `已创建 ${batch.enqueued_count ?? 1} 项上传任务，正在队列中传输`)
+    xferRefreshTick.value += 1
+    void refreshTelemetry(true)
+    selectNav('transfers')
+  } catch (err) {
+    if (!syncLockedOn423(err)) {
+      showBanner('error', err instanceof Error ? err.message : '创建右键快速上传任务失败')
+    }
+  } finally {
+    desktopUploadBusy.value = false
+  }
+}
+
+async function handleBatchMount(action: 'mount_all' | 'unmount_all') {
+  if (batchMountBusy.value || vaultLocked.value) return
+  batchMountBusy.value = true
+  try {
+    const res = await api.batchMountDrives({ action })
+    await loadAll()
+    if (action === 'mount_all') {
+      if (res.failed > 0) {
+        showBanner('warn', `批量挂载完成：成功 ${res.succeeded}、跳过 ${res.skipped}、失败 ${res.failed}`)
+      } else {
+        showBanner('success', `已挂载 ${res.succeeded} 个网盘${res.skipped > 0 ? `（跳过 ${res.skipped}）` : ''}`)
+      }
+    } else {
+      showBanner('info', `已安全断开 ${res.succeeded} 个盘符`)
+    }
+  } catch (err) {
+    if (!syncLockedOn423(err)) {
+      showBanner('error', err instanceof Error ? err.message : '批量挂载操作失败')
+    }
+  } finally {
+    batchMountBusy.value = false
+  }
+}
+
+async function openDriveExplorerFromStatusBar(drv: DriveEntityDTO) {
+  if (window.RockPanDesktop?.openDriveLetter && drv.letter) {
+    try {
+      await window.RockPanDesktop.openDriveLetter(drv.letter)
+      return
+    } catch {
+      // 回落后端 revealMount
+    }
+  }
+  const m = mounts.value.find((it) => it.account_id === drv.id)
+  if (m) {
+    try {
+      await api.revealMount(m.id)
+    } catch (err) {
+      showBanner('error', err instanceof Error ? err.message : '打开挂载盘符失败')
+    }
+  } else {
+    handleSelectDrive(drv.id)
+  }
+}
+
+async function toggleAlwaysOnTop() {
+  if (!window.RockPanDesktop?.setAlwaysOnTop) return
+  try {
+    const st = await window.RockPanDesktop.setAlwaysOnTop(!alwaysOnTop.value)
+    applyDesktopHostState(st)
+    showBanner('info', st.always_on_top ? '已开启主窗口始终置顶' : '已取消主窗口置顶')
+  } catch (err) {
+    showBanner('error', err instanceof Error ? err.message : '切换置顶失败')
+  }
+}
+
+async function toggleExplorerContextMenu() {
+  if (!window.RockPanDesktop?.setExplorerContextMenu) return
+  try {
+    const st = await window.RockPanDesktop.setExplorerContextMenu(!explorerContextMenu.value)
+    applyDesktopHostState(st)
+    showBanner(
+      'success',
+      st.explorer_context_menu
+        ? '已注册资源管理器右键「使用 RockPan 上传」'
+        : '已移除资源管理器右键上传菜单'
+    )
+  } catch (err) {
+    showBanner('error', err instanceof Error ? err.message : '更新资源管理器右键菜单失败')
+  }
+}
+
+async function handleOpenDataDir() {
+  try {
+    await window.RockPanDesktop?.openDataDir?.()
+  } catch (err) {
+    showBanner('error', err instanceof Error ? err.message : '打开本地数据目录失败')
+  }
+}
+
+function toggleDensity() {
+  density.value = density.value === 'compact' ? 'comfortable' : 'compact'
+  showBanner('info', density.value === 'compact' ? '已切换为紧凑高密度视图' : '已切换为标准舒适视图')
 }
 
 async function toggleMiniMode(enable: boolean) {
@@ -954,6 +1173,7 @@ async function handleUnlockSubmit() {
     unlockPassInput.value = ''
     vaultStatus.value = st
     await Promise.all([loadAll(), refreshTelemetry(true), loadProbesSummary()])
+    void consumePendingDesktopUploads()
     showBanner('success', '保险箱已解锁，正在后台恢复自动挂载')
   } catch (err) {
     unlockErrMsg.value = err instanceof Error ? err.message : '主密码验证失败，请重试'
@@ -1032,9 +1252,49 @@ function handleAndroidBack(): boolean {
 
 function handleGlobalKeydown(ev: KeyboardEvent) {
   if (vaultLocked.value) return
-  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 'k') {
+  const ctrlOrMeta = ev.ctrlKey || ev.metaKey
+  const key = ev.key.toLowerCase()
+
+  if (ctrlOrMeta && !ev.altKey && key === 'k') {
     ev.preventDefault()
     commandPaletteOpen.value = !commandPaletteOpen.value
+    return
+  }
+  if (ctrlOrMeta && !ev.altKey && ev.key === ',') {
+    ev.preventDefault()
+    selectNav('settings')
+    return
+  }
+  if (ev.altKey && !ctrlOrMeta && desktopBridgeReady.value && key === 'm') {
+    ev.preventDefault()
+    void toggleMiniMode(!miniMode.value)
+    return
+  }
+  if (ev.altKey && !ctrlOrMeta && desktopBridgeReady.value && key === 't') {
+    ev.preventDefault()
+    void toggleAlwaysOnTop()
+    return
+  }
+  if (isEditableTarget(ev.target)) return
+
+  if (ctrlOrMeta && !ev.altKey && !ev.shiftKey && key === 'b' && layoutMode.value === 'desktop') {
+    ev.preventDefault()
+    sidebarCollapsed.value = !sidebarCollapsed.value
+    return
+  }
+  if (ctrlOrMeta && !ev.altKey && !ev.shiftKey) {
+    const navMap: Record<string, NavKey> = {
+      '1': 'drives',
+      '2': 'transfers',
+      '3': 'share',
+      '4': 'dedupe',
+      '5': 'settings'
+    }
+    const targetNav = navMap[ev.key]
+    if (targetNav) {
+      ev.preventDefault()
+      selectNav(targetNav)
+    }
   }
 }
 
@@ -1047,6 +1307,9 @@ onMounted(() => {
   window.addEventListener('paste', handleGlobalPaste)
   window.addEventListener('keydown', handleGlobalKeydown)
   window.addEventListener('rockpan:desktop-state', handleDesktopStateEvent)
+  window.addEventListener('rockpan:desktop-navigate', handleDesktopNavigateEvent)
+  window.addEventListener('rockpan:desktop-drives-changed', handleDesktopDrivesChangedEvent)
+  window.addEventListener('rockpan:desktop-upload-paths', handleDesktopUploadPathsEvent)
 
   if (window.RockPanDesktop) {
     void window.RockPanDesktop.getState()
@@ -1055,6 +1318,9 @@ onMounted(() => {
         const effectiveDark =
           theme.value === 'dark' || (theme.value === 'system' && Boolean(darkMql?.matches))
         syncDesktopTheme(effectiveDark)
+        if (!vaultLocked.value) {
+          void consumePendingDesktopUploads()
+        }
       })
       .catch(() => {})
   }
@@ -1099,6 +1365,9 @@ onUnmounted(() => {
   window.removeEventListener('paste', handleGlobalPaste)
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('rockpan:desktop-state', handleDesktopStateEvent)
+  window.removeEventListener('rockpan:desktop-navigate', handleDesktopNavigateEvent)
+  window.removeEventListener('rockpan:desktop-drives-changed', handleDesktopDrivesChangedEvent)
+  window.removeEventListener('rockpan:desktop-upload-paths', handleDesktopUploadPathsEvent)
   unsubscribeLocalNotify?.()
   unsubscribeLocalNotify = null
   unsubscribeLocalDirty?.()
@@ -1405,12 +1674,15 @@ onUnmounted(() => {
               :gateway-addr="preflight?.gateway_addr ?? '127.0.0.1:8730'"
               :layout-mode="layoutMode"
               :loading-drives="loading"
+              :batch-mount-busy="batchMountBusy"
               :app-version="displayVersion"
               :clipboard="workspaceClipboard"
               :internal-drag="internalDragState"
               @open-add-drive="openAddDrive"
               @open-drive-settings="openDriveSettings"
               @open-dedupe="selectNav('dedupe')"
+              @mount-all="handleBatchMount('mount_all')"
+              @unmount-all="handleBatchMount('unmount_all')"
               @mobile-selection-change="(v) => (mobileSelectionActive = v)"
               @open-drawer="drawerOpen = true"
               @reload="loadAll"
@@ -1466,6 +1738,7 @@ onUnmounted(() => {
             <SettingsView
               v-else
               v-model:theme="theme"
+              v-model:density="density"
               :gateway-addr="preflight?.gateway_addr ?? '127.0.0.1:8730'"
               :vault-status="vaultStatus"
               :preflight="preflight"
@@ -1475,6 +1748,8 @@ onUnmounted(() => {
               :desktop-bridge-ready="desktopBridgeReady"
               :minimize-to-tray="minimizeToTray"
               :auto-start="autoStart"
+              :always-on-top="alwaysOnTop"
+              :explorer-context-menu="explorerContextMenu"
               :developer-mode="developerMode"
               :initial-group="settingsInitialGroup"
               :initial-group-tick="settingsInitialGroupTick"
@@ -1484,6 +1759,9 @@ onUnmounted(() => {
               @update:developer-mode="(v) => (developerMode = v)"
               @toggle-minimize-to-tray="toggleMinimizeToTray"
               @toggle-auto-start="toggleAutoStart"
+              @toggle-always-on-top="toggleAlwaysOnTop"
+              @toggle-explorer-context-menu="toggleExplorerContextMenu"
+              @open-data-dir="handleOpenDataDir"
               @refresh-preflight="loadAll"
               @run-probes="handleRunProbesFromBanner"
               @notify="showBanner"
@@ -2040,17 +2318,24 @@ onUnmounted(() => {
       :active-transfers-count="totalActiveTransfersCount"
       :mounted-count="mountedDrivesCount"
       :total-drives-count="drives.length"
+      :drives="drives"
       :mount-backend="preflight?.backend || ''"
       :probe-alerts-count="probeAlerts.length"
       :has-mount-issue="Boolean(mountIssueHint?.need_fix)"
       :desktop-bridge-ready="desktopBridgeReady"
       :mini-mode="miniMode"
+      :always-on-top="alwaysOnTop"
+      :batch-mount-busy="batchMountBusy"
       :vault-protected="vaultProtected"
       @open-transfers="selectNav('transfers')"
       @open-alerts="handleFixAlertedDrive"
       @open-mount-fix="selectNav('settings')"
       @open-drives="handleSelectRoot"
+      @open-drive-explorer="openDriveExplorerFromStatusBar"
+      @mount-all-drives="handleBatchMount('mount_all')"
+      @unmount-all-drives="handleBatchMount('unmount_all')"
       @toggle-mini-mode="toggleMiniMode(!miniMode)"
+      @toggle-always-on-top="toggleAlwaysOnTop"
       @lock-vault="handleLockVault"
     />
 
@@ -2083,12 +2368,93 @@ onUnmounted(() => {
       :open="commandPaletteOpen"
       :drives="drives"
       :favorites="quickAccess.favorites.value"
+      :desktop-bridge-ready="desktopBridgeReady"
+      :mini-mode="miniMode"
+      :always-on-top="alwaysOnTop"
+      :density="density"
+      :sidebar-collapsed="sidebarCollapsed"
       @close="commandPaletteOpen = false"
       @select-drive="handleSelectDrive"
       @select-nav="selectNav"
       @open-quick-access="handleSelectQuickAccess"
+      @mount-all-drives="handleBatchMount('mount_all')"
+      @unmount-all-drives="handleBatchMount('unmount_all')"
+      @toggle-mini-mode="toggleMiniMode(!miniMode)"
+      @toggle-always-on-top="toggleAlwaysOnTop"
+      @toggle-density="toggleDensity"
+      @toggle-sidebar="sidebarCollapsed = !sidebarCollapsed"
+      @open-data-dir="handleOpenDataDir"
       @notify="showBanner"
     />
+
+    <RpSheet
+      :open="desktopUploadPaths.length > 0 && !vaultLocked"
+      title="快速上传到网盘（资源管理器右键）"
+      @close="desktopUploadPaths = []"
+    >
+      <p class="rp-insp-del-desc">
+        已接收 {{ desktopUploadPaths.length }} 项本地路径，请选择目标网盘与云端目录：
+      </p>
+      <div class="rp-lock-card__field">
+        <label class="rp-label" for="desktop-upload-drive">目标网盘</label>
+        <select
+          id="desktop-upload-drive"
+          v-model="desktopUploadDriveId"
+          class="rp-input"
+          :disabled="desktopUploadBusy"
+        >
+          <option
+            v-for="drv in drives.filter((d) => !d.is_temp_share && !d.read_only)"
+            :key="drv.id"
+            :value="drv.id"
+          >
+            {{ drv.name || drv.driver_title }}{{ drv.letter ? ` (${drv.letter})` : '' }}
+          </option>
+        </select>
+      </div>
+      <div class="rp-lock-card__field">
+        <label class="rp-label" for="desktop-upload-dir">目标目录</label>
+        <input
+          id="desktop-upload-dir"
+          v-model="desktopUploadDir"
+          type="text"
+          class="rp-input"
+          placeholder="/"
+          :disabled="desktopUploadBusy"
+        />
+      </div>
+      <div class="rp-lock-card__field">
+        <label class="rp-label" for="desktop-upload-conflict">同名文件策略</label>
+        <select
+          id="desktop-upload-conflict"
+          v-model="desktopUploadConflict"
+          class="rp-input"
+          :disabled="desktopUploadBusy"
+        >
+          <option value="rename">自动重命名（安全推荐）</option>
+          <option value="skip">跳过同名文件</option>
+          <option value="overwrite">覆盖已有文件</option>
+        </select>
+      </div>
+      <template #footer>
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost"
+          :disabled="desktopUploadBusy"
+          @click="desktopUploadPaths = []"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary"
+          :disabled="desktopUploadBusy || !desktopUploadDriveId"
+          @click="handleConfirmDesktopUpload"
+        >
+          {{ desktopUploadBusy ? '正在创建任务…' : '开始上传' }}
+        </button>
+      </template>
+    </RpSheet>
 
     <Teleport to="body">
       <RpSheet

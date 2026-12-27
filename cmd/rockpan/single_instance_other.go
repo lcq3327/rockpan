@@ -2,6 +2,6 @@
 
 package main
 
-func acquireSingleInstance(_ string) (release func(), alreadyRunning bool, err error) {
+func acquireSingleInstance(_ string, _ bool) (release func(), alreadyRunning bool, err error) {
 	return func() {}, false, nil
 }

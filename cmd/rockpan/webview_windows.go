@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"os"
 	"syscall"
 	"unsafe"
 
@@ -43,6 +44,19 @@ func hideWindowCaptionTextAndIcon(hwnd unsafe.Pointer) {
 }
 
 func runDesktopWebView(title, targetURL string, startMinimized bool) error {
+	userDataDir, extraArgs := resolveWebView2Env(
+		currentDesktopHost().DataDir,
+		os.Getenv("WEBVIEW2_USER_DATA_FOLDER"),
+		os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"),
+	)
+	if userDataDir != "" {
+		_ = os.MkdirAll(userDataDir, 0o700)
+		_ = os.Setenv("WEBVIEW2_USER_DATA_FOLDER", userDataDir)
+	}
+	if extraArgs != "" {
+		_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", extraArgs)
+	}
+
 	w := webview.New(false)
 	if w == nil {
 		return errors.New("无法初始化 Windows WebView2 运行时窗口，请确认系统已安装 Microsoft Edge WebView2 Runtime")
@@ -67,6 +81,21 @@ func runDesktopWebView(title, targetURL string, startMinimized bool) error {
 	_ = w.Bind("__rockpanDesktopSetAutoStart", func(enable bool) desktopShellState {
 		return tray.SetAutoStart(enable)
 	})
+	_ = w.Bind("__rockpanDesktopSetAlwaysOnTop", func(enable bool) desktopShellState {
+		return tray.SetAlwaysOnTop(enable)
+	})
+	_ = w.Bind("__rockpanDesktopSetExplorerContextMenu", func(enable bool) desktopShellState {
+		return tray.SetExplorerContextMenu(enable)
+	})
+	_ = w.Bind("__rockpanDesktopOpenDataDir", func() {
+		tray.OpenDataDir()
+	})
+	_ = w.Bind("__rockpanDesktopOpenDriveLetter", func(letter string) {
+		tray.OpenDriveLetter(letter)
+	})
+	_ = w.Bind("__rockpanDesktopConsumePendingUploads", func() []string {
+		return tray.ConsumePendingUploads()
+	})
 	_ = w.Bind("__rockpanDesktopSetThemeDark", func(dark bool) {
 		tray.SetThemeDark(dark)
 	})
@@ -82,6 +111,11 @@ func runDesktopWebView(title, targetURL string, startMinimized bool) error {
 		setMiniMode: (enable) => window.__rockpanDesktopSetMiniMode(Boolean(enable)),
 		setMinimizeToTray: (enable) => window.__rockpanDesktopSetMinimizeToTray(Boolean(enable)),
 		setAutoStart: (enable) => window.__rockpanDesktopSetAutoStart(Boolean(enable)),
+		setAlwaysOnTop: (enable) => window.__rockpanDesktopSetAlwaysOnTop(Boolean(enable)),
+		setExplorerContextMenu: (enable) => window.__rockpanDesktopSetExplorerContextMenu(Boolean(enable)),
+		openDataDir: () => window.__rockpanDesktopOpenDataDir(),
+		openDriveLetter: (letter) => window.__rockpanDesktopOpenDriveLetter(String(letter || '')),
+		consumePendingUploads: () => window.__rockpanDesktopConsumePendingUploads(),
 		setThemeDark: (dark) => window.__rockpanDesktopSetThemeDark(Boolean(dark)),
 		hideToTray: () => window.__rockpanDesktopHideToTray(),
 		quit: () => window.__rockpanDesktopQuit()

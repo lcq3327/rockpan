@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
@@ -135,6 +136,14 @@ func (s *Server) routeDrivesAPI(w http.ResponseWriter, r *http.Request) {
 	if p == "/api/drives" {
 		if r.Method == http.MethodGet {
 			s.handleListDrives(w, r)
+			return
+		}
+		writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
+		return
+	}
+	if p == "/api/drives/mount-batch" {
+		if r.Method == http.MethodPost {
+			s.handleBatchMountDrives(w, r)
 			return
 		}
 		writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
@@ -765,6 +774,216 @@ func (s *Server) pickDriveLetterForMount(ctx context.Context, requested, configu
 		return "", &apiStatusError{http.StatusConflict, "本机 D:～Z: 盘符已全部占用，请先释放一个盘符"}
 	}
 	return free[0], nil
+}
+
+// BatchMountResult 描述一键全部挂载/断开的统计结果。
+type BatchMountResult struct {
+	Action         string             `json:"action"`
+	Succeeded      int                `json:"succeeded"`
+	Skipped        int                `json:"skipped"`
+	Failed         int                `json:"failed"`
+	Errors         []string           `json:"errors,omitempty"`
+	MountIssueHint *MountIssueHintDTO `json:"mount_issue_hint,omitempty"`
+}
+
+// BatchMountDrives 串行分配空闲盘符并有界并发挂载全部符合条件的网盘，或一键卸载全部已挂载盘符。
+func (s *Server) BatchMountDrives(ctx context.Context, action string, onlyAutoMount bool) (BatchMountResult, error) {
+	act := strings.ToLower(strings.TrimSpace(action))
+	res := BatchMountResult{Action: act}
+
+	switch act {
+	case "unmount_all":
+		if s.cfg.Platform != nil {
+			active := s.cfg.Platform.ListActiveMounts()
+			if err := s.cfg.Platform.UnmountAll(ctx); err != nil {
+				res.Failed = len(active)
+				res.Errors = append(res.Errors, err.Error())
+				return res, nil
+			}
+			if s.cfg.VFS != nil {
+				for _, am := range active {
+					if am.VFSPath != "" {
+						s.cfg.VFS.Unmount(am.VFSPath)
+					}
+				}
+			}
+			res.Succeeded = len(active)
+			return res, nil
+		}
+		if s.cfg.VFS != nil {
+			mounts := s.cfg.VFS.ListMounts()
+			for _, b := range mounts {
+				s.cfg.VFS.Unmount(b.Mount.VFSPath)
+				res.Succeeded++
+			}
+		}
+		return res, nil
+
+	case "mount_all":
+		if s.cfg.Store == nil {
+			return res, errors.New("存储服务未初始化")
+		}
+		accs, err := s.cfg.Store.ListAccounts(ctx)
+		if err != nil {
+			return res, err
+		}
+
+		usedLetters := make(map[string]bool)
+		if s.cfg.Platform != nil {
+			for _, am := range s.cfg.Platform.ListActiveMounts() {
+				if norm, nErr := platform.NormalizeDriveLetter(am.Letter); nErr == nil && norm != "" {
+					usedLetters[norm] = true
+				}
+			}
+		}
+
+		pickUniqueLetter := func(configured string) (string, error) {
+			if s := strings.TrimSpace(configured); s != "" {
+				if norm, nErr := platform.NormalizeDriveLetter(s); nErr == nil && norm != "" && !usedLetters[norm] {
+					return norm, nil
+				}
+			}
+			if s.cfg.Platform == nil {
+				return "", nil
+			}
+			free, fErr := s.cfg.Platform.AvailableDriveLetters()
+			if fErr != nil {
+				return "", fErr
+			}
+			for _, cand := range free {
+				norm, nErr := platform.NormalizeDriveLetter(cand)
+				if nErr != nil || norm == "" {
+					continue
+				}
+				if !usedLetters[norm] {
+					return norm, nil
+				}
+			}
+			return "", &apiStatusError{http.StatusConflict, "本机 D:～Z: 盘符已全部占用，请先释放一个盘符"}
+		}
+
+		pending := make([]store.Mount, 0, len(accs))
+		for _, acc := range accs {
+			if strings.EqualFold(acc.Status, "disabled") {
+				res.Skipped++
+				continue
+			}
+			m, mErr := s.ensureDrivePrimaryMount(ctx, acc)
+			if mErr != nil {
+				res.Failed++
+				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", acc.Label, mErr))
+				continue
+			}
+			if onlyAutoMount && !m.AutoMount {
+				res.Skipped++
+				continue
+			}
+			if s.isDriveMounted(m) {
+				res.Skipped++
+				continue
+			}
+			chosen, lErr := pickUniqueLetter(m.Letter)
+			if lErr != nil {
+				res.Failed++
+				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", acc.Label, lErr))
+				continue
+			}
+			if chosen != "" {
+				usedLetters[chosen] = true
+			}
+			if m.Letter != chosen {
+				m.Letter = chosen
+				if saveErr := s.cfg.Store.SaveMount(ctx, m); saveErr != nil {
+					res.Failed++
+					res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", acc.Label, saveErr))
+					continue
+				}
+			}
+			pending = append(pending, m)
+		}
+
+		if len(pending) > 0 {
+			var (
+				wg  sync.WaitGroup
+				mu  sync.Mutex
+				sem = make(chan struct{}, 4)
+			)
+			for _, mnt := range pending {
+				if ctx.Err() != nil {
+					break
+				}
+				wg.Add(1)
+				go func(m store.Mount) {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-ctx.Done():
+						mu.Lock()
+						res.Failed++
+						res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", m.VFSPath, ctx.Err()))
+						mu.Unlock()
+						return
+					}
+					mCtx, mCancel := context.WithTimeout(ctx, 25*time.Second)
+					defer mCancel()
+					if err := s.ActivateMount(mCtx, m); err != nil {
+						mu.Lock()
+						res.Failed++
+						res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", m.VFSPath, err))
+						mu.Unlock()
+						return
+					}
+					mu.Lock()
+					res.Succeeded++
+					mu.Unlock()
+				}(mnt)
+			}
+			wg.Wait()
+		}
+
+		res.MountIssueHint = s.inspectMountIssueHint(ctx)
+		return res, nil
+
+	default:
+		return res, errs.Wrap(errs.ErrNotSupported, "drives", "batch_mount", fmt.Errorf("unsupported action %q", action))
+	}
+}
+
+func (s *Server) handleBatchMountDrives(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	var req struct {
+		Action        string `json:"action"`
+		OnlyAutoMount bool   `json:"only_auto_mount"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "批量挂载参数格式非法")
+		return
+	}
+	act := strings.ToLower(strings.TrimSpace(req.Action))
+	if act != "mount_all" && act != "unmount_all" {
+		writeJSONError(w, http.StatusBadRequest, "action 仅支持 mount_all 或 unmount_all")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+
+	res, err := s.BatchMountDrives(ctx, act, req.OnlyAutoMount)
+	s.RecordAuditEvent("", "drives", "batch_"+act, "/", time.Since(start), err, fmt.Sprintf("ok=%d skip=%d fail=%d", res.Succeeded, res.Skipped, res.Failed))
+	if err != nil {
+		writeAPIStatusError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"action":           res.Action,
+		"succeeded":        res.Succeeded,
+		"skipped":          res.Skipped,
+		"failed":           res.Failed,
+		"errors":           res.Errors,
+		"mount_issue_hint": res.MountIssueHint,
+	})
 }
 
 func (s *Server) handleMountDrive(w http.ResponseWriter, r *http.Request, driveID string) {

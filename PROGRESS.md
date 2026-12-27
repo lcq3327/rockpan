@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：Android TV 分架构打包与发版 `v2.12.0`（完成 `TV-01`～`TV-03`）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.12.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-02` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-03`（基线 `v2.12.0`）
-- 待开发卡片：桌面端路线图 `D-03`～`D-06`（见 `docs/desktop-optimization-plan.md`）
+- 阶段：桌面端深度集成与体验打磨 `v2.13.0`（完成 `D-03`～`D-04`）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.13.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-04` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-03`（基线 `v2.13.0`）
+- 待开发卡片：桌面端路线图 `D-05`～`D-06`（见 `docs/desktop-optimization-plan.md`）
 - 进行中：无
 - 阻塞：无
 
@@ -177,3 +177,8 @@
 - 已完成：`android/tv/build.gradle.kts` 移除 `ndk.abiFilters` 并启用 `splits.abi`（`arm64-v8a` / `armeabi-v7a`，`isUniversalApk = false`，保留默认 `useLegacyPackaging = false` 与统一 `versionCode = 2120`）；`.github/workflows/ci-release.yml` 独立对齐签名两个 TV APK、经 `unzip -l` 严格校验原生库零跨架构泄漏、按匹配 ABI `librockpan.so` 生成 AGPL-3.0 合规 `.zip` 并上传 4 份 TV 产物（`:app` 保持通用包不变）；`tools/release/main.go` `buildReadmeTxt` 区分 64 位/32 位 TV 选包指引并补单测；全端同步 `v2.12.0` / `versionCode = 2120`、`CHANGELOG.md`
 - 未完成：待本轮本地校验、推送 `origin main` 后确认远端 CI 6/6 全绿与 `v2.12.0` 10 项 Release 产物上线
 - 坑：AGP 8.x 禁止 `ndk.abiFilters` 与 `splits.abi.isEnable = true` 共存，必须移除 `defaultConfig.ndk`；两侧 TV 分包沿用统一 `versionCode = 2120`，避免多版本码与未来补丁版（`2121`）发生冲突
+
+## D-03/D-04 Windows 桌面深度集成、多盘快捷栏、布局密度与 v2.13.0 发布 ✅ 2026-12-27
+- 已完成：Go 后端新增 `POST /api/drives/mount-batch`（盘符防重顺序分配 + 有界并发 4 / 25s 超时批量挂载与卸载）；桌面壳落地 WebView2 数据目录隔离与防后台降频（`webview_env.go`）、免管理员 `HKCU\Software\Classes` 资源管理器右键「使用 RockPan 上传」与 `--upload` 单实例 `ipc_inbox` 传递（`shell_integration*.go`、`upload_ipc.go`、`single_instance*.go`）、主窗口始终置顶与动态托盘升级（传输队列/批量挂断/数据目录/实时速率提示）；前端补齐状态栏盘符快捷弹层与置顶开关、网盘总览批量挂断、紧凑/舒适布局密度、`Ctrl+1~5`/`Ctrl+B`/`Alt+M`/`Alt+T` 快捷键、升级版命令面板及资源管理器上传目标选择弹层；全端升版 `v2.13.0`（`versionCode = 2130`）并更新 `CHANGELOG.md` 与 `docs/desktop-optimization-plan.md`
+- 未完成：待远端 CI 6/6 全绿并发布 GitHub Release `v2.13.0`（后续推进 `D-05` / `D-06`）
+- 坑：① 跨实例右键上传不能只传命令行给新进程，须在 `acquireSingleInstance` 前落盘 `<dataDir>/ipc_inbox/upload-*.json`（`0o700`/`0o600`、10m TTL、去重）再发 `wmAppUpload` 唤醒主实例消费；② `cmd/rockpan/*_windows.go` 须经 GitHub Actions `windows-latest` `Build Windows Desktop` 实编与 `-race` 验收

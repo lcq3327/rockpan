@@ -58,6 +58,7 @@ const ConsoleSharesPanel = defineAsyncComponent(
 )
 
 export type ThemeMode = 'system' | 'light' | 'dark'
+export type DensityMode = 'comfortable' | 'compact'
 export type SettingsGroupKey =
   | 'general'
   | 'security'
@@ -96,6 +97,9 @@ const props = withDefaults(
     desktopBridgeReady?: boolean
     minimizeToTray?: boolean
     autoStart?: boolean
+    alwaysOnTop?: boolean
+    explorerContextMenu?: boolean
+    density?: DensityMode
     developerMode?: boolean
     initialGroup?: SettingsGroupKey
     initialGroupTick?: number
@@ -104,17 +108,22 @@ const props = withDefaults(
     layoutMode?: 'desktop' | 'tablet' | 'phone'
   }>(),
   {
-    layoutMode: 'desktop'
+    layoutMode: 'desktop',
+    density: 'comfortable'
   }
 )
 
 const emit = defineEmits<{
   'update:theme': [mode: ThemeMode]
+  'update:density': [mode: DensityMode]
   'update:developerMode': [enabled: boolean]
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
   vaultChanged: [status: VaultStatusResponse]
   toggleMinimizeToTray: []
   toggleAutoStart: []
+  toggleAlwaysOnTop: []
+  toggleExplorerContextMenu: []
+  openDataDir: []
   refreshPreflight: []
   runProbes: []
 }>()
@@ -788,6 +797,24 @@ onUnmounted(() => {
             </RpRow>
 
             <RpRow
+              v-if="layoutMode !== 'phone'"
+              title="界面信息密度"
+              subtitle="紧凑模式可收紧桌面列表行高、侧栏与卡片间距，同屏展示更多条目"
+            >
+              <template #trailing>
+                <select
+                  class="rp-select rp-theme-select"
+                  aria-label="选择界面信息密度"
+                  :value="density"
+                  @change="emit('update:density', ($event.target as HTMLSelectElement).value as DensityMode)"
+                >
+                  <option value="comfortable">标准舒适（默认）</option>
+                  <option value="compact">紧凑高密度</option>
+                </select>
+              </template>
+            </RpRow>
+
+            <RpRow
               v-if="desktopBridgeReady"
               title="点击关闭按钮时收进系统托盘"
               subtitle="开启后关闭主窗口将最小化到右下角托盘继续维持盘符挂载与断点传输"
@@ -804,6 +831,36 @@ onUnmounted(() => {
 
             <RpRow
               v-if="desktopBridgeReady"
+              title="主窗口始终置顶"
+              subtitle="保持主窗口悬浮在其余应用最前，便于边对照文件边操作（快捷键 Alt+T）"
+              :status-dot="alwaysOnTop ? 'ok' : 'idle'"
+            >
+              <template #trailing>
+                <RpSwitch
+                  :model-value="Boolean(alwaysOnTop)"
+                  label="切换主窗口始终置顶"
+                  @update:model-value="emit('toggleAlwaysOnTop')"
+                />
+              </template>
+            </RpRow>
+
+            <RpRow
+              v-if="desktopBridgeReady"
+              title="Windows 资源管理器右键「使用 RockPan 上传」"
+              subtitle="仅写入当前用户注册表（HKCU），无需管理员权限即可右键极速上传文件或文件夹"
+              :status-dot="explorerContextMenu ? 'ok' : 'idle'"
+            >
+              <template #trailing>
+                <RpSwitch
+                  :model-value="Boolean(explorerContextMenu)"
+                  label="切换资源管理器右键上传菜单"
+                  @update:model-value="emit('toggleExplorerContextMenu')"
+                />
+              </template>
+            </RpRow>
+
+            <RpRow
+              v-if="desktopBridgeReady"
               title="开机自动启动并静默驻留托盘"
               subtitle="登录 Windows 后在后台自动启动并恢复已设为自动挂载的网盘盘符"
               :status-dot="autoStart ? 'ok' : 'idle'"
@@ -814,6 +871,22 @@ onUnmounted(() => {
                   label="切换开机自动启动"
                   @update:model-value="emit('toggleAutoStart')"
                 />
+              </template>
+            </RpRow>
+
+            <RpRow
+              v-if="desktopBridgeReady"
+              title="本地数据目录"
+              subtitle="查看本机加密数据库、WebView2 用户数据与日志所在文件夹"
+            >
+              <template #trailing>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                  @click="emit('openDataDir')"
+                >
+                  打开目录
+                </button>
               </template>
             </RpRow>
           </RpInsetList>

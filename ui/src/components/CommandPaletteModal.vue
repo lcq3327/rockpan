@@ -58,10 +58,20 @@ const props = withDefaults(
     open: boolean
     drives?: DriveEntityDTO[]
     favorites?: QuickAccessItemDTO[]
+    desktopBridgeReady?: boolean
+    miniMode?: boolean
+    alwaysOnTop?: boolean
+    density?: 'comfortable' | 'compact'
+    sidebarCollapsed?: boolean
   }>(),
   {
     drives: () => [],
-    favorites: () => []
+    favorites: () => [],
+    desktopBridgeReady: false,
+    miniMode: false,
+    alwaysOnTop: false,
+    density: 'comfortable',
+    sidebarCollapsed: false
   }
 )
 
@@ -70,6 +80,13 @@ const emit = defineEmits<{
   selectDrive: [driveId: string]
   selectNav: [key: NavKey]
   openQuickAccess: [item: QuickAccessItemDTO]
+  mountAllDrives: []
+  unmountAllDrives: []
+  toggleMiniMode: []
+  toggleAlwaysOnTop: []
+  toggleDensity: []
+  toggleSidebar: []
+  openDataDir: []
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
 }>()
 
@@ -178,7 +195,7 @@ const catalog = computed<CommandEntry[]>(() => {
       key: 'drives',
       title: '全部网盘',
       subtitle: '打开网盘工作区与多盘统一文件浏览视图',
-      badge: '页面',
+      badge: 'Ctrl+1',
       iconKind: 'drives',
       keywords: ['全部网盘', '工作区', '文件列表', 'drives', 'home']
     },
@@ -186,7 +203,7 @@ const catalog = computed<CommandEntry[]>(() => {
       key: 'transfers',
       title: '传输与备份',
       subtitle: '管理上传下载队列、带宽限速策略与自动增量备份',
-      badge: '页面',
+      badge: 'Ctrl+2',
       iconKind: 'transfers',
       keywords: ['传输', '备份', '上传', '下载', '队列', '限速', 'transfers', 'backup']
     },
@@ -194,7 +211,7 @@ const catalog = computed<CommandEntry[]>(() => {
       key: 'share',
       title: '分享解析',
       subtitle: '解析网盘分享链接与二维码并快速转存或临时挂载',
-      badge: '页面',
+      badge: 'Ctrl+3',
       iconKind: 'share',
       keywords: ['分享', '解析', '链接', '二维码', '转存', 'share']
     },
@@ -202,7 +219,7 @@ const catalog = computed<CommandEntry[]>(() => {
       key: 'dedupe',
       title: '空间治理中心',
       subtitle: '跨盘重复文件查重、空间分布分析、冷数据与空目录清理',
-      badge: '页面',
+      badge: 'Ctrl+4',
       iconKind: 'dedupe',
       keywords: [
         '空间治理',
@@ -220,7 +237,7 @@ const catalog = computed<CommandEntry[]>(() => {
       key: 'settings',
       title: '系统设置',
       subtitle: '调整删除保护门控、保险箱主密码、网络代理与诊断',
-      badge: '页面',
+      badge: 'Ctrl+5',
       iconKind: 'settings',
       keywords: ['系统设置', '安全', '删除开关', '代理', '保险箱', '诊断', 'settings', 'security']
     }
@@ -256,6 +273,104 @@ const catalog = computed<CommandEntry[]>(() => {
       emit('close')
     }
   })
+
+  items.push({
+    id: 'action:mount-all',
+    group: 'actions',
+    title: '全部挂载网盘',
+    subtitle: '串行分配空闲盘符并并发挂载所有未挂载常规网盘',
+    badge: '操作',
+    iconKind: 'action',
+    keywords: ['全部挂载', '一键挂载', '盘符', 'mount', 'all'],
+    run: () => {
+      emit('mountAllDrives')
+      emit('close')
+    }
+  })
+
+  items.push({
+    id: 'action:unmount-all',
+    group: 'actions',
+    title: '一键断开全部盘符',
+    subtitle: '安全卸载所有当前已挂载的本地磁盘盘符',
+    badge: '操作',
+    iconKind: 'action',
+    keywords: ['全部断开', '卸载', '断开', 'unmount', 'all'],
+    run: () => {
+      emit('unmountAllDrives')
+      emit('close')
+    }
+  })
+
+  items.push({
+    id: 'action:toggle-sidebar',
+    group: 'actions',
+    title: props.sidebarCollapsed ? '展开左侧导航栏' : '折叠左侧导航栏',
+    subtitle: '扩大桌面端多栏文件列表横向浏览视野',
+    badge: 'Ctrl+B',
+    iconKind: 'action',
+    keywords: ['侧栏', '折叠', '展开', 'sidebar', 'collapse'],
+    run: () => {
+      emit('toggleSidebar')
+      emit('close')
+    }
+  })
+
+  items.push({
+    id: 'action:toggle-density',
+    group: 'actions',
+    title: props.density === 'compact' ? '切换为标准舒适密度' : '切换为紧凑高密度视图',
+    subtitle: '调整桌面宽屏下列表行高、侧栏与卡片间距',
+    badge: '操作',
+    iconKind: 'action',
+    keywords: ['密度', '紧凑', '舒适', '行高', 'density', 'compact'],
+    run: () => {
+      emit('toggleDensity')
+      emit('close')
+    }
+  })
+
+  if (props.desktopBridgeReady) {
+    items.push({
+      id: 'action:toggle-mini',
+      group: 'actions',
+      title: props.miniMode ? '还原主窗口' : '切换迷你网速悬浮窗',
+      subtitle: '收起为右下角置顶网速浮窗，支持拖放上传与粘贴分享链接',
+      badge: 'Alt+M',
+      iconKind: 'action',
+      keywords: ['迷你窗', '悬浮窗', 'mini', 'pip'],
+      run: () => {
+        emit('toggleMiniMode')
+        emit('close')
+      }
+    })
+    items.push({
+      id: 'action:toggle-top',
+      group: 'actions',
+      title: props.alwaysOnTop ? '取消主窗口置顶' : '主窗口始终置顶',
+      subtitle: '将桌面端主窗口保持在其余应用窗口最前',
+      badge: 'Alt+T',
+      iconKind: 'action',
+      keywords: ['置顶', '最前', 'topmost', 'pin'],
+      run: () => {
+        emit('toggleAlwaysOnTop')
+        emit('close')
+      }
+    })
+    items.push({
+      id: 'action:open-data-dir',
+      group: 'actions',
+      title: '打开本地数据目录',
+      subtitle: '在资源管理器中打开加密数据库与日志目录',
+      badge: '操作',
+      iconKind: 'action',
+      keywords: ['数据目录', '本地', 'explorer', 'folder', 'data'],
+      run: () => {
+        emit('openDataDir')
+        emit('close')
+      }
+    })
+  }
 
   if (recentIds.value.length > 0) {
     items.push({

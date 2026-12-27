@@ -54,6 +54,7 @@ const props = withDefaults(
     internalDrag?: InternalDragPayload | null
     isMountBusy: (driveId: string) => boolean
     loading?: boolean
+    batchMountBusy?: boolean
     paneLabel?: string
     favorites?: QuickAccessItemDTO[]
     recents?: QuickAccessItemDTO[]
@@ -61,6 +62,7 @@ const props = withDefaults(
   {
     internalDrag: null,
     loading: false,
+    batchMountBusy: false,
     paneLabel: '',
     favorites: () => [],
     recents: () => []
@@ -77,6 +79,8 @@ const emit = defineEmits<{
   openFolderDiff: []
   openBatchRename: []
   openTrash: []
+  mountAll: []
+  unmountAll: []
   searchJump: [hit: SearchHitDTO]
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
   openQuickAccess: [item: QuickAccessItemDTO]
@@ -753,6 +757,26 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
               <List :size="15" :stroke-width="1.6" />
             </button>
           </div>
+
+          <button
+            v-if="drives.some((d) => !d.is_temp_share && !d.is_union_pool && !d.mounted)"
+            type="button"
+            class="rp-btn rp-btn--secondary rp-btn--sm"
+            :disabled="batchMountBusy"
+            @click="emit('mountAll')"
+          >
+            <span>全部挂载</span>
+          </button>
+
+          <button
+            v-if="stats.mountedCount > 0"
+            type="button"
+            class="rp-btn rp-btn--secondary rp-btn--sm"
+            :disabled="batchMountBusy"
+            @click="emit('unmountAll')"
+          >
+            <span>全部断开</span>
+          </button>
 
           <button
             type="button"

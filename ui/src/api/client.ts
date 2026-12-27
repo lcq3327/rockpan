@@ -1,6 +1,6 @@
 // 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
 
-export const APP_RELEASE_VERSION = 'v2.12.0'
+export const APP_RELEASE_VERSION = 'v2.13.0'
 
 export interface PreflightItem {
   key: string
@@ -601,6 +601,8 @@ export interface DesktopHostState {
   mini_mode: boolean
   minimize_to_tray: boolean
   auto_start?: boolean
+  always_on_top?: boolean
+  explorer_context_menu?: boolean
   tray_ready: boolean
 }
 
@@ -609,9 +611,24 @@ export interface DesktopHostBridge {
   setMiniMode: (enable: boolean) => Promise<DesktopHostState>
   setMinimizeToTray: (enable: boolean) => Promise<DesktopHostState>
   setAutoStart?: (enable: boolean) => Promise<DesktopHostState>
+  setAlwaysOnTop?: (enable: boolean) => Promise<DesktopHostState>
+  setExplorerContextMenu?: (enable: boolean) => Promise<DesktopHostState>
+  openDataDir?: () => Promise<void>
+  openDriveLetter?: (letter: string) => Promise<void>
+  consumePendingUploads?: () => Promise<string[]>
   setThemeDark?: (dark: boolean) => Promise<void>
   hideToTray: () => Promise<void>
   quit: () => Promise<void>
+}
+
+export interface BatchMountResponse {
+  ok: boolean
+  action: 'mount_all' | 'unmount_all'
+  succeeded: number
+  skipped: number
+  failed: number
+  errors?: string[]
+  mount_issue_hint?: MountIssueHintDTO | null
 }
 
 declare global {
@@ -1551,6 +1568,15 @@ export const api = {
     return requestJSON(`/api/drives/${encodeURIComponent(id)}/mount`, {
       method: 'POST',
       body: JSON.stringify(body ?? {})
+    })
+  },
+  batchMountDrives(body: {
+    action: 'mount_all' | 'unmount_all'
+    only_auto_mount?: boolean
+  }): Promise<BatchMountResponse> {
+    return requestJSON('/api/drives/mount-batch', {
+      method: 'POST',
+      body: JSON.stringify(body)
     })
   },
   patchDriveSettings(

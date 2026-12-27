@@ -282,3 +282,39 @@ textarea {
   background-color: var(--color-accent-tint);
   color: var(--color-accent-text);
 }
+
+/* 桌面端紧凑高密度模式（仅通过数据属性启用，不影响移动端触控尺寸与色彩 token） */
+:root[data-density="compact"] .rp-tabs {
+  min-height: 2rem;
+}
+
+:root[data-density="compact"] .rp-tabs__item,
+:root[data-density="compact"] .rp-tabs__add,
+:root[data-density="compact"] .rp-tabs__action-btn,
+:root[data-density="compact"] .rp-tabs__split-btn {
+  height: 1.75rem;
+}
+
+:root[data-density="compact"] .rp-root__card {
+  padding: var(--space-3);
+}
+
+:root[data-density="compact"] .rp-root__grid {
+  gap: var(--space-2);
+}
+
+:root[data-density="compact"] .rp-sidebar__item,
+:root[data-density="compact"] .rp-sidebar__drive-btn {
+  min-height: 1.875rem;
+  padding-top: 0.25rem;
+  padding-bottom: 0.25rem;
+}
+
+:root[data-density="compact"] .rp-vlist__row {
+  min-height: 2.125rem;
+}
+
+:root[data-density="compact"] .rp-statusbar {
+  height: 1.5625rem;
+  min-height: 1.5625rem;
+}
