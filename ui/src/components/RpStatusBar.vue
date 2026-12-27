@@ -28,6 +28,7 @@ const props = withDefaults(
     miniMode?: boolean
     alwaysOnTop?: boolean
     batchMountBusy?: boolean
+    mediaYieldActive?: boolean
     vaultProtected?: boolean
   }>(),
   {
@@ -43,6 +44,7 @@ const props = withDefaults(
     miniMode: false,
     alwaysOnTop: false,
     batchMountBusy: false,
+    mediaYieldActive: false,
     vaultProtected: false
   }
 )
@@ -140,6 +142,13 @@ const backendLabel = computed(() => {
         <span>↑ {{ formatRate(xferSummary?.total_upload_bps) }}</span>
         <span v-if="activeTransfersCount > 0" class="rp-statusbar__badge">
           {{ activeTransfersCount }} 进行中
+        </span>
+        <span
+          v-if="mediaYieldActive"
+          class="rp-statusbar__badge"
+          title="正在播放音视频，后台传输已自动让渡带宽"
+        >
+          观影让渡
         </span>
       </button>
 

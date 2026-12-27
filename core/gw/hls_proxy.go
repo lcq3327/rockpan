@@ -1,6 +1,9 @@
 package gw
 
 import (
+	"bytes"
+	"container/list"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -26,7 +29,20 @@ const (
 	hlsPlaylistCacheMax      = 128
 	hlsPlaylistCacheTTL      = 90 * time.Second
 	hlsMaxPlaylistBytes      = 2 * 1024 * 1024
+	defaultHLSCacheMaxBytes  = 32 * 1024 * 1024
+	hlsMaxCachedSegBytes     = 16 * 1024 * 1024
+	hlsMinCacheMaxBytes      = 8 * 1024 * 1024
+	hlsMaxCacheMaxBytes      = 256 * 1024 * 1024
 )
+
+// HLSCacheStats 报告本地 HLS 分片 LRU 缓存与下一片预取统计。
+type HLSCacheStats struct {
+	MaxBytes   int64  `json:"max_bytes"`
+	UsedBytes  int64  `json:"used_bytes"`
+	Hits       uint64 `json:"hits"`
+	Misses     uint64 `json:"misses"`
+	Prefetches uint64 `json:"prefetches"`
+}
 
 var reM3U8AttrURI = regexp.MustCompile(`URI="([^"]+)"`)
 
@@ -37,6 +53,20 @@ type hlsSegEntry struct {
 	expiresAt time.Time
 }
 
+type hlsSegCacheItem struct {
+	token       string
+	contentType string
+	data        []byte
+	size        int64
+}
+
+type hlsSegFlight struct {
+	done        chan struct{}
+	contentType string
+	data        []byte
+	err         error
+}
+
 type hlsPlaylistCacheEntry struct {
 	content   string
 	expiresAt time.Time
@@ -45,7 +75,17 @@ type hlsPlaylistCacheEntry struct {
 type hlsProxyState struct {
 	mu            sync.Mutex
 	segments      map[string]hlsSegEntry
+	nextSegment   map[string]string
 	playlists     map[string]hlsPlaylistCacheEntry
+	segLRU        *list.List
+	segMap        map[string]*list.Element
+	flights       map[string]*hlsSegFlight
+	prefetchSem   chan struct{}
+	maxBytes      int64
+	usedBytes     int64
+	hits          uint64
+	misses        uint64
+	prefetches    uint64
 	httpCli       *http.Client
 	allowLoopback bool
 }
@@ -53,10 +93,191 @@ type hlsProxyState struct {
 func newHLSProxyState(allowLoopback bool) *hlsProxyState {
 	return &hlsProxyState{
 		segments:      make(map[string]hlsSegEntry),
+		nextSegment:   make(map[string]string),
 		playlists:     make(map[string]hlsPlaylistCacheEntry),
+		segLRU:        list.New(),
+		segMap:        make(map[string]*list.Element),
+		flights:       make(map[string]*hlsSegFlight),
+		prefetchSem:   make(chan struct{}, 2),
+		maxBytes:      defaultHLSCacheMaxBytes,
 		httpCli:       &http.Client{Timeout: 60 * time.Second},
 		allowLoopback: allowLoopback,
 	}
+}
+
+func (h *hlsProxyState) linkNextSegment(prevTok, nextTok string) {
+	if prevTok == "" || nextTok == "" || prevTok == nextTok {
+		return
+	}
+	h.mu.Lock()
+	if len(h.nextSegment) >= hlsSegRegistryMaxEntries {
+		for k := range h.nextSegment {
+			if _, alive := h.segments[k]; !alive {
+				delete(h.nextSegment, k)
+			}
+		}
+	}
+	if len(h.nextSegment) >= hlsSegRegistryMaxEntries {
+		for k := range h.nextSegment {
+			delete(h.nextSegment, k)
+			break
+		}
+	}
+	h.nextSegment[prevTok] = nextTok
+	h.mu.Unlock()
+}
+
+func (h *hlsProxyState) getNextSegment(token string) string {
+	h.mu.Lock()
+	next := h.nextSegment[token]
+	h.mu.Unlock()
+	return next
+}
+
+func (h *hlsProxyState) removeSegElemLocked(elem *list.Element) {
+	if elem == nil {
+		return
+	}
+	item := elem.Value.(*hlsSegCacheItem)
+	delete(h.segMap, item.token)
+	h.usedBytes -= item.size
+	if h.usedBytes < 0 {
+		h.usedBytes = 0
+	}
+	h.segLRU.Remove(elem)
+}
+
+func (h *hlsProxyState) getCachedSeg(token string) (contentType string, data []byte, ok bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	elem, exists := h.segMap[token]
+	if !exists {
+		return "", nil, false
+	}
+	h.segLRU.MoveToFront(elem)
+	h.hits++
+	item := elem.Value.(*hlsSegCacheItem)
+	return item.contentType, item.data, true
+}
+
+func (h *hlsProxyState) hasCachedSeg(token string) bool {
+	h.mu.Lock()
+	_, exists := h.segMap[token]
+	h.mu.Unlock()
+	return exists
+}
+
+func (h *hlsProxyState) putCachedSeg(token, contentType string, data []byte) {
+	sz := int64(len(data))
+	if token == "" || sz <= 0 || sz > hlsMaxCachedSegBytes {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.maxBytes <= 0 || sz > h.maxBytes {
+		return
+	}
+	if existing, ok := h.segMap[token]; ok {
+		h.removeSegElemLocked(existing)
+	}
+	for h.usedBytes+sz > h.maxBytes && h.segLRU.Len() > 0 {
+		tail := h.segLRU.Back()
+		if tail == nil {
+			break
+		}
+		h.removeSegElemLocked(tail)
+	}
+	if h.usedBytes+sz > h.maxBytes {
+		return
+	}
+	elem := h.segLRU.PushFront(&hlsSegCacheItem{
+		token:       token,
+		contentType: contentType,
+		data:        data,
+		size:        sz,
+	})
+	h.segMap[token] = elem
+	h.usedBytes += sz
+}
+
+func (h *hlsProxyState) recordMiss() {
+	h.mu.Lock()
+	h.misses++
+	h.mu.Unlock()
+}
+
+func (h *hlsProxyState) stats() HLSCacheStats {
+	if h == nil {
+		return HLSCacheStats{}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return HLSCacheStats{
+		MaxBytes:   h.maxBytes,
+		UsedBytes:  h.usedBytes,
+		Hits:       h.hits,
+		Misses:     h.misses,
+		Prefetches: h.prefetches,
+	}
+}
+
+func (h *hlsProxyState) setMaxBytes(maxBytes int64) {
+	if h == nil {
+		return
+	}
+	if maxBytes < hlsMinCacheMaxBytes {
+		maxBytes = hlsMinCacheMaxBytes
+	}
+	if maxBytes > hlsMaxCacheMaxBytes {
+		maxBytes = hlsMaxCacheMaxBytes
+	}
+	h.mu.Lock()
+	h.maxBytes = maxBytes
+	for h.usedBytes > h.maxBytes && h.segLRU.Len() > 0 {
+		tail := h.segLRU.Back()
+		if tail == nil {
+			break
+		}
+		h.removeSegElemLocked(tail)
+	}
+	h.mu.Unlock()
+}
+
+func (h *hlsProxyState) clearCache() int64 {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	freed := h.usedBytes
+	h.segLRU = list.New()
+	h.segMap = make(map[string]*list.Element)
+	h.usedBytes = 0
+	h.mu.Unlock()
+	return freed
+}
+
+// HLSCacheStats 返回本地 HLS 分片 LRU 缓存实时统计。
+func (s *Server) HLSCacheStats() HLSCacheStats {
+	if s == nil || s.hlsState == nil {
+		return HLSCacheStats{}
+	}
+	return s.hlsState.stats()
+}
+
+// SetHLSCacheMaxBytes 热调整本地 HLS 分片 LRU 缓存上限（[8 MiB, 256 MiB]）。
+func (s *Server) SetHLSCacheMaxBytes(maxBytes int64) {
+	if s == nil || s.hlsState == nil {
+		return
+	}
+	s.hlsState.setMaxBytes(maxBytes)
+}
+
+// ClearHLSCache 清空本地 HLS 分片缓存并返回释放的字节数。
+func (s *Server) ClearHLSCache() int64 {
+	if s == nil || s.hlsState == nil {
+		return 0
+	}
+	return s.hlsState.clearCache()
 }
 
 func (h *hlsProxyState) registerSegment(absURL string, hdr http.Header) string {
@@ -260,6 +481,9 @@ func (s *Server) handleSignedHLSPlaylist(w http.ResponseWriter, r *http.Request)
 	}
 
 	cacheKey := cleanVFSPath + "|" + quality
+	if r.Method == http.MethodGet {
+		s.MarkMediaStreamActive()
+	}
 	if cached, ok := s.hlsState.getPlaylist(cacheKey); ok {
 		writeM3U8Response(w, r, cached)
 		return
@@ -286,10 +510,7 @@ func (s *Server) handleSignedHLSPlaylist(w http.ResponseWriter, r *http.Request)
 		if !strings.HasPrefix(strings.TrimSpace(playlist), "#EXTM3U") {
 			continue
 		}
-		rewritten := RewriteM3U8Playlist(playlist, baseURL, func(absURL string) string {
-			tok := s.hlsState.registerSegment(absURL, hdr)
-			return s.BaseURL() + "/s-hls-seg/" + tok
-		})
+		rewritten := s.rewriteAndChainPlaylist(playlist, baseURL, hdr)
 		s.hlsState.putPlaylist(cacheKey, rewritten)
 		writeM3U8Response(w, r, rewritten)
 		return
@@ -365,6 +586,108 @@ func (s *Server) resolveVariantPlaylist(r *http.Request, v driver.VideoStreamVar
 	return string(raw), finalBase, v.Header, nil
 }
 
+func (s *Server) rewriteAndChainPlaylist(playlist, baseURL string, hdr http.Header) string {
+	var prevTok string
+	return RewriteM3U8Playlist(playlist, baseURL, func(absURL string) string {
+		tok := s.hlsState.registerSegment(absURL, hdr)
+		isPlaylist := false
+		if parsed, err := url.Parse(absURL); err == nil {
+			isPlaylist = strings.Contains(strings.ToLower(parsed.Path), ".m3u8")
+		}
+		if !isPlaylist {
+			if prevTok != "" {
+				s.hlsState.linkNextSegment(prevTok, tok)
+			}
+			prevTok = tok
+		}
+		return s.BaseURL() + "/s-hls-seg/" + tok
+	})
+}
+
+func (s *Server) spawnHLSSegmentPrefetch(token string) {
+	if token == "" || s.hlsState == nil {
+		return
+	}
+	if s.hlsState.hasCachedSeg(token) {
+		return
+	}
+	entry, ok := s.hlsState.lookupSegment(token)
+	if !ok {
+		return
+	}
+	u, err := url.Parse(entry.targetURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.Contains(strings.ToLower(u.Path), ".m3u8") {
+		return
+	}
+
+	s.hlsState.mu.Lock()
+	if _, exists := s.hlsState.flights[token]; exists || s.hlsState.maxBytes <= 0 {
+		s.hlsState.mu.Unlock()
+		return
+	}
+	select {
+	case s.hlsState.prefetchSem <- struct{}{}:
+	default:
+		s.hlsState.mu.Unlock()
+		return
+	}
+	fl := &hlsSegFlight{done: make(chan struct{})}
+	s.hlsState.flights[token] = fl
+	s.hlsState.prefetches++
+	s.hlsState.mu.Unlock()
+
+	go func() {
+		defer func() { <-s.hlsState.prefetchSem }()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		var (
+			ct   string
+			data []byte
+			fErr error
+		)
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if rErr != nil {
+			fErr = rErr
+		} else {
+			for k, vals := range entry.header {
+				for _, val := range vals {
+					req.Header.Add(k, val)
+				}
+			}
+			if req.Header.Get("Accept-Encoding") == "" {
+				req.Header.Set("Accept-Encoding", "identity")
+			}
+			cli := driver.NewRedirectHeaderPreservingClient(s.hlsState.httpCli, ".baidu.com", ".baidupcs.com")
+			resp, dErr := cli.Do(req)
+			if dErr != nil {
+				fErr = dErr
+			} else {
+				defer resp.Body.Close()
+				rawCT := strings.ToLower(resp.Header.Get("Content-Type"))
+				if resp.StatusCode == http.StatusOK && !strings.Contains(rawCT, "mpegurl") {
+					buf, rdErr := io.ReadAll(io.LimitReader(resp.Body, hlsMaxCachedSegBytes+1))
+					if rdErr == nil && len(buf) > 0 && int64(len(buf)) <= hlsMaxCachedSegBytes {
+						ct = resp.Header.Get("Content-Type")
+						data = buf
+						s.hlsState.putCachedSeg(token, ct, data)
+					} else {
+						fErr = rdErr
+					}
+				}
+			}
+		}
+
+		s.hlsState.mu.Lock()
+		fl.contentType = ct
+		fl.data = data
+		fl.err = fErr
+		delete(s.hlsState.flights, token)
+		close(fl.done)
+		s.hlsState.mu.Unlock()
+	}()
+}
+
 func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -386,6 +709,52 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad Segment URL", http.StatusBadRequest)
 		return
 	}
+	if r.Method == http.MethodGet {
+		s.MarkMediaStreamActive()
+	}
+
+	rng := strings.TrimSpace(r.Header.Get("Range"))
+	cacheableGet := r.Method == http.MethodGet && rng == "" && !strings.Contains(strings.ToLower(u.Path), ".m3u8")
+	if cacheableGet {
+		if ct, data, hit := s.hlsState.getCachedSeg(token); hit {
+			if ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+			if nextTok := s.hlsState.getNextSegment(token); nextTok != "" {
+				s.spawnHLSSegmentPrefetch(nextTok)
+			}
+			return
+		}
+		s.hlsState.mu.Lock()
+		fl := s.hlsState.flights[token]
+		s.hlsState.mu.Unlock()
+		if fl != nil {
+			select {
+			case <-fl.done:
+				if fl.err == nil && len(fl.data) > 0 {
+					s.hlsState.mu.Lock()
+					s.hlsState.hits++
+					s.hlsState.mu.Unlock()
+					if fl.contentType != "" {
+						w.Header().Set("Content-Type", fl.contentType)
+					}
+					w.Header().Set("Content-Length", strconv.Itoa(len(fl.data)))
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(fl.data)
+					if nextTok := s.hlsState.getNextSegment(token); nextTok != "" {
+						s.spawnHLSSegmentPrefetch(nextTok)
+					}
+					return
+				}
+			case <-r.Context().Done():
+				return
+			}
+		}
+		s.hlsState.recordMiss()
+	}
 
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, u.String(), nil)
 	if err != nil {
@@ -400,7 +769,7 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 	if req.Header.Get("Accept-Encoding") == "" {
 		req.Header.Set("Accept-Encoding", "identity")
 	}
-	if rng := strings.TrimSpace(r.Header.Get("Range")); rng != "" {
+	if rng != "" {
 		req.Header.Set("Range", rng)
 	}
 
@@ -429,10 +798,7 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 			if resp.Request != nil && resp.Request.URL != nil {
 				finalBase = resp.Request.URL.String()
 			}
-			rewritten := RewriteM3U8Playlist(trimmed, finalBase, func(absURL string) string {
-				tok := s.hlsState.registerSegment(absURL, entry.header)
-				return s.BaseURL() + "/s-hls-seg/" + tok
-			})
+			rewritten := s.rewriteAndChainPlaylist(trimmed, finalBase, entry.header)
 			writeM3U8Response(w, r, rewritten)
 			return
 		}
@@ -452,8 +818,25 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodHead {
 		return
 	}
+	shouldCacheBody := cacheableGet &&
+		resp.StatusCode == http.StatusOK &&
+		resp.ContentLength > 0 &&
+		resp.ContentLength <= hlsMaxCachedSegBytes
 	bufPtr := relayBufPool.Get().(*[]byte)
 	defer relayBufPool.Put(bufPtr)
+	if shouldCacheBody {
+		var capture bytes.Buffer
+		capture.Grow(int(resp.ContentLength))
+		tee := io.TeeReader(resp.Body, &capture)
+		_, cpErr := io.CopyBuffer(w, tee, *bufPtr)
+		if cpErr == nil && int64(capture.Len()) == resp.ContentLength {
+			s.hlsState.putCachedSeg(token, resp.Header.Get("Content-Type"), capture.Bytes())
+			if nextTok := s.hlsState.getNextSegment(token); nextTok != "" {
+				s.spawnHLSSegmentPrefetch(nextTok)
+			}
+		}
+		return
+	}
 	_, _ = io.CopyBuffer(w, resp.Body, *bufPtr)
 }
 

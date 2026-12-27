@@ -125,6 +125,7 @@ type Engine struct {
 	telemetry map[string]*taskRuntime
 
 	throttle    *ThrottleController
+	adaptive    *AdaptiveController
 	backupSched *BackupScheduler
 }
 
@@ -219,8 +220,24 @@ func NewEngine(cfg Config) *Engine {
 	}
 	eng.throttle = NewThrottleController(cfg.Store)
 	eng.throttle.SetNetworkHooks(eng.suspendForNetwork, eng.resumeFromNetwork)
+	eng.adaptive = NewAdaptiveController()
 	eng.backupSched = NewBackupScheduler(eng)
 	return eng
+}
+
+// SetAdaptiveEnabled 动态启用或旁路 AIMD 自适应并发调度。
+func (e *Engine) SetAdaptiveEnabled(enabled bool) {
+	e.adaptive.SetEnabled(enabled)
+}
+
+// IsAdaptiveEnabled 返回 AIMD 自适应并发调度是否启用。
+func (e *Engine) IsAdaptiveEnabled() bool {
+	return e.adaptive.Enabled()
+}
+
+// AdaptiveSnapshot 返回按挂载前缀排序的实时 AIMD 并发控制状态快照。
+func (e *Engine) AdaptiveSnapshot() []AdaptiveMountSnapshot {
+	return e.adaptive.Snapshot()
 }
 
 // ResolveTaskBudget 按目标虚拟路径所属挂载点的场景配置档（§23.2）动态计算并发预算、分片粒度与重试次数。
@@ -786,6 +803,9 @@ func (e *Engine) pickAndExecuteOne() bool {
 			mountActive[r.mountPrefix]++
 		}
 	}
+	var fallback *store.XferTask
+	var fallbackMountPrefix string
+	var fallbackMaxRetries int
 	for i := range tasks {
 		t := &tasks[i]
 		if t.Status != "queued" {
@@ -806,10 +826,23 @@ func (e *Engine) pickAndExecuteOne() bool {
 		if mntPrefix != "" && mntConc > 0 && mountActive[mntPrefix] >= mntConc {
 			continue
 		}
+		if e.adaptive != nil && e.adaptive.InRateLimitCooldown(mntPrefix) {
+			if fallback == nil {
+				fallback = t
+				fallbackMountPrefix = mntPrefix
+				fallbackMaxRetries = retries
+			}
+			continue
+		}
 		picked = t
 		pickedMountPrefix = mntPrefix
 		pickedMaxRetries = retries
 		break
+	}
+	if picked == nil && fallback != nil {
+		picked = fallback
+		pickedMountPrefix = fallbackMountPrefix
+		pickedMaxRetries = fallbackMaxRetries
 	}
 	if picked == nil {
 		e.mu.Unlock()

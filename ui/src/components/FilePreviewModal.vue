@@ -70,6 +70,7 @@ const props = defineProps<{
   hasPrev?: boolean
   hasNext?: boolean
   readOnly?: boolean
+  mediaBufferProfile?: 'low_mem' | 'balanced' | 'cinema'
 }>()
 
 const emit = defineEmits<{
@@ -1873,6 +1874,7 @@ onBeforeUnmount(() => {
                   :mime-type="streamInfo.mime_type"
                   :stream-url="streamInfo.proxy_stream_url || streamInfo.stream_url"
                   :qualities="streamInfo.qualities"
+                  :buffer-profile="mediaBufferProfile"
                   :playback-rate="playbackRate"
                   :volume="mediaVolume"
                   :subtitle-url="activeSubUrl"

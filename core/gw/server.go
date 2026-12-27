@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
@@ -153,13 +154,31 @@ type Server struct {
 	httpSrv         *http.Server
 	ln              net.Listener
 
-	readerMu   sync.Mutex
-	readers    map[string]*pooledStreamReader
-	hlsState   *hlsProxyState
-	remuxState *remuxManager
+	readerMu            sync.Mutex
+	readers             map[string]*pooledStreamReader
+	hlsState            *hlsProxyState
+	remuxState          *remuxManager
+	lastMediaActiveUnix atomic.Int64
 
 	lanMu  sync.RWMutex
 	lanSrv *Server
+}
+
+// MarkMediaStreamActive 记录最近一次活跃音视频流请求时间戳，用于观影期间后台传输让渡。
+func (s *Server) MarkMediaStreamActive() {
+	if s == nil {
+		return
+	}
+	s.lastMediaActiveUnix.Store(time.Now().Unix())
+}
+
+// IsMediaStreamActive 判断近 15 秒内是否存在活跃的音视频流或 HLS 播放请求。
+func (s *Server) IsMediaStreamActive() bool {
+	if s == nil {
+		return false
+	}
+	last := s.lastMediaActiveUnix.Load()
+	return last > 0 && time.Now().Unix()-last <= 15
 }
 
 // NewServer 校验监听边界并初始化网关实例（未传入凭据时自动生成高熵随机凭据驻留内存）。
@@ -804,10 +823,14 @@ func (s *Server) serveFileContent(w http.ResponseWriter, r *http.Request, vfsPat
 		totalSize = sz
 	}
 
+	mimeType := detectStaticMIME(ent.Name)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("ETag", computeETagWithHash(ent.Hash, ent.ModTime, totalSize))
 	w.Header().Set("Last-Modified", ent.ModTime.UTC().Format(http.TimeFormat))
-	w.Header().Set("Content-Type", detectStaticMIME(ent.Name))
+	w.Header().Set("Content-Type", mimeType)
+	if r.Method == http.MethodGet && (strings.HasPrefix(mimeType, "video/") || strings.HasPrefix(mimeType, "audio/")) {
+		s.MarkMediaStreamActive()
+	}
 
 	rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
 	var start, length int64 = 0, totalSize

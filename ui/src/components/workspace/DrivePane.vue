@@ -113,13 +113,15 @@ const props = withDefaults(
     layoutMode: 'desktop' | 'tablet' | 'phone'
     loadingDrives?: boolean
     batchMountBusy?: boolean
+    mediaBufferProfile?: 'low_mem' | 'balanced' | 'cinema'
     clipboard: CloudClipboardState | null
     internalDrag: InternalDragPayload | null
   }>(),
   {
     mountIssueHint: null,
     loadingDrives: false,
-    batchMountBusy: false
+    batchMountBusy: false,
+    mediaBufferProfile: 'balanced'
   }
 )
 
@@ -2785,6 +2787,7 @@ onUnmounted(() => {
         :drive-id="activeDrive.id"
         :entry="previewEntry"
         :has-prev="previewIndex > 0"
+        :media-buffer-profile="mediaBufferProfile"
         :has-next="previewIndex >= 0 && previewIndex < previewCandidates.length - 1"
         :read-only="!canCreateFile"
         @close="previewOpen = false"

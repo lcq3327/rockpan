@@ -3,13 +3,14 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type Artplayer from 'artplayer'
 import type Hls from 'hls.js'
 import type mpegts from 'mpegts.js'
-import type { VideoQualityOption } from '../api/client'
+import type { MediaBufferProfile, VideoQualityOption } from '../api/client'
 
 const props = defineProps<{
   fileName: string
   mimeType: string
   streamUrl: string
   qualities?: VideoQualityOption[]
+  bufferProfile?: MediaBufferProfile
   playbackRate: number
   volume: number
   subtitleUrl?: string
@@ -184,12 +185,20 @@ async function attachCustomStream(
     const HlsMod = (await import('hls.js')).default
     if (!mounted || seq !== initSeq) return
     if (HlsMod.isSupported()) {
+      const bp = props.bufferProfile || 'balanced'
+      const hlsCfg =
+        bp === 'low_mem'
+          ? { maxBufferLength: 20, maxMaxBufferLength: 40, backBufferLength: 15, fragLoadingMaxRetry: 4 }
+          : bp === 'cinema'
+            ? { maxBufferLength: 90, maxMaxBufferLength: 180, backBufferLength: 60, fragLoadingMaxRetry: 6 }
+            : { maxBufferLength: 45, maxMaxBufferLength: 90, backBufferLength: 30, fragLoadingMaxRetry: 5 }
       const hls = new HlsMod({
         enableWorker: true,
         lowLatencyMode: false,
-        maxBufferLength: 30,
-        fragLoadingMaxRetry: 3
+        ...hlsCfg
       })
+      let netRecoveries = 0
+      let mediaRecoveries = 0
       hlsInst = hls
       hls.loadSource(url)
       hls.attachMedia(video)
@@ -211,6 +220,16 @@ async function attachCustomStream(
       hls.on(HlsMod.Events.ERROR, (_ev, data) => {
         if (!mounted || seq !== initSeq) return
         if (data?.fatal) {
+          if (data.type === HlsMod.ErrorTypes.NETWORK_ERROR && netRecoveries < 1) {
+            netRecoveries++
+            hls.startLoad()
+            return
+          }
+          if (data.type === HlsMod.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 1) {
+            mediaRecoveries++
+            hls.recoverMediaError()
+            return
+          }
           triggerFallback('HLS 流解码或拉取失败，已尝试全部内置方案')
         }
       })
@@ -227,6 +246,8 @@ async function attachCustomStream(
   const mpegtsMod = (await import('mpegts.js')).default
   if (!mounted || seq !== initSeq) return
   if (mpegtsMod.isSupported()) {
+    const bp = props.bufferProfile || 'balanced'
+    const lazyLoadMaxDuration = bp === 'low_mem' ? 60 : bp === 'cinema' ? 240 : 120
     const player = mpegtsMod.createPlayer(
       {
         type: kind === 'flv' ? 'flv' : 'mpegts',
@@ -236,7 +257,7 @@ async function attachCustomStream(
       {
         enableWorker: true,
         lazyLoad: true,
-        lazyLoadMaxDuration: 120
+        lazyLoadMaxDuration
       }
     )
     mpegtsInst = player

@@ -235,3 +235,106 @@ func TestHLSProxyCORSAndPooledChunkCache(t *testing.T) {
 		t.Fatalf("非法 remux 分片名期望 403，实际=%d", badResp.StatusCode)
 	}
 }
+
+func TestHLSSegmentCacheLookaheadAndMediaActivity(t *testing.T) {
+	var seg0Calls, seg1Calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/play.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n#EXT-X-ENDLIST\n"))
+		case "/seg0.ts":
+			seg0Calls.Add(1)
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write([]byte("SEGMENT-ZERO-BYTES"))
+		case "/seg1.ts":
+			seg1Calls.Add(1)
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write([]byte("SEGMENT-ONE-BYTES"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	v := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	srv, err := NewServer(Config{
+		ListenAddr:            "127.0.0.1:0",
+		VFS:                   v,
+		AllowTestRedirectHTTP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(context.Background())
+
+	if srv.IsMediaStreamActive() {
+		t.Fatalf("expected media stream inactive before any playback")
+	}
+
+	rawPlaylist := "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n#EXT-X-ENDLIST\n"
+	rewritten := srv.rewriteAndChainPlaylist(rawPlaylist, upstream.URL+"/play.m3u8", nil)
+	var segURLs []string
+	for _, ln := range strings.Split(rewritten, "\n") {
+		if strings.HasPrefix(ln, srv.BaseURL()+"/s-hls-seg/") {
+			segURLs = append(segURLs, strings.TrimSpace(ln))
+		}
+	}
+	if len(segURLs) != 2 {
+		t.Fatalf("expected 2 rewritten segment URLs, got %d", len(segURLs))
+	}
+
+	cli := &http.Client{Timeout: 5 * time.Second}
+	// First GET on seg0 -> miss, caches seg0, triggers async prefetch for seg1.
+	resp, err := cli.Get(segURLs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	body0, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body0) != "SEGMENT-ZERO-BYTES" {
+		t.Fatalf("unexpected seg0 body: %q", string(body0))
+	}
+	if !srv.IsMediaStreamActive() {
+		t.Fatalf("expected media stream active after HLS segment GET")
+	}
+
+	// Second GET on seg0 -> cache hit, upstream still called once.
+	resp2, err := cli.Get(segURLs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if seg0Calls.Load() != 1 {
+		t.Fatalf("expected seg0 upstream fetched once, got %d", seg0Calls.Load())
+	}
+
+	// Wait briefly for lookahead prefetch of seg1, then GET seg1 should hit cache.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && seg1Calls.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(40 * time.Millisecond)
+	resp3, err := cli.Get(segURLs[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, _ := io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+	if string(body1) != "SEGMENT-ONE-BYTES" || seg1Calls.Load() != 1 {
+		t.Fatalf("expected prefetched seg1 hit once, body=%q calls=%d", string(body1), seg1Calls.Load())
+	}
+
+	st := srv.HLSCacheStats()
+	if st.Hits < 2 || st.Prefetches < 1 || st.UsedBytes <= 0 {
+		t.Fatalf("unexpected HLS cache stats: %+v", st)
+	}
+	freed := srv.ClearHLSCache()
+	if freed <= 0 || srv.HLSCacheStats().UsedBytes != 0 {
+		t.Fatalf("expected ClearHLSCache to free bytes, freed=%d stats=%+v", freed, srv.HLSCacheStats())
+	}
+}

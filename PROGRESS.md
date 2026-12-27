@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：桌面端深度集成与体验打磨 `v2.13.0`（完成 `D-03`～`D-04`）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.13.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-04` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-03`（基线 `v2.13.0`）
-- 待开发卡片：桌面端路线图 `D-05`～`D-06`（见 `docs/desktop-optimization-plan.md`）
+- 阶段：传输、缓存与媒体播放加速 `v2.14.0`（完成 `D-05`）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.14.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-05` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-03`（基线 `v2.14.0`）
+- 待开发卡片：桌面端路线图 `D-06`（见 `docs/desktop-optimization-plan.md`）
 - 进行中：无
 - 阻塞：无
 
@@ -180,5 +180,10 @@
 
 ## D-03/D-04 Windows 桌面深度集成、多盘快捷栏、布局密度与 v2.13.0 发布 ✅ 2026-12-27
 - 已完成：Go 后端新增 `POST /api/drives/mount-batch`（盘符防重顺序分配 + 有界并发 4 / 25s 超时批量挂载与卸载）；桌面壳落地 WebView2 数据目录隔离与防后台降频（`webview_env.go`）、免管理员 `HKCU\Software\Classes` 资源管理器右键「使用 RockPan 上传」与 `--upload` 单实例 `ipc_inbox` 传递（`shell_integration*.go`、`upload_ipc.go`、`single_instance*.go`）、主窗口始终置顶与动态托盘升级（传输队列/批量挂断/数据目录/实时速率提示）；前端补齐状态栏盘符快捷弹层与置顶开关、网盘总览批量挂断、紧凑/舒适布局密度、`Ctrl+1~5`/`Ctrl+B`/`Alt+M`/`Alt+T` 快捷键、升级版命令面板及资源管理器上传目标选择弹层；全端升版 `v2.13.0`（`versionCode = 2130`）并更新 `CHANGELOG.md` 与 `docs/desktop-optimization-plan.md`
-- 未完成：待远端 CI 6/6 全绿并发布 GitHub Release `v2.13.0`（后续推进 `D-05` / `D-06`）
+- 未完成：远端 CI `#50` 已 6/6 全绿并发布 GitHub Release `v2.13.0`（10 项资产）
 - 坑：① 跨实例右键上传不能只传命令行给新进程，须在 `acquireSingleInstance` 前落盘 `<dataDir>/ipc_inbox/upload-*.json`（`0o700`/`0o600`、10m TTL、去重）再发 `wmAppUpload` 唤醒主实例消费；② `cmd/rockpan/*_windows.go` 须经 GitHub Actions `windows-latest` `Build Windows Desktop` 实编与 `-race` 验收
+
+## D-05 传输自适应并发、观影带宽让渡、缓存与播放器调优及 v2.14.0 发布 ✅ 2026-12-27
+- 已完成：`core/xfer` 新增按挂载点 AIMD 自适应并发控制器（`adaptive.go`）与观影带宽让渡令牌桶（`throttle.go`），在限流/慢连接时乘性减半退避、冷却期优先调度健康盘、连成 3 块加性恢复；`core/vfs/chunk_cache.go` 新增线程安全热调 `Reconfigure`（16～512 MiB / 预读 0～8 块）与 `Clear`；`core/gw` 新增音视频流 15 秒活跃心跳、HLS 有界 LRU 分片缓存（默认 32 MiB）与 `N+1` 分片异步预取（完整保留 `Range` 透传）；`core/api/perf_handlers.go` 暴露 `GET/POST /api/perf/tuning` 与 `POST /api/perf/cache/clear`（`perf.tuning.v1` 持久化并在 `NewServer` 启动恢复）；前端补齐传输策略栏 AIMD 水位与让渡控制、设置页「缓存与媒体播放加速」三档预设与实时命中率/清理、状态栏「观影让渡」徽标、命令面板清理动作及 `ArtVideoPlayer` 缓冲预设与 1 次自动恢复；全端升版 `v2.14.0`（`versionCode = 2140`）
+- 未完成：待远端 CI 6/6 全绿并发布 GitHub Release `v2.14.0`；后续推进 `D-06`（WinFsp 一键安装向导、便携版应用内自更新与脱敏诊断包导出）
+- 坑：① `ChunkReadCache.put` 原先在锁外读取 `c.cfg.MaxBytes`，支持 `Reconfigure` 热调后必须移入 `c.mu` 内并改用 `atomic.Int32` 存 `prefetchAhead` 保证 `-race` 安全；② `gw.Server.MarkMediaStreamActive` 仅在 `video/*`、`audio/*` 与 HLS `GET` 触发，避免普通 WebDAV 文档/测试读写误启观影让渡

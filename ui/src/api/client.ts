@@ -1,6 +1,6 @@
 // 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
 
-export const APP_RELEASE_VERSION = 'v2.13.0'
+export const APP_RELEASE_VERSION = 'v2.14.0'
 
 export interface PreflightItem {
   key: string
@@ -1579,6 +1579,20 @@ export const api = {
       body: JSON.stringify(body)
     })
   },
+  getPerfTuning(): Promise<PerfTuningDTO> {
+    return requestJSON('/api/perf/tuning')
+  },
+  updatePerfTuning(body: PerfTuningUpdatePayload): Promise<PerfTuningDTO> {
+    return requestJSON('/api/perf/tuning', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  clearPerfCache(): Promise<{ ok: boolean; cleared_bytes: number }> {
+    return requestJSON('/api/perf/cache/clear', {
+      method: 'POST'
+    })
+  },
   patchDriveSettings(
     id: string,
     body: DriveSettingsPatchRequest
@@ -2792,6 +2806,62 @@ export interface CryptMigrateResponse {
   enqueued_count: number
   created_dirs: number
   skipped_count: number
+}
+
+export type MediaBufferProfile = 'low_mem' | 'balanced' | 'cinema'
+
+export interface AdaptiveMountSnapshot {
+  mount_prefix: string
+  current_concurrency: number
+  ceiling_concurrency: number
+  throttle_events: number
+  state: 'optimal' | 'backing_off' | 'recovering'
+  cooldown_sec: number
+  last_event?: string
+}
+
+export interface ReadCacheStatsDTO {
+  chunk_size: number
+  max_bytes: number
+  used_bytes: number
+  prefetch_ahead: number
+  hits: number
+  misses: number
+  evictions: number
+  prefetches: number
+  hit_rate: number
+}
+
+export interface HLSCacheStatsDTO {
+  max_bytes: number
+  used_bytes: number
+  hits: number
+  misses: number
+  prefetches: number
+  hit_rate: number
+}
+
+export interface PerfTuningDTO {
+  adaptive_enabled: boolean
+  media_yield_enabled: boolean
+  media_yield_bps: number
+  read_cache_max_mb: number
+  read_cache_prefetch_ahead: number
+  media_buffer_profile: MediaBufferProfile
+  media_stream_active: boolean
+  read_cache_stats: ReadCacheStatsDTO
+  hls_cache_stats: HLSCacheStatsDTO
+  adaptive_mounts: AdaptiveMountSnapshot[]
+}
+
+export interface PerfTuningUpdatePayload {
+  preset?: MediaBufferProfile
+  adaptive_enabled?: boolean
+  media_yield_enabled?: boolean
+  media_yield_bps?: number
+  read_cache_max_mb?: number
+  read_cache_prefetch_ahead?: number
+  media_buffer_profile?: MediaBufferProfile
 }
 
 export function formatByteSize(bytes?: number): string {

@@ -208,6 +208,10 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, wcErr
 	}
 	s.webConsole = wc
+	if cfg.Xfer != nil && cfg.Gateway != nil {
+		cfg.Xfer.SetMediaActiveFn(cfg.Gateway.IsMediaStreamActive)
+	}
+	s.applyPersistedPerfTuning(context.Background())
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
 		ReadHeaderTimeout: 15 * time.Second,
@@ -563,6 +567,21 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleGetXferLimits(w, r)
 	case path == "/api/xfer/limits" && r.Method == http.MethodPost:
 		s.handleSetXferLimits(w, r)
+	case path == "/api/perf/tuning":
+		switch r.Method {
+		case http.MethodGet:
+			s.handleGetPerfTuning(w, r)
+		case http.MethodPost:
+			s.handleSavePerfTuning(w, r)
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
+		}
+	case path == "/api/perf/cache/clear":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
+		} else {
+			s.handleClearPerfCache(w, r)
+		}
 	case path == "/api/settings/download-path" && r.Method == http.MethodGet:
 		s.handleGetDownloadPathSettings(w, r)
 	case path == "/api/settings/download-path" && r.Method == http.MethodPost:

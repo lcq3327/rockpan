@@ -272,3 +272,29 @@ func TestChunkReadCacheShortReturnFallback(t *testing.T) {
 		t.Fatalf("short partial chunks must not pollute LRU cache, used=%d", v.ReadCache().Stats().UsedBytes)
 	}
 }
+
+func TestChunkReadCacheReconfigureAndClear(t *testing.T) {
+	rc := NewChunkReadCache(ChunkCacheConfig{
+		ChunkSize:     1024,
+		MaxBytes:      32 * 1024 * 1024,
+		PrefetchAhead: 2,
+	})
+	bigChunk := make([]byte, 10*1024*1024)
+	rc.put(readChunkKey{vfsPath: "/a", chunkIdx: 0}, bigChunk)
+	rc.put(readChunkKey{vfsPath: "/a", chunkIdx: 1}, bigChunk)
+	rc.put(readChunkKey{vfsPath: "/a", chunkIdx: 2}, bigChunk)
+
+	if st := rc.Stats(); st.UsedBytes != 30*1024*1024 {
+		t.Fatalf("expected 30 MiB used, got %d", st.UsedBytes)
+	}
+	// Shrink to 16 MiB floor -> should evict 2 oldest chunks leaving 10 MiB.
+	rc.Reconfigure(8*1024*1024, 6)
+	st := rc.Stats()
+	if st.MaxBytes != 16*1024*1024 || st.PrefetchAhead != 6 || st.UsedBytes != 10*1024*1024 || st.Evictions != 2 {
+		t.Fatalf("unexpected stats after reconfigure shrink: %+v", st)
+	}
+	freed := rc.Clear()
+	if freed != 10*1024*1024 || rc.Stats().UsedBytes != 0 {
+		t.Fatalf("expected clear to free 10 MiB, freed=%d stats=%+v", freed, rc.Stats())
+	}
+}

@@ -28,7 +28,7 @@ const (
 	// DefaultReadIdleTimeout 为单个分块 Range 拉取空闲超时上限。
 	DefaultReadIdleTimeout = 30 * time.Second
 
-	maxConcurrentPrefetches = 4
+	maxConcurrentPrefetches = 6
 )
 
 // ChunkCacheConfig 配置 VFS 统一分块 LRU 与预读缓存参数。
@@ -42,13 +42,14 @@ type ChunkCacheConfig struct {
 
 // ChunkCacheStats 报告分块 LRU 缓存占用与命中/淘汰/预读计数。
 type ChunkCacheStats struct {
-	ChunkSize  int64  `json:"chunk_size"`
-	MaxBytes   int64  `json:"max_bytes"`
-	UsedBytes  int64  `json:"used_bytes"`
-	Hits       uint64 `json:"hits"`
-	Misses     uint64 `json:"misses"`
-	Evictions  uint64 `json:"evictions"`
-	Prefetches uint64 `json:"prefetches"`
+	ChunkSize     int64  `json:"chunk_size"`
+	MaxBytes      int64  `json:"max_bytes"`
+	UsedBytes     int64  `json:"used_bytes"`
+	PrefetchAhead int    `json:"prefetch_ahead"`
+	Hits          uint64 `json:"hits"`
+	Misses        uint64 `json:"misses"`
+	Evictions     uint64 `json:"evictions"`
+	Prefetches    uint64 `json:"prefetches"`
 }
 
 type readChunkKey struct {
@@ -76,9 +77,10 @@ type readChunkFlight struct {
 type ChunkReadCache struct {
 	cfg ChunkCacheConfig
 
-	flightMu    sync.Mutex
-	flights     map[readChunkKey]*readChunkFlight
-	prefetchSem chan struct{}
+	flightMu      sync.Mutex
+	flights       map[readChunkKey]*readChunkFlight
+	prefetchSem   chan struct{}
+	prefetchAhead atomic.Int32
 
 	mu         sync.Mutex
 	lruList    *list.List
@@ -110,13 +112,67 @@ func NewChunkReadCache(cfg ChunkCacheConfig) *ChunkReadCache {
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = DefaultReadIdleTimeout
 	}
-	return &ChunkReadCache{
+	rc := &ChunkReadCache{
 		cfg:         cfg,
 		flights:     make(map[readChunkKey]*readChunkFlight),
 		prefetchSem: make(chan struct{}, maxConcurrentPrefetches),
 		lruList:     list.New(),
 		lruMap:      make(map[readChunkKey]*list.Element),
 	}
+	rc.prefetchAhead.Store(int32(cfg.PrefetchAhead))
+	return rc
+}
+
+// Reconfigure 热调整分块读缓存容量上限（[16 MiB, 512 MiB]）与顺序预读块数（[0, 8]），缩容时自动淘汰 LRU 尾部。
+func (c *ChunkReadCache) Reconfigure(maxBytes int64, prefetchAhead int) {
+	if c == nil {
+		return
+	}
+	minBytes := int64(16 * 1024 * 1024)
+	if c.cfg.ChunkSize > minBytes {
+		minBytes = c.cfg.ChunkSize
+	}
+	const maxAllowedBytes int64 = 512 * 1024 * 1024
+	if maxBytes < minBytes {
+		maxBytes = minBytes
+	}
+	if maxBytes > maxAllowedBytes {
+		maxBytes = maxAllowedBytes
+	}
+	if prefetchAhead < 0 {
+		prefetchAhead = 0
+	}
+	if prefetchAhead > 8 {
+		prefetchAhead = 8
+	}
+
+	c.mu.Lock()
+	c.cfg.MaxBytes = maxBytes
+	c.cfg.PrefetchAhead = prefetchAhead
+	for c.usedBytes > c.cfg.MaxBytes && c.lruList.Len() > 0 {
+		tail := c.lruList.Back()
+		if tail == nil {
+			break
+		}
+		c.removeElementLocked(tail)
+		c.evictions++
+	}
+	c.mu.Unlock()
+	c.prefetchAhead.Store(int32(prefetchAhead))
+}
+
+// Clear 清空全部内存分块缓存并返回释放的字节数。
+func (c *ChunkReadCache) Clear() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	freed := c.usedBytes
+	c.lruList = list.New()
+	c.lruMap = make(map[readChunkKey]*list.Element)
+	c.usedBytes = 0
+	c.mu.Unlock()
+	return freed
 }
 
 // Stats 返回当前分块读缓存的容量及运行统计快照。
@@ -127,13 +183,14 @@ func (c *ChunkReadCache) Stats() ChunkCacheStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return ChunkCacheStats{
-		ChunkSize:  c.cfg.ChunkSize,
-		MaxBytes:   c.cfg.MaxBytes,
-		UsedBytes:  c.usedBytes,
-		Hits:       c.hits,
-		Misses:     c.misses,
-		Evictions:  c.evictions,
-		Prefetches: c.prefetches,
+		ChunkSize:     c.cfg.ChunkSize,
+		MaxBytes:      c.cfg.MaxBytes,
+		UsedBytes:     c.usedBytes,
+		PrefetchAhead: int(c.prefetchAhead.Load()),
+		Hits:          c.hits,
+		Misses:        c.misses,
+		Evictions:     c.evictions,
+		Prefetches:    c.prefetches,
 	}
 }
 
@@ -202,11 +259,14 @@ func (c *ChunkReadCache) has(key readChunkKey) bool {
 
 func (c *ChunkReadCache) put(key readChunkKey, data []byte) {
 	sz := int64(len(data))
-	if sz <= 0 || sz > c.cfg.MaxBytes {
+	if sz <= 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if sz > c.cfg.MaxBytes {
+		return
+	}
 	if existing, ok := c.lruMap[key]; ok {
 		c.removeElementLocked(existing)
 	}
@@ -593,7 +653,8 @@ func shouldRefreshReadLink(err error) bool {
 }
 
 func (r *CachedFileReader) maybePrefetch(chunkIdx int64) {
-	if r.closed.Load() || r.cache.cfg.PrefetchAhead <= 0 {
+	pfAhead := int(r.cache.prefetchAhead.Load())
+	if r.closed.Load() || pfAhead <= 0 {
 		return
 	}
 	r.seqMu.Lock()
@@ -618,8 +679,8 @@ func (r *CachedFileReader) maybePrefetch(chunkIdx int64) {
 		return
 	}
 	ahead := 1
-	if streak >= 2 && r.cache.cfg.PrefetchAhead >= 2 {
-		ahead = r.cache.cfg.PrefetchAhead
+	if streak >= 2 && pfAhead >= 2 {
+		ahead = pfAhead
 	}
 	fileSize := r.size.Load()
 	for i := 1; i <= ahead; i++ {

@@ -24,6 +24,10 @@ const (
 
 	minThrottleBurst = 4 * 1024
 	maxThrottleBurst = 128 * 1024
+
+	// DefaultMediaYieldBPS 为观影播放期间后台传输自动让渡的默认上限（2 MiB/s）。
+	DefaultMediaYieldBPS int64 = 2 * 1024 * 1024
+	minMediaYieldBPS     int64 = 256 * 1024
 )
 
 // RateLimitConfig 描述全局与单任务上下行限速策略（单位 bytes/sec，0 表示不限速）。
@@ -108,16 +112,20 @@ func isNetworkBlockedState(wifiOnly bool, netType string, metered bool) bool {
 
 // ThrottleController 协调全局/单任务令牌桶限速与网络切换自动挂起策略。
 type ThrottleController struct {
-	mu           sync.RWMutex
-	st           *store.Store
-	limits       RateLimitConfig
-	globalUp     *rate.Limiter
-	globalDown   *rate.Limiter
-	taskLimiters map[string]*rate.Limiter
-	netPolicy    NetworkPolicy
-	onBlock      func()
-	onUnblock    func()
-	initialized  bool
+	mu                sync.RWMutex
+	st                *store.Store
+	limits            RateLimitConfig
+	globalUp          *rate.Limiter
+	globalDown        *rate.Limiter
+	taskLimiters      map[string]*rate.Limiter
+	mediaYieldEnabled bool
+	mediaYieldBPS     int64
+	mediaYieldLim     *rate.Limiter
+	mediaActiveFn     func() bool
+	netPolicy         NetworkPolicy
+	onBlock           func()
+	onUnblock         func()
+	initialized       bool
 }
 
 // NewThrottleController 创建限速与网络策略控制器，并在存在持久化存储时恢复上次设置。
@@ -127,7 +135,10 @@ func NewThrottleController(st *store.Store) *ThrottleController {
 		limits: RateLimitConfig{
 			TaskLimits: make(map[string]int64),
 		},
-		taskLimiters: make(map[string]*rate.Limiter),
+		taskLimiters:      make(map[string]*rate.Limiter),
+		mediaYieldEnabled: true,
+		mediaYieldBPS:     DefaultMediaYieldBPS,
+		mediaYieldLim:     newRateLimiter(DefaultMediaYieldBPS),
 		netPolicy: NetworkPolicy{
 			NetworkType: "unknown",
 		},
@@ -324,6 +335,51 @@ func (c *ThrottleController) GetTaskLimit(taskID string) int64 {
 	return v
 }
 
+// SetMediaActiveFn 注入本机网关媒体流活跃探测回调，用于观影期间动态让渡带宽。
+func (c *ThrottleController) SetMediaActiveFn(fn func() bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.mediaActiveFn = fn
+	c.mu.Unlock()
+}
+
+// SetMediaYield 热更新观影带宽让渡开关与让渡期间后台传输速率上限（bytes/sec）。
+func (c *ThrottleController) SetMediaYield(enabled bool, bps int64) {
+	if c == nil {
+		return
+	}
+	if bps <= 0 {
+		bps = DefaultMediaYieldBPS
+	} else if bps < minMediaYieldBPS {
+		bps = minMediaYieldBPS
+	}
+	c.mu.Lock()
+	c.mediaYieldEnabled = enabled
+	if c.mediaYieldBPS != bps || c.mediaYieldLim == nil {
+		c.mediaYieldBPS = bps
+		c.mediaYieldLim = newRateLimiter(bps)
+	}
+	c.mu.Unlock()
+}
+
+// GetMediaYield 返回当前观影带宽让渡开关、限速上限及是否正在生效。
+func (c *ThrottleController) GetMediaYield() (enabled bool, bps int64, active bool) {
+	if c == nil {
+		return false, DefaultMediaYieldBPS, false
+	}
+	c.mu.RLock()
+	enabled = c.mediaYieldEnabled
+	bps = c.mediaYieldBPS
+	fn := c.mediaActiveFn
+	c.mu.RUnlock()
+	if enabled && fn != nil && fn() {
+		active = true
+	}
+	return enabled, bps, active
+}
+
 // EffectiveLimitBPS 返回指定方向与任务当前实际生效的最低非零速率上限（均不限速返回 0）。
 func (c *ThrottleController) EffectiveLimitBPS(direction, taskID string) int64 {
 	if c == nil {
@@ -340,18 +396,23 @@ func (c *ThrottleController) EffectiveLimitBPS(direction, taskID string) int64 {
 	if taskID != "" {
 		tBPS = c.limits.TaskLimits[taskID]
 	}
+	yEnabled := c.mediaYieldEnabled
+	yBPS := c.mediaYieldBPS
+	yFn := c.mediaActiveFn
 	c.mu.RUnlock()
 
-	if gBPS > 0 && tBPS > 0 {
-		if tBPS < gBPS {
-			return tBPS
+	eff := int64(0)
+	applyCap := func(v int64) {
+		if v > 0 && (eff == 0 || v < eff) {
+			eff = v
 		}
-		return gBPS
 	}
-	if gBPS > 0 {
-		return gBPS
+	applyCap(gBPS)
+	applyCap(tBPS)
+	if yEnabled && yFn != nil && yFn() {
+		applyCap(yBPS)
 	}
-	return tBPS
+	return eff
 }
 
 // GetNetworkPolicy 返回当前「仅 Wi-Fi」策略与网络状态快照。
@@ -449,22 +510,31 @@ func (c *ThrottleController) globalLimiterLocked(direction string) *rate.Limiter
 	return c.globalDown
 }
 
-func (c *ThrottleController) snapshotLimiters(direction, taskID string) (*rate.Limiter, *rate.Limiter) {
+func (c *ThrottleController) snapshotLimiters(direction, taskID string) (*rate.Limiter, *rate.Limiter, *rate.Limiter) {
 	c.mu.RLock()
 	gLim := c.globalLimiterLocked(direction)
 	var tLim *rate.Limiter
 	if taskID != "" {
 		tLim = c.taskLimiters[taskID]
 	}
+	var yLim *rate.Limiter
+	var yFn func() bool
+	if c.mediaYieldEnabled && c.mediaYieldLim != nil && c.mediaActiveFn != nil {
+		yLim = c.mediaYieldLim
+		yFn = c.mediaActiveFn
+	}
 	c.mu.RUnlock()
-	return gLim, tLim
+	if yFn != nil && !yFn() {
+		yLim = nil
+	}
+	return gLim, tLim, yLim
 }
 
 func (c *ThrottleController) suggestedSliceLen(direction, taskID string, bufLen int) int {
 	if c == nil || bufLen <= 0 {
 		return bufLen
 	}
-	gLim, tLim := c.snapshotLimiters(direction, taskID)
+	gLim, tLim, yLim := c.snapshotLimiters(direction, taskID)
 	maxLen := bufLen
 	if gLim != nil {
 		if b := gLim.Burst(); b > 0 && b < maxLen {
@@ -476,13 +546,18 @@ func (c *ThrottleController) suggestedSliceLen(direction, taskID string, bufLen 
 			maxLen = b
 		}
 	}
+	if yLim != nil {
+		if b := yLim.Burst(); b > 0 && b < maxLen {
+			maxLen = b
+		}
+	}
 	if maxLen < 1 {
 		maxLen = 1
 	}
 	return maxLen
 }
 
-// Wait 按当前生效的单任务与全局令牌桶burst步进消费 n 字节配额，防止单次 WaitN 超出 burst 上限报错。
+// Wait 按当前生效的单任务、全局及观影让渡令牌桶burst步进消费 n 字节配额，防止单次 WaitN 超出 burst 上限报错。
 func (c *ThrottleController) Wait(ctx context.Context, direction, taskID string, n int) error {
 	if c == nil || n <= 0 {
 		return nil
@@ -496,8 +571,8 @@ func (c *ThrottleController) Wait(ctx context.Context, direction, taskID string,
 			return err
 		}
 		// 每轮重新读取最新 limiter 引用（且每个 limiter 创建后 burst 不可变），确保热调/取消即时生效且绝不越界。
-		gLim, tLim := c.snapshotLimiters(direction, taskID)
-		if gLim == nil && tLim == nil {
+		gLim, tLim, yLim := c.snapshotLimiters(direction, taskID)
+		if gLim == nil && tLim == nil && yLim == nil {
 			return nil
 		}
 		step := remaining
@@ -511,6 +586,11 @@ func (c *ThrottleController) Wait(ctx context.Context, direction, taskID string,
 				step = b
 			}
 		}
+		if yLim != nil {
+			if b := yLim.Burst(); b > 0 && step > b {
+				step = b
+			}
+		}
 		if step < 1 {
 			step = 1
 		}
@@ -521,6 +601,11 @@ func (c *ThrottleController) Wait(ctx context.Context, direction, taskID string,
 		}
 		if gLim != nil {
 			if err := gLim.WaitN(ctx, step); err != nil {
+				return err
+			}
+		}
+		if yLim != nil {
+			if err := yLim.WaitN(ctx, step); err != nil {
 				return err
 			}
 		}
@@ -665,4 +750,19 @@ func (e *Engine) SetNetworkState(netType string, metered bool) NetworkPolicy {
 // IsWifiOnlyBlocked 返回当前网络环境是否被仅 Wi-Fi 策略阻断。
 func (e *Engine) IsWifiOnlyBlocked() bool {
 	return e.throttle.IsNetworkBlocked()
+}
+
+// SetMediaActiveFn 注入网关媒体流活跃探测函数，用于在观影时自动让渡后台带宽。
+func (e *Engine) SetMediaActiveFn(fn func() bool) {
+	e.throttle.SetMediaActiveFn(fn)
+}
+
+// SetMediaYield 热更新观影带宽让渡开关与让渡期间后台传输速率上限（bytes/sec）。
+func (e *Engine) SetMediaYield(enabled bool, bps int64) {
+	e.throttle.SetMediaYield(enabled, bps)
+}
+
+// GetMediaYield 返回观影带宽让渡配置与实时生效状态。
+func (e *Engine) GetMediaYield() (enabled bool, bps int64, active bool) {
+	return e.throttle.GetMediaYield()
 }

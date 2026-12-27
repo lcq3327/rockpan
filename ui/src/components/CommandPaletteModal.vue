@@ -87,6 +87,7 @@ const emit = defineEmits<{
   toggleDensity: []
   toggleSidebar: []
   openDataDir: []
+  clearPerfCache: []
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
 }>()
 
@@ -371,6 +372,20 @@ const catalog = computed<CommandEntry[]>(() => {
       }
     })
   }
+
+  items.push({
+    id: 'action:clear-perf-cache',
+    group: 'actions',
+    title: '释放媒体与分块缓存',
+    subtitle: '立即清空本机 VFS 分块读缓存与 HLS 分片内存缓存',
+    badge: '操作',
+    iconKind: 'action',
+    keywords: ['缓存', '清理', '释放', '内存', '视频', 'cache', 'clear'],
+    run: () => {
+      emit('clearPerfCache')
+      emit('close')
+    }
+  })
 
   if (recentIds.value.length > 0) {
     items.push({

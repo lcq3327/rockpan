@@ -18,8 +18,12 @@ import {
 import {
   api,
   APP_RELEASE_VERSION,
+  formatByteSize,
   formatTimestampSec,
   type DriveEntityDTO,
+  type MediaBufferProfile,
+  type PerfTuningDTO,
+  type PerfTuningUpdatePayload,
   type PreflightResponse,
   type ProbesSummaryResponse,
   type UpdateCheckResultDTO,
@@ -126,6 +130,7 @@ const emit = defineEmits<{
   openDataDir: []
   refreshPreflight: []
   runProbes: []
+  perfTuningChanged: [tuning: PerfTuningDTO]
 }>()
 
 type MobileSettingsSection = SettingsGroupKey | 'about'
@@ -357,11 +362,15 @@ const mediaPrefs = ref<MediaPrefsDTO>({
   volume: 1
 })
 const mediaPrefsSaving = ref(false)
+const perfTuning = ref<PerfTuningDTO | null>(null)
+const perfSaving = ref(false)
+const perfClearing = ref(false)
 
 async function loadMediaPrefsAndDrives() {
-  const [mpRes, drvRes] = await Promise.all([
+  const [mpRes, drvRes, perfRes] = await Promise.all([
     p5Api.getMediaPrefs().catch(() => null),
-    api.listDrives().catch(() => null)
+    api.listDrives().catch(() => null),
+    api.getPerfTuning().catch(() => null)
   ])
   if (mpRes) {
     mediaPrefs.value = {
@@ -373,6 +382,43 @@ async function loadMediaPrefsAndDrives() {
   }
   if (drvRes && Array.isArray(drvRes.drives)) {
     drivesList.value = drvRes.drives
+  }
+  if (perfRes) {
+    perfTuning.value = perfRes
+    emit('perfTuningChanged', perfRes)
+  }
+}
+
+async function applyPerfPatch(patch: PerfTuningUpdatePayload, okMsg: string) {
+  if (perfSaving.value) return
+  perfSaving.value = true
+  try {
+    const saved = await api.updatePerfTuning(patch)
+    perfTuning.value = saved
+    emit('perfTuningChanged', saved)
+    emit('notify', 'success', okMsg)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '更新缓存与播放加速设置失败')
+  } finally {
+    perfSaving.value = false
+  }
+}
+
+async function handleClearPerfCache() {
+  if (perfClearing.value) return
+  perfClearing.value = true
+  try {
+    const res = await api.clearPerfCache()
+    const fresh = await api.getPerfTuning().catch(() => null)
+    if (fresh) {
+      perfTuning.value = fresh
+      emit('perfTuningChanged', fresh)
+    }
+    emit('notify', 'success', `已释放 ${formatByteSize(res.cleared_bytes)} 内存分块与 HLS 缓存`)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '释放内存缓存失败')
+  } finally {
+    perfClearing.value = false
   }
 }
 
@@ -1165,6 +1211,107 @@ onUnmounted(() => {
                 {{ mediaPrefsSaving ? '保存中…' : '保存播放偏好' }}
               </button>
             </div>
+          </RpInsetList>
+
+          <RpInsetList
+            v-if="perfTuning"
+            title="缓存与媒体播放加速"
+            footer="动态调整本机 VFS 分块读缓存、HLS 下一片预取与内置播放器缓冲上限，无需重启即可生效。"
+          >
+            <RpRow
+              title="缓存与播放缓冲预设"
+              subtitle="按本机内存与画质需求一键联动 VFS 读缓存、HLS 分片缓存与播放器缓冲长度"
+            >
+              <template #trailing>
+                <select
+                  id="perf-buffer-preset"
+                  class="rp-select rp-media-select"
+                  aria-label="选择缓存与媒体播放缓冲档位"
+                  :value="perfTuning.media_buffer_profile"
+                  :disabled="perfSaving"
+                  @change="
+                    applyPerfPatch(
+                      { preset: ($event.target as HTMLSelectElement).value as MediaBufferProfile },
+                      '已切换缓存与媒体播放缓冲预设'
+                    )
+                  "
+                >
+                  <option value="low_mem">低内存省流 (32 MB)</option>
+                  <option value="balanced">均衡推荐 (64 MB)</option>
+                  <option value="cinema">4K 影院高缓冲 (192 MB)</option>
+                </select>
+              </template>
+            </RpRow>
+
+            <RpRow
+              title="VFS 分块读缓存上限"
+              subtitle="服务盘符挂载与本机流代理的跨句柄共享 LRU 内存上限"
+            >
+              <template #trailing>
+                <select
+                  id="perf-read-cache-mb"
+                  class="rp-select rp-media-select"
+                  aria-label="选择 VFS 分块读缓存上限"
+                  :value="perfTuning.read_cache_max_mb"
+                  :disabled="perfSaving"
+                  @change="
+                    applyPerfPatch(
+                      { read_cache_max_mb: Number(($event.target as HTMLSelectElement).value) },
+                      '已更新 VFS 分块读缓存上限'
+                    )
+                  "
+                >
+                  <option :value="32">32 MB</option>
+                  <option :value="64">64 MB</option>
+                  <option :value="128">128 MB</option>
+                  <option :value="256">256 MB</option>
+                  <option :value="512">512 MB</option>
+                </select>
+              </template>
+            </RpRow>
+
+            <RpRow
+              title="顺序预读深度"
+              subtitle="连续播放或大文件读取时提前异步预取的后续分块数量（每块 2 MiB）"
+            >
+              <template #trailing>
+                <select
+                  id="perf-prefetch-ahead"
+                  class="rp-select rp-media-select"
+                  aria-label="选择顺序预读分块深度"
+                  :value="perfTuning.read_cache_prefetch_ahead"
+                  :disabled="perfSaving"
+                  @change="
+                    applyPerfPatch(
+                      { read_cache_prefetch_ahead: Number(($event.target as HTMLSelectElement).value) },
+                      '已更新顺序预读深度'
+                    )
+                  "
+                >
+                  <option :value="1">1 块（2 MiB）</option>
+                  <option :value="2">2 块（4 MiB）</option>
+                  <option :value="3">3 块（6 MiB）</option>
+                  <option :value="4">4 块（8 MiB）</option>
+                  <option :value="6">6 块（12 MiB）</option>
+                </select>
+              </template>
+            </RpRow>
+
+            <RpRow
+              title="实时缓存占用与命中率"
+              :subtitle="`VFS 分块：${formatByteSize(perfTuning.read_cache_stats.used_bytes)} / ${formatByteSize(perfTuning.read_cache_stats.max_bytes)}（命中率 ${(perfTuning.read_cache_stats.hit_rate * 100).toFixed(1)}%） · HLS 分片：${formatByteSize(perfTuning.hls_cache_stats.used_bytes)} / ${formatByteSize(perfTuning.hls_cache_stats.max_bytes)}（命中率 ${(perfTuning.hls_cache_stats.hit_rate * 100).toFixed(1)}%）`"
+            >
+              <template #trailing>
+                <button
+                  type="button"
+                  class="rp-btn rp-btn--secondary rp-btn--sm"
+                  :disabled="perfClearing"
+                  @click="handleClearPerfCache"
+                >
+                  {{ perfClearing ? '清理中…' : '释放内存缓存' }}
+                </button>
+              </template>
+            </RpRow>
           </RpInsetList>
         </template>
 

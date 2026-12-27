@@ -80,6 +80,7 @@ const props = withDefaults(
     layoutMode: 'desktop' | 'tablet' | 'phone'
     loadingDrives?: boolean
     batchMountBusy?: boolean
+    mediaBufferProfile?: 'low_mem' | 'balanced' | 'cinema'
     appVersion?: string
     clipboard: CloudClipboardState | null
     internalDrag: InternalDragPayload | null
@@ -88,6 +89,7 @@ const props = withDefaults(
     mountIssueHint: null,
     loadingDrives: false,
     batchMountBusy: false,
+    mediaBufferProfile: 'balanced',
     appVersion: APP_RELEASE_VERSION
   }
 )
@@ -620,6 +622,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         :layout-mode="layoutMode"
         :loading-drives="loadingDrives"
         :batch-mount-busy="batchMountBusy"
+        :media-buffer-profile="mediaBufferProfile"
         :clipboard="clipboard"
         :internal-drag="internalDrag"
         @focus-pane="tabs.setFocusedPane('left')"
@@ -675,6 +678,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         :layout-mode="layoutMode"
         :loading-drives="loadingDrives"
         :batch-mount-busy="batchMountBusy"
+        :media-buffer-profile="mediaBufferProfile"
         :clipboard="clipboard"
         :internal-drag="internalDrag"
         @focus-pane="tabs.setFocusedPane('right')"

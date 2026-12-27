@@ -24,6 +24,7 @@ import {
   type DriveEntityDTO,
   type MountItem,
   type NetworkPolicyDTO,
+  type PerfTuningDTO,
   type XferEngineSummary,
   type XferSpeedTier,
   type XferTaskItem
@@ -108,6 +109,8 @@ const networkPolicy = ref<NetworkPolicyDTO>({
 const networkPolicyBusy = ref(false)
 const cloudConflictPolicy = ref<CloudConflictPolicy>('rename')
 const cloudConflictBusy = ref(false)
+const perfTuning = ref<PerfTuningDTO | null>(null)
+const perfBusy = ref(false)
 const liveSummary = ref<XferEngineSummary | null>(null)
 
 const limitTargetTask = ref<XferTaskItem | null>(null)
@@ -310,7 +313,7 @@ function kbsToBytesPerSec(kbs: number): number {
 async function loadData(silent = false) {
   if (!silent) loading.value = true
   try {
-    const [tRes, bRes, limRes, polRes, cloudRes, rulesRes, offRes, vfsSetRes, syncRes] = await Promise.all([
+    const [tRes, bRes, limRes, polRes, cloudRes, rulesRes, offRes, vfsSetRes, syncRes, perfRes] = await Promise.all([
       api.listXferTasks(),
       api.listBackupJobs(),
       api.getXferLimits().catch(() => null),
@@ -319,8 +322,12 @@ async function loadData(silent = false) {
       p5Api.listAutoRules().catch(() => ({ rules: [] })),
       p5Api.listOfflineTasks().catch(() => ({ tasks: [] })),
       api.getVFSSettings().catch(() => ({ allow_delete: false })),
-      listSyncPairs().catch(() => ({ pairs: [] }))
+      listSyncPairs().catch(() => ({ pairs: [] })),
+      api.getPerfTuning().catch(() => null)
     ])
+    if (perfRes) {
+      perfTuning.value = perfRes
+    }
     const taskList = Array.isArray(tRes?.tasks) ? tRes.tasks : []
     const jobList = Array.isArray(bRes?.jobs) ? bRes.jobs : []
     tasks.value = taskList
@@ -497,6 +504,45 @@ async function handleChangeCloudConflictPolicy(val: string) {
     emit('notify', 'error', err instanceof Error ? err.message : '更新跨盘冲突策略失败')
   } finally {
     cloudConflictBusy.value = false
+  }
+}
+
+async function handleToggleAdaptive(enabled: boolean) {
+  if (perfBusy.value) return
+  perfBusy.value = true
+  try {
+    perfTuning.value = await api.updatePerfTuning({ adaptive_enabled: enabled })
+    emit('notify', 'info', enabled ? '已开启自适应并发调度（AIMD）' : '已关闭自适应并发调度')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '更新自适应并发开关失败')
+  } finally {
+    perfBusy.value = false
+  }
+}
+
+async function handleToggleMediaYield(enabled: boolean) {
+  if (perfBusy.value) return
+  perfBusy.value = true
+  try {
+    perfTuning.value = await api.updatePerfTuning({ media_yield_enabled: enabled })
+    emit('notify', 'info', enabled ? '已开启观影带宽让渡' : '已关闭观影带宽让渡')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '更新观影带宽让渡失败')
+  } finally {
+    perfBusy.value = false
+  }
+}
+
+async function handleChangeMediaYieldPreset(bps: number) {
+  if (perfBusy.value) return
+  perfBusy.value = true
+  try {
+    perfTuning.value = await api.updatePerfTuning({ media_yield_bps: bps })
+    emit('notify', 'success', `已将观影期间后台传输上限设为 ${formatSpeed(bps)}`)
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '更新观影让渡上限失败')
+  } finally {
+    perfBusy.value = false
   }
 }
 
@@ -842,6 +888,8 @@ function taskSummaryLine(t: XferTaskItem): string {
       :limits-busy="limitsBusy"
       :cloud-conflict-policy="cloudConflictPolicy"
       :cloud-conflict-busy="cloudConflictBusy"
+      :perf-tuning="perfTuning"
+      :perf-busy="perfBusy"
       @change-speed-tier="handleChangeSpeedTier"
       @toggle-wifi-only="handleToggleWifiOnly"
       @update:global-down-k-bs="globalDownKBs = $event"
@@ -849,6 +897,9 @@ function taskSummaryLine(t: XferTaskItem): string {
       @save-global-limits="handleSaveGlobalLimits"
       @apply-limit-preset="applyGlobalLimitPreset"
       @change-cloud-conflict-policy="handleChangeCloudConflictPolicy"
+      @toggle-adaptive="handleToggleAdaptive"
+      @toggle-media-yield="handleToggleMediaYield"
+      @change-media-yield-preset="handleChangeMediaYieldPreset"
     />
 
     <!-- 本地 / 云盘 -> 目标云盘单向增量同步与多盘冗余面板（常驻挂载以确保编辑弹层任意切换可见） -->

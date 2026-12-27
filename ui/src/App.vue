@@ -25,8 +25,10 @@ import {
   type AccountItem,
   type DesktopHostState,
   type DriveEntityDTO,
+  type MediaBufferProfile,
   type MountIssueHintDTO,
   type MountItem,
+  type PerfTuningDTO,
   type PreflightResponse,
   type ProbeAccountSnapshot,
   type ProbesSummaryResponse,
@@ -215,6 +217,8 @@ const autoStart = ref(false)
 const alwaysOnTop = ref(false)
 const explorerContextMenu = ref(false)
 const batchMountBusy = ref(false)
+const mediaBufferProfile = ref<MediaBufferProfile>('balanced')
+const mediaYieldActive = ref(false)
 
 const desktopUploadPaths = ref<string[]>([])
 const desktopUploadDriveId = ref('')
@@ -765,6 +769,34 @@ async function handleConfirmDesktopUpload() {
   }
 }
 
+async function refreshPerfTuning() {
+  if (vaultLocked.value) return
+  try {
+    const res = await api.getPerfTuning()
+    mediaBufferProfile.value = res.media_buffer_profile || 'balanced'
+    mediaYieldActive.value = Boolean(res.media_stream_active && res.media_yield_enabled)
+  } catch {
+    // 忽略非解锁态或旧接口暂未就绪
+  }
+}
+
+function handlePerfTuningChanged(tuning: PerfTuningDTO) {
+  mediaBufferProfile.value = tuning.media_buffer_profile || 'balanced'
+  mediaYieldActive.value = Boolean(tuning.media_stream_active && tuning.media_yield_enabled)
+}
+
+async function handleClearPerfCacheFromPalette() {
+  try {
+    const res = await api.clearPerfCache()
+    showBanner('success', `已释放 ${formatByteSize(res.cleared_bytes)} 媒体与分块内存缓存`)
+    void refreshPerfTuning()
+  } catch (err) {
+    if (!syncLockedOn423(err)) {
+      showBanner('error', err instanceof Error ? err.message : '释放内存缓存失败')
+    }
+  }
+}
+
 async function handleBatchMount(action: 'mount_all' | 'unmount_all') {
   if (batchMountBusy.value || vaultLocked.value) return
   batchMountBusy.value = true
@@ -1173,6 +1205,7 @@ async function handleUnlockSubmit() {
     unlockPassInput.value = ''
     vaultStatus.value = st
     await Promise.all([loadAll(), refreshTelemetry(true), loadProbesSummary()])
+    void refreshPerfTuning()
     void consumePendingDesktopUploads()
     showBanner('success', '保险箱已解锁，正在后台恢复自动挂载')
   } catch (err) {
@@ -1328,6 +1361,7 @@ onMounted(() => {
     activeNav.value = 'settings'
   }
   unsubscribeLocalNotify = localUploads.subscribeNotify((tone, msg) => showBanner(tone, msg))
+  void refreshPerfTuning()
   unsubscribeLocalDirty = localUploads.subscribeDriveDirDirty((driveId, affectedDirs) => {
     const uniqueDirs = Array.from(new Set(affectedDirs))
     for (const dir of uniqueDirs) {
@@ -1675,6 +1709,7 @@ onUnmounted(() => {
               :layout-mode="layoutMode"
               :loading-drives="loading"
               :batch-mount-busy="batchMountBusy"
+              :media-buffer-profile="mediaBufferProfile"
               :app-version="displayVersion"
               :clipboard="workspaceClipboard"
               :internal-drag="internalDragState"
@@ -1762,6 +1797,7 @@ onUnmounted(() => {
               @toggle-always-on-top="toggleAlwaysOnTop"
               @toggle-explorer-context-menu="toggleExplorerContextMenu"
               @open-data-dir="handleOpenDataDir"
+              @perf-tuning-changed="handlePerfTuningChanged"
               @refresh-preflight="loadAll"
               @run-probes="handleRunProbesFromBanner"
               @notify="showBanner"
@@ -2326,6 +2362,7 @@ onUnmounted(() => {
       :mini-mode="miniMode"
       :always-on-top="alwaysOnTop"
       :batch-mount-busy="batchMountBusy"
+      :media-yield-active="mediaYieldActive"
       :vault-protected="vaultProtected"
       @open-transfers="selectNav('transfers')"
       @open-alerts="handleFixAlertedDrive"
@@ -2384,6 +2421,7 @@ onUnmounted(() => {
       @toggle-density="toggleDensity"
       @toggle-sidebar="sidebarCollapsed = !sidebarCollapsed"
       @open-data-dir="handleOpenDataDir"
+      @clear-perf-cache="handleClearPerfCacheFromPalette"
       @notify="showBanner"
     />
 

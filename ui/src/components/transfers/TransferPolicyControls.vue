@@ -9,7 +9,12 @@ import {
   SlidersHorizontal,
   Wifi
 } from 'lucide-vue-next'
-import type { CloudConflictPolicy, NetworkPolicyDTO, XferSpeedTier } from '../../api/client'
+import type {
+  CloudConflictPolicy,
+  NetworkPolicyDTO,
+  PerfTuningDTO,
+  XferSpeedTier
+} from '../../api/client'
 import RpSegmented, { type SegmentedOption } from '../RpSegmented.vue'
 import RpSwitch from '../RpSwitch.vue'
 
@@ -24,6 +29,8 @@ const props = defineProps<{
   limitsBusy: boolean
   cloudConflictPolicy: CloudConflictPolicy
   cloudConflictBusy: boolean
+  perfTuning?: PerfTuningDTO | null
+  perfBusy?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -34,6 +41,9 @@ const emit = defineEmits<{
   saveGlobalLimits: []
   applyLimitPreset: [kbps: number]
   changeCloudConflictPolicy: [val: string]
+  toggleAdaptive: [enabled: boolean]
+  toggleMediaYield: [enabled: boolean]
+  changeMediaYieldPreset: [bps: number]
 }>()
 
 const expanded = ref(false)
@@ -57,6 +67,20 @@ const globalLimitPresets = [
   { label: '10 MB/s', kbps: 10240 },
   { label: '50 MB/s', kbps: 51200 }
 ]
+
+const mediaYieldPresets = [
+  { label: '512 KB/s', bps: 512 * 1024 },
+  { label: '2 MB/s', bps: 2 * 1024 * 1024 },
+  { label: '5 MB/s', bps: 5 * 1024 * 1024 }
+]
+
+const hasBackingOffMount = computed(() =>
+  Boolean(props.perfTuning?.adaptive_mounts?.some((m) => m.state === 'backing_off'))
+)
+
+const isMediaYieldLive = computed(
+  () => Boolean(props.perfTuning?.media_stream_active && props.perfTuning?.media_yield_enabled)
+)
 
 const tierLabel = computed(() => {
   switch (props.speedTier) {
@@ -140,6 +164,16 @@ function handleUpInput(ev: Event) {
         <span class="rp-policy-chip">活跃 {{ activeChunkWorkers }} 路分片</span>
         <span class="rp-policy-chip">{{ limitSummaryLabel }}</span>
         <span class="rp-policy-chip">{{ conflictSummaryLabel }}</span>
+        <span
+          v-if="perfTuning?.adaptive_enabled"
+          class="rp-policy-chip"
+          :class="{ 'rp-policy-chip--warn': hasBackingOffMount }"
+        >
+          {{ hasBackingOffMount ? '限流退避中' : '自适应并发' }}
+        </span>
+        <span v-if="isMediaYieldLive" class="rp-policy-chip rp-policy-chip--accent">
+          观影让渡中
+        </span>
         <span v-if="networkPolicy.wifi_only" class="rp-policy-chip rp-policy-chip--accent">
           仅 Wi-Fi
         </span>
@@ -252,6 +286,81 @@ function handleUpInput(ev: Event) {
             }"
             :disabled="limitsBusy"
             @click="emit('applyLimitPreset', preset.kbps)"
+          >
+            {{ preset.label }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="perfTuning" class="rp-policy-panel__block rp-policy-panel__divider">
+        <div class="rp-policy-panel__row">
+          <div class="rp-policy-panel__info">
+            <div class="rp-policy-panel__title">
+              <Gauge :size="16" :stroke-width="1.6" class="rp-policy-bar__icon" />
+              <span>自适应并发调度（AIMD）</span>
+            </div>
+            <p class="rp-policy-panel__desc">
+              遭遇网盘限流或持续慢连接时自动减半并发并进入冷却避让，连续稳定完成后逐步恢复上限。
+            </p>
+          </div>
+          <RpSwitch
+            :model-value="perfTuning.adaptive_enabled"
+            :disabled="perfBusy"
+            label="切换自适应并发调度"
+            @update:model-value="emit('toggleAdaptive', $event)"
+          />
+        </div>
+        <div
+          v-if="perfTuning.adaptive_mounts && perfTuning.adaptive_mounts.length > 0"
+          class="rp-policy-panel__presets rp-tabular"
+          aria-label="各挂载点实时并发水位"
+        >
+          <span
+            v-for="m in perfTuning.adaptive_mounts"
+            :key="m.mount_prefix"
+            class="rp-policy-chip"
+            :class="{
+              'rp-policy-chip--warn': m.state === 'backing_off',
+              'rp-policy-chip--accent': m.state === 'recovering'
+            }"
+          >
+            {{ m.mount_prefix }}：{{ m.current_concurrency }}/{{ m.ceiling_concurrency }} 路
+            <template v-if="m.state === 'backing_off'"> · 冷却 {{ m.cooldown_sec }}s</template>
+            <template v-else-if="m.state === 'recovering'"> · 恢复中</template>
+          </span>
+        </div>
+      </div>
+
+      <div v-if="perfTuning" class="rp-policy-panel__block rp-policy-panel__divider">
+        <div class="rp-policy-panel__row">
+          <div class="rp-policy-panel__info">
+            <div class="rp-policy-panel__title">
+              <Wifi :size="16" :stroke-width="1.6" class="rp-policy-bar__icon" />
+              <span>观影带宽让渡</span>
+              <span v-if="isMediaYieldLive" class="rp-policy-chip rp-policy-chip--accent">
+                正在让渡
+              </span>
+            </div>
+            <p class="rp-policy-panel__desc">
+              内置播放器或本机流代理播放音视频时，自动将后台下载/上传收束至预设上限，播放结束 15 秒后自动恢复全速。
+            </p>
+          </div>
+          <RpSwitch
+            :model-value="perfTuning.media_yield_enabled"
+            :disabled="perfBusy"
+            label="切换观影带宽让渡"
+            @update:model-value="emit('toggleMediaYield', $event)"
+          />
+        </div>
+        <div class="rp-policy-panel__presets" role="group" aria-label="观影期间后台传输限速上限">
+          <button
+            v-for="preset in mediaYieldPresets"
+            :key="preset.bps"
+            type="button"
+            class="rp-limit-chip rp-tabular"
+            :class="{ 'rp-limit-chip--active': perfTuning.media_yield_bps === preset.bps }"
+            :disabled="perfBusy || !perfTuning.media_yield_enabled"
+            @click="emit('changeMediaYieldPreset', preset.bps)"
           >
             {{ preset.label }}
           </button>

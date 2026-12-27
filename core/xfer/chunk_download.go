@@ -408,9 +408,13 @@ func (e *Engine) tryMultiChunkDownload(
 	chunkCtx, chunkCancel := context.WithCancel(ctx)
 	defer chunkCancel()
 
+	_, _, _, mountPrefix := e.ResolveTaskBudget(task.VFSPath)
+	mountKey := normalizeAdaptiveMountKey(mountPrefix)
+
 	var (
 		completedBytes atomic.Int64
 		inFlightBytes  atomic.Int64
+		inFlightChunks atomic.Int32
 		doneCount      atomic.Int32
 		activeWorkers  atomic.Int32
 		lastFlushNano  atomic.Int64
@@ -505,6 +509,32 @@ func (e *Engine) tryMultiChunkDownload(
 					return
 				}
 
+				for {
+					allowed := int32(workers)
+					if e.adaptive != nil {
+						allowed = int32(e.adaptive.EffectiveConcurrency(mountKey, workers))
+					}
+					if allowed < 1 {
+						allowed = 1
+					}
+					cur := inFlightChunks.Load()
+					if cur < allowed {
+						if inFlightChunks.CompareAndSwap(cur, cur+1) {
+							break
+						}
+						continue
+					}
+					if isPausedFn() {
+						setFirstErr(errTaskPaused)
+						return
+					}
+					select {
+					case <-chunkCtx.Done():
+						return
+					case <-time.After(40 * time.Millisecond):
+					}
+				}
+
 				err := e.downloadSingleChunk(
 					chunkCtx,
 					task,
@@ -513,15 +543,20 @@ func (e *Engine) tryMultiChunkDownload(
 					chunk,
 					buf,
 					workers,
+					mountKey,
 					isPausedFn,
 					getLink,
 					refreshLink,
 					&inFlightBytes,
 					maybeFlushProgress,
 				)
+				inFlightChunks.Add(-1)
 				if err != nil {
 					setFirstErr(err)
 					return
+				}
+				if e.adaptive != nil {
+					e.adaptive.OnSuccess(mountKey, workers)
 				}
 
 				chunk.Done = true
@@ -590,6 +625,7 @@ func (e *Engine) downloadSingleChunk(
 	chunk store.XferChunk,
 	buf []byte,
 	workerShare int,
+	mountKey string,
 	isPausedFn func() bool,
 	getLink func() *driver.ResolvedLink,
 	refreshLink func(prev *driver.ResolvedLink) (*driver.ResolvedLink, error),
@@ -626,13 +662,24 @@ func (e *Engine) downloadSingleChunk(
 			if isPausedFn() {
 				return errTaskPaused
 			}
+			isRL := errors.Is(openErr, errs.ErrRateLimited)
+			if isRL && e.adaptive != nil {
+				e.adaptive.OnThrottle(mountKey, workerShare, "rate_limited", true)
+			}
 			attempts++
 			if attempts < maxChunkAttempts && ctx.Err() == nil {
 				_, _ = refreshLink(lk)
+				wait := time.Duration(attempts) * 150 * time.Millisecond
+				if isRL {
+					wait = time.Duration(attempts) * 500 * time.Millisecond
+					if wait > 2*time.Second {
+						wait = 2 * time.Second
+					}
+				}
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
-				case <-time.After(time.Duration(attempts) * 150 * time.Millisecond):
+				case <-time.After(wait):
 				}
 				continue
 			}
@@ -693,6 +740,9 @@ func (e *Engine) downloadSingleChunk(
 			return errTaskPaused
 		}
 		if wdTriggered.Load() && ctx.Err() == nil {
+			if e.adaptive != nil {
+				e.adaptive.OnThrottle(mountKey, workerShare, "slow_watchdog", false)
+			}
 			localReconnects++
 			if rt != nil {
 				rt.mu.Lock()
@@ -702,13 +752,24 @@ func (e *Engine) downloadSingleChunk(
 			continue
 		}
 		if errors.Is(streamErr, io.EOF) || streamErr != nil {
+			isRL := errors.Is(streamErr, errs.ErrRateLimited)
+			if isRL && e.adaptive != nil {
+				e.adaptive.OnThrottle(mountKey, workerShare, "rate_limited", true)
+			}
 			attempts++
 			if attempts < maxChunkAttempts && ctx.Err() == nil {
 				_, _ = refreshLink(lk)
+				wait := time.Duration(attempts) * 150 * time.Millisecond
+				if isRL {
+					wait = time.Duration(attempts) * 500 * time.Millisecond
+					if wait > 2*time.Second {
+						wait = 2 * time.Second
+					}
+				}
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
-				case <-time.After(time.Duration(attempts) * 150 * time.Millisecond):
+				case <-time.After(wait):
 				}
 				continue
 			}
