@@ -822,6 +822,11 @@ func (s *Server) serveFileContent(w http.ResponseWriter, r *http.Request, vfsPat
 	} else if sz := pr.reader.Size(); sz > 0 {
 		totalSize = sz
 	}
+	if totalSize <= 0 {
+		if sz := pr.reader.EnsureSize(r.Context()); sz > 0 {
+			totalSize = sz
+		}
+	}
 
 	mimeType := detectStaticMIME(ent.Name)
 	w.Header().Set("Accept-Ranges", "bytes")

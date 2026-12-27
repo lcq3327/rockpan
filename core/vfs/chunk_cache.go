@@ -335,6 +335,20 @@ func (r *CachedFileReader) Size() int64 {
 	return r.size.Load()
 }
 
+// EnsureSize 在静态元数据大小为 0 时主动解析一次直链以补齐真实 ContentLength。
+func (r *CachedFileReader) EnsureSize(ctx context.Context) int64 {
+	if sz := r.size.Load(); sz > 0 {
+		return sz
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, _, err := r.getOrResolveLink(ctx, false); err != nil {
+		return r.size.Load()
+	}
+	return r.size.Load()
+}
+
 // Close 标记读句柄关闭（保留全局热分块以加速相邻重开）。
 func (r *CachedFileReader) Close() error {
 	r.closed.Store(true)

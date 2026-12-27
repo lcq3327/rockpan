@@ -34,14 +34,18 @@ const activeQualityId = ref('')
 const switchingTip = ref('')
 
 let art: Artplayer | null = null
+let fallbackVideoEl: HTMLVideoElement | null = null
 let hlsInst: Hls | null = null
 let mpegtsInst: mpegts.Player | null = null
 let watchdogTimer: number | null = null
+let videoTrackCheckTimer: number | null = null
 let mounted = true
-let initSeq = 0
+let playerSeq = 0
+let sourceSeq = 0
+let switchingSource = false
 let attemptedIds = new Set<string>()
 let pendingSeekSec = 0
-let pendingAutoPlay = false
+let pendingAutoPlay = true
 
 const effectiveQualities = computed<VideoQualityOption[]>(() => {
   if (props.qualities && props.qualities.length > 0) {
@@ -84,8 +88,16 @@ function clearWatchdog() {
   }
 }
 
+function clearVideoTrackCheck() {
+  if (videoTrackCheckTimer !== null) {
+    window.clearTimeout(videoTrackCheckTimer)
+    videoTrackCheckTimer = null
+  }
+}
+
 function destroySubPlayers() {
   clearWatchdog()
+  clearVideoTrackCheck()
   if (hlsInst) {
     try {
       hlsInst.destroy()
@@ -109,6 +121,17 @@ function destroySubPlayers() {
 
 function destroyPlayer() {
   destroySubPlayers()
+  if (fallbackVideoEl) {
+    try {
+      fallbackVideoEl.pause()
+      fallbackVideoEl.removeAttribute('src')
+      fallbackVideoEl.load()
+      fallbackVideoEl.remove()
+    } catch {
+      // ignore
+    }
+    fallbackVideoEl = null
+  }
   if (art) {
     try {
       art.destroy(false)
@@ -117,6 +140,10 @@ function destroyPlayer() {
     }
     art = null
   }
+}
+
+function getActiveVideo(): HTMLVideoElement | null {
+  return art?.video ?? fallbackVideoEl ?? null
 }
 
 function pickNextFallback(currentId: string): VideoQualityOption | null {
@@ -151,7 +178,7 @@ function triggerFallback(reason?: string) {
     )
     return
   }
-  const curVideo = art?.video
+  const curVideo = getActiveVideo()
   if (curVideo && Number.isFinite(curVideo.currentTime) && curVideo.currentTime > 1) {
     pendingSeekSec = curVideo.currentTime
   }
@@ -162,28 +189,43 @@ function triggerFallback(reason?: string) {
   void switchArtSource(next)
 }
 
-function armStartupWatchdog(seq: number) {
+function armStartupWatchdog(sSeq: number) {
   clearWatchdog()
   watchdogTimer = window.setTimeout(() => {
-    if (!mounted || seq !== initSeq || !art) return
-    const v = art.video
-    if (v && v.readyState >= 2) return
+    if (!mounted || sSeq !== sourceSeq) return
+    const v = getActiveVideo()
+    if (!v || v.readyState >= 2) return
     triggerFallback('视频加载超时，已尝试所有内置播放通道')
   }, 12000)
+}
+
+function armVideoTrackCheck(v: HTMLVideoElement, sSeq: number) {
+  clearVideoTrackCheck()
+  if (activeQualityId.value !== 'original') return
+  if (v.videoWidth > 0 && v.videoHeight > 0) return
+  if (!pickNextFallback('original')) return
+  videoTrackCheckTimer = window.setTimeout(() => {
+    if (!mounted || sSeq !== sourceSeq) return
+    const cur = getActiveVideo()
+    if (!cur || activeQualityId.value !== 'original') return
+    if (cur.videoWidth === 0 && cur.videoHeight === 0 && pickNextFallback('original')) {
+      triggerFallback('当前视频编码不受内置内核原生解码，正在切换云端/转码通道…')
+    }
+  }, 1500)
 }
 
 async function attachCustomStream(
   video: HTMLVideoElement,
   url: string,
   kind: 'm3u8' | 'flv' | 'ts',
-  seq: number
+  sSeq: number
 ) {
   destroySubPlayers()
-  armStartupWatchdog(seq)
+  armStartupWatchdog(sSeq)
 
   if (kind === 'm3u8') {
     const HlsMod = (await import('hls.js')).default
-    if (!mounted || seq !== initSeq) return
+    if (!mounted || sSeq !== sourceSeq) return
     if (HlsMod.isSupported()) {
       const bp = props.bufferProfile || 'balanced'
       const hlsCfg =
@@ -203,7 +245,7 @@ async function attachCustomStream(
       hls.loadSource(url)
       hls.attachMedia(video)
       hls.on(HlsMod.Events.MANIFEST_PARSED, () => {
-        if (!mounted || seq !== initSeq) return
+        if (!mounted || sSeq !== sourceSeq) return
         if (pendingSeekSec > 1) {
           try {
             video.currentTime = pendingSeekSec
@@ -218,7 +260,7 @@ async function attachCustomStream(
         }
       })
       hls.on(HlsMod.Events.ERROR, (_ev, data) => {
-        if (!mounted || seq !== initSeq) return
+        if (!mounted || sSeq !== sourceSeq) return
         if (data?.fatal) {
           if (data.type === HlsMod.ErrorTypes.NETWORK_ERROR && netRecoveries < 1) {
             netRecoveries++
@@ -237,6 +279,10 @@ async function attachCustomStream(
     }
     if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = url
+      if (pendingAutoPlay) {
+        pendingAutoPlay = false
+        void video.play().catch(() => {})
+      }
       return
     }
     triggerFallback('当前浏览器内核不支持 HLS 播放')
@@ -244,7 +290,7 @@ async function attachCustomStream(
   }
 
   const mpegtsMod = (await import('mpegts.js')).default
-  if (!mounted || seq !== initSeq) return
+  if (!mounted || sSeq !== sourceSeq) return
   if (mpegtsMod.isSupported()) {
     const bp = props.bufferProfile || 'balanced'
     const lazyLoadMaxDuration = bp === 'low_mem' ? 60 : bp === 'cinema' ? 240 : 120
@@ -264,7 +310,7 @@ async function attachCustomStream(
     player.attachMediaElement(video)
     player.load()
     player.on(mpegtsMod.Events.ERROR, () => {
-      if (!mounted || seq !== initSeq) return
+      if (!mounted || sSeq !== sourceSeq) return
       triggerFallback('流封装解复用失败，已尝试全部内置方案')
     })
     if (pendingAutoPlay) {
@@ -274,91 +320,18 @@ async function attachCustomStream(
     return
   }
   video.src = url
-}
-
-async function switchArtSource(opt: VideoQualityOption) {
-  if (!art) {
-    await initPlayer(opt)
-    return
-  }
-  const seq = ++initSeq
-  destroySubPlayers()
-  const kind = detectStreamKind(opt)
-  armStartupWatchdog(seq)
-  if (kind) {
-    await attachCustomStream(art.video, opt.url, kind, seq)
-  } else {
-    art.video.src = opt.url
-    art.video.load()
-    if (pendingAutoPlay) {
-      pendingAutoPlay = false
-      void art.video.play().catch(() => {})
-    }
+  if (pendingAutoPlay) {
+    pendingAutoPlay = false
+    void video.play().catch(() => {})
   }
 }
 
-async function initPlayer(targetOpt?: VideoQualityOption) {
-  if (!containerRef.value || !mounted) return
-  const opt = targetOpt ?? currentQuality.value
-  if (!opt) return
-  const seq = ++initSeq
-  destroyPlayer()
-  activeQualityId.value = opt.id
-  attemptedIds = new Set()
-  switchingTip.value = ''
-
-  const ArtplayerCtor = (await import('artplayer')).default
-  if (!mounted || seq !== initSeq || !containerRef.value) return
-
-  const kind = detectStreamKind(opt)
-  const inst = new ArtplayerCtor({
-    container: containerRef.value,
-    url: opt.url,
-    type: kind,
-    volume: Math.min(1, Math.max(0, props.volume)),
-    playbackRate: true,
-    pip: true,
-    fullscreen: true,
-    fullscreenWeb: false,
-    setting: true,
-    hotkey: false,
-    autoSize: false,
-    playsInline: true,
-    lang: 'zh-cn',
-    theme:
-      typeof document !== 'undefined'
-        ? getComputedStyle(document.documentElement).getPropertyValue('--color-accent').trim() ||
-          undefined
-        : undefined,
-    subtitle: props.subtitleUrl
-      ? {
-          url: props.subtitleUrl,
-          type: 'vtt',
-          encoding: 'utf-8',
-          escape: true
-        }
-      : undefined,
-    customType: {
-      m3u8: (video: HTMLMediaElement, url: string) => {
-        void attachCustomStream(video as HTMLVideoElement, url, 'm3u8', seq)
-      },
-      flv: (video: HTMLMediaElement, url: string) => {
-        void attachCustomStream(video as HTMLVideoElement, url, 'flv', seq)
-      },
-      ts: (video: HTMLMediaElement, url: string) => {
-        void attachCustomStream(video as HTMLVideoElement, url, 'ts', seq)
-      }
-    }
-  })
-  art = inst
-
-  const v = inst.video
+function bindVideoListeners(v: HTMLVideoElement, pSeq: number) {
   v.setAttribute('aria-label', `内置视频播放器: ${props.fileName}`)
   v.playbackRate = props.playbackRate
-  armStartupWatchdog(seq)
 
   v.addEventListener('loadedmetadata', () => {
-    if (!mounted || seq !== initSeq) return
+    if (!mounted || pSeq !== playerSeq) return
     clearWatchdog()
     switchingTip.value = ''
     v.playbackRate = props.playbackRate
@@ -370,33 +343,213 @@ async function initPlayer(targetOpt?: VideoQualityOption) {
       }
       pendingSeekSec = 0
     }
+    if (pendingAutoPlay) {
+      pendingAutoPlay = false
+      void v.play().catch(() => {})
+    }
+    if (v.videoWidth > 0 && v.videoHeight > 0) {
+      clearVideoTrackCheck()
+    } else {
+      armVideoTrackCheck(v, sourceSeq)
+    }
     emit('loadedmetadata')
   })
-  v.addEventListener('canplay', () => {
-    if (!mounted || seq !== initSeq) return
+  v.addEventListener('loadeddata', () => {
+    if (!mounted || pSeq !== playerSeq) return
     clearWatchdog()
     switchingTip.value = ''
+    if (v.videoWidth > 0 && v.videoHeight > 0) {
+      clearVideoTrackCheck()
+    }
   })
-  v.addEventListener('timeupdate', () => emit('timeupdate'))
-  v.addEventListener('volumechange', () => emit('volumechange'))
-  v.addEventListener('pause', () => emit('pause'))
-  v.addEventListener('ended', () => emit('ended'))
-  v.addEventListener('enterpictureinpicture', () => emit('pip-change', true))
-  v.addEventListener('leavepictureinpicture', () => emit('pip-change', false))
+  v.addEventListener('canplay', () => {
+    if (!mounted || pSeq !== playerSeq) return
+    clearWatchdog()
+    switchingTip.value = ''
+    if (v.videoWidth > 0 && v.videoHeight > 0) {
+      clearVideoTrackCheck()
+    }
+    if (pendingAutoPlay) {
+      pendingAutoPlay = false
+      void v.play().catch(() => {})
+    }
+  })
+  v.addEventListener('timeupdate', () => {
+    if (!mounted || pSeq !== playerSeq) return
+    emit('timeupdate')
+  })
+  v.addEventListener('volumechange', () => {
+    if (!mounted || pSeq !== playerSeq) return
+    emit('volumechange')
+  })
+  v.addEventListener('pause', () => {
+    if (!mounted || pSeq !== playerSeq) return
+    emit('pause')
+  })
+  v.addEventListener('ended', () => {
+    if (!mounted || pSeq !== playerSeq) return
+    emit('ended')
+  })
+  v.addEventListener('enterpictureinpicture', () => {
+    if (!mounted || pSeq !== playerSeq) return
+    emit('pip-change', true)
+  })
+  v.addEventListener('leavepictureinpicture', () => {
+    if (!mounted || pSeq !== playerSeq) return
+    emit('pip-change', false)
+  })
   v.addEventListener('error', () => {
-    if (!mounted || seq !== initSeq) return
+    if (!mounted || pSeq !== playerSeq || switchingSource) return
     triggerFallback()
   })
+}
+
+async function mountNativeFallback(opt: VideoQualityOption, pSeq: number, sSeq: number) {
+  if (!containerRef.value || !mounted || pSeq !== playerSeq) return
+  containerRef.value.innerHTML = ''
+  const v = document.createElement('video')
+  v.className = 'rp-art-fallback-video'
+  v.controls = true
+  v.autoplay = true
+  v.playsInline = true
+  v.volume = Math.min(1, Math.max(0, props.volume))
+  containerRef.value.appendChild(v)
+  fallbackVideoEl = v
+  bindVideoListeners(v, pSeq)
+  armStartupWatchdog(sSeq)
+
+  const kind = detectStreamKind(opt)
+  if (kind) {
+    await attachCustomStream(v, opt.url, kind, sSeq)
+  } else {
+    v.src = opt.url
+    v.load()
+    void v.play().catch(() => {})
+  }
+}
+
+async function switchArtSource(opt: VideoQualityOption) {
+  const v = getActiveVideo()
+  if (!v) {
+    await initPlayer(opt)
+    return
+  }
+  const sSeq = ++sourceSeq
+  destroySubPlayers()
+  const kind = detectStreamKind(opt)
+  armStartupWatchdog(sSeq)
+
+  switchingSource = true
+  try {
+    v.pause()
+    v.removeAttribute('src')
+    v.load()
+  } catch {
+    // ignore reset errors
+  } finally {
+    switchingSource = false
+  }
+
+  if (kind) {
+    await attachCustomStream(v, opt.url, kind, sSeq)
+  } else {
+    v.src = opt.url
+    v.load()
+    if (pendingAutoPlay) {
+      pendingAutoPlay = false
+      void v.play().catch(() => {})
+    }
+  }
+}
+
+async function initPlayer(targetOpt?: VideoQualityOption) {
+  if (!containerRef.value || !mounted) return
+  const opt = targetOpt ?? currentQuality.value
+  if (!opt) return
+  const pSeq = ++playerSeq
+  const sSeq = ++sourceSeq
+  destroyPlayer()
+  activeQualityId.value = opt.id
+  attemptedIds = new Set()
+  switchingTip.value = ''
+  pendingAutoPlay = true
+
+  let ArtplayerCtor: typeof Artplayer
+  try {
+    ArtplayerCtor = (await import('artplayer')).default
+  } catch {
+    await mountNativeFallback(opt, pSeq, sSeq)
+    return
+  }
+  if (!mounted || pSeq !== playerSeq || !containerRef.value) return
+
+  const kind = detectStreamKind(opt)
+  const themeVal =
+    typeof document !== 'undefined'
+      ? getComputedStyle(document.documentElement).getPropertyValue('--color-accent').trim()
+      : ''
+
+  // Artplayer 5.4.0 的 mergeDeep 会保留值为 undefined 的自有键并覆盖默认值，严禁传入 undefined。
+  const artOpts: Record<string, unknown> = {
+    container: containerRef.value,
+    url: opt.url,
+    type: kind,
+    volume: Math.min(1, Math.max(0, props.volume)),
+    autoplay: true,
+    playbackRate: true,
+    pip: true,
+    fullscreen: true,
+    fullscreenWeb: false,
+    setting: true,
+    hotkey: false,
+    autoSize: false,
+    playsInline: true,
+    lang: 'zh-cn',
+    customType: {
+      m3u8: (video: HTMLMediaElement, url: string) => {
+        void attachCustomStream(video as HTMLVideoElement, url, 'm3u8', sourceSeq)
+      },
+      flv: (video: HTMLMediaElement, url: string) => {
+        void attachCustomStream(video as HTMLVideoElement, url, 'flv', sourceSeq)
+      },
+      ts: (video: HTMLMediaElement, url: string) => {
+        void attachCustomStream(video as HTMLVideoElement, url, 'ts', sourceSeq)
+      }
+    }
+  }
+  if (themeVal) {
+    artOpts.theme = themeVal
+  }
+  if (props.subtitleUrl) {
+    artOpts.subtitle = {
+      url: props.subtitleUrl,
+      type: 'vtt',
+      encoding: 'utf-8',
+      escape: true
+    }
+  }
+
+  let inst: Artplayer
+  try {
+    inst = new ArtplayerCtor(artOpts as unknown as ConstructorParameters<typeof Artplayer>[0])
+  } catch {
+    await mountNativeFallback(opt, pSeq, sSeq)
+    return
+  }
+  art = inst
+
+  bindVideoListeners(inst.video, pSeq)
+  armStartupWatchdog(sSeq)
 }
 
 function selectQuality(opt: VideoQualityOption) {
   if (opt.id === activeQualityId.value) return
   attemptedIds.delete(opt.id)
-  const v = art?.video
+  const v = getActiveVideo()
   if (v && Number.isFinite(v.currentTime) && v.currentTime > 1) {
     pendingSeekSec = v.currentTime
   }
-  pendingAutoPlay = Boolean(v && !v.paused)
+  pendingAutoPlay = true
   switchingTip.value = `正在切换至「${opt.label}」…`
   activeQualityId.value = opt.id
   void switchArtSource(opt)
@@ -406,7 +559,7 @@ watch(
   () => [props.streamUrl, props.fileName],
   () => {
     pendingSeekSec = 0
-    pendingAutoPlay = false
+    pendingAutoPlay = true
     void initPlayer()
   }
 )
@@ -414,8 +567,9 @@ watch(
 watch(
   () => props.playbackRate,
   (rate) => {
-    if (art?.video) {
-      art.video.playbackRate = rate
+    const v = getActiveVideo()
+    if (v) {
+      v.playbackRate = rate
     }
   }
 )
@@ -446,28 +600,31 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   mounted = false
-  initSeq++
+  playerSeq++
+  sourceSeq++
   destroyPlayer()
 })
 
 function getVideoEl(): HTMLVideoElement | null {
-  return art?.video ?? null
+  return getActiveVideo()
 }
 
 function setPlaybackRate(rate: number) {
-  if (art?.video) {
-    art.video.playbackRate = rate
+  const v = getActiveVideo()
+  if (v) {
+    v.playbackRate = rate
   }
 }
 
 function seekTo(sec: number) {
-  if (art?.video && Number.isFinite(sec)) {
-    art.video.currentTime = Math.max(0, sec)
+  const v = getActiveVideo()
+  if (v && Number.isFinite(sec)) {
+    v.currentTime = Math.max(0, sec)
   }
 }
 
 async function togglePiP() {
-  const vid = art?.video
+  const vid = getActiveVideo()
   if (!vid) return
   if (typeof document !== 'undefined' && document.pictureInPictureElement === vid) {
     await document.exitPictureInPicture()
@@ -568,5 +725,12 @@ defineExpose({
 .rp-art-tip {
   font-size: var(--text-caption);
   color: var(--color-accent-text);
+}
+
+.rp-art-stage :deep(.rp-art-fallback-video) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background-color: var(--color-bg-base);
 }
 </style>

@@ -229,7 +229,7 @@ function buildApiMockPayload(pathname, opts = {}) {
       unlocked: true,
       locked: false,
       updated_at: nowSec,
-      app_version: 'v2.14.0',
+      app_version: 'v2.14.1',
       git_commit: 'release-check'
     }
   }
@@ -346,7 +346,7 @@ function buildApiMockPayload(pathname, opts = {}) {
         gateway_addr: '127.0.0.1:8730',
         accounts_count: 2,
         active_mounts_count: 1,
-        app_version: 'v2.14.0',
+        app_version: 'v2.14.1',
         git_commit: 'release-check',
         items: [
           { key: 'android_saf_provider', title: '系统级 DocumentsProvider 存储入口', status: 'ok', current: 'content://io.rockpan.documents', recommended: '已启用', message: '已挂载网盘已注册至系统文件菜单' },
@@ -365,7 +365,7 @@ function buildApiMockPayload(pathname, opts = {}) {
       gateway_addr: '127.0.0.1:8730',
       accounts_count: 2,
       active_mounts_count: 1,
-      app_version: 'v2.14.0',
+      app_version: 'v2.14.1',
       git_commit: 'release-check',
       items: [
         { key: 'webclient_service', title: 'WebClient 系统服务', status: 'ok', current: 'Running', recommended: 'Running', message: '盘符挂载通道就绪' },
@@ -378,7 +378,7 @@ function buildApiMockPayload(pathname, opts = {}) {
   }
   if (pathname === '/api/settings/update') {
     return {
-      current_version: 'v2.14.0',
+      current_version: 'v2.14.1',
       git_commit: 'release-check',
       release_api_url: '',
       effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
@@ -493,11 +493,16 @@ function buildApiMockPayload(pathname, opts = {}) {
     return {
       ok: true,
       stream_url: '/s/a11y-demo-stream',
+      proxy_stream_url: '/s/a11y-demo-stream?proxy=1',
       mime_type: 'video/mp4',
       file_name: '示例宣传短片.mp4',
       size: 536870912,
       media_kind: 'video',
-      inline_supported: true
+      inline_supported: true,
+      qualities: [
+        { id: 'original', label: '原画', url: '/s/a11y-demo-stream?proxy=1', type: 'native', is_default: true },
+        { id: 'auto', label: '云端自动', url: '/s-hls/a11y-demo/index.m3u8', type: 'hls' }
+      ]
     }
   }
   if (pathname === '/api/settings/proxy') {
@@ -1559,7 +1564,7 @@ async function attachMockApiRouter(page, opts = {}) {
         status: 200,
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify({
-          current_version: 'v2.14.0',
+          current_version: 'v2.14.1',
           git_commit: 'release-check',
           release_api_url: body.release_api_url || '',
           effective_url:
@@ -1575,7 +1580,7 @@ async function attachMockApiRouter(page, opts = {}) {
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify({
           status: 'update_available',
-          current_version: 'v2.14.0',
+          current_version: 'v2.14.1',
           latest_version: 'v2.15.0',
           has_update: true,
           release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.15.0',
@@ -1583,7 +1588,7 @@ async function attachMockApiRouter(page, opts = {}) {
           published_at: '2026-12-17T12:00:00Z',
           checked_at: quickNow,
           effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
-          message: '发现可用新版本 v2.15.0（当前 v2.14.0）'
+          message: '发现可用新版本 v2.15.0（当前 v2.14.1）'
         })
       })
       return
@@ -2257,6 +2262,30 @@ async function main() {
       }
       await page.locator('button[aria-label="关闭快速预览"]').click()
       await page.locator('.rp-preview[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 })
+
+      // 1c-2b. 桌面端双击视频回归校验：确保 Artplayer 在无外挂字幕时正常挂载 <video> 且零未捕获异常
+      const videoPageErrors = []
+      const onVideoPageErr = (err) => videoPageErrors.push(String(err))
+      page.on('pageerror', onVideoPageErr)
+      await page.route('**/s/a11y-demo-stream**', (route) =>
+        route.fulfill({ status: 200, contentType: 'video/mp4', body: '' })
+      )
+      await page.locator('aside .rp-sidebar__drive-btn', { hasText: '工作文档' }).first().click()
+      const videoRow = page.locator('.rp-vfl__row', { hasText: '示例宣传短片.mp4' }).first()
+      await videoRow.waitFor({ state: 'visible', timeout: 5000 })
+      await videoRow.dblclick()
+      await page.locator('.rp-preview[role="dialog"]').waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('.rp-art-stage video').first().waitFor({ state: 'attached', timeout: 5000 })
+      await page.waitForTimeout(150)
+      page.off('pageerror', onVideoPageErr)
+      if (videoPageErrors.length > 0) {
+        throw new Error(`[${theme}] 双击视频播放触发未捕获异常: ${videoPageErrors.join('; ')}`)
+      }
+      await page.locator('button[aria-label="关闭快速预览"]').click()
+      await page.locator('.rp-preview[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 })
+      await page.unroute('**/s/a11y-demo-stream**')
+      await page.locator('aside .rp-sidebar__drive-btn', { hasText: '个人资料' }).first().click()
+      await mdRow.waitFor({ state: 'visible', timeout: 5000 })
 
       // 1c-3. 全局搜索多维筛选与自动空闲增量索引开关无障碍审计
       const searchInput = page.locator('input[aria-label="搜索文件关键词"]').first()

@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：传输、缓存与媒体播放加速 `v2.14.0`（完成 `D-05`）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.14.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-05` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-03`（基线 `v2.14.0`）
+- 阶段：桌面端视频播放紧急修复 `v2.14.1`（基于 `D-05`）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.14.1` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-05` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-03`（基线 `v2.14.1`）
 - 待开发卡片：桌面端路线图 `D-06`（见 `docs/desktop-optimization-plan.md`）
 - 进行中：无
 - 阻塞：无
@@ -185,5 +185,10 @@
 
 ## D-05 传输自适应并发、观影带宽让渡、缓存与播放器调优及 v2.14.0 发布 ✅ 2026-12-27
 - 已完成：`core/xfer` 新增按挂载点 AIMD 自适应并发控制器（`adaptive.go`）与观影带宽让渡令牌桶（`throttle.go`），在限流/慢连接时乘性减半退避、冷却期优先调度健康盘、连成 3 块加性恢复；`core/vfs/chunk_cache.go` 新增线程安全热调 `Reconfigure`（16～512 MiB / 预读 0～8 块）与 `Clear`；`core/gw` 新增音视频流 15 秒活跃心跳、HLS 有界 LRU 分片缓存（默认 32 MiB）与 `N+1` 分片异步预取（完整保留 `Range` 透传）；`core/api/perf_handlers.go` 暴露 `GET/POST /api/perf/tuning` 与 `POST /api/perf/cache/clear`（`perf.tuning.v1` 持久化并在 `NewServer` 启动恢复）；前端补齐传输策略栏 AIMD 水位与让渡控制、设置页「缓存与媒体播放加速」三档预设与实时命中率/清理、状态栏「观影让渡」徽标、命令面板清理动作及 `ArtVideoPlayer` 缓冲预设与 1 次自动恢复；全端升版 `v2.14.0`（`versionCode = 2140`）
-- 未完成：待远端 CI 6/6 全绿并发布 GitHub Release `v2.14.0`；后续推进 `D-06`（WinFsp 一键安装向导、便携版应用内自更新与脱敏诊断包导出）
+- 未完成：远端 CI `#51` 已 6/6 全绿并发布 GitHub Release `v2.14.0`（10 项资产）
 - 坑：① `ChunkReadCache.put` 原先在锁外读取 `c.cfg.MaxBytes`，支持 `Reconfigure` 热调后必须移入 `c.mu` 内并改用 `atomic.Int32` 存 `prefetchAhead` 保证 `-race` 安全；② `gw.Server.MarkMediaStreamActive` 仅在 `video/*`、`audio/*` 与 HLS `GET` 触发，避免普通 WebDAV 文档/测试读写误启观影让渡
+
+## v2.14.1 修复桌面端双击视频无法播放（Artplayer 参数崩溃与回退死锁） ✅ 2026-12-27
+- 已完成：重构 `ui/src/components/ArtVideoPlayer.vue` 移除 `subtitle: undefined` / `theme: undefined` 显式属性（根治 Artplayer 5.4.0 `mergeDeep` + `validator` 在无字幕视频下抛 `[Type Error]` 导致画面空白）、拆分 `playerSeq` 与 `sourceSeq` 修复切换清晰度/回退后 `<video>` 事件监听死锁、切源前安全清空旧 `src` 并屏蔽瞬态错误、开启双击自动播放与 HEVC 黑屏（`videoWidth === 0`）1.5s 自动回退及原生 `<video>` 兜底容器；`core/vfs/chunk_cache.go` 新增 `EnsureSize` 并在 `core/gw/server.go` 零字节元数据代理流时主动补齐文件长度；`ui/scripts/a11y-check.mjs` 新增桌面端双击视频回归断言（校验 `.rp-art-stage video` 挂载且零 `pageerror`）；全端升版 `v2.14.1`（`versionCode = 2141`）
+- 未完成：待本轮校验、推送并确认远端 CI 6/6 与 `v2.14.1` Release 发布；后续推进 `D-06`
+- 坑：Artplayer 5.4.0 的 `mergeDeep` 会保留值为 `undefined` 的自有键覆盖默认值，严禁传入 `{ subtitle: cond ? obj : undefined }`；必须先判断再按需挂载可选属性

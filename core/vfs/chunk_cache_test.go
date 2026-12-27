@@ -298,3 +298,27 @@ func TestChunkReadCacheReconfigureAndClear(t *testing.T) {
 		t.Fatalf("expected clear to free 10 MiB, freed=%d stats=%+v", freed, rc.Stats())
 	}
 }
+
+func TestCachedFileReaderEnsureSizeResolvesZeroStat(t *testing.T) {
+	ctx := context.Background()
+	data := []byte("hello-zero-stat-video-payload")
+	drv := &chunkTestDriver{
+		FakeDriver: fakedriver.New("acc-zs", "BaiduNetdisk", nil),
+		data:       data,
+	}
+	v := New(Config{StagingDir: t.TempDir()})
+	if err := v.Mount(store.Mount{ID: "m-zs", AccountID: "acc-zs", VFSPath: "/zs", Profile: ProfileStream}, drv); err != nil {
+		t.Fatal(err)
+	}
+	r := v.NewCachedFileReader("/zs/blob.bin", driver.Entry{
+		Name:    "blob.bin",
+		Path:    "/blob.bin",
+		Size:    0,
+		ModTime: time.Now(),
+	})
+	defer r.Close()
+
+	if sz := r.EnsureSize(ctx); sz != int64(len(data)) {
+		t.Fatalf("expected EnsureSize=%d, got %d", len(data), sz)
+	}
+}
