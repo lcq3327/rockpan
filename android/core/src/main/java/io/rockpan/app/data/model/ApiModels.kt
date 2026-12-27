@@ -439,7 +439,8 @@ data class SaveMediaProgressRequest(
     @SerialName("drive_id") val driveId: String,
     val path: String,
     @SerialName("position_sec") val positionSec: Double,
-    @SerialName("duration_sec") val durationSec: Double
+    @SerialName("duration_sec") val durationSec: Double,
+    @SerialName("poster_path") val posterPath: String = ""
 )
 
 @Serializable
@@ -900,6 +901,7 @@ data class RecentMediaProgressItemDto(
     @SerialName("file_name") val fileName: String = "",
     @SerialName("position_sec") val positionSec: Double = 0.0,
     @SerialName("duration_sec") val durationSec: Double = 0.0,
+    @SerialName("poster_path") val posterPath: String = "",
     @SerialName("updated_at") val updatedAt: Long = 0L
 )
 
@@ -907,4 +909,32 @@ data class RecentMediaProgressItemDto(
 data class RecentMediaProgressResponseDto(
     val ok: Boolean = false,
     val items: List<RecentMediaProgressItemDto> = emptyList()
+)
+
+@Serializable
+data class MediaMetaItemDto(
+    @SerialName("drive_id") val driveId: String = "",
+    val path: String = "",
+    @SerialName("position_sec") val positionSec: Double = 0.0,
+    @SerialName("duration_sec") val durationSec: Double = 0.0,
+    val completed: Boolean = false,
+    @SerialName("poster_path") val posterPath: String = "",
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class MediaMetaResponseDto(
+    val ok: Boolean = false,
+    val items: List<MediaMetaItemDto> = emptyList()
+)
+
+@Serializable
+data class QuickAccessOrderKeyDto(
+    @SerialName("drive_id") val driveId: String,
+    val path: String
+)
+
+@Serializable
+data class QuickAccessReorderRequestDto(
+    val items: List<QuickAccessOrderKeyDto>
 )

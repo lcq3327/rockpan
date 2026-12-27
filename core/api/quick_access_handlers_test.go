@@ -162,3 +162,66 @@ func TestQuickAccessFavoritesAndRecentsLifecycle(t *testing.T) {
 		t.Fatalf("已删除账号的收藏应自动过滤，实际=%+v", favOut.Favorites)
 	}
 }
+
+func TestQuickAccessFavoritesReorderPreservesHiddenItems(t *testing.T) {
+	_, _, _, _, doJSON := setupCloudAPITestEnv(t)
+
+	// 添加 3 个普通目录 + 1 个隐藏加密目录 + 1 个文件收藏
+	entries := []map[string]any{
+		{"drive_id": "acc-api-src", "path": "/movie-a", "name": "A", "is_dir": true},
+		{"drive_id": "acc-api-src", "path": "/secret", "name": "Secret", "is_dir": true, "in_crypt_scope": true},
+		{"drive_id": "acc-api-src", "path": "/movie-b", "name": "B", "is_dir": true},
+		{"drive_id": "acc-api-src", "path": "/readme.txt", "name": "readme.txt", "is_dir": false},
+		{"drive_id": "acc-api-src", "path": "/movie-c", "name": "C", "is_dir": true},
+	}
+	for _, ent := range entries {
+		code, raw := doJSON(http.MethodPost, "/api/quick-access/favorites", ent)
+		if code != http.StatusOK {
+			t.Fatalf("添加收藏失败: %d %s", code, string(raw))
+		}
+	}
+
+	// 越界路径拦截 400
+	if badCode, _ := doJSON(http.MethodPut, "/api/quick-access/favorites/order", map[string]any{
+		"items": []map[string]any{
+			{"drive_id": "acc-api-src", "path": "/../evil"},
+		},
+	}); badCode != http.StatusBadRequest {
+		t.Fatalf("越界排序路径期望 400，实际=%d", badCode)
+	}
+
+	// 仅传入可见目录的新顺序 [A, C, B]（包含重复项验证去重）
+	code, raw := doJSON(http.MethodPut, "/api/quick-access/favorites/order", map[string]any{
+		"items": []map[string]any{
+			{"drive_id": "acc-api-src", "path": "/movie-a"},
+			{"drive_id": "acc-api-src", "path": "/movie-c"},
+			{"drive_id": "acc-api-src", "path": "/movie-a"},
+			{"drive_id": "acc-api-src", "path": "/movie-b"},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("排序收藏失败: %d %s", code, string(raw))
+	}
+	var out struct {
+		OK        bool                 `json:"ok"`
+		Favorites []QuickAccessItemDTO `json:"favorites"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.OK || len(out.Favorites) != 5 {
+		t.Fatalf("排序后应完整保留全部 5 条收藏（含加密与文件项），实际=%+v", out.Favorites)
+	}
+	if out.Favorites[0].Path != "/movie-a" || out.Favorites[1].Path != "/movie-c" || out.Favorites[2].Path != "/movie-b" {
+		t.Fatalf("前三项顺序异常: %s, %s, %s", out.Favorites[0].Path, out.Favorites[1].Path, out.Favorites[2].Path)
+	}
+	// 再次 GET 确认已持久化
+	_, getRaw := doJSON(http.MethodGet, "/api/quick-access", nil)
+	var getOut struct {
+		Favorites []QuickAccessItemDTO `json:"favorites"`
+	}
+	_ = json.Unmarshal(getRaw, &getOut)
+	if len(getOut.Favorites) != 5 || getOut.Favorites[0].Path != "/movie-a" || getOut.Favorites[1].Path != "/movie-c" || getOut.Favorites[2].Path != "/movie-b" {
+		t.Fatalf("排序未持久化: %+v", getOut.Favorites)
+	}
+}

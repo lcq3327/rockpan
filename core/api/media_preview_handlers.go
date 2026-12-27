@@ -34,8 +34,10 @@ import (
 
 const (
 	prefMediaResume = "media.resume.v1"
+	prefMediaMeta   = "media.meta.v1"
 
 	maxMediaResumeItems      = 200
+	maxMediaMetaItems        = 500
 	subtitleMaxBytes         = 2 * 1024 * 1024
 	thumbMaxSourceBytes      = 20 * 1024 * 1024
 	thumbPassThroughMaxBytes = 2 * 1024 * 1024
@@ -68,6 +70,18 @@ type MediaResumeItem struct {
 	Path        string  `json:"path"`
 	PositionSec float64 `json:"position_sec"`
 	DurationSec float64 `json:"duration_sec"`
+	PosterPath  string  `json:"poster_path,omitempty"`
+	UpdatedAt   int64   `json:"updated_at"`
+}
+
+// MediaMetaItem 描述单个未加密视频的持久化时长、已看进度、完播状态与海报路径。
+type MediaMetaItem struct {
+	DriveID     string  `json:"drive_id"`
+	Path        string  `json:"path"`
+	PositionSec float64 `json:"position_sec"`
+	DurationSec float64 `json:"duration_sec"`
+	Completed   bool    `json:"completed"`
+	PosterPath  string  `json:"poster_path,omitempty"`
 	UpdatedAt   int64   `json:"updated_at"`
 }
 
@@ -470,6 +484,42 @@ func (s *Server) saveMediaResumeListLocked(ctx context.Context, items []MediaRes
 	return s.cfg.Store.SetPref(ctx, prefMediaResume, string(data))
 }
 
+func (s *Server) loadMediaMetaListLocked(ctx context.Context) ([]MediaMetaItem, error) {
+	if s.cfg.Store == nil {
+		return nil, nil
+	}
+	raw, err := s.cfg.Store.GetPref(ctx, prefMediaMeta)
+	if err != nil {
+		if errors.Is(err, errs.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var items []MediaMetaItem
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+		return nil, nil
+	}
+	return items, nil
+}
+
+func (s *Server) saveMediaMetaListLocked(ctx context.Context, items []MediaMetaItem) error {
+	if s.cfg.Store == nil {
+		return nil
+	}
+	if len(items) > maxMediaMetaItems {
+		items = items[:maxMediaMetaItems]
+	}
+	data, err := json.Marshal(items)
+	if err != nil {
+		return err
+	}
+	return s.cfg.Store.SetPref(ctx, prefMediaMeta, string(data))
+}
+
 func mediaResumeKey(driveID, relPath string) string {
 	return strings.TrimSpace(driveID) + ":" + normalizeBrowserVFSPath(relPath)
 }
@@ -530,6 +580,7 @@ type RecentMediaProgressItemDTO struct {
 	FileName    string  `json:"file_name"`
 	PositionSec float64 `json:"position_sec"`
 	DurationSec float64 `json:"duration_sec"`
+	PosterPath  string  `json:"poster_path,omitempty"`
 	UpdatedAt   int64   `json:"updated_at"`
 }
 
@@ -592,6 +643,10 @@ func (s *Server) handleGetRecentMediaProgress(w http.ResponseWriter, r *http.Req
 		if label == "" {
 			label = it.DriveID
 		}
+		posterPath := strings.TrimSpace(it.PosterPath)
+		if posterPath != "" && s.isDriveRelPathEncryptedLocal(ctx, it.DriveID, posterPath) {
+			posterPath = ""
+		}
 		out = append(out, RecentMediaProgressItemDTO{
 			DriveID:     it.DriveID,
 			DriveLabel:  label,
@@ -599,11 +654,72 @@ func (s *Server) handleGetRecentMediaProgress(w http.ResponseWriter, r *http.Req
 			FileName:    stdpath.Base(cleanPath),
 			PositionSec: it.PositionSec,
 			DurationSec: it.DurationSec,
+			PosterPath:  posterPath,
 			UpdatedAt:   it.UpdatedAt,
 		})
 		if len(out) >= limit {
 			break
 		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"items": out,
+	})
+}
+
+func (s *Server) handleGetMediaMeta(w http.ResponseWriter, r *http.Request) {
+	driveID := strings.TrimSpace(r.URL.Query().Get("drive_id"))
+	if driveID == "" {
+		writeJSONError(w, http.StatusBadRequest, "drive_id 不能为空")
+		return
+	}
+	rawDir := strings.TrimSpace(r.URL.Query().Get("dir"))
+	cleanDir := ""
+	if rawDir != "" {
+		if hasDotDotSegment(rawDir) {
+			writeJSONError(w, http.StatusBadRequest, "禁止访问包含 .. 越界片段的路径")
+			return
+		}
+		cleanDir = normalizeBrowserVFSPath(rawDir)
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	s.mediaProgressMu.Lock()
+	items, err := s.loadMediaMetaListLocked(ctx)
+	s.mediaProgressMu.Unlock()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	out := make([]MediaMetaItem, 0)
+	for _, it := range items {
+		if it.DriveID != driveID {
+			continue
+		}
+		cleanPath := normalizeBrowserVFSPath(it.Path)
+		if cleanDir != "" && stdpath.Dir(cleanPath) != cleanDir {
+			continue
+		}
+		if s.isDriveRelPathEncryptedLocal(ctx, driveID, cleanPath) {
+			continue
+		}
+		posterPath := strings.TrimSpace(it.PosterPath)
+		if posterPath != "" && s.isDriveRelPathEncryptedLocal(ctx, driveID, posterPath) {
+			posterPath = ""
+		}
+		out = append(out, MediaMetaItem{
+			DriveID:     it.DriveID,
+			Path:        cleanPath,
+			PositionSec: it.PositionSec,
+			DurationSec: it.DurationSec,
+			Completed:   it.Completed,
+			PosterPath:  posterPath,
+			UpdatedAt:   it.UpdatedAt,
+		})
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -640,6 +756,7 @@ func (s *Server) handleSaveMediaProgress(w http.ResponseWriter, r *http.Request)
 		Path        string  `json:"path"`
 		PositionSec float64 `json:"position_sec"`
 		DurationSec float64 `json:"duration_sec"`
+		PosterPath  string  `json:"poster_path"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "播放进度参数格式非法")
@@ -655,6 +772,15 @@ func (s *Server) handleSaveMediaProgress(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, errCode, errMsg)
 		return
 	}
+	sanitizedPoster := ""
+	if strings.TrimSpace(req.PosterPath) != "" {
+		pRel, pCode, pMsg := validateDriveFileQueryPath(req.PosterPath, "poster_path 非法")
+		if pMsg != "" {
+			writeJSONError(w, pCode, pMsg)
+			return
+		}
+		sanitizedPoster = pRel
+	}
 	if math.IsNaN(req.PositionSec) || math.IsInf(req.PositionSec, 0) || req.PositionSec < 0 {
 		writeJSONError(w, http.StatusBadRequest, "position_sec 必须为非负有限数值")
 		return
@@ -664,12 +790,17 @@ func (s *Server) handleSaveMediaProgress(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	shouldClear := req.PositionSec < 3 ||
-		(req.DurationSec > 30 && req.PositionSec >= req.DurationSec-5) ||
+	isFinished := (req.DurationSec > 30 && req.PositionSec >= req.DurationSec-5) ||
 		(req.DurationSec > 0 && req.PositionSec/req.DurationSec >= 0.97)
+	shouldClear := req.PositionSec < 3 || isFinished
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+
+	if sanitizedPoster != "" && s.isDriveRelPathEncryptedLocal(ctx, driveID, sanitizedPoster) {
+		sanitizedPoster = ""
+	}
+	pathEncrypted := s.isDriveRelPathEncryptedLocal(ctx, driveID, relPath)
 
 	targetKey := mediaResumeKey(driveID, relPath)
 	nowSec := time.Now().Unix()
@@ -690,6 +821,7 @@ func (s *Server) handleSaveMediaProgress(w http.ResponseWriter, r *http.Request)
 			Path:        relPath,
 			PositionSec: math.Round(req.PositionSec*10) / 10,
 			DurationSec: math.Round(req.DurationSec*10) / 10,
+			PosterPath:  sanitizedPoster,
 			UpdatedAt:   nowSec,
 		})
 	}
@@ -709,6 +841,73 @@ func (s *Server) handleSaveMediaProgress(w http.ResponseWriter, r *http.Request)
 	if err := s.saveMediaResumeListLocked(ctx, next); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+
+	if !pathEncrypted {
+		metaExisting, mErr := s.loadMediaMetaListLocked(ctx)
+		if mErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, mErr.Error())
+			return
+		}
+		var prev *MediaMetaItem
+		for i := range metaExisting {
+			if mediaResumeKey(metaExisting[i].DriveID, metaExisting[i].Path) == targetKey {
+				copyItem := metaExisting[i]
+				prev = &copyItem
+				break
+			}
+		}
+		durSec := req.DurationSec
+		if durSec == 0 && prev != nil {
+			durSec = prev.DurationSec
+		}
+		durRounded := math.Round(durSec*10) / 10
+		poster := sanitizedPoster
+		if poster == "" && prev != nil && prev.PosterPath != "" && !s.isDriveRelPathEncryptedLocal(ctx, driveID, prev.PosterPath) {
+			poster = prev.PosterPath
+		}
+		shouldUpsertMeta := true
+		metaItem := MediaMetaItem{
+			DriveID:     driveID,
+			Path:        relPath,
+			DurationSec: durRounded,
+			PosterPath:  poster,
+			UpdatedAt:   nowSec,
+		}
+		if isFinished {
+			metaItem.Completed = true
+			metaItem.PositionSec = durRounded
+		} else if req.PositionSec < 3 {
+			if prev == nil && req.DurationSec == 0 {
+				shouldUpsertMeta = false
+			} else {
+				metaItem.Completed = false
+				metaItem.PositionSec = 0
+			}
+		} else {
+			metaItem.Completed = false
+			metaItem.PositionSec = math.Round(req.PositionSec*10) / 10
+		}
+		if shouldUpsertMeta {
+			metaNext := make([]MediaMetaItem, 0, len(metaExisting)+1)
+			metaNext = append(metaNext, metaItem)
+			for _, it := range metaExisting {
+				if mediaResumeKey(it.DriveID, it.Path) == targetKey {
+					continue
+				}
+				metaNext = append(metaNext, it)
+			}
+			sort.SliceStable(metaNext, func(i, j int) bool {
+				return metaNext[i].UpdatedAt > metaNext[j].UpdatedAt
+			})
+			if len(metaNext) > maxMediaMetaItems {
+				metaNext = metaNext[:maxMediaMetaItems]
+			}
+			if err := s.saveMediaMetaListLocked(ctx, metaNext); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
 	}
 
 	if shouldClear {

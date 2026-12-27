@@ -390,3 +390,143 @@ func TestRecentMediaProgressAndQRPngEndpoints(t *testing.T) {
 		t.Fatalf("超长 text 期望 400，实际=%d", badLong.StatusCode)
 	}
 }
+
+func TestMediaMetaPosterAndEncryptedFiltering(t *testing.T) {
+	ctx := context.Background()
+	srv, _, fakeDrv, driveID := newPreviewStreamTestEnv(t, true)
+	if err := srv.cfg.VFS.Mount(store.Mount{
+		ID:        "mnt-meta-1",
+		AccountID: driveID,
+		VFSPath:   "/meta",
+		Profile:   vfs.ProfileStream,
+	}, fakeDrv); err != nil {
+		t.Fatal(err)
+	}
+	_ = fakeDrv.Put(ctx, "/shows", "ep1.mp4", bytes.NewReader([]byte("ep1")), 3, time.Now())
+	_ = fakeDrv.Put(ctx, "/shows", "ep1.jpg", bytes.NewReader([]byte("jpg")), 3, time.Now())
+	_ = fakeDrv.Put(ctx, "/shows", "ep2.mp4", bytes.NewReader([]byte("ep2")), 3, time.Now())
+
+	postProgress := func(payload map[string]any) int {
+		body, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/media/progress", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Origin", srv.BaseURL())
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. 保存进度含海报路径，验证 recent 与 meta 均可读出
+	if code := postProgress(map[string]any{
+		"drive_id":     driveID,
+		"path":         "/shows/ep1.mp4",
+		"position_sec": 45.0,
+		"duration_sec": 600.0,
+		"poster_path":  "/shows/ep1.jpg",
+	}); code != http.StatusOK {
+		t.Fatalf("save progress with poster 期望 200，实际=%d", code)
+	}
+	if code := postProgress(map[string]any{
+		"drive_id":     driveID,
+		"path":         "/shows/ep1.mp4",
+		"position_sec": 10.0,
+		"duration_sec": 100.0,
+		"poster_path":  "/../bad.jpg",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("越界 poster_path 期望 400，实际=%d", code)
+	}
+
+	rRecent, rawRecent := doAuthedTestRequest(t, srv, http.MethodGet, "/api/media/progress/recent")
+	if rRecent.StatusCode != http.StatusOK {
+		t.Fatalf("recent progress 期望 200，实际=%d", rRecent.StatusCode)
+	}
+	var recentDto struct {
+		Items []RecentMediaProgressItemDTO `json:"items"`
+	}
+	_ = json.Unmarshal(rawRecent, &recentDto)
+	if len(recentDto.Items) != 1 || recentDto.Items[0].PosterPath != "/shows/ep1.jpg" {
+		t.Fatalf("recent progress 未保留 poster_path: %+v", recentDto.Items)
+	}
+
+	// 2. 完播 (>= 97%) 后从继续观看移除，但 meta 保留 completed=true 与 duration_sec/poster_path
+	if code := postProgress(map[string]any{
+		"drive_id":     driveID,
+		"path":         "/shows/ep1.mp4",
+		"position_sec": 595.0,
+		"duration_sec": 600.0,
+	}); code != http.StatusOK {
+		t.Fatalf("finish progress 期望 200，实际=%d", code)
+	}
+	_, rawRecentAfter := doAuthedTestRequest(t, srv, http.MethodGet, "/api/media/progress/recent")
+	var recentAfter struct {
+		Items []RecentMediaProgressItemDTO `json:"items"`
+	}
+	_ = json.Unmarshal(rawRecentAfter, &recentAfter)
+	if len(recentAfter.Items) != 0 {
+		t.Fatalf("完播视频应从继续观看清除，实际=%+v", recentAfter.Items)
+	}
+	rMeta, rawMeta := doAuthedTestRequest(t, srv, http.MethodGet, "/api/media/meta?drive_id="+url.QueryEscape(driveID)+"&dir="+url.QueryEscape("/shows"))
+	if rMeta.StatusCode != http.StatusOK {
+		t.Fatalf("get media meta 期望 200，实际=%d %s", rMeta.StatusCode, string(rawMeta))
+	}
+	var metaDto struct {
+		OK    bool            `json:"ok"`
+		Items []MediaMetaItem `json:"items"`
+	}
+	_ = json.Unmarshal(rawMeta, &metaDto)
+	if !metaDto.OK || len(metaDto.Items) != 1 || !metaDto.Items[0].Completed || metaDto.Items[0].DurationSec != 600 || metaDto.Items[0].PosterPath != "/shows/ep1.jpg" {
+		t.Fatalf("完播后 meta 状态异常: %+v", metaDto)
+	}
+
+	// 3. 手动清除继续观看 (position_sec=0) 保留 duration_sec 与 poster_path
+	if code := postProgress(map[string]any{
+		"drive_id":     driveID,
+		"path":         "/shows/ep1.mp4",
+		"position_sec": 0.0,
+		"duration_sec": 600.0,
+	}); code != http.StatusOK {
+		t.Fatalf("clear progress 期望 200，实际=%d", code)
+	}
+	_, rawMetaCleared := doAuthedTestRequest(t, srv, http.MethodGet, "/api/media/meta?drive_id="+url.QueryEscape(driveID)+"&dir="+url.QueryEscape("/shows"))
+	var metaCleared struct {
+		Items []MediaMetaItem `json:"items"`
+	}
+	_ = json.Unmarshal(rawMetaCleared, &metaCleared)
+	if len(metaCleared.Items) != 1 || metaCleared.Items[0].Completed || metaCleared.Items[0].PositionSec != 0 || metaCleared.Items[0].DurationSec != 600 || metaCleared.Items[0].PosterPath != "/shows/ep1.jpg" {
+		t.Fatalf("手动清除进度应保留时长和海报: %+v", metaCleared.Items)
+	}
+
+	// 4. 加密作用域过滤验证
+	salt, _ := vfs.GenerateCryptSalt()
+	cd, err := vfs.NewCryptDriver(fakeDrv, vfs.CryptOptions{
+		Passphrase:   "unit-test-pass",
+		Salt:         salt,
+		EncryptNames: false,
+		ScopePrefix:  "/",
+		KDF:          vfs.CryptKDFParams{Time: 1, MemoryKiB: 8 * 1024, Threads: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.cfg.VFS.Mount(store.Mount{
+		ID:        "mnt-meta-1",
+		AccountID: driveID,
+		VFSPath:   "/meta",
+		Profile:   vfs.ProfileStream,
+	}, cd); err != nil {
+		t.Fatal(err)
+	}
+	_, rawMetaCrypt := doAuthedTestRequest(t, srv, http.MethodGet, "/api/media/meta?drive_id="+url.QueryEscape(driveID)+"&dir="+url.QueryEscape("/shows"))
+	var metaCrypt struct {
+		Items []MediaMetaItem `json:"items"`
+	}
+	_ = json.Unmarshal(rawMetaCrypt, &metaCrypt)
+	if len(metaCrypt.Items) != 0 {
+		t.Fatalf("加密作用域下的 media meta 必须被过滤，实际=%+v", metaCrypt.Items)
+	}
+}

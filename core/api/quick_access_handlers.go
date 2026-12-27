@@ -421,6 +421,83 @@ func (s *Server) handleDeleteQuickAccessFavorite(w http.ResponseWriter, r *http.
 	})
 }
 
+func (s *Server) handleReorderQuickAccessFavorites(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Store == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "存储服务未初始化")
+		return
+	}
+	var req struct {
+		Items []struct {
+			DriveID string `json:"drive_id"`
+			Path    string `json:"path"`
+		} `json:"items"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, quickAccessMaxBodyBytes)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "请求 JSON 格式非法")
+		return
+	}
+	for _, it := range req.Items {
+		if hasDotDotSegment(it.Path) {
+			writeJSONError(w, http.StatusBadRequest, "禁止云端路径越界访问 (..)")
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+
+	s.quickAccessMu.Lock()
+	defer s.quickAccessMu.Unlock()
+
+	existing, err := s.loadQuickAccessList(ctx, PrefQuickAccessFavorites)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	byKey := make(map[string]QuickAccessItem, len(existing))
+	for _, it := range existing {
+		key := it.DriveID + "\x00" + normalizeBrowserVFSPath(it.Path)
+		byKey[key] = it
+	}
+	seen := make(map[string]bool, len(existing))
+	next := make([]QuickAccessItem, 0, len(existing))
+	for _, ref := range req.Items {
+		did := strings.TrimSpace(ref.DriveID)
+		if did == "" {
+			continue
+		}
+		key := did + "\x00" + normalizeBrowserVFSPath(ref.Path)
+		if seen[key] {
+			continue
+		}
+		if item, ok := byKey[key]; ok {
+			next = append(next, item)
+			seen[key] = true
+		}
+	}
+	for _, it := range existing {
+		key := it.DriveID + "\x00" + normalizeBrowserVFSPath(it.Path)
+		if !seen[key] {
+			next = append(next, it)
+			seen[key] = true
+		}
+	}
+	if err := s.saveQuickAccessList(ctx, PrefQuickAccessFavorites, next); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	favs, recs, err := s.enrichQuickAccessPayload(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"favorites": favs,
+		"recents":   recs,
+	})
+}
+
 func (s *Server) handleRecordQuickAccessRecent(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Store == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "存储服务未初始化")

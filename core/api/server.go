@@ -635,6 +635,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleAddQuickAccessFavorite(w, r)
 	case path == "/api/quick-access/favorites" && r.Method == http.MethodDelete:
 		s.handleDeleteQuickAccessFavorite(w, r)
+	case path == "/api/quick-access/favorites/order" && r.Method == http.MethodPut:
+		s.handleReorderQuickAccessFavorites(w, r)
 	case path == "/api/quick-access/recents" && r.Method == http.MethodPost:
 		s.handleRecordQuickAccessRecent(w, r)
 	case path == "/api/quick-access/recents" && r.Method == http.MethodDelete:
@@ -645,6 +647,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleSaveMediaProgress(w, r)
 	case path == "/api/media/progress/recent" && r.Method == http.MethodGet:
 		s.handleGetRecentMediaProgress(w, r)
+	case path == "/api/media/meta" && r.Method == http.MethodGet:
+		s.handleGetMediaMeta(w, r)
 	case path == "/api/tools/qr-png" && r.Method == http.MethodGet:
 		s.handleToolsQRPNG(w, r)
 	case path == "/api/dedupe/scans" && r.Method == http.MethodPost:

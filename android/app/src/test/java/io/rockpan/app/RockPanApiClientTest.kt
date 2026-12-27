@@ -8,6 +8,7 @@ import io.rockpan.app.data.model.DriveConnectStartRequest
 import io.rockpan.app.data.model.DriveConnectVerifyRequest
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.OAuthAppSaveRequest
+import io.rockpan.app.data.model.QuickAccessOrderKeyDto
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
 import io.rockpan.app.data.model.SaveDriveTextRequest
 import io.rockpan.app.data.model.SaveMobilePhotoBackupRequest
@@ -114,7 +115,7 @@ class RockPanApiClientTest {
                         Triple(
                             200,
                             "OK",
-                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.10.0"}"""
+                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.11.0"}"""
                         )
                     } else {
                         Triple(401, "Unauthorized", """{"error":"unauthorized"}""")
@@ -201,11 +202,31 @@ class RockPanApiClientTest {
                     """{"ok":true,"drive_id":"d1","path":"/demo.mp4","position_sec":42.5,"duration_sec":120.0,"updated_at":1700000300}"""
                 )
 
-                "/api/media/prefs" -> Triple(
+                "/api/media/prefs" -> if (method == "GET" || method == "PUT") {
+                    Triple(
+                        200,
+                        "OK",
+                        """{"playback_rate":1.5,"auto_play_next":true,"subtitle_lang":"zh","volume":0.9}"""
+                    )
+                } else {
+                    Triple(405, "Method Not Allowed", """{"error":"method not allowed"}""")
+                }
+
+                "/api/media/meta" -> Triple(
                     200,
                     "OK",
-                    """{"playback_rate":1.5,"auto_play_next":true,"subtitle_lang":"zh","volume":0.9}"""
+                    """{"ok":true,"items":[{"drive_id":"d1","path":"/shows/demo.mp4","position_sec":120.0,"duration_sec":600.0,"completed":false,"poster_path":"/shows/demo.jpg","updated_at":1700000300}]}"""
                 )
+
+                "/api/quick-access/favorites/order" -> if (method == "PUT") {
+                    Triple(
+                        200,
+                        "OK",
+                        """{"favorites":[{"drive_id":"d1","path":"/shows","name":"剧集","is_dir":true}],"recents":[]}"""
+                    )
+                } else {
+                    Triple(405, "Method Not Allowed", """{"error":"method not allowed"}""")
+                }
 
                 "/api/drives/d1/preview" -> Triple(
                     200,
@@ -334,7 +355,7 @@ class RockPanApiClientTest {
                 "/api/vault/master-password" -> Triple(
                     200,
                     "OK",
-                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.10.0"}"""
+                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.11.0"}"""
                 )
 
                 "/api/share/settings" -> if (method == "GET") {
@@ -421,7 +442,7 @@ class RockPanApiClientTest {
         val cli = RockPanApiClient(baseUrl = baseUrl, apiToken = testToken)
         val status = cli.getVaultStatus()
         assertTrue(status.unlocked)
-        assertEquals("v2.10.0", status.appVersion)
+        assertEquals("v2.11.0", status.appVersion)
     }
 
     @Test
@@ -548,6 +569,15 @@ class RockPanApiClientTest {
         assertEquals(1.5, prefs.playbackRate, 0.01)
         val savedPrefs = cli.saveMediaPrefs(MediaPrefsDto(playbackRate = 1.5, autoPlayNext = true, subtitleLang = "zh", volume = 0.9))
         assertEquals("zh", savedPrefs.subtitleLang)
+
+        val meta = cli.getMediaMeta("d1", "/shows")
+        assertTrue(meta.ok)
+        assertEquals(1, meta.items.size)
+        assertEquals("/shows/demo.jpg", meta.items.first().posterPath)
+
+        val reordered = cli.reorderFavorites(listOf(QuickAccessOrderKeyDto("d1", "/shows")))
+        assertEquals(1, reordered.favorites.size)
+        assertEquals("/shows", reordered.favorites.first().path)
 
         val previewText = cli.fetchPreviewText("d1", "/notes.md")
         assertEquals("# Hello RockPan", previewText)

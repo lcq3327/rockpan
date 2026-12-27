@@ -36,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -52,6 +53,10 @@ import androidx.tv.material3.Surface as TvSurface
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.cache.ThumbnailCacheManager
 import io.rockpan.app.data.model.DriveFileEntryDto
+import io.rockpan.app.ui.screens.files.parentRelPath
+import io.rockpan.tv.data.TvPrefsStore
+import io.rockpan.tv.isWholeDriveEncrypted
+import io.rockpan.tv.resolveAutoResumeTarget
 import io.rockpan.tv.ui.screens.TvAddDriveScreen
 import io.rockpan.tv.ui.screens.TvDrivesScreen
 import io.rockpan.tv.ui.screens.TvHomeScreen
@@ -78,7 +83,8 @@ enum class TvNavTab(val label: String, val icon: ImageVector) {
 data class TvPlayerPayload(
     val driveId: String,
     val videos: List<DriveFileEntryDto>,
-    val initialIndex: Int
+    val initialIndex: Int,
+    val posterByPath: Map<String, String> = emptyMap()
 )
 
 @Composable
@@ -216,12 +222,35 @@ private fun TvReadyShell(
     apiClient: RockPanApiClient,
     thumbnailCacheManager: ThumbnailCacheManager
 ) {
+    val context = LocalContext.current
+    val prefsStore = remember(context) { TvPrefsStore(context.applicationContext) }
     var activeTab by remember { mutableStateOf(TvNavTab.HOME) }
     var showAddDrive by remember { mutableStateOf(false) }
     var drivesRefreshTick by remember { mutableIntStateOf(0) }
     var targetDriveId by remember { mutableStateOf<String?>(null) }
     var targetDrivePath by remember { mutableStateOf("/") }
+    var highlightVideoPath by remember { mutableStateOf<String?>(null) }
+    var autoResumedBanner by remember { mutableStateOf(false) }
+    var didAutoResumeLaunch by remember { mutableStateOf(false) }
     var playerPayload by remember { mutableStateOf<TvPlayerPayload?>(null) }
+
+    LaunchedEffect(apiClient) {
+        if (didAutoResumeLaunch) return@LaunchedEffect
+        didAutoResumeLaunch = true
+        val saved = prefsStore.getLastWatched() ?: return@LaunchedEffect
+        if (!prefsStore.autoOpenLastDir) return@LaunchedEffect
+        val visibleDrives = runCatching { apiClient.listDrives().drives }.getOrNull().orEmpty().filter {
+            !it.isTempShare && !isWholeDriveEncrypted(it.crypt.enabled, it.crypt.scopePrefix)
+        }
+        val target = resolveAutoResumeTarget(prefsStore.autoOpenLastDir, saved, visibleDrives)
+        if (target != null) {
+            targetDriveId = target.driveId
+            targetDrivePath = target.dirPath
+            highlightVideoPath = target.videoPath.ifBlank { null }
+            autoResumedBanner = true
+            activeTab = TvNavTab.DRIVES
+        }
+    }
 
     val currentPlayer = playerPayload
     if (currentPlayer != null) {
@@ -230,6 +259,14 @@ private fun TvReadyShell(
             videos = currentPlayer.videos,
             initialIndex = currentPlayer.initialIndex,
             apiClient = apiClient,
+            posterByPath = currentPlayer.posterByPath,
+            onVideoStarted = { did, entry ->
+                if (!entry.inCryptScope) {
+                    val dir = parentRelPath(entry.path)
+                    val dirName = dir.substringAfterLast('/').ifBlank { "根目录" }
+                    prefsStore.saveLastWatched(did, dir, dirName, entry.path)
+                }
+            },
             onClose = {
                 playerPayload = null
                 drivesRefreshTick += 1
@@ -326,15 +363,19 @@ private fun TvReadyShell(
                 TvNavTab.HOME -> {
                     TvHomeScreen(
                         apiClient = apiClient,
+                        thumbnailCacheManager = thumbnailCacheManager,
+                        prefsStore = prefsStore,
                         refreshTick = drivesRefreshTick,
                         onOpenDrive = { driveId, path ->
                             targetDriveId = driveId
                             targetDrivePath = path
+                            highlightVideoPath = null
+                            autoResumedBanner = false
                             activeTab = TvNavTab.DRIVES
                         },
                         onAddDrive = { showAddDrive = true },
-                        onPlayVideo = { driveId, videos, index ->
-                            playerPayload = TvPlayerPayload(driveId, videos, index)
+                        onPlayVideo = { driveId, videos, index, posterByPath ->
+                            playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
                         }
                     )
                 }
@@ -342,12 +383,17 @@ private fun TvReadyShell(
                 TvNavTab.DRIVES -> {
                     TvDrivesScreen(
                         apiClient = apiClient,
+                        thumbnailCacheManager = thumbnailCacheManager,
+                        prefsStore = prefsStore,
                         initialDriveId = targetDriveId,
                         initialPath = targetDrivePath,
+                        highlightVideoPath = highlightVideoPath,
+                        autoResumedBanner = autoResumedBanner,
+                        onDismissAutoResumedBanner = { autoResumedBanner = false },
                         refreshTick = drivesRefreshTick,
                         onAddDrive = { showAddDrive = true },
-                        onPlayVideo = { driveId, videos, index ->
-                            playerPayload = TvPlayerPayload(driveId, videos, index)
+                        onPlayVideo = { driveId, videos, index, posterByPath ->
+                            playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
                         },
                         onFavoriteChanged = { drivesRefreshTick += 1 }
                     )
@@ -366,6 +412,7 @@ private fun TvReadyShell(
                     TvSettingsScreen(
                         apiClient = apiClient,
                         thumbnailCacheManager = thumbnailCacheManager,
+                        prefsStore = prefsStore,
                         refreshTick = drivesRefreshTick,
                         onAddDrive = { showAddDrive = true },
                         onDrivesChanged = { drivesRefreshTick += 1 }

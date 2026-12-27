@@ -1,9 +1,11 @@
 package io.rockpan.tv
 
+import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.DriveFileEntryDto
 import io.rockpan.app.data.model.QuickAccessItemDto
 import io.rockpan.app.ui.screens.preview.PreviewKind
 import io.rockpan.app.ui.screens.preview.classifyPreviewKind
+import io.rockpan.app.ui.screens.preview.formatMediaDuration
 
 /**
  * TV 端免配置大屏原生扫码支持的 5 大主流网盘。
@@ -13,6 +15,20 @@ data class TvQrDriveSpec(
     val title: String,
     val subtitle: String,
     val scanHint: String
+)
+
+data class TvParsedVideoTitle(
+    val displayTitle: String,
+    val episodeBadge: String?,
+    val qualityTags: List<String>
+)
+
+data class TvLastWatchedLocation(
+    val driveId: String,
+    val dirPath: String,
+    val dirName: String,
+    val videoPath: String = "",
+    val updatedAt: Long = 0L
 )
 
 val TV_NATIVE_QR_DRIVERS: List<TvQrDriveSpec> = listOf(
@@ -48,11 +64,171 @@ val TV_NATIVE_QR_DRIVERS: List<TvQrDriveSpec> = listOf(
     )
 )
 
+private val EPISODE_SE_REGEX = Regex("""(?i)\b(S\d{1,2}E\d{1,3})\b""")
+private val EPISODE_CN_REGEX = Regex("""(第\d{1,4}[集话期])""")
+private val EPISODE_EP_REGEX = Regex("""(?i)(?:^|[._\s\-\[\(])(EP?\d{1,3})(?:$|[._\s\-\]\)])""")
+
+private val QUALITY_MATCHERS: List<Pair<String, Regex>> = listOf(
+    "4K" to Regex("""(?i)(?:^|[._\s\-\[\(])(4K|2160p)(?:$|[._\s\-\]\)])"""),
+    "1080p" to Regex("""(?i)(?:^|[._\s\-\[\(])(1080p)(?:$|[._\s\-\]\)])"""),
+    "720p" to Regex("""(?i)(?:^|[._\s\-\[\(])(720p)(?:$|[._\s\-\]\)])"""),
+    "DV" to Regex("""(?i)(?:^|[._\s\-\[\(])(DV|DoVi)(?:$|[._\s\-\]\)])|杜比视界"""),
+    "HDR" to Regex("""(?i)(?:^|[._\s\-\[\(])(HDR10\+?|HDR)(?:$|[._\s\-\]\)])"""),
+    "HEVC" to Regex("""(?i)(?:^|[._\s\-\[\(])(HEVC|H\.?265|x265)(?:$|[._\s\-\]\)])"""),
+    "60fps" to Regex("""(?i)(?:^|[._\s\-\[\(])(60fps)(?:$|[._\s\-\]\)])""")
+)
+
+private val FOLDER_POSTER_STEMS = setOf("poster", "folder", "cover", "fanart", "backdrop")
+private val VIDEO_POSTER_SUFFIXES = listOf("-poster", "_poster", "-thumb", "_thumb", "-fanart")
+
+/**
+ * 忽略大小写的自然序比较（将连续数字段按数值比较，例如 第2集 < 第10集、S01E2 < S01E10）。
+ */
+fun naturalCompare(a: String, b: String): Int {
+    var i = 0
+    var j = 0
+    val lenA = a.length
+    val lenB = b.length
+    while (i < lenA && j < lenB) {
+        val ca = a[i]
+        val cb = b[j]
+        if (ca.isDigit() && cb.isDigit()) {
+            val startA = i
+            while (i < lenA && a[i].isDigit()) i++
+            val startB = j
+            while (j < lenB && b[j].isDigit()) j++
+
+            val numA = a.substring(startA, i).trimStart('0')
+            val numB = b.substring(startB, j).trimStart('0')
+            if (numA.length != numB.length) {
+                return numA.length.compareTo(numB.length)
+            }
+            val cmp = numA.compareTo(numB)
+            if (cmp != 0) return cmp
+        } else {
+            val la = ca.lowercaseChar()
+            val lb = cb.lowercaseChar()
+            if (la != lb) return la.compareTo(lb)
+            i++
+            j++
+        }
+    }
+    if (lenA != lenB) return lenA.compareTo(lenB)
+    return a.compareTo(b, ignoreCase = true)
+}
+
+/**
+ * 解析文件名提取可读片名、集数徽章与画质标签。
+ */
+fun parseTvVideoTitle(fileName: String): TvParsedVideoTitle {
+    val leaf = fileName.trim().substringAfterLast('/').substringAfterLast('\\')
+    val dotIdx = leaf.lastIndexOf('.')
+    val stem = if (dotIdx > 0) leaf.substring(0, dotIdx) else leaf
+
+    val normalizedForMatch = stem.replace('_', '.')
+    val episodeBadge = EPISODE_SE_REGEX.find(normalizedForMatch)?.groupValues?.getOrNull(1)?.uppercase()
+        ?: EPISODE_CN_REGEX.find(stem)?.groupValues?.getOrNull(1)
+        ?: EPISODE_EP_REGEX.find(normalizedForMatch)?.groupValues?.getOrNull(1)?.uppercase()
+
+    val tags = mutableListOf<String>()
+    var cleaned = stem.replace('.', ' ').replace('_', ' ')
+    for ((label, regex) in QUALITY_MATCHERS) {
+        val match = regex.find(normalizedForMatch)
+        if (match != null) {
+            if (tags.size < 3 && label !in tags) {
+                tags += label
+            }
+            cleaned = regex.replace(cleaned, " ")
+        }
+    }
+    // 清理空括号和多余连接符
+    cleaned = cleaned
+        .replace(Regex("""\[\s*\]|\(\s*\)"""), " ")
+        .replace(Regex("""\s+"""), " ")
+        .trim(' ', '-', '_', '.', '·')
+
+    return TvParsedVideoTitle(
+        displayTitle = cleaned.ifBlank { stem.ifBlank { leaf } },
+        episodeBadge = episodeBadge,
+        qualityTags = tags
+    )
+}
+
+private fun fileStemLower(name: String): String {
+    val leaf = name.trim().substringAfterLast('/')
+    val dotIdx = leaf.lastIndexOf('.')
+    val stem = if (dotIdx > 0) leaf.substring(0, dotIdx) else leaf
+    return stem.trim().lowercase()
+}
+
+private fun isNonCryptImage(entry: DriveFileEntryDto): Boolean {
+    return !entry.isDir &&
+        !entry.inCryptScope &&
+        classifyPreviewKind(entry.name, entry.category) == PreviewKind.IMAGE
+}
+
+/**
+ * 为目录匹配公共封面图（优先 poster/folder/cover/fanart/backdrop，其次唯一非加密图片）。
+ */
+fun findTvDirectoryPoster(entries: List<DriveFileEntryDto>): DriveFileEntryDto? {
+    val images = entries.filter(::isNonCryptImage)
+    if (images.isEmpty()) return null
+    val byFolderName = images.firstOrNull { fileStemLower(it.name) in FOLDER_POSTER_STEMS }
+    if (byFolderName != null) return byFolderName
+    return if (images.size == 1) images.first() else null
+}
+
+/**
+ * 按优先级为视频匹配同目录非加密海报：
+ * 1. 同名图片或 <stem>-poster/_poster/-thumb/_thumb/-fanart；
+ * 2. 目录级封面 poster/folder/cover/fanart/backdrop；
+ * 3. 目录内唯一非加密图片。
+ */
+fun findTvPosterForVideo(
+    video: DriveFileEntryDto,
+    siblingEntries: List<DriveFileEntryDto>
+): DriveFileEntryDto? {
+    if (video.inCryptScope) return null
+    val images = siblingEntries.filter(::isNonCryptImage)
+    if (images.isEmpty()) return null
+    val vStem = fileStemLower(video.name)
+    if (vStem.isNotEmpty()) {
+        val exact = images.firstOrNull { fileStemLower(it.name) == vStem }
+        if (exact != null) return exact
+        val candidates = VIDEO_POSTER_SUFFIXES.map { "$vStem$it" }.toSet()
+        val suffixed = images.firstOrNull { fileStemLower(it.name) in candidates }
+        if (suffixed != null) return suffixed
+    }
+    return findTvDirectoryPoster(siblingEntries)
+}
+
+/**
+ * 生成适合客厅卡片展示的剩余时长/观看进度文案。
+ */
+fun formatTvRemainingText(positionSec: Double, durationSec: Double): String {
+    val safePos = if (positionSec.isNaN() || positionSec.isInfinite() || positionSec < 0.0) 0.0 else positionSec
+    if (durationSec.isNaN() || durationSec.isInfinite() || durationSec <= 0.0) {
+        return "看到 ${formatMediaDuration((safePos * 1000.0).toLong())}"
+    }
+    val remaining = (durationSec - safePos).coerceAtLeast(0.0)
+    if (remaining < 60.0 || safePos / durationSec >= 0.96) {
+        return "即将看完"
+    }
+    val totalMin = (remaining / 60.0).toInt().coerceAtLeast(1)
+    return if (totalMin >= 60) {
+        val hours = totalMin / 60
+        val mins = totalMin % 60
+        if (mins == 0) "剩余 ${hours} 小时" else "剩余 ${hours} 小时 ${mins} 分"
+    } else {
+        "剩余 ${totalMin} 分钟"
+    }
+}
+
 /**
  * TV 端目录过滤：
  * 1. 始终隐藏所有加密作用域条目（客厅公用电视隐私隔离）；
  * 2. videoOnly=true 时仅保留文件夹与视频文件；
- * 3. 文件夹优先、按名称忽略大小写升序排列。
+ * 3. 文件夹优先、按自然序升序排列。
  */
 fun filterTvBrowserEntries(
     entries: List<DriveFileEntryDto>,
@@ -68,10 +244,12 @@ fun filterTvBrowserEntries(
                 classifyPreviewKind(entry.name, entry.category) == PreviewKind.VIDEO
             }
         }
-        .sortedWith(
-            compareByDescending<DriveFileEntryDto> { it.isDir }
-                .thenBy { it.name.lowercase() }
-        )
+        .sortedWith { a, b ->
+            when {
+                a.isDir != b.isDir -> if (a.isDir) -1 else 1
+                else -> naturalCompare(a.name, b.name)
+            }
+        }
         .toList()
 }
 
@@ -80,12 +258,63 @@ fun collectTvSiblingVideos(entries: List<DriveFileEntryDto>): List<DriveFileEntr
         .asSequence()
         .filter { !it.isDir && !it.inCryptScope }
         .filter { classifyPreviewKind(it.name, it.category) == PreviewKind.VIDEO }
-        .sortedBy { it.name.lowercase() }
+        .sortedWith { a, b -> naturalCompare(a.name, b.name) }
         .toList()
 }
 
 fun filterTvFavoriteFolders(items: List<QuickAccessItemDto>): List<QuickAccessItemDto> {
     return items.filter { it.isDir && !it.inCryptScope }
+}
+
+fun moveFavoriteFolder(
+    items: List<QuickAccessItemDto>,
+    fromIndex: Int,
+    toIndex: Int
+): List<QuickAccessItemDto> {
+    if (fromIndex !in items.indices || toIndex !in items.indices || fromIndex == toIndex) {
+        return items
+    }
+    val mutable = items.toMutableList()
+    val item = mutable.removeAt(fromIndex)
+    mutable.add(toIndex, item)
+    return mutable
+}
+
+fun pinFavoriteFolderToTop(
+    items: List<QuickAccessItemDto>,
+    index: Int
+): List<QuickAccessItemDto> = moveFavoriteFolder(items, index, 0)
+
+fun sortFavoriteFoldersByName(items: List<QuickAccessItemDto>): List<QuickAccessItemDto> {
+    return items.sortedWith { a, b ->
+        naturalCompare(a.name.ifBlank { a.path }, b.name.ifBlank { b.path })
+    }
+}
+
+fun sortFavoriteFoldersByDrive(items: List<QuickAccessItemDto>): List<QuickAccessItemDto> {
+    return items.sortedWith { a, b ->
+        val dCmp = naturalCompare(
+            a.driveName.ifBlank { a.driveTitle },
+            b.driveName.ifBlank { b.driveTitle }
+        )
+        if (dCmp != 0) dCmp else naturalCompare(a.name.ifBlank { a.path }, b.name.ifBlank { b.path })
+    }
+}
+
+fun resolveAutoResumeTarget(
+    autoOpenEnabled: Boolean,
+    lastLocation: TvLastWatchedLocation?,
+    visibleDrives: List<DriveEntityDto>
+): TvLastWatchedLocation? {
+    if (!autoOpenEnabled || lastLocation == null) return null
+    val path = lastLocation.dirPath.trim()
+    if (!path.startsWith("/") || path.split('/').any { it == ".." }) return null
+    val driveExists = visibleDrives.any {
+        it.id == lastLocation.driveId &&
+            !it.isTempShare &&
+            !isWholeDriveEncrypted(it.crypt.enabled, it.crypt.scopePrefix)
+    }
+    return if (driveExists) lastLocation.copy(dirPath = path) else null
 }
 
 fun isWholeDriveEncrypted(cryptEnabled: Boolean, scopePrefix: String): Boolean {

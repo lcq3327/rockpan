@@ -3,7 +3,6 @@ package io.rockpan.tv.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,7 +23,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.rockpan.app.data.api.RockPanApiClient
@@ -33,6 +34,7 @@ import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.ui.screens.preview.PlaybackSpeedPresets
 import io.rockpan.app.ui.screens.preview.formatSpeedLabel
+import io.rockpan.tv.data.TvPrefsStore
 import io.rockpan.tv.friendlyTvDriverName
 import io.rockpan.tv.ui.TvCardSurface
 import io.rockpan.tv.ui.TvPrimaryButton
@@ -44,14 +46,26 @@ import kotlinx.coroutines.launch
 fun TvSettingsScreen(
     apiClient: RockPanApiClient,
     thumbnailCacheManager: ThumbnailCacheManager,
+    prefsStore: TvPrefsStore,
     refreshTick: Int,
     onAddDrive: () -> Unit,
     onDrivesChanged: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val appVersionName = remember(context) {
+        runCatching {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull().orEmpty().ifBlank { "2.11.0" }
+    }
+
     var drives by remember { mutableStateOf<List<DriveEntityDto>>(emptyList()) }
     var prefs by remember { mutableStateOf(MediaPrefsDto()) }
     var defaultSpeed by remember { mutableFloatStateOf(1.0f) }
+    var autoOpenLastDir by remember { mutableStateOf(prefsStore.autoOpenLastDir) }
+    var browserGridMode by remember { mutableStateOf(prefsStore.browserGridMode) }
+    var lastWatched by remember { mutableStateOf(prefsStore.getLastWatched()) }
     var tip by remember { mutableStateOf<String?>(null) }
     var pendingRemove by remember { mutableStateOf<DriveEntityDto?>(null) }
 
@@ -62,6 +76,7 @@ fun TvSettingsScreen(
             prefs = p
             defaultSpeed = p.playbackRate.toFloat()
         }
+        lastWatched = prefsStore.getLastWatched()
     }
 
     pendingRemove?.let { target ->
@@ -125,6 +140,111 @@ fun TvSettingsScreen(
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                Text("客厅体验偏好", color = TvPalette.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("开机自动定位上次观看目录", color = TvPalette.TextPrimary, fontSize = 15.sp)
+                        val savedText = lastWatched?.let { "当前记录：${it.dirPath}" } ?: "当前记录：暂无记录"
+                        Text(
+                            text = savedText,
+                            color = TvPalette.TextSecondary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TvCardSurface(onClick = {
+                            val next = !autoOpenLastDir
+                            autoOpenLastDir = next
+                            prefsStore.autoOpenLastDir = next
+                            tip = if (next) "已开启开机自动定位上次观看目录" else "已关闭开机自动定位"
+                        }) {
+                            Text(
+                                text = if (autoOpenLastDir) "已开启" else "已关闭",
+                                color = if (autoOpenLastDir) TvPalette.FocusRing else TvPalette.TextSecondary,
+                                fontSize = 14.sp,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                            )
+                        }
+                        if (lastWatched != null) {
+                            TvCardSurface(onClick = {
+                                prefsStore.clearLastWatched()
+                                lastWatched = null
+                                tip = "已清除上次观看目录记忆"
+                            }) {
+                                Text(
+                                    text = "清除记忆",
+                                    color = TvPalette.Danger,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("网盘目录默认视图", color = TvPalette.TextPrimary, fontSize = 15.sp)
+                    TvCardSurface(onClick = {
+                        val next = !browserGridMode
+                        browserGridMode = next
+                        prefsStore.browserGridMode = next
+                        tip = if (next) "默认视图已切换为「海报网格」" else "默认视图已切换为「列表视图」"
+                    }) {
+                        Text(
+                            text = if (browserGridMode) "海报网格" else "列表视图",
+                            color = TvPalette.FocusRing,
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("播完自动连播下一集", color = TvPalette.TextPrimary, fontSize = 15.sp)
+                    TvCardSurface(onClick = {
+                        val next = !prefs.autoPlayNext
+                        scope.launch {
+                            runCatching { apiClient.saveMediaPrefs(prefs.copy(autoPlayNext = next)) }
+                                .onSuccess {
+                                    prefs = it
+                                    tip = if (it.autoPlayNext) "已开启自动连播下一集" else "已关闭自动连播"
+                                }
+                                .onFailure { tip = it.message ?: "保存偏好失败" }
+                        }
+                    }) {
+                        Text(
+                            text = if (prefs.autoPlayNext) "已开启" else "已关闭",
+                            color = if (prefs.autoPlayNext) TvPalette.FocusRing else TvPalette.TextSecondary,
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(TvPalette.Surface, RoundedCornerShape(16.dp))
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Text("默认播放倍速", color = TvPalette.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     PlaybackSpeedPresets.forEach { preset ->
@@ -135,6 +255,8 @@ fun TvSettingsScreen(
                                 runCatching {
                                     prefs = apiClient.saveMediaPrefs(prefs.copy(playbackRate = preset.toDouble()))
                                     tip = "默认倍速已设为 ${formatSpeedLabel(preset)}"
+                                }.onFailure {
+                                    tip = it.message ?: "保存倍速失败"
                                 }
                             }
                         }) {
@@ -206,7 +328,7 @@ fun TvSettingsScreen(
                         modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
                     )
                 }
-                Text("RockPan TV v2.10.0", color = TvPalette.TextMuted, fontSize = 13.sp)
+                Text("RockPan TV v$appVersionName", color = TvPalette.TextMuted, fontSize = 13.sp)
             }
         }
     }

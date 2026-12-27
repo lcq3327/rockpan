@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：桌面端优化 P0 收官发版 `v2.8.0`（完成 `D-01` Windows 原生桌面壳基线 + `D-02` WinFsp 读写安全与统一分块预读缓存）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.8.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-02`（基线 `v2.8.0`）
+- 阶段：Android TV 细节打磨与发版 `v2.11.0`（完成 `TV-01` + `TV-02`）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.11.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-02` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-02`（基线 `v2.11.0`）
 - 待开发卡片：桌面端路线图 `D-03`～`D-06`（见 `docs/desktop-optimization-plan.md`）
 - 进行中：无
 - 阻塞：无
@@ -167,3 +167,8 @@
 - 已完成：归档设计方案 `docs/android-tv-design.md`；Go 后端新增 `GET /api/media/progress/recent`（按时间倒序、过滤加密作用域与已移除网盘）及 `GET /api/tools/qr-png`（复用 `skip2/go-qrcode` 生成二维码 PNG，上限 512B）并补齐单测；Android 工程重构为 `:core` / `:app` / `:tv` 三模块（9 个共享 Kotlin 文件迁入 `:core` 保持包名不变，`jniLibs` 由 `:core` 单一声明避免重复打包 `librockpan.so`），`:core` 新增 `getRecentMediaProgress` / `fetchQrPngBytes` / `deleteAccount`；新建独立 `:tv` 应用（`io.rockpan.tv`，仅保留 `INTERNET`/`ACCESS_NETWORK_STATE`，Leanback 横幅与 `androidx.tv:tv-material:1.0.0` 深色左侧导航栏），实现首页（继续观看/常看目录/我的网盘）、视频过滤目录（隐藏全部加密目录与整盘加密盘，支持长按/按钮固定常看目录）、5 盘大屏原生扫码 + 临时 RFC1918 私网 `TvLanImportServer`（一次性 24B 令牌、5 分钟超时、内存擦除、严禁 `0.0.0.0`）、视频搜索、设置与完整 D-pad 遥控器播放器（大号描边字幕、15s/30s/60s 加速快进退、下键面板、自动回退、5s 连播、双击返回防误触、外部播放器）；补齐 `TvHelpersTest` 与 `TvLanImportServerTest`；同步 `v2.10.0` / `versionCode = 2100`、`tools/release`、`ci-release.yml` 与 `CHANGELOG.md`
 - 未完成：待本轮全量校验、推送 `origin main` 后确认远端 CI 全绿与 `v2.10.0` Release 同步产出手机与 TV 签名 APK；后续按需进入 `TV-02`（搜索历史、可选数字 PIN 锁、字幕样式自定义与真机调优）
 - 坑：① `:core` 与 `:app` 不能同时声明 `jniLibs.srcDirs("src/main/jniLibs")`，否则重复打包 `librockpan.so`；② `SearchResponseDto` 字段为 `hits` 而非 `results`，`ThumbnailCacheManager` 清理方法为 `clearAllCaches()`；③ `TvLanImportServer` 仅绑定具体私网 IPv4（或测试时 `127.0.0.1`），避开通配监听安全红线
+
+## TV-02 安卓 TV 客厅细节打磨（海报墙/时长/常看排序/开机自动定位）与 v2.11.0 发布 ✅ 2026-12-27
+- 已完成：Go 后端新增 `media.meta.v1` 持久化与 `GET /api/media/meta`（保留完播时长、`completed` 状态与非加密 `poster_path`，`handleSaveMediaProgress` 扩展可选 `poster_path` 并过滤加密作用域）、`PUT /api/quick-access/favorites/order`（支持重排可见项且完整保留隐藏加密/文件收藏）并补齐单测；Android `:core` 同步 DTO/客户端方法并修复 `saveMediaPrefs` 错用 `POST` 导致 HTTP 405 的 bug（单测锁定 `PUT`）；`:tv` 新增 `TvPrefsStore` 与 `naturalCompare`/`parseTvVideoTitle`/`findTvPosterForVideo`/`formatTvRemainingText`/排序与开机自动定位纯函数，升级首页「继续观看」16:9 海报卡片（完整选集拉取与长按菜单）及「常看目录」排序管理面板、网盘页海报网格/列表双视图与自动滚动高亮、播放器选集时长/已看百分比及自动连播开关、设置页「客厅体验偏好」与动态版本号；全端同步 `v2.11.0` / `versionCode = 2110` 与 `CHANGELOG.md`
+- 未完成：待本轮本地校验、推送 `origin main` 后确认远端 CI 6/6 全绿与 `v2.11.0` Release 产物上线
+- 坑：① `core/api/p5_router.go` 对 `/api/media/prefs` 仅接受 `GET`/`PUT`，历史 `:core` `saveMediaPrefs` 误调 `postJson` 导致电视与手机端倍速/连播偏好保存均会 405；② `PUT /api/quick-access/favorites/order` 必须按原顺序保留未在请求中出现的隐藏加密/文件收藏，避免客厅端重排误删手机/桌面端收藏

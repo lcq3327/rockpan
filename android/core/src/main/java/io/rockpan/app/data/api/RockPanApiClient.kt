@@ -20,9 +20,12 @@ import io.rockpan.app.data.model.DriveSubtitlesResponseDto
 import io.rockpan.app.data.model.DriveWriteTargetResponseDto
 import io.rockpan.app.data.model.ListDrivesResponseDto
 import io.rockpan.app.data.model.ListMountsResponseDto
+import io.rockpan.app.data.model.MediaMetaResponseDto
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.MediaProgressDto
 import io.rockpan.app.data.model.MigrationImportSummaryDto
+import io.rockpan.app.data.model.QuickAccessOrderKeyDto
+import io.rockpan.app.data.model.QuickAccessReorderRequestDto
 import io.rockpan.app.data.model.RecentMediaProgressResponseDto
 import io.rockpan.app.data.model.MobilePhotoBackupResponseDto
 import io.rockpan.app.data.model.OAuthAppMutationResponseDto
@@ -466,17 +469,30 @@ class RockPanApiClient(
         driveId: String,
         relPath: String,
         positionSec: Double,
-        durationSec: Double
+        durationSec: Double,
+        posterPath: String = ""
     ): MediaProgressDto {
         val payload = json.encodeToString(
             SaveMediaProgressRequest(
                 driveId = driveId,
                 path = relPath,
                 positionSec = positionSec,
-                durationSec = durationSec
+                durationSec = durationSec,
+                posterPath = posterPath
             )
         )
         val body = postJson("/api/media/progress", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getMediaMeta(driveId: String, dir: String = ""): MediaMetaResponseDto {
+        val qs = buildString {
+            append("drive_id=").append(encodeQueryValue(driveId))
+            if (dir.isNotBlank()) {
+                append("&dir=").append(encodeQueryValue(dir))
+            }
+        }
+        val body = getJson("/api/media/meta?$qs")
         return json.decodeFromString(body)
     }
 
@@ -487,7 +503,7 @@ class RockPanApiClient(
 
     suspend fun saveMediaPrefs(prefs: MediaPrefsDto): MediaPrefsDto {
         val payload = json.encodeToString(prefs)
-        val body = postJson("/api/media/prefs", payload)
+        val body = putJson("/api/media/prefs", payload)
         return json.decodeFromString(body)
     }
 
@@ -751,6 +767,12 @@ class RockPanApiClient(
         deleteJson(
             "/api/quick-access/favorites?drive_id=${encodeQueryValue(driveId)}&path=${encodeQueryValue(relPath)}"
         )
+    }
+
+    suspend fun reorderFavorites(items: List<QuickAccessOrderKeyDto>): QuickAccessResponseDto {
+        val payload = json.encodeToString(QuickAccessReorderRequestDto(items = items))
+        val body = putJson("/api/quick-access/favorites/order", payload)
+        return json.decodeFromString(body)
     }
 
     suspend fun getDriveConnectCatalog(client: String = "android"): DriveConnectCatalogResponseDto {

@@ -74,9 +74,11 @@ import androidx.media3.ui.PlayerView
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.model.DriveFileEntryDto
 import io.rockpan.app.data.model.DriveSubtitleTrackDto
+import io.rockpan.app.data.model.MediaMetaItemDto
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.VideoQualityOptionDto
 import io.rockpan.app.data.transfer.AndroidFileBridge
+import io.rockpan.app.ui.screens.files.parentRelPath
 import io.rockpan.app.ui.screens.preview.PlaybackSpeedPresets
 import io.rockpan.app.ui.screens.preview.clampPlaybackSpeed
 import io.rockpan.app.ui.screens.preview.formatMediaDuration
@@ -87,6 +89,7 @@ import io.rockpan.app.ui.screens.preview.normalizedVideoQualities
 import io.rockpan.app.ui.screens.preview.pickFallbackVideoQuality
 import io.rockpan.app.ui.screens.preview.pickInitialVideoQuality
 import io.rockpan.app.ui.screens.preview.shouldSaveResumeProgress
+import io.rockpan.tv.parseTvVideoTitle
 import io.rockpan.tv.tvSeekDeltaMs
 import io.rockpan.tv.ui.TvCardSurface
 import io.rockpan.tv.ui.TvPrimaryButton
@@ -120,6 +123,8 @@ fun TvVideoPlayerScreen(
     videos: List<DriveFileEntryDto>,
     initialIndex: Int,
     apiClient: RockPanApiClient,
+    posterByPath: Map<String, String> = emptyMap(),
+    onVideoStarted: (driveId: String, entry: DriveFileEntryDto) -> Unit = { _, _ -> },
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -148,6 +153,7 @@ fun TvVideoPlayerScreen(
     var textTracks by remember { mutableStateOf<List<TvEmbeddedTrack>>(emptyList()) }
 
     var mediaPrefs by remember { mutableStateOf(MediaPrefsDto()) }
+    var episodeMetaMap by remember { mutableStateOf<Map<String, MediaMetaItemDto>>(emptyMap()) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
@@ -182,8 +188,21 @@ fun TvVideoPlayerScreen(
         val posSec = posMs / 1000.0
         val durSec = durMs / 1000.0
         if (!shouldSaveResumeProgress(entry.inCryptScope, posSec, durSec)) return
+        val posterPath = posterByPath[entry.path].orEmpty()
+        val isCompleted = (durSec > 30.0 && posSec >= durSec - 5.0) || (durSec > 0.0 && posSec / durSec >= 0.97)
+        episodeMetaMap = episodeMetaMap + (
+            entry.path to MediaMetaItemDto(
+                driveId = driveId,
+                path = entry.path,
+                positionSec = if (isCompleted) durSec else posSec,
+                durationSec = durSec,
+                completed = isCompleted,
+                posterPath = posterPath.ifBlank { episodeMetaMap[entry.path]?.posterPath.orEmpty() },
+                updatedAt = System.currentTimeMillis() / 1000L
+            )
+        )
         scope.launch {
-            runCatching { apiClient.saveMediaProgress(driveId, entry.path, posSec, durSec) }
+            runCatching { apiClient.saveMediaProgress(driveId, entry.path, posSec, durSec, posterPath) }
         }
     }
 
@@ -285,7 +304,7 @@ fun TvVideoPlayerScreen(
                 }
                 val dur = exoPlayer.duration
                 if (dur > 0L) durationMs = dur
-                if (playbackState == Player.STATE_ENDED && currentIndex < videos.lastIndex) {
+                if (playbackState == Player.STATE_ENDED && mediaPrefs.autoPlayNext && currentIndex < videos.lastIndex) {
                     persistProgress(currentEntry, exoPlayer.duration, exoPlayer.duration)
                     nextCountdownSec = 5
                 }
@@ -373,10 +392,16 @@ fun TvVideoPlayerScreen(
                 val s = async { apiClient.getDriveStreamUrl(driveId, currentEntry.path) }
                 val sub = async { runCatching { apiClient.listDriveSubtitles(driveId, currentEntry.path) }.getOrNull() }
                 val pref = async { runCatching { apiClient.getMediaPrefs() }.getOrNull() }
+                val metaDef = async {
+                    runCatching { apiClient.getMediaMeta(driveId, parentRelPath(currentEntry.path)) }.getOrNull()
+                }
                 val prog = if (!currentEntry.inCryptScope) {
                     async { runCatching { apiClient.getMediaProgress(driveId, currentEntry.path) }.getOrNull() }
                 } else {
                     null
+                }
+                metaDef.await()?.items?.let { items ->
+                    episodeMetaMap = items.associateBy { it.path }
                 }
                 val pSec = prog?.await()?.let { normalizedResumePositionSec(it.positionSec, it.durationSec) } ?: 0.0
                 Quad(s.await(), sub.await()?.tracks.orEmpty(), pref.await() ?: MediaPrefsDto(), pSec)
@@ -392,6 +417,9 @@ fun TvVideoPlayerScreen(
             externalSubs = subsRes
             mediaPrefs = prefsRes
             playbackSpeed = clampPlaybackSpeed(prefsRes.playbackRate.toFloat())
+            if (!currentEntry.inCryptScope) {
+                onVideoStarted(driveId, currentEntry)
+            }
             val autoSub = subsRes.firstOrNull {
                 prefsRes.subtitleLang.isNotBlank() && it.lang.lowercase().startsWith(prefsRes.subtitleLang.lowercase())
             }
@@ -672,6 +700,18 @@ fun TvVideoPlayerScreen(
                         TvPanelTab.EPISODES -> {
                             itemsIndexed(videos) { idx, ep ->
                                 val active = idx == currentIndex
+                                val parsed = remember(ep.name) { parseTvVideoTitle(ep.name) }
+                                val epMeta = episodeMetaMap[ep.path]
+                                val subStatus = when {
+                                    epMeta == null -> null
+                                    epMeta.completed -> "已看完 · ${formatMediaDuration((epMeta.durationSec * 1000).toLong())}"
+                                    epMeta.durationSec > 0 && epMeta.positionSec >= 3.0 -> {
+                                        val pct = ((epMeta.positionSec / epMeta.durationSec) * 100).toInt().coerceIn(0, 99)
+                                        "看到 ${pct}% · ${formatMediaDuration((epMeta.durationSec * 1000).toLong())}"
+                                    }
+                                    epMeta.durationSec > 0 -> formatMediaDuration((epMeta.durationSec * 1000).toLong())
+                                    else -> null
+                                }
                                 TvCardSurface(onClick = {
                                     if (idx != currentIndex) {
                                         persistProgress(currentEntry, exoPlayer.currentPosition, exoPlayer.duration)
@@ -679,16 +719,28 @@ fun TvVideoPlayerScreen(
                                         panelOpen = false
                                     }
                                 }) {
-                                    Text(
-                                        text = "${idx + 1}. ${ep.name}",
-                                        color = if (active) TvPalette.FocusRing else TvPalette.TextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                    Column(
                                         modifier = Modifier
-                                            .width(220.dp)
-                                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                                        fontSize = 14.sp
-                                    )
+                                            .width(236.dp)
+                                            .padding(horizontal = 14.dp, vertical = 9.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = "${idx + 1}. ${parsed.episodeBadge ?: parsed.displayTitle}",
+                                            color = if (active) TvPalette.FocusRing else TvPalette.TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                            fontSize = 14.sp
+                                        )
+                                        Text(
+                                            text = subStatus ?: parsed.displayTitle,
+                                            color = if (epMeta?.completed == true) TvPalette.Success else TvPalette.TextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            fontSize = 11.sp
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -837,6 +889,28 @@ fun TvVideoPlayerScreen(
                                         color = if (active) TvPalette.FocusRing else TvPalette.TextPrimary,
                                         fontSize = 14.sp,
                                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                    )
+                                }
+                            }
+                            item {
+                                TvCardSurface(onClick = {
+                                    val next = !mediaPrefs.autoPlayNext
+                                    scope.launch {
+                                        runCatching { apiClient.saveMediaPrefs(mediaPrefs.copy(autoPlayNext = next)) }
+                                            .onSuccess {
+                                                mediaPrefs = it
+                                                showHud(if (it.autoPlayNext) "自动连播：开" else "自动连播：关")
+                                            }
+                                            .onFailure {
+                                                showHud("保存自动连播偏好失败")
+                                            }
+                                    }
+                                }) {
+                                    Text(
+                                        text = if (mediaPrefs.autoPlayNext) "自动连播：开" else "自动连播：关",
+                                        color = if (mediaPrefs.autoPlayNext) TvPalette.FocusRing else TvPalette.TextPrimary,
+                                        fontSize = 14.sp,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                                     )
                                 }
                             }

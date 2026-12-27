@@ -7,16 +7,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
@@ -42,41 +45,59 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.rockpan.app.data.api.RockPanApiClient
+import io.rockpan.app.data.cache.ThumbnailCacheManager
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.DriveFileEntryDto
+import io.rockpan.app.data.model.MediaMetaItemDto
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
 import io.rockpan.app.ui.screens.files.parentRelPath
 import io.rockpan.app.ui.screens.preview.PreviewKind
 import io.rockpan.app.ui.screens.preview.classifyPreviewKind
+import io.rockpan.app.ui.screens.preview.formatMediaDuration
 import io.rockpan.app.utils.formatByteSize
 import io.rockpan.tv.collectTvSiblingVideos
+import io.rockpan.tv.data.TvPrefsStore
 import io.rockpan.tv.filterTvBrowserEntries
+import io.rockpan.tv.findTvPosterForVideo
 import io.rockpan.tv.friendlyTvDriverName
 import io.rockpan.tv.isWholeDriveEncrypted
+import io.rockpan.tv.parseTvVideoTitle
 import io.rockpan.tv.ui.TvCardSurface
 import io.rockpan.tv.ui.TvPrimaryButton
 import io.rockpan.tv.ui.theme.TvOverscanPadding
 import io.rockpan.tv.ui.theme.TvPalette
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 @Composable
 fun TvDrivesScreen(
     apiClient: RockPanApiClient,
+    thumbnailCacheManager: ThumbnailCacheManager,
+    prefsStore: TvPrefsStore,
     initialDriveId: String?,
     initialPath: String,
+    highlightVideoPath: String?,
+    autoResumedBanner: Boolean,
+    onDismissAutoResumedBanner: () -> Unit,
     refreshTick: Int,
     onAddDrive: () -> Unit,
-    onPlayVideo: (driveId: String, videos: List<DriveFileEntryDto>, index: Int) -> Unit,
+    onPlayVideo: (driveId: String, videos: List<DriveFileEntryDto>, index: Int, posterByPath: Map<String, String>) -> Unit,
     onFavoriteChanged: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val gridState = rememberLazyGridState()
+    val listState = rememberLazyListState()
+
     var drives by remember { mutableStateOf<List<DriveEntityDto>>(emptyList()) }
     var selectedDriveId by remember { mutableStateOf(initialDriveId) }
     var currentPath by remember { mutableStateOf(initialPath.ifBlank { "/" }) }
     var videoOnly by remember { mutableStateOf(true) }
+    var gridMode by remember { mutableStateOf(prefsStore.browserGridMode) }
     var loading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var rawEntries by remember { mutableStateOf<List<DriveFileEntryDto>>(emptyList()) }
+    var mediaMetaMap by remember { mutableStateOf<Map<String, MediaMetaItemDto>>(emptyMap()) }
     var pinnedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
     var statusTip by remember { mutableStateOf<String?>(null) }
     var localReloadTick by remember { mutableStateOf(0) }
@@ -111,11 +132,27 @@ fun TvDrivesScreen(
         loading = true
         errorMsg = null
         try {
-            val res = apiClient.listDriveFiles(did, currentPath)
-            rawEntries = res.entries
+            coroutineScope {
+                val filesDef = async { apiClient.listDriveFiles(did, currentPath) }
+                val metaDef = async { runCatching { apiClient.getMediaMeta(did, currentPath) }.getOrNull() }
+                rawEntries = filesDef.await().entries
+                mediaMetaMap = metaDef.await()?.items.orEmpty().associateBy { it.path }
+            }
+            // 仅在已知非加密网盘内记住最近浏览目录，保留同目录已记录的 videoPath
+            if (drives.any { it.id == did }) {
+                val prev = prefsStore.getLastWatched()
+                val preservedVideo = if (prev != null && prev.driveId == did && prev.dirPath == currentPath) {
+                    prev.videoPath
+                } else {
+                    ""
+                }
+                val dirName = currentPath.substringAfterLast('/').ifBlank { "根目录" }
+                prefsStore.saveLastWatched(did, currentPath, dirName, preservedVideo)
+            }
         } catch (err: Exception) {
             errorMsg = err.message ?: "目录加载失败"
             rawEntries = emptyList()
+            mediaMetaMap = emptyMap()
         } finally {
             loading = false
         }
@@ -123,6 +160,7 @@ fun TvDrivesScreen(
 
     BackHandler(enabled = currentPath != "/") {
         currentPath = parentRelPath(currentPath)
+        onDismissAutoResumedBanner()
     }
 
     val visibleEntries = remember(rawEntries, videoOnly) {
@@ -130,6 +168,24 @@ fun TvDrivesScreen(
     }
     val siblingVideos = remember(rawEntries) {
         collectTvSiblingVideos(rawEntries)
+    }
+    val posterByPath = remember(rawEntries, siblingVideos) {
+        buildMap {
+            siblingVideos.forEach { v ->
+                val found = findTvPosterForVideo(v, rawEntries)?.path.orEmpty()
+                if (found.isNotBlank()) put(v.path, found)
+            }
+        }
+    }
+
+    LaunchedEffect(visibleEntries, highlightVideoPath, gridMode) {
+        val target = highlightVideoPath ?: return@LaunchedEffect
+        val idx = visibleEntries.indexOfFirst { it.path == target }
+        if (idx >= 0) {
+            runCatching {
+                if (gridMode) gridState.scrollToItem(idx) else listState.scrollToItem(idx)
+            }
+        }
     }
 
     fun togglePinFolder(driveId: String, folderPath: String, folderName: String) {
@@ -164,7 +220,7 @@ fun TvDrivesScreen(
         modifier = Modifier
             .fillMaxSize()
             .padding(TvOverscanPadding),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         if (drives.isEmpty() && !loading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -191,6 +247,7 @@ fun TvDrivesScreen(
                         if (selectedDriveId != d.id) {
                             selectedDriveId = d.id
                             currentPath = "/"
+                            onDismissAutoResumedBanner()
                         }
                     },
                     modifier = Modifier.height(44.dp)
@@ -208,6 +265,27 @@ fun TvDrivesScreen(
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
                         )
                     }
+                }
+            }
+        }
+
+        if (autoResumedBanner) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(TvPalette.Accent.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "已自动定位到上次观看目录（遥控器左键可呼出导航栏返回首页）",
+                    color = TvPalette.FocusRing,
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                TvCardSurface(onClick = onDismissAutoResumedBanner) {
+                    Text("知道了", fontSize = 12.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
                 }
             }
         }
@@ -230,13 +308,27 @@ fun TvDrivesScreen(
             )
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (currentPath != "/") {
-                    TvCardSurface(onClick = { currentPath = parentRelPath(currentPath) }) {
+                    TvCardSurface(onClick = {
+                        currentPath = parentRelPath(currentPath)
+                        onDismissAutoResumedBanner()
+                    }) {
                         Text(
                             text = "返回上级",
                             fontSize = 13.sp,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                         )
                     }
+                }
+                TvCardSurface(onClick = {
+                    gridMode = !gridMode
+                    prefsStore.browserGridMode = gridMode
+                }) {
+                    Text(
+                        text = if (gridMode) "海报网格" else "列表视图",
+                        color = TvPalette.FocusRing,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
                 }
                 TvCardSurface(onClick = { videoOnly = !videoOnly }) {
                     Text(
@@ -303,23 +395,214 @@ fun TvDrivesScreen(
                     fontSize = 16.sp
                 )
             }
+        } else if (gridMode) {
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Adaptive(minSize = 216.dp),
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                items(visibleEntries, key = { it.path }) { entry ->
+                    val isVideo = !entry.isDir && classifyPreviewKind(entry.name, entry.category) == PreviewKind.VIDEO
+                    val meta = mediaMetaMap[entry.path]
+                    val isHighlighted = highlightVideoPath == entry.path
+                    val isPinnedDir = entry.isDir && curDriveId != null && "$curDriveId:${entry.path}" in pinnedPaths
+
+                    TvCardSurface(
+                        onClick = {
+                            val did = selectedDriveId ?: return@TvCardSurface
+                            if (entry.isDir) {
+                                currentPath = entry.path
+                                onDismissAutoResumedBanner()
+                            } else if (isVideo) {
+                                val idx = siblingVideos.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
+                                val list = if (siblingVideos.isNotEmpty()) siblingVideos else listOf(entry)
+                                onPlayVideo(did, list, idx, posterByPath)
+                            } else {
+                                statusTip = "客厅影院暂仅内置播放视频文件"
+                            }
+                        },
+                        onLongClick = if (entry.isDir && curDriveId != null) {
+                            { togglePinFolder(curDriveId, entry.path, entry.name) }
+                        } else {
+                            null
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(190.dp)
+                    ) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            if (entry.isDir) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(118.dp)
+                                        .background(TvPalette.SurfaceRaised),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Folder,
+                                        contentDescription = null,
+                                        tint = TvPalette.Warning,
+                                        modifier = Modifier.size(44.dp)
+                                    )
+                                    if (isPinnedDir) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(8.dp)
+                                                .background(TvPalette.Warning.copy(alpha = 0.2f), RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("已固定", color = TvPalette.Warning, fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = entry.name,
+                                        color = TvPalette.TextPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(text = "文件夹 · 长按固定", color = TvPalette.TextMuted, fontSize = 11.sp)
+                                }
+                            } else if (isVideo) {
+                                val parsed = remember(entry.name) { parseTvVideoTitle(entry.name) }
+                                val posterPath = posterByPath[entry.path].orEmpty().ifBlank { meta?.posterPath.orEmpty() }
+                                val durSec = meta?.durationSec ?: 0.0
+                                val posSec = meta?.positionSec ?: 0.0
+                                val completed = meta?.completed == true
+                                val ratio = when {
+                                    completed -> 1f
+                                    durSec > 0 && posSec >= 3.0 -> (posSec / durSec).toFloat().coerceIn(0f, 1f)
+                                    else -> null
+                                }
+                                val topBadge = when {
+                                    isHighlighted -> "上次看到"
+                                    completed -> "已看完"
+                                    else -> null
+                                }
+                                val topBadgeColor = if (completed && !isHighlighted) TvPalette.Success else TvPalette.FocusRing
+                                val brPill = when {
+                                    durSec > 0 -> formatMediaDuration((durSec * 1000).toLong())
+                                    entry.size > 0L -> formatByteSize(entry.size)
+                                    else -> null
+                                }
+                                TvCinemaPosterArtwork(
+                                    apiClient = apiClient,
+                                    thumbnailCacheManager = thumbnailCacheManager,
+                                    driveId = curDriveId.orEmpty(),
+                                    posterPath = posterPath,
+                                    titleSeed = entry.name,
+                                    episodeBadge = parsed.episodeBadge,
+                                    qualityTags = parsed.qualityTags,
+                                    topLeftPill = topBadge,
+                                    topLeftAccent = topBadgeColor,
+                                    bottomRightPill = brPill,
+                                    progressRatio = ratio,
+                                    modifier = Modifier.height(118.dp)
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = parsed.displayTitle,
+                                        color = TvPalette.TextPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val metaLine = when {
+                                        completed -> "已看完"
+                                        durSec > 0 && posSec >= 3.0 -> "看到 ${formatMediaDuration((posSec * 1000).toLong())}"
+                                        parsed.qualityTags.isNotEmpty() -> parsed.qualityTags.joinToString(" · ")
+                                        entry.size > 0L -> formatByteSize(entry.size)
+                                        else -> "视频"
+                                    }
+                                    Text(
+                                        text = metaLine,
+                                        color = if (completed) TvPalette.Success else TvPalette.TextSecondary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(118.dp)
+                                        .background(TvPalette.SurfaceRaised),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Outlined.InsertDriveFile,
+                                        contentDescription = null,
+                                        tint = TvPalette.TextSecondary,
+                                        modifier = Modifier.size(38.dp)
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = entry.name,
+                                        color = TvPalette.TextPrimary,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (entry.size > 0L) formatByteSize(entry.size) else "文件",
+                                        color = TvPalette.TextMuted,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 24.dp)
             ) {
                 items(visibleEntries, key = { it.path }) { entry ->
                     val isVideo = !entry.isDir && classifyPreviewKind(entry.name, entry.category) == PreviewKind.VIDEO
+                    val meta = mediaMetaMap[entry.path]
+                    val isHighlighted = highlightVideoPath == entry.path
+                    val parsed = remember(entry.name, isVideo) { if (isVideo) parseTvVideoTitle(entry.name) else null }
+
                     TvCardSurface(
                         onClick = {
                             val did = selectedDriveId ?: return@TvCardSurface
                             if (entry.isDir) {
                                 currentPath = entry.path
+                                onDismissAutoResumedBanner()
                             } else if (isVideo) {
                                 val idx = siblingVideos.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
                                 val list = if (siblingVideos.isNotEmpty()) siblingVideos else listOf(entry)
-                                onPlayVideo(did, list, idx)
+                                onPlayVideo(did, list, idx, posterByPath)
                             } else {
                                 statusTip = "客厅影院暂仅内置播放视频文件"
                             }
@@ -352,18 +635,48 @@ fun TvDrivesScreen(
                                 },
                                 modifier = Modifier.size(24.dp)
                             )
-                            Text(
-                                text = entry.name,
-                                color = TvPalette.TextPrimary,
-                                fontSize = 16.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = parsed?.displayTitle ?: entry.name,
+                                    color = TvPalette.TextPrimary,
+                                    fontSize = 16.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (isVideo && parsed != null) {
+                                    val chips = buildList {
+                                        parsed.episodeBadge?.let(::add)
+                                        addAll(parsed.qualityTags)
+                                    }
+                                    if (chips.isNotEmpty()) {
+                                        Text(
+                                            text = chips.joinToString(" · "),
+                                            color = TvPalette.TextMuted,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                            if (isHighlighted) {
+                                Text("上次看到", color = TvPalette.FocusRing, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            }
                             if (entry.isDir && curDriveId != null && "$curDriveId:${entry.path}" in pinnedPaths) {
                                 Text("已固定", color = TvPalette.Warning, fontSize = 12.sp)
                             }
-                            if (!entry.isDir && entry.size > 0L) {
+                            if (isVideo && meta != null && meta.durationSec > 0) {
+                                val progressText = when {
+                                    meta.completed -> "已看完 · ${formatMediaDuration((meta.durationSec * 1000).toLong())}"
+                                    meta.positionSec >= 3.0 -> "看到 ${formatMediaDuration((meta.positionSec * 1000).toLong())} / ${formatMediaDuration((meta.durationSec * 1000).toLong())}"
+                                    else -> formatMediaDuration((meta.durationSec * 1000).toLong())
+                                }
+                                Text(
+                                    text = progressText,
+                                    color = if (meta.completed) TvPalette.Success else TvPalette.TextSecondary,
+                                    fontSize = 12.sp
+                                )
+                            } else if (!entry.isDir && entry.size > 0L) {
                                 Text(
                                     text = formatByteSize(entry.size),
                                     color = TvPalette.TextSecondary,
