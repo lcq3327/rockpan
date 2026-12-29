@@ -115,7 +115,7 @@ class RockPanApiClientTest {
                         Triple(
                             200,
                             "OK",
-                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.14.1"}"""
+                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.14.2"}"""
                         )
                     } else {
                         Triple(401, "Unauthorized", """{"error":"unauthorized"}""")
@@ -355,7 +355,7 @@ class RockPanApiClientTest {
                 "/api/vault/master-password" -> Triple(
                     200,
                     "OK",
-                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.14.1"}"""
+                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.14.2"}"""
                 )
 
                 "/api/share/settings" -> if (method == "GET") {
@@ -442,7 +442,7 @@ class RockPanApiClientTest {
         val cli = RockPanApiClient(baseUrl = baseUrl, apiToken = testToken)
         val status = cli.getVaultStatus()
         assertTrue(status.unlocked)
-        assertEquals("v2.14.1", status.appVersion)
+        assertEquals("v2.14.2", status.appVersion)
     }
 
     @Test

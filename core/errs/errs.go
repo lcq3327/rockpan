@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 )
 
 // 面向用户提示与账号状态机的四类核心驱动错误（AGENTS.md §4）。
@@ -130,6 +131,10 @@ func (e *RockError) Error() string {
 		prefix += "(" + e.Code + ")"
 	}
 	if e.Message != "" && e.Cause != nil {
+		causeStr := e.Cause.Error()
+		if e.Message == causeStr || strings.Contains(e.Message, causeStr) {
+			return fmt.Sprintf("%s: %s", prefix, e.Message)
+		}
 		return fmt.Sprintf("%s: %s: %v", prefix, e.Message, e.Cause)
 	}
 	if e.Message != "" {

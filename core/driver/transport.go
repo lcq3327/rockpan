@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/errs"
@@ -275,6 +277,7 @@ type PolicyTransport struct {
 	proxyTransports map[string]http.RoundTripper
 	domainFallbacks map[string]string // 域名后缀（如 "googleapis.com"）-> 兜底 proxyURL（解决无 ctx 后台刷新请求）
 	proxyResolver   ProxyResolver
+	retryBaseDelay  time.Duration
 }
 
 // NewPolicyTransport 创建包装默认直连传输器的策略路由器。
@@ -282,8 +285,10 @@ func NewPolicyTransport(direct http.RoundTripper) *PolicyTransport {
 	if direct == nil {
 		direct = &http.Transport{
 			Proxy:                 nil, // 显式置空，避免系统环境变量代理污染国内盘直连
+			DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			MaxIdleConns:          100,
-			IdleConnTimeout:       90 * time.Second,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       30 * time.Second,
 			TLSHandshakeTimeout:   15 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
 		}
@@ -296,6 +301,7 @@ func NewPolicyTransport(direct http.RoundTripper) *PolicyTransport {
 		directTransport: direct,
 		proxyTransports: make(map[string]http.RoundTripper),
 		domainFallbacks: make(map[string]string),
+		retryBaseDelay:  150 * time.Millisecond,
 	}
 }
 
@@ -425,14 +431,99 @@ func (pt *PolicyTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		proxyStr = pt.matchDomainFallback(host)
 	}
 	if forceDirect || proxyStr == "" {
-		return pt.directTransport.RoundTrip(req)
+		return pt.roundTripWithRetry(pt.directTransport, req)
 	}
 
 	rt, err := pt.getOrCreateProxyTransport(proxyStr, drv)
 	if err != nil {
 		return nil, err
 	}
-	return rt.RoundTrip(req)
+	return pt.roundTripWithRetry(rt, req)
+}
+
+func isIdempotentRetryableRequest(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	switch req.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+	default:
+		return false
+	}
+	return req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+}
+
+func isRetryableTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errs.ErrOutboundBlocked) ||
+		errors.Is(err, errs.ErrPermission) {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"forcibly closed by the remote host",
+		"connection reset by peer",
+		"broken pipe",
+		"use of closed network connection",
+		"unexpected eof",
+		"http2: client connection lost",
+		"http2: server sent goaway",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (pt *PolicyTransport) roundTripWithRetry(rt http.RoundTripper, req *http.Request) (*http.Response, error) {
+	resp, err := rt.RoundTrip(req)
+	if err == nil || !isIdempotentRetryableRequest(req) || !isRetryableTransportErr(err) || req.Context().Err() != nil {
+		return resp, err
+	}
+
+	baseDelay := pt.retryBaseDelay
+	if baseDelay <= 0 {
+		baseDelay = 150 * time.Millisecond
+	}
+	const maxRetries = 2
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		wait := baseDelay * time.Duration(1<<uint(attempt-1))
+		timer := time.NewTimer(wait)
+		select {
+		case <-req.Context().Done():
+			timer.Stop()
+			return nil, err
+		case <-timer.C:
+		}
+
+		clone := req.Clone(req.Context())
+		clone.Close = true
+		if req.Body != nil && req.Body != http.NoBody && req.GetBody != nil {
+			body, gbErr := req.GetBody()
+			if gbErr != nil {
+				return nil, err
+			}
+			clone.Body = body
+		}
+
+		resp, err = rt.RoundTrip(clone)
+		if err == nil || !isRetryableTransportErr(err) || req.Context().Err() != nil {
+			return resp, err
+		}
+	}
+	return nil, err
 }
 
 func (pt *PolicyTransport) matchDomainFallback(host string) string {
@@ -461,7 +552,8 @@ func (pt *PolicyTransport) getOrCreateProxyTransport(proxyStr, drv string) (http
 
 	tr := &http.Transport{
 		MaxIdleConns:          64,
-		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
@@ -470,6 +562,7 @@ func (pt *PolicyTransport) getOrCreateProxyTransport(proxyStr, drv string) (http
 	switch scheme {
 	case "http", "https":
 		tr.Proxy = http.ProxyURL(u)
+		tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	case "socks5", "socks5h":
 		var auth *xproxy.Auth
 		if u.User != nil {

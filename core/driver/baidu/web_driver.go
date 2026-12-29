@@ -268,7 +268,31 @@ func (d *webSessionDriver) Init(ctx context.Context) error {
 		_ = d.refreshWebSessionVars(ctx)
 	}
 	_, err := d.Quota(ctx)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errs.ErrNeedRelogin) {
+		return err
+	}
+	// 启动期配额探测偶发网络抖动或限流时，不阻断用户打开网盘与读取目录。
+	if errors.Is(err, errs.ErrNetwork) || errors.Is(err, errs.ErrRateLimited) {
+		return nil
+	}
 	return err
+}
+
+func (d *webSessionDriver) formatHTTPError(op string, err error) error {
+	redacted := d.redactMsg(err.Error())
+	lower := strings.ToLower(redacted)
+	msg := "请求百度网盘接口失败"
+	if strings.Contains(lower, "forcibly closed") ||
+		strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "broken pipe") ||
+		strings.Contains(lower, "unexpected eof") ||
+		strings.Contains(lower, "eof") {
+		msg = "与百度网盘服务器连接被远端意外中断（请检查本机代理/VPN或稍后重试）"
+	}
+	return errs.WrapWithDetail(errs.ErrNetwork, DriverName, op, "http_error", msg, errors.New(redacted))
 }
 
 func (d *webSessionDriver) refreshWebSessionVars(ctx context.Context) error {
@@ -302,7 +326,7 @@ func (d *webSessionDriver) refreshWebSessionVars(ctx context.Context) error {
 		tplReq.Header.Set("Cookie", d.sessionCookieHeader())
 		tplResp, err := d.httpCli.Do(tplReq)
 		if err != nil {
-			return errs.WrapWithDetail(errs.ErrNetwork, DriverName, "refresh_vars", "request_failed", d.redactMsg(err.Error()), err)
+			return d.formatHTTPError("refresh_vars", err)
 		}
 		raw, rErr := io.ReadAll(io.LimitReader(tplResp.Body, baiduWebMaxJSONBytes))
 		_ = tplResp.Body.Close()
@@ -396,7 +420,7 @@ func (d *webSessionDriver) doPanJSON(ctx context.Context, op, pathForLog, method
 
 		resp, err := d.httpCli.Do(req)
 		if err != nil {
-			return errs.WrapWithDetail(errs.ErrNetwork, DriverName, op, "http_error", d.redactMsg(err.Error()), err)
+			return d.formatHTTPError(op, err)
 		}
 		raw, rErr := io.ReadAll(io.LimitReader(resp.Body, baiduWebMaxJSONBytes))
 		_ = resp.Body.Close()

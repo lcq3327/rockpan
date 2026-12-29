@@ -334,3 +334,80 @@ func TestWebSessionDriverMultiMirrorFallbackAndHLS(t *testing.T) {
 		t.Fatalf("其余 errno 期望 ErrNotSupported，实际=%v", err)
 	}
 }
+
+func TestWebSessionDriverInitToleratesTransientQuotaNetworkError(t *testing.T) {
+	t.Parallel()
+
+	var quotaAuthExpired atomic.Bool
+	var mock *httptest.Server
+	mock = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/quota":
+			if quotaAuthExpired.Load() {
+				_, _ = w.Write([]byte(`{"errno":-6,"errmsg":"not login"}`))
+				return
+			}
+			// Simulate abrupt TCP connection drop on quota probe.
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		case "/api/list":
+			_, _ = w.Write([]byte(`{"errno":0,"list":[{"fs_id":1,"path":"/demo.mp4","server_filename":"demo.mp4","size":1024,"isdir":0,"server_mtime":1700000000}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mock.Close()
+
+	Register()
+	spec, _ := driver.LookupAdapter(DriverName)
+	rawJSON, _ := json.Marshal(map[string]any{
+		"auth_mode":             "web_cookie",
+		"bduss":                 "bd_init_test",
+		"stoken":                "st_init_test",
+		"bdstoken":              "bds_init_test",
+		"pan_base_url":          mock.URL,
+		"pcs_download_base_url": mock.URL,
+		"pcs_upload_base_url":   mock.URL,
+	})
+	cleanJSON, err := spec.SanitizeAddition(string(rawJSON), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Transient connection close on /api/quota must NOT block Init() or List().
+	drv, handled, err := spec.InstantiateCustom(context.Background(), driver.CustomDriverDeps{
+		Account:               store.Account{ID: "acc-bd-init-1", Driver: DriverName},
+		SanitizedAdditionJSON: cleanJSON,
+		HTTPClient:            mock.Client(),
+		Runner:                guard.NewRunner(guard.Config{AccountID: "acc-bd-init-1", DriverName: DriverName}),
+		IdleTimeout:           5 * time.Second,
+	})
+	if !handled || err != nil {
+		t.Fatalf("expected Init to tolerate transient quota error, handled=%v err=%v", handled, err)
+	}
+	entries, lErr := drv.List(context.Background(), "/")
+	_ = drv.Close(context.Background())
+	if lErr != nil || len(entries) != 1 || entries[0].Name != "demo.mp4" {
+		t.Fatalf("expected List to succeed despite transient quota failure, entries=%+v err=%v", entries, lErr)
+	}
+
+	// 2. Expired session (errno -6) on /api/quota MUST still fail Init() with ErrNeedRelogin.
+	quotaAuthExpired.Store(true)
+	_, handled2, err2 := spec.InstantiateCustom(context.Background(), driver.CustomDriverDeps{
+		Account:               store.Account{ID: "acc-bd-init-2", Driver: DriverName},
+		SanitizedAdditionJSON: cleanJSON,
+		HTTPClient:            mock.Client(),
+		Runner:                guard.NewRunner(guard.Config{AccountID: "acc-bd-init-2", DriverName: DriverName}),
+		IdleTimeout:           5 * time.Second,
+	})
+	if !handled2 || !errors.Is(err2, errs.ErrNeedRelogin) {
+		t.Fatalf("expected ErrNeedRelogin on expired quota cookie, handled=%v err=%v", handled2, err2)
+	}
+}

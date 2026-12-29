@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -461,5 +463,66 @@ func TestManagerRefreshProxyRoutingRecalculatesDomainFallbacks(t *testing.T) {
 	}
 	if !strings.Contains(mgr2.Transport().DomainFallbacks()["googleapis.com"], "proxy-secret-s802") {
 		t.Fatalf("解锁后未恢复全局代理兜底路由: %v", mgr2.Transport().DomainFallbacks())
+	}
+}
+
+func TestPolicyTransportRetriesIdempotentConnectionReset(t *testing.T) {
+	resetErr := errors.New(`read tcp 10.242.1.2:58598->112.34.111.108:443: wsarecv: An existing connection was forcibly closed by the remote host.`)
+
+	// 1. GET retries twice on transient TCP reset with Close=true and succeeds on attempt 3.
+	var getAttempts atomic.Int32
+	var seenClose [3]bool
+	pt := driver.NewPolicyTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		n := getAttempts.Add(1)
+		if n <= 3 {
+			seenClose[n-1] = req.Close
+		}
+		if n < 3 {
+			return nil, resetErr
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("ok")),
+			Header:     make(http.Header),
+		}, nil
+	}))
+	getReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://example.test/api/quota", nil)
+	resp, err := pt.RoundTrip(getReq)
+	if err != nil {
+		t.Fatalf("GET expected retry recovery, got err=%v", err)
+	}
+	_ = resp.Body.Close()
+	if getAttempts.Load() != 3 || seenClose[0] || !seenClose[1] || !seenClose[2] {
+		t.Fatalf("unexpected retry behavior: attempts=%d seenClose=%v", getAttempts.Load(), seenClose)
+	}
+
+	// 2. Non-idempotent POST must NOT be retried.
+	var postAttempts atomic.Int32
+	ptPost := driver.NewPolicyTransport(roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		postAttempts.Add(1)
+		return nil, resetErr
+	}))
+	postReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://example.test/api/create", strings.NewReader("x=1"))
+	if _, pErr := ptPost.RoundTrip(postReq); pErr == nil {
+		t.Fatalf("POST expected reset error")
+	}
+	if postAttempts.Load() != 1 {
+		t.Fatalf("POST must not retry, attempts=%d", postAttempts.Load())
+	}
+
+	// 3. Canceled context must NOT be retried.
+	var cancelAttempts atomic.Int32
+	ptCancel := driver.NewPolicyTransport(roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		cancelAttempts.Add(1)
+		return nil, context.Canceled
+	}))
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cReq, _ := http.NewRequestWithContext(cCtx, http.MethodGet, "https://example.test/api/list", nil)
+	if _, cErr := ptCancel.RoundTrip(cReq); cErr == nil {
+		t.Fatalf("canceled GET expected error")
+	}
+	if cancelAttempts.Load() != 1 {
+		t.Fatalf("canceled GET must not retry, attempts=%d", cancelAttempts.Load())
 	}
 }

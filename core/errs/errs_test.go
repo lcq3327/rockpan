@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -70,5 +71,18 @@ func TestHTTPStatusMapping(t *testing.T) {
 		if got := HTTPStatus(tc.err); got != tc.want {
 			t.Fatalf("HTTPStatus(%v) = %d, want %d", tc.err, got, tc.want)
 		}
+	}
+}
+
+func TestRockErrorDeduplicatesIdenticalMessageAndCause(t *testing.T) {
+	raw := errors.New(`Get "https://pan.baidu.com/api/quota": wsarecv: An existing connection was forcibly closed by the remote host.`)
+	got := WrapWithDetail(ErrNetwork, "BaiduNetdisk", "quota", "http_error", raw.Error(), raw).Error()
+	if strings.Count(got, raw.Error()) != 1 {
+		t.Fatalf("expected raw error text exactly once, got: %s", got)
+	}
+	sub := errors.New("wsarecv: reset")
+	gotSub := WrapWithDetail(ErrNetwork, "BaiduNetdisk", "quota", "http_error", "wrap: wsarecv: reset", sub).Error()
+	if strings.Count(gotSub, sub.Error()) != 1 {
+		t.Fatalf("expected substring cause deduplicated, got: %s", gotSub)
 	}
 }

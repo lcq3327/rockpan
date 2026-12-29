@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：桌面端视频播放紧急修复 `v2.14.1`（基于 `D-05`）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.14.1` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-05` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-03`（基线 `v2.14.1`）
+- 阶段：百度网盘连接重置容错修复 `v2.14.2`（基于 `D-05`）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.14.2` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-05` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-03`（基线 `v2.14.2`）
 - 待开发卡片：桌面端路线图 `D-06`（见 `docs/desktop-optimization-plan.md`）
 - 进行中：无
 - 阻塞：无
@@ -190,5 +190,10 @@
 
 ## v2.14.1 修复桌面端双击视频无法播放（Artplayer 参数崩溃与回退死锁） ✅ 2026-12-27
 - 已完成：重构 `ui/src/components/ArtVideoPlayer.vue` 移除 `subtitle: undefined` / `theme: undefined` 显式属性（根治 Artplayer 5.4.0 `mergeDeep` + `validator` 在无字幕视频下抛 `[Type Error]` 导致画面空白）、拆分 `playerSeq` 与 `sourceSeq` 修复切换清晰度/回退后 `<video>` 事件监听死锁、切源前安全清空旧 `src` 并屏蔽瞬态错误、开启双击自动播放与 HEVC 黑屏（`videoWidth === 0`）1.5s 自动回退及原生 `<video>` 兜底容器；`core/vfs/chunk_cache.go` 新增 `EnsureSize` 并在 `core/gw/server.go` 零字节元数据代理流时主动补齐文件长度；`ui/scripts/a11y-check.mjs` 新增桌面端双击视频回归断言（校验 `.rp-art-stage video` 挂载且零 `pageerror`）；全端升版 `v2.14.1`（`versionCode = 2141`）
-- 未完成：待本轮校验、推送并确认远端 CI 6/6 与 `v2.14.1` Release 发布；后续推进 `D-06`
+- 未完成：远端 CI `#52` 已 6/6 全绿并发布 GitHub Release `v2.14.1`（10 项资产）
 - 坑：Artplayer 5.4.0 的 `mergeDeep` 会保留值为 `undefined` 的自有键覆盖默认值，严禁传入 `{ subtitle: cond ? obj : undefined }`；必须先判断再按需挂载可选属性
+
+## v2.14.2 修复百度网盘配额探测连接重置阻断目录读取与报错重复 ✅ 2026-12-29
+- 已完成：`core/driver/transport.go` 为直连及 HTTP/HTTPS 代理配置 `TCP KeepAlive=30s`、`MaxIdleConnsPerHost=16`、`IdleConnTimeout=30s`，并为只读幂等请求（`GET`/`HEAD`/`OPTIONS`）新增连接重置/EOF 自动新建连接重试（`clone.Close=true`，最多 2 次指数退避，非幂等/取消绝不重试）；`core/driver/baidu/web_driver.go` 在 `Init` 中放行启动期 `/api/quota` 的瞬态网络/限流错误（仍严格返回 `ErrNeedRelogin`）并补充中文连接中断提示；`core/errs/errs.go` 在 `Message` 包含或等于 `Cause` 时去重；补齐三处单测并全端升版 `v2.14.2`（`versionCode = 2142`）
+- 未完成：待本轮校验、推送并确认远端 CI 6/6 与 `v2.14.2` Release 上线；后续推进 `D-06`
+- 坑：Windows 上 VPN/TUN 或 CDN 边缘丢包常报 `wsarecv: An existing connection was forcibly closed by the remote host`，不匹配 POSIX `syscall.ECONNRESET` 常量，必须辅以小写错误文本匹配并强制 `clone.Close = true` 换新连接
