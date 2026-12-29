@@ -515,7 +515,11 @@ function selectNav(k: NavKey) {
 }
 
 function handleOpenSecuritySettings() {
-  settingsInitialGroup.value = 'security'
+  handleOpenSettingsGroup('security')
+}
+
+function handleOpenSettingsGroup(group: SettingsGroupKey) {
+  settingsInitialGroup.value = group
   settingsInitialGroupTick.value += 1
   activeNav.value = 'settings'
   insp.closeInspector()
@@ -2413,6 +2417,7 @@ onUnmounted(() => {
       @close="commandPaletteOpen = false"
       @select-drive="handleSelectDrive"
       @select-nav="selectNav"
+      @open-settings-group="handleOpenSettingsGroup"
       @open-quick-access="handleSelectQuickAccess"
       @mount-all-drives="handleBatchMount('mount_all')"
       @unmount-all-drives="handleBatchMount('unmount_all')"

@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
-import { Copy, ShieldAlert } from 'lucide-vue-next'
+import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue'
+import { Copy, HardDrive, ShieldAlert } from 'lucide-vue-next'
 import type { ConflictPolicy, DriveFileEntryDTO, MountIssueHintDTO } from '../../api/client'
 import RpSheet from '../RpSheet.vue'
+
+const WinFspWizardSheet = defineAsyncComponent(
+  () => import('../settings/WinFspWizardSheet.vue')
+)
 
 const props = withDefaults(
   defineProps<{
@@ -57,6 +61,7 @@ const newFileInputEl = ref<HTMLInputElement | null>(null)
 const renameInputEl = ref<HTMLInputElement | null>(null)
 const deleteCancelBtn = ref<HTMLButtonElement | null>(null)
 const conflictCancelBtn = ref<HTMLButtonElement | null>(null)
+const winfspWizardOpen = ref(false)
 
 const deleteConfirmExpected = computed(() => {
   if (props.deleteEntries.length === 1) {
@@ -140,6 +145,19 @@ watch(
       </button>
       <button
         type="button"
+        class="rp-btn rp-btn--secondary"
+        @click="
+          () => {
+            emit('update:showMountHintSheet', false)
+            winfspWizardOpen = true
+          }
+        "
+      >
+        <HardDrive :size="15" :stroke-width="1.6" />
+        <span>打开 WinFsp 一键安装向导</span>
+      </button>
+      <button
+        type="button"
         class="rp-btn rp-btn--primary"
         @click="
           () => {
@@ -152,6 +170,18 @@ watch(
       </button>
     </template>
   </RpSheet>
+
+  <WinFspWizardSheet
+    v-if="winfspWizardOpen"
+    :open="winfspWizardOpen"
+    @close="winfspWizardOpen = false"
+    @installed="
+      () => {
+        winfspWizardOpen = false
+        emit('retryMount')
+      }
+    "
+  />
 
   <!-- 同名文件冲突决策弹窗 -->
   <RpSheet

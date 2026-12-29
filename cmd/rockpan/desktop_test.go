@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -247,5 +248,48 @@ func TestUploadIPCInboxAndTooltipStats(t *testing.T) {
 	}
 	if len([]rune(formatTrayTooltipWithStats(strings.Repeat("x", 200), 2, trayTransferStats{ActiveCount: 1, DownloadBPS: 2048}))) > 120 {
 		t.Fatalf("tooltip with stats exceeded 120 runes")
+	}
+}
+
+func TestWindowsSelfUpdateScriptAndHelpers(t *testing.T) {
+	script := buildWindowsSelfUpdateScript(windowsSelfUpdateSpec{
+		ParentPID:      4242,
+		TargetExe:      `C:\Users\O'Brien\RockPan\RockPan.exe`,
+		StagedExe:      `C:\Users\O'Brien\AppData\Local\RockPan\staging\updates\v2.16.0\RockPan.new.exe`,
+		ExpectedSHA256: "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+		BundleDir:      `C:\Users\O'Brien\AppData\Local\RockPan\staging\updates\v2.16.0\bundle`,
+		StagedDir:      `C:\Users\O'Brien\AppData\Local\RockPan\staging\updates\v2.16.0`,
+		RelaunchArgs:   buildSelfUpdateRelaunchArgs(`D:\CustomData`, `C:\DefaultData`),
+	})
+	for _, want := range []string{
+		"$parentPid = 4242",
+		"O''Brien",
+		"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+		"Get-FileHash",
+		"Move-Item -LiteralPath $backupExe -Destination $targetExe -Force",
+		"'--data-dir', 'D:\\CustomData'",
+		"THIRD-PARTY-NOTICES.md",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("self-update script missing %q:\n%s", want, script)
+		}
+	}
+
+	if args := buildSelfUpdateRelaunchArgs(`C:\Data`, `c:\data`); len(args) != 0 {
+		t.Fatalf("expected empty relaunch args when using default data dir, got %v", args)
+	}
+
+	tmpDir := t.TempDir()
+	if err := checkDirWritable(tmpDir); err != nil {
+		t.Fatalf("expected temp dir writable: %v", err)
+	}
+	exeFile := filepath.Join(tmpDir, "RockPan.exe")
+	bakFile := exeFile + ".bak"
+	if err := os.WriteFile(bakFile, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cleanupPreviousExeBackup(exeFile)
+	if _, err := os.Stat(bakFile); !os.IsNotExist(err) {
+		t.Fatalf("expected .bak cleanup to remove %s", bakFile)
 	}
 }

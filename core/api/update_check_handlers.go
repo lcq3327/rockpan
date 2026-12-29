@@ -39,18 +39,27 @@ type updateCheckConfig struct {
 	LastMessage       string `json:"last_message,omitempty"`
 }
 
+type ghReleaseAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+	Size               int64  `json:"size"`
+}
+
 // UpdateSettingsDTO 描述前端设置页展示的版本更新配置与最近检测状态。
 type UpdateSettingsDTO struct {
-	CurrentVersion    string `json:"current_version"`
-	GitCommit         string `json:"git_commit"`
-	ReleaseAPIURL     string `json:"release_api_url"`
-	EffectiveURL      string `json:"effective_url"`
-	UseProxy          bool   `json:"use_proxy"`
-	LastCheckedAt     int64  `json:"last_checked_at,omitempty"`
-	LastStatus        string `json:"last_status,omitempty"`
-	LastLatestVersion string `json:"last_latest_version,omitempty"`
-	LastReleaseURL    string `json:"last_release_url,omitempty"`
-	LastMessage       string `json:"last_message,omitempty"`
+	CurrentVersion      string              `json:"current_version"`
+	GitCommit           string              `json:"git_commit"`
+	ReleaseAPIURL       string              `json:"release_api_url"`
+	EffectiveURL        string              `json:"effective_url"`
+	UseProxy            bool                `json:"use_proxy"`
+	LastCheckedAt       int64               `json:"last_checked_at,omitempty"`
+	LastStatus          string              `json:"last_status,omitempty"`
+	LastLatestVersion   string              `json:"last_latest_version,omitempty"`
+	LastReleaseURL      string              `json:"last_release_url,omitempty"`
+	LastMessage         string              `json:"last_message,omitempty"`
+	SelfUpdateSupported bool                `json:"self_update_supported"`
+	StagedUpdate        *StagedUpdateDTO    `json:"staged_update,omitempty"`
+	UpdateTask          *SelfUpdateStateDTO `json:"update_task,omitempty"`
 }
 
 // UpdateCheckResultDTO 描述单次手动检查更新的结果摘要。
@@ -65,6 +74,12 @@ type UpdateCheckResultDTO struct {
 	CheckedAt      int64  `json:"checked_at"`
 	EffectiveURL   string `json:"effective_url"`
 	Message        string `json:"message"`
+	CanSelfUpdate  bool   `json:"can_self_update"`
+	AssetName      string `json:"asset_name,omitempty"`
+	AssetURL       string `json:"asset_url,omitempty"`
+	AssetSize      int64  `json:"asset_size,omitempty"`
+	AssetSHA256    string `json:"asset_sha256,omitempty"`
+	ChecksumsURL   string `json:"checksums_url,omitempty"`
 }
 
 var updateCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
@@ -253,23 +268,33 @@ func (s *Server) saveUpdateCheckConfig(ctx context.Context, cfg updateCheckConfi
 	return s.cfg.Store.SetPref(ctx, prefUpdateCheckConfig, string(raw))
 }
 
-func buildUpdateSettingsDTO(cfg updateCheckConfig) UpdateSettingsDTO {
+func (s *Server) buildUpdateSettingsDTO(cfg updateCheckConfig) UpdateSettingsDTO {
 	info := version.Current()
 	eff := strings.TrimSpace(cfg.ReleaseAPIURL)
 	if eff == "" {
 		eff = defaultUpdateReleaseAPIURL
 	}
+	var (
+		staged *StagedUpdateDTO
+		task   *SelfUpdateStateDTO
+	)
+	if s != nil {
+		staged, task = s.snapshotSelfUpdateForSettings()
+	}
 	return UpdateSettingsDTO{
-		CurrentVersion:    info.Version,
-		GitCommit:         info.Commit,
-		ReleaseAPIURL:     strings.TrimSpace(cfg.ReleaseAPIURL),
-		EffectiveURL:      eff,
-		UseProxy:          cfg.UseProxy,
-		LastCheckedAt:     cfg.LastCheckedAt,
-		LastStatus:        cfg.LastStatus,
-		LastLatestVersion: cfg.LastLatestVersion,
-		LastReleaseURL:    cfg.LastReleaseURL,
-		LastMessage:       cfg.LastMessage,
+		CurrentVersion:      info.Version,
+		GitCommit:           info.Commit,
+		ReleaseAPIURL:       strings.TrimSpace(cfg.ReleaseAPIURL),
+		EffectiveURL:        eff,
+		UseProxy:            cfg.UseProxy,
+		LastCheckedAt:       cfg.LastCheckedAt,
+		LastStatus:          cfg.LastStatus,
+		LastLatestVersion:   cfg.LastLatestVersion,
+		LastReleaseURL:      cfg.LastReleaseURL,
+		LastMessage:         cfg.LastMessage,
+		SelfUpdateSupported: s != nil && s.cfg.SelfUpdateSupported,
+		StagedUpdate:        staged,
+		UpdateTask:          task,
 	}
 }
 
@@ -277,7 +302,7 @@ func (s *Server) handleGetUpdateSettings(w http.ResponseWriter, r *http.Request)
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	cfg := s.loadUpdateCheckConfig(ctx)
-	writeJSON(w, http.StatusOK, buildUpdateSettingsDTO(cfg))
+	writeJSON(w, http.StatusOK, s.buildUpdateSettingsDTO(cfg))
 }
 
 func (s *Server) handleSaveUpdateConfig(w http.ResponseWriter, r *http.Request) {
@@ -310,7 +335,7 @@ func (s *Server) handleSaveUpdateConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.RecordAuditEvent("", "settings", "save_update_config", cleanURL, 0, nil, "")
-	writeJSON(w, http.StatusOK, buildUpdateSettingsDTO(cfg))
+	writeJSON(w, http.StatusOK, s.buildUpdateSettingsDTO(cfg))
 }
 
 func buildUpdateHTTPClient(useProxy bool, proxyURL string) *http.Client {
@@ -498,15 +523,22 @@ func (s *Server) handleCheckForUpdates(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var manifest struct {
-		TagName     string `json:"tag_name"`
-		Version     string `json:"version"`
-		HTMLURL     string `json:"html_url"`
-		ReleaseURL  string `json:"release_url"`
-		DownloadURL string `json:"download_url"`
-		Body        string `json:"body"`
-		Notes       string `json:"notes"`
-		PublishedAt string `json:"published_at"`
-		Draft       bool   `json:"draft"`
+		TagName         string           `json:"tag_name"`
+		Version         string           `json:"version"`
+		HTMLURL         string           `json:"html_url"`
+		ReleaseURL      string           `json:"release_url"`
+		DownloadURL     string           `json:"download_url"`
+		Body            string           `json:"body"`
+		Notes           string           `json:"notes"`
+		PublishedAt     string           `json:"published_at"`
+		Draft           bool             `json:"draft"`
+		Assets          []ghReleaseAsset `json:"assets"`
+		WindowsAssetURL string           `json:"windows_asset_url"`
+		AssetURL        string           `json:"asset_url"`
+		AssetName       string           `json:"asset_name"`
+		AssetSize       int64            `json:"asset_size"`
+		AssetSHA256     string           `json:"asset_sha256"`
+		ChecksumsURL    string           `json:"checksums_url"`
 	}
 	if uErr := json.Unmarshal(bodyBytes, &manifest); uErr != nil {
 		res := UpdateCheckResultDTO{
@@ -555,6 +587,16 @@ func (s *Server) handleCheckForUpdates(w http.ResponseWriter, r *http.Request) {
 		notes = notes[:4096] + "\n..."
 	}
 
+	assetName, assetURL, assetSize, assetSHA, checksumsURL := selectWindowsPortableUpdateAsset(
+		manifest.Assets,
+		manifest.WindowsAssetURL,
+		manifest.AssetURL,
+		manifest.AssetName,
+		manifest.AssetSize,
+		manifest.AssetSHA256,
+		manifest.ChecksumsURL,
+	)
+
 	cmp := compareSemver(curVer, latestVer)
 	hasUpdate := cmp < 0
 	status := "up_to_date"
@@ -562,6 +604,22 @@ func (s *Server) handleCheckForUpdates(w http.ResponseWriter, r *http.Request) {
 	if hasUpdate {
 		status = "update_available"
 		msg = fmt.Sprintf("发现新版本 %s（当前版本：%s）", latestVer, curVer)
+	}
+	canSelfUpdate := hasUpdate && s.cfg.SelfUpdateSupported && assetURL != ""
+
+	if hasUpdate && assetURL != "" {
+		s.storeCheckedUpdateCandidate(&cachedUpdateCandidate{
+			TargetVersion: latestVer,
+			AssetName:     assetName,
+			AssetURL:      assetURL,
+			AssetSize:     assetSize,
+			AssetSHA256:   assetSHA,
+			ChecksumsURL:  checksumsURL,
+			UseProxy:      useProxy,
+			CheckedAt:     nowSec,
+		})
+	} else {
+		s.storeCheckedUpdateCandidate(nil)
 	}
 
 	res := UpdateCheckResultDTO{
@@ -575,6 +633,12 @@ func (s *Server) handleCheckForUpdates(w http.ResponseWriter, r *http.Request) {
 		CheckedAt:      nowSec,
 		EffectiveURL:   effURL,
 		Message:        msg,
+		CanSelfUpdate:  canSelfUpdate,
+		AssetName:      assetName,
+		AssetURL:       assetURL,
+		AssetSize:      assetSize,
+		AssetSHA256:    assetSHA,
+		ChecksumsURL:   checksumsURL,
 	}
 	s.persistUpdateCheckResult(ctx, &cfg, cleanURL, useProxy, res)
 	s.RecordAuditEvent("", "settings", "update_check", effURL, time.Since(start), nil, res.Status)

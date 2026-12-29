@@ -66,9 +66,16 @@ type Config struct {
 	StreamSigner       StreamURLSigner
 	Platform           platform.Platform
 	StaticFS           fs.FS
-	OpenURLFn          func(url string) error
-	LaunchPlayerFn     func(playerExe, streamURL string) error
-	SpawnHelperFn      func(spec LoginHelperSpec) error
+	// 外部桥接与可选工具链
+	OpenURLFn           func(url string) error
+	LaunchPlayerFn      func(playerExe, streamURL string) error
+	SpawnHelperFn       func(spec LoginHelperSpec) error
+	StagingDir          string
+	WinFspOps           WinFspOps
+	SelfUpdateSupported bool
+	CheckExeWritableFn  func() error
+	ApplySelfUpdateFn   func(req SelfUpdateApplyRequest) error
+	ExtraDiagInfoFn     func() map[string]any
 	C189QREndpoints    *cloud189.QREndpoints
 	QuarkUCQREndpoints *quarkuc.QREndpoints
 	WoPanQREndpoints   *wopan.QREndpoints
@@ -128,6 +135,14 @@ type Server struct {
 	searchIdxRunning    atomic.Bool
 	searchIdxLastRun    atomic.Int64
 	searchIdxLastErr    string
+	startedAt           time.Time
+	winfspMu            sync.Mutex
+	winfspState         winfspRuntimeState
+	selfUpdateMu        sync.Mutex
+	selfUpdateState     SelfUpdateStateDTO
+	stagedUpdate        *stagedPortableUpdate
+	lastCheckedUpdate   *cachedUpdateCandidate
+	selfUpdateCancel    context.CancelFunc
 	httpSrv             *http.Server
 	ln                  net.Listener
 }
@@ -195,6 +210,7 @@ func NewServer(cfg Config) (*Server, error) {
 		partStreamKey: pk,
 		diagLogs:      newDiagLogRing(diagLogRingCapacity),
 		probeSched:    cfg.ProbeScheduler,
+		startedAt:     time.Now(),
 	}
 	wc, wcErr := newWebConsoleState(
 		wcCfg,
@@ -262,6 +278,7 @@ func (s *Server) Close(ctx context.Context) error {
 	s.stopSearchIndexer()
 	s.cancelAllDedupeScans()
 	s.cancelAllEmptyDirScans()
+	s.cancelSelfUpdateTask()
 	if s.probeSched != nil {
 		s.probeSched.Stop()
 	}
@@ -522,6 +539,12 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleDeleteMount(w, r, id)
 	case path == "/api/diagnostics/export" && r.Method == http.MethodGet:
 		s.handleExportDiagnostics(w, r)
+	case path == "/api/diagnostics/summary" && r.Method == http.MethodGet:
+		s.handleDiagnosticsSummary(w, r)
+	case path == "/api/system/winfsp/status" && r.Method == http.MethodGet:
+		s.handleGetWinFspStatus(w, r)
+	case path == "/api/system/winfsp/install" && r.Method == http.MethodPost:
+		s.handleStartWinFspInstall(w, r)
 	case path == "/api/gateway/lan" && r.Method == http.MethodGet:
 		s.handleGetGatewayLAN(w, r)
 	case path == "/api/gateway/lan" && r.Method == http.MethodPost:
@@ -746,6 +769,12 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleSaveUpdateConfig(w, r)
 	case path == "/api/settings/update/check" && r.Method == http.MethodPost:
 		s.handleCheckForUpdates(w, r)
+	case path == "/api/settings/update/status" && r.Method == http.MethodGet:
+		s.handleGetSelfUpdateStatus(w, r)
+	case path == "/api/settings/update/download" && r.Method == http.MethodPost:
+		s.handleDownloadSelfUpdate(w, r)
+	case path == "/api/settings/update/apply" && r.Method == http.MethodPost:
+		s.handleApplySelfUpdate(w, r)
 	case path == "/api/drives/connect/catalog" && r.Method == http.MethodGet:
 		s.handleDriveConnectCatalog(w, r)
 	case path == "/api/drives/connect/start" && r.Method == http.MethodPost:

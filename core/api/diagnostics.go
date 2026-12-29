@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +23,11 @@ import (
 	"github.com/lcq3327/rockpan/core/vfs"
 )
 
-const diagLogRingCapacity = 256
+const (
+	diagLogRingCapacity   = 256
+	diagSchemaVersion     = "1.1"
+	diagRedactionPolicyID = "strict-zero-credential-vault-redact"
+)
 
 // diagLogRing 维护有界内存结构化脱敏日志环形缓冲，供一键导出诊断包读取最近事件。
 type diagLogRing struct {
@@ -95,6 +100,48 @@ func (s *Server) RecordAuditEvent(accountID, driverName, op, rawPath string, dur
 	s.diagLogs.Append(buf.String())
 }
 
+// DiagnosticsSummaryDTO 描述可在界面预览与一键复制的脱敏诊断摘要。
+type DiagnosticsSummaryDTO struct {
+	GeneratedAt     string   `json:"generated_at"`
+	SchemaVersion   string   `json:"schema_version"`
+	SummaryText     string   `json:"summary_text"`
+	IncludedFiles   []string `json:"included_files"`
+	LogCount        int      `json:"log_count"`
+	AlertCount      int      `json:"alert_count"`
+	RedactionPolicy string   `json:"redaction_policy"`
+}
+
+type diagnosticsSnapshot struct {
+	GeneratedAt     string
+	SummaryText     string
+	IncludedFiles   []string
+	LogCount        int
+	AlertCount      int
+	LogLines        []string
+	ManifestDoc     map[string]any
+	PreflightDoc    map[string]any
+	MountsDoc       map[string]any
+	DriversHealth   map[string]any
+	XferDoc         map[string]any
+	PerfRuntimeDoc  map[string]any
+}
+
+func (s *Server) handleDiagnosticsSummary(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	snap := s.collectDiagnosticsSnapshot(ctx)
+	writeJSON(w, http.StatusOK, DiagnosticsSummaryDTO{
+		GeneratedAt:     snap.GeneratedAt,
+		SchemaVersion:   diagSchemaVersion,
+		SummaryText:     snap.SummaryText,
+		IncludedFiles:   snap.IncludedFiles,
+		LogCount:        snap.LogCount,
+		AlertCount:      snap.AlertCount,
+		RedactionPolicy: diagRedactionPolicyID,
+	})
+}
+
 func (s *Server) handleExportDiagnostics(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
@@ -116,8 +163,10 @@ func (s *Server) handleExportDiagnostics(w http.ResponseWriter, r *http.Request)
 	_, _ = w.Write(zipBytes)
 }
 
-func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
+func (s *Server) collectDiagnosticsSnapshot(ctx context.Context) diagnosticsSnapshot {
 	nowUTC := time.Now().UTC()
+	genAt := nowUTC.Format(time.RFC3339)
+	verInfo := version.Current()
 
 	// 1. 环境预检与本机网关状态（绝不读取 Gateway.Credentials 或 Vault 密文信封）。
 	var preflightRep platform.PreflightReport
@@ -137,7 +186,7 @@ func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
 	vaultUnlocked := s.cfg.Vault != nil && s.cfg.Vault.IsUnlocked()
 
 	preflightDoc := map[string]any{
-		"generated_at":        nowUTC.Format(time.RFC3339),
+		"generated_at":        genAt,
 		"os":                  preflightRep.OS,
 		"ready":               preflightRep.Ready,
 		"backend":             preflightRep.Backend,
@@ -157,6 +206,8 @@ func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
 	}
 	accDriverMap := make(map[string]string, len(accounts))
 	healthItems := make([]map[string]any, 0, len(accounts))
+	unhealthyLines := make([]string, 0)
+	alertCount := 0
 	for _, a := range accounts {
 		accDriverMap[a.ID] = a.Driver
 		primary := a.PrimaryDriver
@@ -167,19 +218,28 @@ func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
 		if v, ok := s.statusNotes.Load(a.ID); ok {
 			note, _ = v.(string)
 		}
+		var lastErrCode string
 		var probes []map[string]any
 		if s.cfg.Store != nil {
 			if rows, pErr := s.cfg.Store.ListRecentProbes(ctx, a.ID, 15); pErr == nil {
 				probes = make([]map[string]any, 0, len(rows))
-				for _, p := range rows {
+				for i, p := range rows {
+					redCode := vault.Redact(p.ErrCode)
+					if i == 0 && !p.OK {
+						lastErrCode = redCode
+					}
 					probes = append(probes, map[string]any{
 						"ts":         p.TS,
 						"ok":         p.OK,
 						"latency_ms": p.LatencyMs,
-						"err_code":   vault.Redact(p.ErrCode),
+						"err_code":   redCode,
 					})
 				}
 			}
+		}
+		if a.Status != "ok" && a.Status != "" {
+			alertCount++
+			unhealthyLines = append(unhealthyLines, fmt.Sprintf("  - %s (%s): status=%s err=%s", a.Driver, a.ID, a.Status, lastErrCode))
 		}
 		healthItems = append(healthItems, map[string]any{
 			"account_id":       a.ID,
@@ -196,8 +256,13 @@ func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
 			"recent_probes":    probes,
 		})
 	}
+	for _, it := range preflightRep.Items {
+		if it.Status == platform.StatusErr {
+			alertCount++
+		}
+	}
 	driversHealthDoc := map[string]any{
-		"generated_at": nowUTC.Format(time.RFC3339),
+		"generated_at": genAt,
 		"accounts":     healthItems,
 	}
 
@@ -249,7 +314,7 @@ func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
 		})
 	}
 	mountsDoc := map[string]any{
-		"generated_at":     nowUTC.Format(time.RFC3339),
+		"generated_at":     genAt,
 		"mounts":           mountItems,
 		"profiles_catalog": vfs.AllProfiles(),
 	}
@@ -292,12 +357,74 @@ func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
 		}
 	}
 	xferDoc := map[string]any{
-		"generated_at": nowUTC.Format(time.RFC3339),
+		"generated_at": genAt,
 		"tasks":        taskItems,
 		"backup_jobs":  backupItems,
 	}
 
-	// 5. 最近结构化日志（全部逐行强制经过 vault.Redact 清洗兜底）。
+	// 5. 运行态性能、代理策略（仅方案与开关，零凭据）、更新状态与 WinFsp 摘要。
+	var memStats runtime.MemStats
+	runtime.ReadMemStats(&memStats)
+	uptimeSec := int64(0)
+	if !s.startedAt.IsZero() {
+		uptimeSec = int64(time.Since(s.startedAt).Seconds())
+		if uptimeSec < 0 {
+			uptimeSec = 0
+		}
+	}
+	perfResp := s.buildPerfTuningResponse(s.loadPerfTuningConfig(ctx))
+
+	globalProxyEnabled := false
+	globalProxyScheme := ""
+	if env, pErr := s.loadProxyEnvelope(ctx); pErr == nil {
+		globalProxyEnabled = env.Enabled
+		if env.Enabled {
+			globalProxyScheme = strings.ToLower(strings.TrimSpace(env.Type))
+		}
+	}
+	updCfg := s.loadUpdateCheckConfig(ctx)
+	winfspSnap := s.winfspStatusSnapshot(ctx)
+
+	shellInfo := map[string]any{}
+	if s.cfg.ExtraDiagInfoFn != nil {
+		for k, v := range s.cfg.ExtraDiagInfoFn() {
+			if str, ok := v.(string); ok {
+				shellInfo[k] = vault.Redact(str)
+			} else {
+				shellInfo[k] = v
+			}
+		}
+	}
+
+	perfRuntimeDoc := map[string]any{
+		"generated_at": genAt,
+		"runtime": map[string]any{
+			"goroutines":       runtime.NumGoroutine(),
+			"heap_alloc_bytes": memStats.HeapAlloc,
+			"heap_sys_bytes":   memStats.HeapSys,
+			"num_gc":           memStats.NumGC,
+			"uptime_sec":       uptimeSec,
+		},
+		"perf_tuning": perfResp,
+		"network": map[string]any{
+			"global_proxy_enabled": globalProxyEnabled,
+			"global_proxy_scheme":  globalProxyScheme,
+		},
+		"external": map[string]any{
+			"ffmpeg_detected": strings.TrimSpace(s.currentFFmpegPath()) != "",
+		},
+		"update": map[string]any{
+			"last_status":              updCfg.LastStatus,
+			"last_latest_version":      updCfg.LastLatestVersion,
+			"use_proxy":                updCfg.UseProxy,
+			"custom_source_configured": strings.TrimSpace(updCfg.ReleaseAPIURL) != "",
+			"self_update_supported":    s.cfg.SelfUpdateSupported,
+		},
+		"winfsp":        winfspSnap,
+		"desktop_shell": shellInfo,
+	}
+
+	// 6. 最近结构化日志（全部逐行强制经过 vault.Redact 清洗兜底）。
 	var logLines []string
 	if s.diagLogs != nil {
 		logLines = append(logLines, s.diagLogs.Snapshot()...)
@@ -311,17 +438,56 @@ func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
 		}
 	}
 
+	recentErrors := make([]string, 0, 10)
+	for i := len(logLines) - 1; i >= 0 && len(recentErrors) < 10; i-- {
+		line := logLines[i]
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, `"level":"error"`) || strings.Contains(lower, "level=error") {
+			recentErrors = append(recentErrors, line)
+		}
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "RockPan 脱敏诊断摘要 (schema %s)\n", diagSchemaVersion)
+	fmt.Fprintf(&sb, "时间: %s\n", genAt)
+	fmt.Fprintf(&sb, "版本: %s (%s) | Go: %s | 平台: %s/%s | 运行时长: %ds\n",
+		verInfo.Version, verInfo.Commit, verInfo.GoVersion, verInfo.OS, verInfo.Arch, uptimeSec)
+	fmt.Fprintf(&sb, "挂载状态: ready=%v | backend=%s | winfsp_installed=%v | winfsp_compiled=%v | 活动盘符=%d\n",
+		preflightRep.Ready, preflightRep.Backend, preflightRep.WinFspInstalled, preflightRep.WinFspCompiled, len(activeMounts))
+	fmt.Fprintf(&sb, "账号与告警: 网盘数=%d | 告警项=%d | 保险箱已解锁=%v\n",
+		len(accounts), alertCount, vaultUnlocked)
+	if len(unhealthyLines) > 0 {
+		sb.WriteString("异常账号:\n")
+		for _, l := range unhealthyLines {
+			sb.WriteString(l + "\n")
+		}
+	}
+	fmt.Fprintf(&sb, "性能缓存: VFS=%.1f%% (%d/%d B) | HLS=%.1f%% (%d/%d B) | 观影活跃=%v | 预设=%s\n",
+		perfResp.ReadCacheStats.HitRate*100, perfResp.ReadCacheStats.UsedBytes, perfResp.ReadCacheStats.MaxBytes,
+		perfResp.HLSCacheStats.HitRate*100, perfResp.HLSCacheStats.UsedBytes, perfResp.HLSCacheStats.MaxBytes,
+		perfResp.MediaStreamActive, perfResp.MediaBufferProfile)
+	fmt.Fprintf(&sb, "网络与组件: 全局代理=%v (%s) | FFmpeg已探测=%v | 自更新支持=%v | 日志条数=%d\n",
+		globalProxyEnabled, globalProxyScheme, strings.TrimSpace(s.currentFFmpegPath()) != "", s.cfg.SelfUpdateSupported, len(logLines))
+	if len(recentErrors) > 0 {
+		sb.WriteString("最近错误事件（最多 10 条）:\n")
+		for _, e := range recentErrors {
+			sb.WriteString("  " + e + "\n")
+		}
+	}
+	summaryText := vault.Redact(strings.TrimSpace(sb.String()))
+
 	includedFiles := []string{
+		"summary.txt",
 		"manifest.json",
 		"preflight.json",
 		"mounts.json",
 		"drivers_health.json",
 		"xfer_summary.json",
+		"perf_runtime.json",
 		"recent_logs.jsonl",
 	}
-	verInfo := version.Current()
 	manifestDoc := map[string]any{
-		"schema_version":   "1.0",
+		"schema_version":   diagSchemaVersion,
 		"app":              "RockPan",
 		"app_version":      verInfo.Version,
 		"git_commit":       verInfo.Commit,
@@ -329,24 +495,50 @@ func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
 		"go_version":       verInfo.GoVersion,
 		"os":               verInfo.OS,
 		"arch":             verInfo.Arch,
-		"generated_at":     nowUTC.Format(time.RFC3339),
-		"redaction_policy": "strict-zero-credential-vault-redact",
+		"generated_at":     genAt,
+		"redaction_policy": diagRedactionPolicyID,
 		"excluded_tables":  []string{"credential", "vault_meta", "pref(crypt)"},
 		"included_files":   includedFiles,
 	}
 
+	return diagnosticsSnapshot{
+		GeneratedAt:    genAt,
+		SummaryText:    summaryText,
+		IncludedFiles:  includedFiles,
+		LogCount:       len(logLines),
+		AlertCount:     alertCount,
+		LogLines:       logLines,
+		ManifestDoc:    manifestDoc,
+		PreflightDoc:   preflightDoc,
+		MountsDoc:      mountsDoc,
+		DriversHealth:  driversHealthDoc,
+		XferDoc:        xferDoc,
+		PerfRuntimeDoc: perfRuntimeDoc,
+	}
+}
+
+func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
+	nowUTC := time.Now().UTC()
+	snap := s.collectDiagnosticsSnapshot(ctx)
+
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
+
+	if err := writeZipTextEntry(zw, "summary.txt", nowUTC, snap.SummaryText+"\n"); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
 
 	jsonEntries := []struct {
 		name string
 		data any
 	}{
-		{"manifest.json", manifestDoc},
-		{"preflight.json", preflightDoc},
-		{"mounts.json", mountsDoc},
-		{"drivers_health.json", driversHealthDoc},
-		{"xfer_summary.json", xferDoc},
+		{"manifest.json", snap.ManifestDoc},
+		{"preflight.json", snap.PreflightDoc},
+		{"mounts.json", snap.MountsDoc},
+		{"drivers_health.json", snap.DriversHealth},
+		{"xfer_summary.json", snap.XferDoc},
+		{"perf_runtime.json", snap.PerfRuntimeDoc},
 	}
 	for _, item := range jsonEntries {
 		rawJSON, err := json.MarshalIndent(item.data, "", "  ")
@@ -363,8 +555,8 @@ func (s *Server) buildDiagnosticsZip(ctx context.Context) ([]byte, error) {
 	}
 
 	logsPayload := ""
-	if len(logLines) > 0 {
-		logsPayload = strings.Join(logLines, "\n") + "\n"
+	if len(snap.LogLines) > 0 {
+		logsPayload = strings.Join(snap.LogLines, "\n") + "\n"
 	}
 	if err := writeZipTextEntry(zw, "recent_logs.jsonl", nowUTC, vault.Redact(logsPayload)); err != nil {
 		_ = zw.Close()

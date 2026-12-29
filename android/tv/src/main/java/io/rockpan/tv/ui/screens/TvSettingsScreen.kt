@@ -57,7 +57,7 @@ fun TvSettingsScreen(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "2.14.2" }
+        }.getOrNull().orEmpty().ifBlank { "2.15.0" }
     }
 
     var drives by remember { mutableStateOf<List<DriveEntityDto>>(emptyList()) }

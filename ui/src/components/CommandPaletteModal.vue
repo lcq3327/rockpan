@@ -79,6 +79,7 @@ const emit = defineEmits<{
   close: []
   selectDrive: [driveId: string]
   selectNav: [key: NavKey]
+  openSettingsGroup: [group: 'general' | 'diagnostics']
   openQuickAccess: [item: QuickAccessItemDTO]
   mountAllDrives: []
   unmountAllDrives: []
@@ -383,6 +384,34 @@ const catalog = computed<CommandEntry[]>(() => {
     keywords: ['缓存', '清理', '释放', '内存', '视频', 'cache', 'clear'],
     run: () => {
       emit('clearPerfCache')
+      emit('close')
+    }
+  })
+
+  items.push({
+    id: 'action:check-update',
+    group: 'actions',
+    title: '检查客户端更新 / 应用内升级',
+    subtitle: '前往外观与通用设置查看版本更新并执行便携版安全升级',
+    badge: '更新',
+    iconKind: 'settings',
+    keywords: ['更新', '升级', '版本', 'update', 'upgrade', 'release'],
+    run: () => {
+      emit('openSettingsGroup', 'general')
+      emit('close')
+    }
+  })
+
+  items.push({
+    id: 'action:diagnostics-winfsp',
+    group: 'actions',
+    title: '系统体检、WinFsp 向导与脱敏诊断',
+    subtitle: '打开挂载驱动安装向导、预览脱敏摘要或导出诊断包',
+    badge: '诊断',
+    iconKind: 'settings',
+    keywords: ['体检', '诊断', 'winfsp', '驱动', '摘要', 'diagnostics', 'wizard'],
+    run: () => {
+      emit('openSettingsGroup', 'diagnostics')
       emit('close')
     }
   })

@@ -1,6 +1,6 @@
 // 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
 
-export const APP_RELEASE_VERSION = 'v2.14.2'
+export const APP_RELEASE_VERSION = 'v2.15.0'
 
 export interface PreflightItem {
   key: string
@@ -2048,6 +2048,58 @@ export const api = {
     })
   },
 
+  async getSelfUpdateStatus(): Promise<{
+    self_update_supported: boolean
+    update_task: SelfUpdateStateDTO
+    staged_update?: StagedUpdateDTO | null
+  }> {
+    return requestJSON('/api/settings/update/status')
+  },
+
+  async downloadSelfUpdate(payload?: {
+    target_version?: string
+    asset_name?: string
+    asset_url?: string
+    asset_sha256?: string
+    checksums_url?: string
+    use_proxy?: boolean
+  }): Promise<SelfUpdateStateDTO> {
+    return requestJSON<SelfUpdateStateDTO>('/api/settings/update/download', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {})
+    })
+  },
+
+  async applySelfUpdate(): Promise<{
+    ok: boolean
+    status: string
+    target_version: string
+    message: string
+  }> {
+    return requestJSON('/api/settings/update/apply', {
+      method: 'POST',
+      body: '{}'
+    })
+  },
+
+  async getWinFspStatus(): Promise<WinFspWizardStatusDTO> {
+    return requestJSON<WinFspWizardStatusDTO>('/api/system/winfsp/status')
+  },
+
+  async startWinFspInstall(payload: {
+    method: 'auto' | 'winget' | 'msi' | 'open_release'
+    use_proxy?: boolean
+  }): Promise<WinFspInstallResponseDTO> {
+    return requestJSON<WinFspInstallResponseDTO>('/api/system/winfsp/install', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    })
+  },
+
+  async getDiagnosticsSummary(): Promise<DiagnosticsSummaryDTO> {
+    return requestJSON<DiagnosticsSummaryDTO>('/api/diagnostics/summary')
+  },
+
   async listDriveSubtitles(
     driveId: string,
     path: string
@@ -2508,6 +2560,63 @@ export interface DriveStreamURLResponse {
   inline_supported: boolean
 }
 
+export interface StagedUpdateDTO {
+  target_version: string
+  asset_name: string
+  zip_sha256: string
+  exe_sha256: string
+  staged_at: number
+  verified: boolean
+  checksum_source: 'release_sha256sums' | 'manifest_sha256' | 'bundle_sha256sums' | string
+}
+
+export interface SelfUpdateStateDTO {
+  status: 'idle' | 'downloading' | 'verifying' | 'ready' | 'applying' | 'error'
+  target_version?: string
+  asset_name?: string
+  downloaded_bytes: number
+  total_bytes: number
+  verified_sha256?: string
+  message?: string
+  error?: string
+  updated_at?: number
+}
+
+export interface WinFspWizardStatusDTO {
+  os: string
+  arch: string
+  supported: boolean
+  installed: boolean
+  dll_present: boolean
+  compiled_in: boolean
+  winget_available: boolean
+  release_page_url: string
+  winget_command: string
+  recommended_method: 'already_ready' | 'winget' | 'msi' | 'manual'
+  installer_state: 'idle' | 'running' | 'launched' | 'installed' | 'error'
+  method?: string
+  msi_name?: string
+  msi_version?: string
+  message?: string
+  last_error?: string
+  updated_at?: number
+}
+
+export interface WinFspInstallResponseDTO {
+  ok: boolean
+  status: WinFspWizardStatusDTO
+}
+
+export interface DiagnosticsSummaryDTO {
+  generated_at: string
+  schema_version: string
+  summary_text: string
+  included_files: string[]
+  log_count: number
+  alert_count: number
+  redaction_policy: string
+}
+
 export interface UpdateSettingsDTO {
   current_version: string
   git_commit: string
@@ -2519,6 +2628,9 @@ export interface UpdateSettingsDTO {
   last_latest_version?: string
   last_release_url?: string
   last_message?: string
+  self_update_supported?: boolean
+  staged_update?: StagedUpdateDTO | null
+  update_task?: SelfUpdateStateDTO | null
 }
 
 export interface UpdateCheckResultDTO {
@@ -2532,6 +2644,12 @@ export interface UpdateCheckResultDTO {
   checked_at: number
   effective_url: string
   message: string
+  can_self_update?: boolean
+  asset_name?: string
+  asset_url?: string
+  asset_size?: number
+  asset_sha256?: string
+  checksums_url?: string
 }
 
 export type SearchScope = 'dir' | 'drive' | 'all'

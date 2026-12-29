@@ -122,8 +122,20 @@ func main() {
 	}
 }
 
+func defaultDesktopDataDir() string {
+	if appData := os.Getenv("LOCALAPPDATA"); appData != "" {
+		return filepath.Join(appData, "RockPan")
+	}
+	return filepath.Join(os.TempDir(), "rockpan-desktop")
+}
+
 func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths []string) error {
 	registerSlice1Adapters()
+	if !smokeTest {
+		if exePath, exeErr := os.Executable(); exeErr == nil {
+			cleanupPreviousExeBackup(exePath)
+		}
+	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
 	}
@@ -274,17 +286,43 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths 
 		}
 	}
 
+	defaultData := defaultDesktopDataDir()
 	apiSrv, err = api.NewServer(api.Config{
-		ListenAddr:   "127.0.0.1:0",
-		Store:        st,
-		Vault:        v,
-		DriverMgr:    drvMgr,
-		VFS:          vfsInst,
-		Xfer:         xferEng,
-		Gateway:      gwSrv,
-		StreamSigner: gwSrv,
-		Platform:     plat,
-		StaticFS:     distFS,
+		ListenAddr:          "127.0.0.1:0",
+		Store:               st,
+		Vault:               v,
+		DriverMgr:           drvMgr,
+		VFS:                 vfsInst,
+		Xfer:                xferEng,
+		Gateway:             gwSrv,
+		StreamSigner:        gwSrv,
+		Platform:            plat,
+		StaticFS:            distFS,
+		StagingDir:          stageDir,
+		SelfUpdateSupported: desktopSelfUpdateSupported(),
+		CheckExeWritableFn:  checkCurrentExeDirWritable,
+		ApplySelfUpdateFn: func(req api.SelfUpdateApplyRequest) error {
+			return applyDesktopSelfUpdate(dataDir, defaultData, req)
+		},
+		ExtraDiagInfoFn: func() map[string]any {
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			defer cancel()
+			minToTray := true
+			if raw, pErr := st.GetPref(ctx, "desktop_minimize_to_tray"); pErr == nil && strings.TrimSpace(raw) == "false" {
+				minToTray = false
+			}
+			alwaysOnTop := false
+			if raw, pErr := st.GetPref(ctx, "desktop_always_on_top"); pErr == nil && strings.TrimSpace(raw) == "true" {
+				alwaysOnTop = true
+			}
+			return map[string]any{
+				"autostart":             isAutoStartEnabled(),
+				"explorer_context_menu": isExplorerContextMenuEnabled(),
+				"minimize_to_tray":      minToTray,
+				"always_on_top":         alwaysOnTop,
+				"webview2_isolated":     true,
+			}
+		},
 		OnVaultUnlocked: func(_ context.Context) {
 			startUnlockedRuntime()
 		},

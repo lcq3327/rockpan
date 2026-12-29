@@ -26,6 +26,8 @@ import {
   type PerfTuningUpdatePayload,
   type PreflightResponse,
   type ProbesSummaryResponse,
+  type SelfUpdateStateDTO,
+  type StagedUpdateDTO,
   type UpdateCheckResultDTO,
   type UpdateSettingsDTO,
   type VaultStatusResponse
@@ -208,6 +210,99 @@ const updateSavingConfig = ref(false)
 const showUpdateConfig = ref(false)
 const draftReleaseURL = ref('')
 const draftUseProxy = ref(false)
+const stagedUpdate = ref<StagedUpdateDTO | null>(null)
+const selfUpdateTask = ref<SelfUpdateStateDTO | null>(null)
+const selfUpdateStarting = ref(false)
+const selfUpdateApplying = ref(false)
+let selfUpdatePollTimer: number | null = null
+
+const canTriggerSelfUpdate = computed(() => {
+  if (!updateInfo.value?.self_update_supported) return false
+  if (stagedUpdate.value?.verified) return true
+  return Boolean(updateResult.value?.can_self_update && updateResult.value?.asset_url)
+})
+
+const selfUpdateProgressPercent = computed(() => {
+  const t = selfUpdateTask.value
+  if (!t || !t.total_bytes || t.total_bytes <= 0) return 0
+  return Math.min(100, Math.round((t.downloaded_bytes / t.total_bytes) * 100))
+})
+
+function stopSelfUpdatePoll() {
+  if (selfUpdatePollTimer !== null) {
+    window.clearInterval(selfUpdatePollTimer)
+    selfUpdatePollTimer = null
+  }
+}
+
+async function pollSelfUpdateStatusOnce() {
+  try {
+    const res = await api.getSelfUpdateStatus()
+    selfUpdateTask.value = res.update_task
+    stagedUpdate.value = res.staged_update ?? null
+    const st = res.update_task?.status
+    if (st === 'ready') {
+      stopSelfUpdatePoll()
+      emit('notify', 'success', res.update_task?.message || '更新包已校验完成，可点击「立即重启并应用更新」')
+    } else if (st === 'error') {
+      stopSelfUpdatePoll()
+      emit('notify', 'error', res.update_task?.error || res.update_task?.message || '下载或校验更新包失败')
+    } else if (st === 'idle') {
+      stopSelfUpdatePoll()
+    }
+  } catch {
+    // 忽略瞬时轮询错误，下一周期重试
+  }
+}
+
+function startSelfUpdatePoll() {
+  stopSelfUpdatePoll()
+  selfUpdatePollTimer = window.setInterval(() => {
+    void pollSelfUpdateStatusOnce()
+  }, 600)
+}
+
+async function handleDownloadSelfUpdate() {
+  if (selfUpdateStarting.value) return
+  selfUpdateStarting.value = true
+  try {
+    const task = await api.downloadSelfUpdate({
+      target_version: updateResult.value?.latest_version,
+      asset_name: updateResult.value?.asset_name,
+      asset_url: updateResult.value?.asset_url,
+      asset_sha256: updateResult.value?.asset_sha256,
+      checksums_url: updateResult.value?.checksums_url,
+      use_proxy: draftUseProxy.value
+    })
+    selfUpdateTask.value = task
+    stagedUpdate.value = null
+    startSelfUpdatePoll()
+    emit('notify', 'info', task.message || '已开始下载更新包并自动校验 SHA-256')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '启动更新下载失败')
+  } finally {
+    selfUpdateStarting.value = false
+  }
+}
+
+async function handleApplySelfUpdate() {
+  if (selfUpdateApplying.value) return
+  selfUpdateApplying.value = true
+  try {
+    const res = await api.applySelfUpdate()
+    selfUpdateTask.value = {
+      status: 'applying',
+      target_version: res.target_version,
+      downloaded_bytes: selfUpdateTask.value?.downloaded_bytes ?? 0,
+      total_bytes: selfUpdateTask.value?.total_bytes ?? 0,
+      message: res.message
+    }
+    emit('notify', 'success', res.message || '即将退出并替换新版本重启')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '应用更新失败')
+    selfUpdateApplying.value = false
+  }
+}
 
 watch(
   [() => lanPanelRef.value, pendingPairURI],
@@ -277,6 +372,11 @@ async function loadUpdateSettings() {
     updateInfo.value = info
     draftReleaseURL.value = info.release_api_url || ''
     draftUseProxy.value = Boolean(info.use_proxy)
+    stagedUpdate.value = info.staged_update ?? null
+    selfUpdateTask.value = info.update_task ?? null
+    if (info.update_task?.status === 'downloading' || info.update_task?.status === 'verifying') {
+      startSelfUpdatePoll()
+    }
   } catch {
     // 非阻断，界面仍可手动点击检查
   } finally {
@@ -494,6 +594,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  stopSelfUpdatePoll()
   window.removeEventListener('rockpan:back', handleSettingsAndroidBack)
 })
 </script>
@@ -1003,21 +1104,77 @@ onUnmounted(() => {
             >
               <div class="rp-update-banner__head">
                 <strong>{{ updateStatusHeadline }}</strong>
-                <a
-                  v-if="effectiveReleaseURL"
-                  :href="effectiveReleaseURL"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="rp-btn rp-btn--secondary rp-btn--sm"
-                >
-                  <ExternalLink :size="14" :stroke-width="1.6" />
-                  <span>打开发布页</span>
-                </a>
+                <div class="rp-update-actions">
+                  <button
+                    v-if="canTriggerSelfUpdate && selfUpdateTask?.status !== 'ready' && selfUpdateTask?.status !== 'applying'"
+                    type="button"
+                    class="rp-btn rp-btn--primary rp-btn--sm"
+                    :disabled="selfUpdateStarting || selfUpdateTask?.status === 'downloading' || selfUpdateTask?.status === 'verifying'"
+                    @click="handleDownloadSelfUpdate"
+                  >
+                    {{
+                      selfUpdateTask?.status === 'downloading' || selfUpdateTask?.status === 'verifying'
+                        ? '准备更新中…'
+                        : '下载并校验更新包'
+                    }}
+                  </button>
+                  <button
+                    v-if="stagedUpdate?.verified"
+                    type="button"
+                    class="rp-btn rp-btn--primary rp-btn--sm"
+                    :disabled="selfUpdateApplying || selfUpdateTask?.status === 'applying'"
+                    @click="handleApplySelfUpdate"
+                  >
+                    {{ selfUpdateTask?.status === 'applying' ? '正在重启升级…' : '立即重启并应用更新' }}
+                  </button>
+                  <a
+                    v-if="effectiveReleaseURL"
+                    :href="effectiveReleaseURL"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="rp-btn rp-btn--secondary rp-btn--sm"
+                  >
+                    <ExternalLink :size="14" :stroke-width="1.6" />
+                    <span>打开发布页</span>
+                  </a>
+                </div>
               </div>
               <p class="rp-update-banner__msg">{{ updateResult.message }}</p>
               <p v-if="updateResult.release_notes" class="rp-update-banner__notes">
                 {{ updateResult.release_notes }}
               </p>
+
+              <div
+                v-if="selfUpdateTask && selfUpdateTask.status !== 'idle'"
+                class="rp-update-self"
+                :role="selfUpdateTask.status === 'error' ? 'alert' : 'status'"
+              >
+                <div class="rp-update-self__row">
+                  <span class="rp-update-self__status">{{ selfUpdateTask.message || selfUpdateTask.error }}</span>
+                  <span
+                    v-if="selfUpdateTask.status === 'downloading' && selfUpdateTask.downloaded_bytes > 0"
+                    class="rp-tabular rp-update-self__bytes"
+                  >
+                    {{ formatByteSize(selfUpdateTask.downloaded_bytes) }}
+                    <template v-if="selfUpdateTask.total_bytes > 0">
+                      / {{ formatByteSize(selfUpdateTask.total_bytes) }} ({{ selfUpdateProgressPercent }}%)
+                    </template>
+                  </span>
+                </div>
+                <div
+                  v-if="selfUpdateTask.status === 'downloading' || selfUpdateTask.status === 'verifying'"
+                  class="rp-update-progress"
+                  aria-hidden="true"
+                >
+                  <div
+                    class="rp-update-progress__fill"
+                    :style="{ width: selfUpdateTask.status === 'verifying' ? '100%' : `${Math.max(6, selfUpdateProgressPercent)}%` }"
+                  />
+                </div>
+                <p v-if="stagedUpdate?.verified" class="rp-update-self__note rp-tabular">
+                  SHA-256 已校验（{{ stagedUpdate.exe_sha256.slice(0, 12) }}…）；重启时将自动卸载已挂载盘符、替换可执行文件并重新启动，异常时自动回滚旧版。
+                </p>
+              </div>
             </div>
 
             <div v-if="showUpdateConfig" class="rp-update-config">
@@ -1585,6 +1742,50 @@ onUnmounted(() => {
   font-size: var(--text-caption);
   color: var(--color-label-secondary);
   white-space: pre-line;
+}
+
+.rp-update-self {
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-separator);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rp-update-self__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  font-size: var(--text-caption);
+  color: var(--color-label-primary);
+}
+
+.rp-update-self__bytes {
+  color: var(--color-label-secondary);
+}
+
+.rp-update-self__note {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-update-progress {
+  width: 100%;
+  height: 0.375rem;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-fill-tertiary);
+  overflow: hidden;
+}
+
+.rp-update-progress__fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  transition: width var(--dur-fast) var(--ease-sheet);
 }
 
 .rp-update-config {

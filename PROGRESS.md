@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：百度网盘连接重置容错修复 `v2.14.2`（基于 `D-05`）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.14.2` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-05` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-03`（基线 `v2.14.2`）
-- 待开发卡片：桌面端路线图 `D-06`（见 `docs/desktop-optimization-plan.md`）
+- 阶段：桌面端分发、自更新与诊断体验 `D-06` / `v2.15.0`（桌面路线图 `D-01`～`D-06` 全部收官）
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.15.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-06` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-03`（基线 `v2.15.0`）
+- 待开发卡片：无（桌面端路线图已收官）
 - 进行中：无
 - 阻塞：无
 
@@ -195,5 +195,10 @@
 
 ## v2.14.2 修复百度网盘配额探测连接重置阻断目录读取与报错重复 ✅ 2026-12-29
 - 已完成：`core/driver/transport.go` 为直连及 HTTP/HTTPS 代理配置 `TCP KeepAlive=30s`、`MaxIdleConnsPerHost=16`、`IdleConnTimeout=30s`，并为只读幂等请求（`GET`/`HEAD`/`OPTIONS`）新增连接重置/EOF 自动新建连接重试（`clone.Close=true`，最多 2 次指数退避，非幂等/取消绝不重试）；`core/driver/baidu/web_driver.go` 在 `Init` 中放行启动期 `/api/quota` 的瞬态网络/限流错误（仍严格返回 `ErrNeedRelogin`）并补充中文连接中断提示；`core/errs/errs.go` 在 `Message` 包含或等于 `Cause` 时去重；补齐三处单测并全端升版 `v2.14.2`（`versionCode = 2142`）
-- 未完成：待本轮校验、推送并确认远端 CI 6/6 与 `v2.14.2` Release 上线；后续推进 `D-06`
+- 未完成：远端 CI `#53` 已 6/6 全绿并发布 GitHub Release `v2.14.2`（10 项资产）
 - 坑：Windows 上 VPN/TUN 或 CDN 边缘丢包常报 `wsarecv: An existing connection was forcibly closed by the remote host`，不匹配 POSIX `syscall.ECONNRESET` 常量，必须辅以小写错误文本匹配并强制 `clone.Close = true` 换新连接
+
+## D-06 WinFsp 一键安装向导、便携版应用内自更新与诊断包 v1.1（v2.15.0） ✅ 2026-12-29
+- 已完成：`core/api/winfsp_{wizard_handlers,install_windows,install_other}.go` 提供环境检测、WinGet 可见窗口启动、官方 MSI 安全下载（限 GitHub 域名/原子落盘）与打开官网兜底；`core/api/{update_check_handlers,update_self_update}.go` 与 `cmd/rockpan/self_update*.go` 实现便携版 `.zip` 下载、双重 SHA-256 校验、防 Zip-Slip、不可写目录预检、PowerShell UTF-8 BOM 退出替换与失败自动回滚；`core/api/diagnostics.go` 升级至 `schema 1.1` 新增 `perf_runtime.json`/`summary.txt` 与 `/api/diagnostics/summary`；前端落地 `WinFspWizardSheet.vue`、`SettingsDiagnosticsPanel.vue`、`WorkspaceDialogs.vue`、`SettingsView.vue`、`CommandPaletteModal.vue` 及 `a11y-check.mjs` mock，并全端升版 `v2.15.0`（`versionCode = 2150`）
+- 未完成：待本轮校验、推送并确认远端 CI 6/6 全绿与 `v2.15.0` Release 上线
+- 坑：① `core/api/open_browser_windows.go` 已声明 `procShellExecW` 与 `swShowNormalArg`，新增同包 `*_windows.go` 须直接复用避免重复声明；② Windows PowerShell 5.1 解析含中文用户名路径的 `.ps1` 脚本须前置 UTF-8 BOM（`0xEF 0xBB 0xBF`）；③ `cmd/rockpan/main.go` 跨平台代码不能直接引用 `tray_windows.go` 中的 `prefKey*` 常量

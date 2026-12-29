@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   Activity,
   Bell,
@@ -8,12 +8,14 @@ import {
   ExternalLink,
   FileArchive,
   FolderOpen,
+  HardDrive,
   RefreshCw,
   Smartphone
 } from 'lucide-vue-next'
 import {
   APP_RELEASE_VERSION,
   api,
+  type DiagnosticsSummaryDTO,
   type PreflightItem,
   type PreflightResponse,
   type ProbesSummaryResponse,
@@ -21,6 +23,8 @@ import {
 } from '../../api/client'
 import RpInsetList from '../RpInsetList.vue'
 import RpRow from '../RpRow.vue'
+
+const WinFspWizardSheet = defineAsyncComponent(() => import('./WinFspWizardSheet.vue'))
 
 const props = defineProps<{
   preflight?: PreflightResponse | null
@@ -61,6 +65,47 @@ const localProbeSummary = ref<ProbesSummaryResponse | null>(null)
 const effectiveProbeSummary = computed(() => props.probeSummary ?? localProbeSummary.value)
 const diagExportBusy = ref(false)
 const localProbeBusy = ref(false)
+const winfspWizardOpen = ref(false)
+const diagSummaryOpen = ref(false)
+const diagSummaryLoading = ref(false)
+const diagSummary = ref<DiagnosticsSummaryDTO | null>(null)
+const diagSummaryCopied = ref(false)
+
+async function loadDiagSummary() {
+  diagSummaryLoading.value = true
+  try {
+    diagSummary.value = await api.getDiagnosticsSummary()
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '加载脱敏诊断摘要失败')
+  } finally {
+    diagSummaryLoading.value = false
+  }
+}
+
+async function toggleDiagSummary() {
+  diagSummaryOpen.value = !diagSummaryOpen.value
+  if (diagSummaryOpen.value && !diagSummary.value) {
+    await loadDiagSummary()
+  }
+}
+
+async function copyDiagSummary() {
+  if (!diagSummary.value) {
+    await loadDiagSummary()
+  }
+  const text = diagSummary.value?.summary_text
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    diagSummaryCopied.value = true
+    emit('notify', 'success', '脱敏诊断摘要已复制到剪贴板，可直接粘贴反馈')
+    setTimeout(() => {
+      diagSummaryCopied.value = false
+    }, 2000)
+  } catch {
+    emit('notify', 'warn', '当前剪贴板受限，请展开摘要预览后手动复制')
+  }
+}
 
 const fixableScript = computed(() => {
   const rep = effectivePreflight.value
@@ -264,6 +309,32 @@ onBeforeUnmount(() => {
         <span>{{ probeRunning || localProbeBusy ? '巡检中…' : '一键巡检探针' }}</span>
       </button>
       <button
+        v-if="effectivePreflight?.os === 'windows'"
+        type="button"
+        class="rp-btn rp-btn--secondary"
+        @click="winfspWizardOpen = true"
+      >
+        <HardDrive :size="15" :stroke-width="1.5" />
+        <span>{{ effectivePreflight.winfsp_installed ? 'WinFsp 状态向导' : 'WinFsp 安装向导' }}</span>
+      </button>
+      <button
+        type="button"
+        class="rp-btn rp-btn--secondary"
+        @click="copyDiagSummary"
+      >
+        <Check v-if="diagSummaryCopied" :size="15" :stroke-width="1.5" />
+        <Copy v-else :size="15" :stroke-width="1.5" />
+        <span>{{ diagSummaryCopied ? '已复制摘要' : '复制脱敏摘要' }}</span>
+      </button>
+      <button
+        type="button"
+        class="rp-btn rp-btn--secondary"
+        :aria-expanded="diagSummaryOpen"
+        @click="toggleDiagSummary"
+      >
+        <span>{{ diagSummaryOpen ? '收起摘要' : '预览摘要' }}</span>
+      </button>
+      <button
         type="button"
         class="rp-btn rp-btn--primary"
         :disabled="diagExportBusy"
@@ -272,6 +343,36 @@ onBeforeUnmount(() => {
         <FileArchive :size="15" :stroke-width="1.5" />
         <span>{{ diagExportBusy ? '正在打包…' : '导出脱敏诊断包 (.zip)' }}</span>
       </button>
+    </div>
+
+    <div v-if="diagSummaryOpen" class="rp-diag-summary">
+      <div class="rp-diag-summary__head">
+        <strong>脱敏诊断摘要预览</strong>
+        <button
+          type="button"
+          class="rp-btn rp-btn--ghost rp-btn--sm"
+          :disabled="diagSummaryLoading"
+          @click="loadDiagSummary"
+        >
+          <RefreshCw :size="14" :stroke-width="1.5" />
+          <span>{{ diagSummaryLoading ? '刷新中…' : '刷新' }}</span>
+        </button>
+      </div>
+      <div v-if="diagSummaryLoading && !diagSummary" class="rp-diag-summary__muted">
+        正在汇总运行态与脱敏日志…
+      </div>
+      <template v-else-if="diagSummary">
+        <div class="rp-diag-summary__files">
+          <span
+            v-for="fname in diagSummary.included_files"
+            :key="fname"
+            class="rp-badge rp-badge--neutral rp-tabular"
+          >
+            {{ fname }}
+          </span>
+        </div>
+        <pre class="rp-diag-summary__pre rp-tabular">{{ diagSummary.summary_text }}</pre>
+      </template>
     </div>
 
     <RpRow
@@ -337,7 +438,19 @@ onBeforeUnmount(() => {
       >
         <template #trailing>
           <button
-            v-if="(item.status === 'error' || item.status === 'warn') && item.fix_powershell"
+            v-if="
+              effectivePreflight?.os === 'windows' &&
+              (item.key === 'winfsp_optional' || item.key === 'winfsp_runtime') &&
+              !effectivePreflight.winfsp_installed
+            "
+            type="button"
+            class="rp-btn rp-btn--secondary rp-btn--sm"
+            @click="winfspWizardOpen = true"
+          >
+            <span>打开安装向导</span>
+          </button>
+          <button
+            v-else-if="(item.status === 'error' || item.status === 'warn') && item.fix_powershell"
             type="button"
             class="rp-btn rp-btn--ghost"
             :aria-label="copiedKey === item.key ? `已复制：${item.title}` : `复制命令：${item.title}`"
@@ -483,6 +596,15 @@ onBeforeUnmount(() => {
       </RpRow>
     </template>
   </RpInsetList>
+
+  <WinFspWizardSheet
+    v-if="winfspWizardOpen"
+    :open="winfspWizardOpen"
+    @close="winfspWizardOpen = false"
+    @refreshed="handleRefreshDiagnostics"
+    @installed="handleRefreshDiagnostics"
+    @notify="(t, m) => emit('notify', t, m)"
+  />
 </template>
 
 <style scoped>
@@ -493,6 +615,50 @@ onBeforeUnmount(() => {
   gap: var(--space-2);
   padding: var(--space-3) var(--space-4);
   border-bottom: 1px solid var(--color-separator);
+}
+
+.rp-diag-summary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-diag-summary__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-subheadline);
+  color: var(--color-label-primary);
+}
+
+.rp-diag-summary__muted {
+  font-size: var(--text-footnote);
+  color: var(--color-label-secondary);
+}
+
+.rp-diag-summary__files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.rp-diag-summary__pre {
+  margin: 0;
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-label-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .rp-vendor-bar {

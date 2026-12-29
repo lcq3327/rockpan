@@ -229,7 +229,7 @@ function buildApiMockPayload(pathname, opts = {}) {
       unlocked: true,
       locked: false,
       updated_at: nowSec,
-      app_version: 'v2.14.2',
+      app_version: 'v2.15.0',
       git_commit: 'release-check'
     }
   }
@@ -346,7 +346,7 @@ function buildApiMockPayload(pathname, opts = {}) {
         gateway_addr: '127.0.0.1:8730',
         accounts_count: 2,
         active_mounts_count: 1,
-        app_version: 'v2.14.2',
+        app_version: 'v2.15.0',
         git_commit: 'release-check',
         items: [
           { key: 'android_saf_provider', title: '系统级 DocumentsProvider 存储入口', status: 'ok', current: 'content://io.rockpan.documents', recommended: '已启用', message: '已挂载网盘已注册至系统文件菜单' },
@@ -365,7 +365,7 @@ function buildApiMockPayload(pathname, opts = {}) {
       gateway_addr: '127.0.0.1:8730',
       accounts_count: 2,
       active_mounts_count: 1,
-      app_version: 'v2.14.2',
+      app_version: 'v2.15.0',
       git_commit: 'release-check',
       items: [
         { key: 'webclient_service', title: 'WebClient 系统服务', status: 'ok', current: 'Running', recommended: 'Running', message: '盘符挂载通道就绪' },
@@ -373,16 +373,51 @@ function buildApiMockPayload(pathname, opts = {}) {
       ]
     }
   }
+  if (pathname === '/api/system/winfsp/status') {
+    return {
+      os: isAndroidMock ? 'android' : 'windows',
+      arch: 'amd64',
+      supported: !isAndroidMock,
+      installed: false,
+      dll_present: false,
+      compiled_in: !isAndroidMock,
+      winget_available: !isAndroidMock,
+      release_page_url: 'https://github.com/winfsp/winfsp/releases/latest',
+      winget_command: 'winget install --id WinFsp.WinFsp -e --accept-source-agreements --accept-package-agreements',
+      recommended_method: isAndroidMock ? 'manual' : 'winget',
+      installer_state: 'idle',
+      message: isAndroidMock ? '当前环境非 Windows 桌面端' : '尚未安装 WinFsp 挂载驱动'
+    }
+  }
+  if (pathname === '/api/settings/update/status') {
+    return {
+      self_update_supported: !isAndroidMock,
+      update_task: { status: 'idle', downloaded_bytes: 0, total_bytes: 0 },
+      staged_update: null
+    }
+  }
+  if (pathname === '/api/diagnostics/summary') {
+    return {
+      generated_at: new Date().toISOString(),
+      schema_version: '1.1',
+      summary_text: 'RockPan 脱敏诊断摘要 (schema 1.1)\n版本: v2.15.0 (release-check) | 挂载状态: ready=true',
+      included_files: ['summary.txt', 'manifest.json', 'preflight.json', 'mounts.json', 'drivers_health.json', 'xfer_summary.json', 'perf_runtime.json', 'recent_logs.jsonl'],
+      log_count: 12,
+      alert_count: 0,
+      redaction_policy: 'strict-zero-credential-vault-redact'
+    }
+  }
   if (pathname === '/api/settings/developer-mode') {
     return { enabled: false }
   }
   if (pathname === '/api/settings/update') {
     return {
-      current_version: 'v2.14.2',
+      current_version: 'v2.15.0',
       git_commit: 'release-check',
       release_api_url: '',
       effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
-      use_proxy: false
+      use_proxy: false,
+      self_update_supported: !isAndroidMock
     }
   }
   if (pathname === '/api/storage/quotas') {
@@ -1564,12 +1599,13 @@ async function attachMockApiRouter(page, opts = {}) {
         status: 200,
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify({
-          current_version: 'v2.14.2',
+          current_version: 'v2.15.0',
           git_commit: 'release-check',
           release_api_url: body.release_api_url || '',
           effective_url:
             body.release_api_url || 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
-          use_proxy: Boolean(body.use_proxy)
+          use_proxy: Boolean(body.use_proxy),
+          self_update_supported: true
         })
       })
       return
@@ -1580,15 +1616,19 @@ async function attachMockApiRouter(page, opts = {}) {
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify({
           status: 'update_available',
-          current_version: 'v2.14.2',
-          latest_version: 'v2.15.0',
+          current_version: 'v2.15.0',
+          latest_version: 'v2.16.0',
           has_update: true,
-          release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.15.0',
-          release_notes: '- 受控双向同步与 Android 相册增量备份\n- 无头 Web 控制台与只读外链分享',
-          published_at: '2026-12-17T12:00:00Z',
+          release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.16.0',
+          release_notes: '- WinFsp 一键安装向导与便携版应用内自更新\n- 脱敏诊断包升级与摘要预览',
+          published_at: '2026-12-29T12:00:00Z',
           checked_at: quickNow,
           effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
-          message: '发现可用新版本 v2.15.0（当前 v2.14.2）'
+          message: '发现可用新版本 v2.16.0（当前 v2.15.0）',
+          can_self_update: true,
+          asset_name: 'RockPan-v2.16.0-windows-amd64.zip',
+          asset_url: 'https://github.com/lcq3327/rockpan/releases/download/v2.16.0/RockPan-v2.16.0-windows-amd64.zip',
+          asset_size: 16800000
         })
       })
       return
