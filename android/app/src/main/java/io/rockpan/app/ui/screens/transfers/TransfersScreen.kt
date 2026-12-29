@@ -119,6 +119,8 @@ fun TransfersScreen(
     drives: List<DriveEntityDto>,
     viewModel: TransfersViewModel,
     onOpenAddDrive: () -> Unit,
+    onOpenOneWayBackup: () -> Unit = {},
+    onOpenTwoWaySync: () -> Unit = {},
     isWideLayout: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -185,6 +187,8 @@ fun TransfersScreen(
                 storageGranted = storageGranted,
                 onRequestStorage = onRequestStorage,
                 onOpenAddDrive = onOpenAddDrive,
+                onOpenOneWayBackup = onOpenOneWayBackup,
+                onOpenTwoWaySync = onOpenTwoWaySync,
                 viewModel = viewModel,
                 modifier = Modifier
                     .weight(0.9f)
@@ -225,6 +229,8 @@ fun TransfersScreen(
                     storageGranted = storageGranted,
                     onRequestStorage = onRequestStorage,
                     onOpenAddDrive = onOpenAddDrive,
+                    onOpenOneWayBackup = onOpenOneWayBackup,
+                    onOpenTwoWaySync = onOpenTwoWaySync,
                     viewModel = viewModel,
                     modifier = Modifier.weight(1f)
                 )
@@ -868,6 +874,8 @@ private fun PhotoBackupContent(
     storageGranted: Boolean,
     onRequestStorage: () -> Unit,
     onOpenAddDrive: () -> Unit,
+    onOpenOneWayBackup: () -> Unit,
+    onOpenTwoWaySync: () -> Unit,
     viewModel: TransfersViewModel,
     modifier: Modifier = Modifier
 ) {
@@ -917,6 +925,42 @@ private fun PhotoBackupContent(
                         Spacer(modifier = Modifier.width(8.dp))
                         Button(onClick = onRequestStorage) {
                             Text("去授权")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 高级同步与备份入口 (A3-02/A3-03)
+        item(key = "advanced_sync_backup_card") {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("高级备份与双向同步", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "需要定时单向备份（本机/云盘）或三方双向同步冲突裁决时，可直达对应管理页。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = onOpenOneWayBackup,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("单向增量备份", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenTwoWaySync,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("受控双向同步", maxLines = 1)
                         }
                     }
                 }

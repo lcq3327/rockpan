@@ -471,6 +471,10 @@ private fun RockPanReadyShell(
                 onOpenAlbum = { driveId, dir ->
                     activeOverlay = ActivePreviewOverlay.AlbumTimeline(initialDriveId = driveId, initialDir = dir)
                 },
+                onOpenFolderDiff = { driveId, dir ->
+                    activeTab = AppTab.PROFILE
+                    profileViewModel.openFolderDiffWithCloud(driveId, dir)
+                },
                 onOpenArchive = { driveId, entry ->
                     activeOverlay = ActivePreviewOverlay.ArchiveBrowser(driveId = driveId, entry = entry)
                 },
@@ -526,6 +530,14 @@ private fun RockPanReadyShell(
                 drives = homeState.drives,
                 viewModel = transfersViewModel,
                 onOpenAddDrive = { showAddDriveWizard = true },
+                onOpenOneWayBackup = {
+                    activeTab = AppTab.PROFILE
+                    profileViewModel.openSubPage(ProfileSubPage.ONE_WAY_BACKUP)
+                },
+                onOpenTwoWaySync = {
+                    activeTab = AppTab.PROFILE
+                    profileViewModel.openSubPage(ProfileSubPage.TWO_WAY_SYNC)
+                },
                 isWideLayout = isExpandedWidth,
                 modifier = contentModifier
             )
@@ -556,7 +568,10 @@ private fun RockPanReadyShell(
                 },
                 onLockVault = lockNow,
                 onCoreVaultLocked = handleVaultLocked,
-                onDrivesMutated = { homeViewModel.loadDashboard(isRefresh = true) },
+                onDrivesMutated = {
+                    homeViewModel.loadDashboard(isRefresh = true)
+                    transfersViewModel.refreshQueueOnly()
+                },
                 onShowHint = showHint,
                 isWideLayout = isExpandedWidth,
                 modifier = contentModifier

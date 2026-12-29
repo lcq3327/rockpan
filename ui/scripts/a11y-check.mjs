@@ -229,7 +229,7 @@ function buildApiMockPayload(pathname, opts = {}) {
       unlocked: true,
       locked: false,
       updated_at: nowSec,
-      app_version: 'v2.17.0',
+      app_version: 'v2.18.0',
       git_commit: 'release-check'
     }
   }
@@ -346,7 +346,7 @@ function buildApiMockPayload(pathname, opts = {}) {
         gateway_addr: '127.0.0.1:8730',
         accounts_count: 2,
         active_mounts_count: 1,
-        app_version: 'v2.17.0',
+        app_version: 'v2.18.0',
         git_commit: 'release-check',
         items: [
           { key: 'android_saf_provider', title: '系统级 DocumentsProvider 存储入口', status: 'ok', current: 'content://io.rockpan.documents', recommended: '已启用', message: '已挂载网盘已注册至系统文件菜单' },
@@ -365,7 +365,7 @@ function buildApiMockPayload(pathname, opts = {}) {
       gateway_addr: '127.0.0.1:8730',
       accounts_count: 2,
       active_mounts_count: 1,
-      app_version: 'v2.17.0',
+      app_version: 'v2.18.0',
       git_commit: 'release-check',
       items: [
         { key: 'webclient_service', title: 'WebClient 系统服务', status: 'ok', current: 'Running', recommended: 'Running', message: '盘符挂载通道就绪' },
@@ -400,7 +400,7 @@ function buildApiMockPayload(pathname, opts = {}) {
     return {
       generated_at: new Date().toISOString(),
       schema_version: '1.1',
-      summary_text: 'RockPan 脱敏诊断摘要 (schema 1.1)\n版本: v2.17.0 (release-check) | 挂载状态: ready=true',
+      summary_text: 'RockPan 脱敏诊断摘要 (schema 1.1)\n版本: v2.18.0 (release-check) | 挂载状态: ready=true',
       included_files: ['summary.txt', 'manifest.json', 'preflight.json', 'mounts.json', 'drivers_health.json', 'xfer_summary.json', 'perf_runtime.json', 'recent_logs.jsonl'],
       log_count: 12,
       alert_count: 0,
@@ -412,7 +412,7 @@ function buildApiMockPayload(pathname, opts = {}) {
   }
   if (pathname === '/api/settings/update') {
     return {
-      current_version: 'v2.17.0',
+      current_version: 'v2.18.0',
       git_commit: 'release-check',
       release_api_url: '',
       effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
@@ -1599,7 +1599,7 @@ async function attachMockApiRouter(page, opts = {}) {
         status: 200,
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify({
-          current_version: 'v2.17.0',
+          current_version: 'v2.18.0',
           git_commit: 'release-check',
           release_api_url: body.release_api_url || '',
           effective_url:
@@ -1616,18 +1616,18 @@ async function attachMockApiRouter(page, opts = {}) {
         contentType: 'application/json; charset=utf-8',
         body: JSON.stringify({
           status: 'update_available',
-          current_version: 'v2.17.0',
-          latest_version: 'v2.18.0',
+          current_version: 'v2.18.0',
+          latest_version: 'v2.19.0',
           has_update: true,
-          release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.18.0',
+          release_url: 'https://github.com/lcq3327/rockpan/releases/tag/v2.19.0',
           release_notes: '- WinFsp 一键安装向导与便携版应用内自更新\n- 脱敏诊断包升级与摘要预览',
           published_at: '2026-12-29T12:00:00Z',
           checked_at: quickNow,
           effective_url: 'https://api.github.com/repos/lcq3327/rockpan/releases/latest',
-          message: '发现可用新版本 v2.18.0（当前 v2.17.0）',
+          message: '发现可用新版本 v2.19.0（当前 v2.18.0）',
           can_self_update: true,
-          asset_name: 'RockPan-v2.18.0-windows-amd64.zip',
-          asset_url: 'https://github.com/lcq3327/rockpan/releases/download/v2.18.0/RockPan-v2.18.0-windows-amd64.zip',
+          asset_name: 'RockPan-v2.19.0-windows-amd64.zip',
+          asset_url: 'https://github.com/lcq3327/rockpan/releases/download/v2.19.0/RockPan-v2.19.0-windows-amd64.zip',
           asset_size: 16800000
         })
       })

@@ -23,7 +23,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.CompareArrows
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ChevronRight
@@ -105,6 +107,9 @@ import io.rockpan.app.data.prefs.ThemeMode
 import io.rockpan.app.data.prefs.UiPreferences
 import io.rockpan.app.data.system.AndroidKeepAliveHelper
 import io.rockpan.app.ui.components.RockPanEmptyView
+import io.rockpan.app.ui.screens.sync.FolderDiffScreen
+import io.rockpan.app.ui.screens.sync.OneWayBackupScreen
+import io.rockpan.app.ui.screens.sync.TwoWaySyncScreen
 import io.rockpan.app.ui.screens.trash.TrashCenterScreen
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.utils.formatByteSize
@@ -246,6 +251,47 @@ fun ProfileScreen(
                     modifier = Modifier.weight(1f)
                 )
 
+                ProfileSubPage.FOLDER_DIFF -> FolderDiffScreen(
+                    drives = drives,
+                    apiClient = apiClient,
+                    initialLeftCloud = state.initialDiffCloudTarget,
+                    onConsumeInitialTarget = { viewModel.consumeInitialDiffTarget() },
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onVaultLocked = onCoreVaultLocked,
+                    onTransfersQueued = onDrivesMutated,
+                    onFeedback = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
+                ProfileSubPage.TWO_WAY_SYNC -> TwoWaySyncScreen(
+                    drives = drives,
+                    apiClient = apiClient,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onVaultLocked = onCoreVaultLocked,
+                    onDataMutated = {
+                        viewModel.refreshOverview()
+                        onDrivesMutated()
+                    },
+                    onFeedback = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
+                ProfileSubPage.ONE_WAY_BACKUP -> OneWayBackupScreen(
+                    drives = drives,
+                    apiClient = apiClient,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onVaultLocked = onCoreVaultLocked,
+                    onDataMutated = {
+                        viewModel.refreshOverview()
+                        onDrivesMutated()
+                    },
+                    onFeedback = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
                 ProfileSubPage.NONE, ProfileSubPage.SHARE_PARSER -> ShareParserSubScreen(
                     state = state,
                     drives = drives,
@@ -338,6 +384,44 @@ fun ProfileScreen(
                 state = state,
                 viewModel = viewModel,
                 onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                modifier = modifier
+            )
+
+            ProfileSubPage.FOLDER_DIFF -> FolderDiffScreen(
+                drives = drives,
+                apiClient = apiClient,
+                initialLeftCloud = state.initialDiffCloudTarget,
+                onConsumeInitialTarget = { viewModel.consumeInitialDiffTarget() },
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onVaultLocked = onCoreVaultLocked,
+                onTransfersQueued = onDrivesMutated,
+                onFeedback = onShowHint,
+                modifier = modifier
+            )
+
+            ProfileSubPage.TWO_WAY_SYNC -> TwoWaySyncScreen(
+                drives = drives,
+                apiClient = apiClient,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onVaultLocked = onCoreVaultLocked,
+                onDataMutated = {
+                    viewModel.refreshOverview()
+                    onDrivesMutated()
+                },
+                onFeedback = onShowHint,
+                modifier = modifier
+            )
+
+            ProfileSubPage.ONE_WAY_BACKUP -> OneWayBackupScreen(
+                drives = drives,
+                apiClient = apiClient,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onVaultLocked = onCoreVaultLocked,
+                onDataMutated = {
+                    viewModel.refreshOverview()
+                    onDrivesMutated()
+                },
+                onFeedback = onShowHint,
                 modifier = modifier
             )
         }
@@ -588,6 +672,50 @@ private fun ProfileMainContent(
                         leadingContent = { Icon(Icons.Outlined.History, contentDescription = null) },
                         trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
                         modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.OP_LOGS) }
+                    )
+                }
+            }
+        }
+
+        // 同步、对比与备份 (A3-01~A3-03)
+        item {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column {
+                    ListItem(
+                        headlineContent = { Text("目录差异对比") },
+                        supportingContent = { Text("云端↔云端 / 本机↔云端对比差异并正向补齐") },
+                        leadingContent = { Icon(Icons.AutoMirrored.Outlined.CompareArrows, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.FOLDER_DIFF) }
+                    )
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text("受控双向同步") },
+                        supportingContent = {
+                            Text(
+                                if (state.syncPairsCount > 0) "已配置 ${state.syncPairsCount} 条规则 · 支持试运行与冲突裁决"
+                                else "三方基线双向同步，默认冲突保留双方副本"
+                            )
+                        },
+                        leadingContent = { Icon(Icons.Outlined.Sync, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.TWO_WAY_SYNC) }
+                    )
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text("单向增量备份") },
+                        supportingContent = {
+                            Text(
+                                if (state.backupJobsCount > 0) "已配置 ${state.backupJobsCount} 条任务 · 支持忽略预览与摘要校验"
+                                else "支持本机→云盘与云盘→云盘零下载增量备份"
+                            )
+                        },
+                        leadingContent = { Icon(Icons.Outlined.Backup, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.ONE_WAY_BACKUP) }
                     )
                 }
             }

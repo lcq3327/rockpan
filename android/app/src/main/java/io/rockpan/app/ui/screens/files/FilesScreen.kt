@@ -37,6 +37,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.CompareArrows
 import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
 import androidx.compose.material.icons.automirrored.outlined.NoteAdd
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
@@ -149,6 +150,7 @@ fun FilesScreen(
     onOpenAddDrive: () -> Unit = {},
     onPinOfflineCache: (driveId: String, entry: DriveFileEntryDto) -> Unit = { _, _ -> },
     onOpenAlbum: (driveId: String, dir: String) -> Unit = { _, _ -> },
+    onOpenFolderDiff: (driveId: String, dir: String) -> Unit = { _, _ -> },
     onOpenArchive: (driveId: String, entry: DriveFileEntryDto) -> Unit = { _, _ -> },
     onDlnaCast: (driveId: String, entry: DriveFileEntryDto) -> Unit = { _, _ -> },
     onOpenPreview: (driveId: String, entry: DriveFileEntryDto, allEntries: List<DriveFileEntryDto>) -> Unit = { _, _, _ -> },
@@ -423,6 +425,11 @@ fun FilesScreen(
                                     onOpenAlbum(filesState.currentDriveId, filesState.currentPath)
                                 }) {
                                     Icon(Icons.Outlined.PhotoLibrary, contentDescription = "云端相册")
+                                }
+                                IconButton(onClick = {
+                                    onOpenFolderDiff(filesState.currentDriveId, filesState.currentPath)
+                                }) {
+                                    Icon(Icons.AutoMirrored.Outlined.CompareArrows, contentDescription = "目录差异对比")
                                 }
                                 Box {
                                     IconButton(onClick = { showSortMenu = true }) {

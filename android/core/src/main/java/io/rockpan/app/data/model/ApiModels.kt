@@ -1316,3 +1316,256 @@ data class OpLogRetryResponseDto(
     val error: String = "",
     val item: OpLogItemDto = OpLogItemDto()
 )
+
+// ---- A3-01 目录差异对比 ----
+
+@Serializable
+data class FolderDiffRequest(
+    @SerialName("left_kind") val leftKind: String,
+    @SerialName("left_path") val leftPath: String,
+    @SerialName("right_kind") val rightKind: String,
+    @SerialName("right_path") val rightPath: String,
+    @SerialName("max_depth") val maxDepth: Int = 12,
+    @SerialName("sync_direction") val syncDirection: String = "",
+    @SerialName("sync_paths") val syncPaths: List<String> = emptyList(),
+    @SerialName("on_conflict") val onConflict: String = ""
+)
+
+@Serializable
+data class FolderDiffItemDto(
+    @SerialName("rel_path") val relPath: String = "",
+    @SerialName("is_dir") val isDir: Boolean = false,
+    val category: String = "",
+    @SerialName("left_size") val leftSize: Long = 0L,
+    @SerialName("right_size") val rightSize: Long = 0L,
+    @SerialName("left_mtime") val leftMtime: Long = 0L,
+    @SerialName("right_mtime") val rightMtime: Long = 0L
+)
+
+@Serializable
+data class FolderDiffResponseDto(
+    val ok: Boolean = false,
+    val queued: Int = 0,
+    val items: List<FolderDiffItemDto> = emptyList(),
+    val truncated: Boolean = false
+)
+
+// ---- A3-02 受控三方双向同步 ----
+
+@Serializable
+data class SyncPairDto(
+    val id: String = "",
+    val name: String = "",
+    @SerialName("local_dir") val localDir: String = "",
+    @SerialName("account_id") val accountId: String = "",
+    @SerialName("remote_dir") val remoteDir: String = "",
+    @SerialName("device_id") val deviceId: String = "",
+    @SerialName("conflict_policy") val conflictPolicy: String = "keep_both",
+    @SerialName("delete_policy") val deletePolicy: String = "trash_only",
+    @SerialName("ignore_rules") val ignoreRules: String = "",
+    @SerialName("schedule_cron") val scheduleCron: String = "*/15 * * * *",
+    @SerialName("wifi_only") val wifiOnly: Boolean = false,
+    val enabled: Boolean = true,
+    @SerialName("last_run_at") val lastRunAt: Long = 0L,
+    @SerialName("last_status") val lastStatus: String = "",
+    @SerialName("last_summary") val lastSummary: String = "",
+    @SerialName("created_at") val createdAt: Long = 0L,
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class SyncPairsListResponseDto(
+    val pairs: List<SyncPairDto> = emptyList()
+)
+
+@Serializable
+data class SyncPairMutationResponseDto(
+    val pair: SyncPairDto = SyncPairDto()
+)
+
+@Serializable
+data class SyncPairUpsertRequest(
+    val name: String? = null,
+    @SerialName("local_dir") val localDir: String? = null,
+    @SerialName("account_id") val accountId: String? = null,
+    @SerialName("remote_dir") val remoteDir: String? = null,
+    @SerialName("device_id") val deviceId: String? = null,
+    @SerialName("conflict_policy") val conflictPolicy: String? = null,
+    @SerialName("delete_policy") val deletePolicy: String? = null,
+    @SerialName("ignore_rules") val ignoreRules: String? = null,
+    @SerialName("schedule_cron") val scheduleCron: String? = null,
+    @SerialName("wifi_only") val wifiOnly: Boolean? = null,
+    val enabled: Boolean? = null
+)
+
+@Serializable
+data class SyncPlanActionDto(
+    @SerialName("rel_path") val relPath: String = "",
+    @SerialName("is_dir") val isDir: Boolean = false,
+    val action: String = "",
+    val reason: String = "",
+    @SerialName("local_size") val localSize: Long = 0L,
+    @SerialName("remote_size") val remoteSize: Long = 0L
+)
+
+@Serializable
+data class SyncRunReportDto(
+    @SerialName("pair_id") val pairId: String = "",
+    @SerialName("dry_run") val dryRun: Boolean = false,
+    val pushed: Int = 0,
+    val pulled: Int = 0,
+    val trashed: Int = 0,
+    val deleted: Int = 0,
+    val conflicts: Int = 0,
+    val skipped: Int = 0,
+    @SerialName("skipped_network") val skippedNetwork: Boolean = false,
+    val status: String = "",
+    val summary: String = "",
+    val actions: List<SyncPlanActionDto> = emptyList(),
+    @SerialName("started_at") val startedAt: Long = 0L,
+    @SerialName("finished_at") val finishedAt: Long = 0L
+)
+
+@Serializable
+data class SyncConflictDto(
+    val id: String = "",
+    @SerialName("pair_id") val pairId: String = "",
+    @SerialName("rel_path") val relPath: String = "",
+    @SerialName("conflict_path") val conflictPath: String = "",
+    val side: String = "",
+    val reason: String = "",
+    val resolved: Boolean = false,
+    @SerialName("created_at") val createdAt: Long = 0L
+)
+
+@Serializable
+data class SyncConflictsListResponseDto(
+    val conflicts: List<SyncConflictDto> = emptyList()
+)
+
+@Serializable
+data class SyncConflictResolveResponseDto(
+    val conflict: SyncConflictDto = SyncConflictDto()
+)
+
+// ---- A3-03 单向增量备份 ----
+
+@Serializable
+data class BackupJobDto(
+    val id: String = "",
+    @SerialName("account_id") val accountId: String = "",
+    val label: String = "",
+    @SerialName("local_dir") val localDir: String = "",
+    @SerialName("remote_vfs_dir") val remoteVfsDir: String = "",
+    @SerialName("source_kind") val sourceKind: String = "local",
+    @SerialName("source_account_id") val sourceAccountId: String = "",
+    @SerialName("source_vfs_dir") val sourceVfsDir: String = "",
+    val enabled: Boolean = true,
+    @SerialName("last_run_at") val lastRunAt: Long = 0L,
+    @SerialName("last_status") val lastStatus: String = "",
+    @SerialName("created_at") val createdAt: Long = 0L,
+    @SerialName("schedule_cron") val scheduleCron: String = "",
+    @SerialName("delete_policy") val deletePolicy: String = "keep",
+    @SerialName("ignore_rules") val ignoreRules: String = "",
+    @SerialName("verify_hash") val verifyHash: Boolean = true,
+    @SerialName("wifi_only") val wifiOnly: Boolean = false
+)
+
+@Serializable
+data class BackupJobsListResponseDto(
+    val jobs: List<BackupJobDto> = emptyList()
+)
+
+@Serializable
+data class SaveBackupJobRequest(
+    val id: String = "",
+    @SerialName("account_id") val accountId: String,
+    val label: String,
+    @SerialName("local_dir") val localDir: String = "",
+    @SerialName("remote_vfs_dir") val remoteVfsDir: String,
+    @SerialName("source_kind") val sourceKind: String = "local",
+    @SerialName("source_account_id") val sourceAccountId: String = "",
+    @SerialName("source_vfs_dir") val sourceVfsDir: String = "",
+    val enabled: Boolean = true,
+    @SerialName("run_now") val runNow: Boolean = false,
+    @SerialName("schedule_cron") val scheduleCron: String = "",
+    @SerialName("delete_policy") val deletePolicy: String = "keep",
+    @SerialName("confirm_mirror") val confirmMirror: String = "",
+    @SerialName("ignore_rules") val ignoreRules: String = "",
+    @SerialName("verify_hash") val verifyHash: Boolean = true,
+    @SerialName("wifi_only") val wifiOnly: Boolean = false
+)
+
+@Serializable
+data class BackupFailureItemDto(
+    @SerialName("rel_path") val relPath: String = "",
+    @SerialName("fail_count") val failCount: Int = 0,
+    @SerialName("last_err") val lastErr: String = "",
+    @SerialName("synced_at") val syncedAt: Long = 0L,
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class BackupRunReportDto(
+    @SerialName("job_id") val jobId: String = "",
+    @SerialName("scanned_files") val scannedFiles: Int = 0,
+    @SerialName("enqueued_count") val enqueuedCount: Int = 0,
+    @SerialName("skipped_count") val skippedCount: Int = 0,
+    @SerialName("created_dirs") val createdDirs: Int = 0,
+    val message: String = "",
+    @SerialName("ignored_count") val ignoredCount: Int = 0,
+    @SerialName("hash_skipped_count") val hashSkippedCount: Int = 0,
+    @SerialName("deleted_count") val deletedCount: Int = 0,
+    @SerialName("failed_count") val failedCount: Int = 0,
+    @SerialName("skipped_by_network") val skippedByNetwork: Boolean = false,
+    val failures: List<BackupFailureItemDto> = emptyList()
+)
+
+@Serializable
+data class SaveBackupJobResponseDto(
+    val id: String = "",
+    val summary: BackupRunReportDto? = null
+)
+
+@Serializable
+data class BackupStateItemDto(
+    @SerialName("job_id") val jobId: String = "",
+    @SerialName("rel_path") val relPath: String = "",
+    val size: Long = 0L,
+    val mtime: Long = 0L,
+    val hash: String = "",
+    @SerialName("synced_at") val syncedAt: Long = 0L,
+    @SerialName("fail_count") val failCount: Int = 0,
+    @SerialName("last_err") val lastErr: String = ""
+)
+
+@Serializable
+data class BackupJobStateResponseDto(
+    @SerialName("job_id") val jobId: String = "",
+    val total: Int = 0,
+    @SerialName("synced_count") val syncedCount: Int = 0,
+    @SerialName("failed_count") val failedCount: Int = 0,
+    val states: List<BackupStateItemDto> = emptyList()
+)
+
+@Serializable
+data class BackupFailuresResponseDto(
+    @SerialName("job_id") val jobId: String = "",
+    val count: Int = 0,
+    val failures: List<BackupFailureItemDto> = emptyList()
+)
+
+@Serializable
+data class BackupIgnorePreviewRequest(
+    @SerialName("local_dir") val localDir: String = "",
+    @SerialName("ignore_rules") val ignoreRules: String = "",
+    @SerialName("sample_limit") val sampleLimit: Int = 20,
+    val paths: List<String> = emptyList()
+)
+
+@Serializable
+data class BackupIgnorePreviewDto(
+    @SerialName("included_count") val includedCount: Int = 0,
+    @SerialName("ignored_count") val ignoredCount: Int = 0,
+    @SerialName("ignored_sample") val ignoredSample: List<String> = emptyList()
+)

@@ -63,13 +63,14 @@ fun FolderPickerSheet(
     initialDriveId: String?,
     initialPath: String = "/",
     isSubmitting: Boolean,
+    includeReadOnly: Boolean = false,
     onConfirm: (driveId: String, relDir: String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
-    val writableDrives = remember(drives) {
-        drives.filter { !it.readOnly && !it.isTempShare }
+    val writableDrives = remember(drives, includeReadOnly) {
+        drives.filter { !it.isTempShare && (includeReadOnly || !it.readOnly) }
     }
 
     var selectedDriveId by remember(initialDriveId, writableDrives) {

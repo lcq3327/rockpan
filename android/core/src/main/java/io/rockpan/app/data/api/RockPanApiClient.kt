@@ -5,6 +5,12 @@ import io.rockpan.app.data.model.ApiErrorBody
 import io.rockpan.app.data.model.ArchiveExtractRequest
 import io.rockpan.app.data.model.ArchiveExtractResponseDto
 import io.rockpan.app.data.model.ArchiveListResponseDto
+import io.rockpan.app.data.model.BackupFailuresResponseDto
+import io.rockpan.app.data.model.BackupIgnorePreviewDto
+import io.rockpan.app.data.model.BackupIgnorePreviewRequest
+import io.rockpan.app.data.model.BackupJobStateResponseDto
+import io.rockpan.app.data.model.BackupJobsListResponseDto
+import io.rockpan.app.data.model.BackupRunReportDto
 import io.rockpan.app.data.model.CreateAccountRequest
 import io.rockpan.app.data.model.CreateAccountResponseDto
 import io.rockpan.app.data.model.CreatePairQrRequest
@@ -29,6 +35,8 @@ import io.rockpan.app.data.model.DriveMountResponseDto
 import io.rockpan.app.data.model.DriveStreamUrlResponseDto
 import io.rockpan.app.data.model.DriveSubtitlesResponseDto
 import io.rockpan.app.data.model.DriveWriteTargetResponseDto
+import io.rockpan.app.data.model.FolderDiffRequest
+import io.rockpan.app.data.model.FolderDiffResponseDto
 import io.rockpan.app.data.model.GlobalProxySettingsDto
 import io.rockpan.app.data.model.GlobalProxyUpdateRequest
 import io.rockpan.app.data.model.ImportPairQrRequest
@@ -48,6 +56,14 @@ import io.rockpan.app.data.model.PatchDriveSettingsResponseDto
 import io.rockpan.app.data.model.PhotoExifResponseDto
 import io.rockpan.app.data.model.ProxyTestRequest
 import io.rockpan.app.data.model.ProxyTestResponseDto
+import io.rockpan.app.data.model.SaveBackupJobRequest
+import io.rockpan.app.data.model.SaveBackupJobResponseDto
+import io.rockpan.app.data.model.SyncConflictResolveResponseDto
+import io.rockpan.app.data.model.SyncConflictsListResponseDto
+import io.rockpan.app.data.model.SyncPairMutationResponseDto
+import io.rockpan.app.data.model.SyncPairUpsertRequest
+import io.rockpan.app.data.model.SyncPairsListResponseDto
+import io.rockpan.app.data.model.SyncRunReportDto
 import io.rockpan.app.data.model.TrashListResponseDto
 import io.rockpan.app.data.model.TrashPurgeRequest
 import io.rockpan.app.data.model.TrashPurgeResponseDto
@@ -747,6 +763,156 @@ class RockPanApiClient(
                 parsed ?: throw parseApiFailure(resp.code, raw)
             }
         }
+    }
+
+    // ---- A3-01 目录差异对比 ----
+
+    suspend fun diffFolders(req: FolderDiffRequest): FolderDiffResponseDto {
+        val payload = buildJsonObject {
+            put("left_kind", req.leftKind)
+            put("left_path", req.leftPath)
+            put("right_kind", req.rightKind)
+            put("right_path", req.rightPath)
+            if (req.maxDepth > 0) put("max_depth", req.maxDepth)
+            if (req.syncDirection.isNotBlank()) {
+                put("sync_direction", req.syncDirection)
+                put("sync_paths", buildJsonArray {
+                    req.syncPaths.forEach { add(JsonPrimitive(it)) }
+                })
+                if (req.onConflict.isNotBlank()) put("on_conflict", req.onConflict)
+            }
+        }.toString()
+        val diffClient = metadataHttpClient.newBuilder()
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(90, TimeUnit.SECONDS)
+            .build()
+        val body = executeJson("POST", "/api/vfs/diff", payload, diffClient)
+        return json.decodeFromString(body)
+    }
+
+    // ---- A3-02 受控三方双向同步 ----
+
+    suspend fun listSyncPairs(): SyncPairsListResponseDto {
+        val body = getJson("/api/sync-pairs")
+        return json.decodeFromString(body)
+    }
+
+    private fun encodeSyncPairPayload(req: SyncPairUpsertRequest): String = buildJsonObject {
+        req.name?.let { put("name", it) }
+        req.localDir?.let { put("local_dir", it) }
+        req.accountId?.let { put("account_id", it) }
+        req.remoteDir?.let { put("remote_dir", it) }
+        req.deviceId?.let { put("device_id", it) }
+        req.conflictPolicy?.let { put("conflict_policy", it) }
+        req.deletePolicy?.let { put("delete_policy", it) }
+        req.ignoreRules?.let { put("ignore_rules", it) }
+        req.scheduleCron?.let { put("schedule_cron", it) }
+        req.wifiOnly?.let { put("wifi_only", it) }
+        req.enabled?.let { put("enabled", it) }
+    }.toString()
+
+    suspend fun createSyncPair(req: SyncPairUpsertRequest): SyncPairMutationResponseDto {
+        val body = postJson("/api/sync-pairs", encodeSyncPairPayload(req))
+        return json.decodeFromString(body)
+    }
+
+    suspend fun patchSyncPair(pairId: String, req: SyncPairUpsertRequest): SyncPairMutationResponseDto {
+        val body = patchJson("/api/sync-pairs/${encodePathSegment(pairId)}", encodeSyncPairPayload(req))
+        return json.decodeFromString(body)
+    }
+
+    suspend fun deleteSyncPair(pairId: String) {
+        deleteJson("/api/sync-pairs/${encodePathSegment(pairId)}")
+    }
+
+    suspend fun dryRunSyncPair(pairId: String): SyncRunReportDto {
+        val body = executeJson(
+            method = "POST",
+            path = "/api/sync-pairs/${encodePathSegment(pairId)}/dry-run",
+            jsonBody = "{}",
+            client = streamingHttpClient
+        )
+        return json.decodeFromString(body)
+    }
+
+    suspend fun runSyncPair(pairId: String): SyncRunReportDto {
+        val body = executeJson(
+            method = "POST",
+            path = "/api/sync-pairs/${encodePathSegment(pairId)}/run",
+            jsonBody = "{}",
+            client = streamingHttpClient
+        )
+        return json.decodeFromString(body)
+    }
+
+    suspend fun listSyncConflicts(pairId: String, includeResolved: Boolean = true): SyncConflictsListResponseDto {
+        val body = getJson("/api/sync-pairs/${encodePathSegment(pairId)}/conflicts?include_resolved=$includeResolved")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun resolveSyncConflict(
+        pairId: String,
+        conflictId: String,
+        choice: String
+    ): SyncConflictResolveResponseDto {
+        val payload = buildJsonObject { put("choice", choice) }.toString()
+        val body = executeJson(
+            method = "POST",
+            path = "/api/sync-pairs/${encodePathSegment(pairId)}/conflicts/${encodePathSegment(conflictId)}/resolve",
+            jsonBody = payload,
+            client = streamingHttpClient
+        )
+        return json.decodeFromString(body)
+    }
+
+    // ---- A3-03 单向增量备份 ----
+
+    suspend fun listBackupJobs(): BackupJobsListResponseDto {
+        val body = getJson("/api/backups")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun saveBackupJob(req: SaveBackupJobRequest): SaveBackupJobResponseDto {
+        val payload = json.encodeToString(req)
+        val client = if (req.runNow) {
+            metadataHttpClient.newBuilder()
+                .readTimeout(90, TimeUnit.SECONDS)
+                .callTimeout(120, TimeUnit.SECONDS)
+                .build()
+        } else {
+            metadataHttpClient
+        }
+        val body = executeJson("POST", "/api/backups", payload, client)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun runBackupJob(jobId: String): BackupRunReportDto {
+        val runClient = metadataHttpClient.newBuilder()
+            .readTimeout(150, TimeUnit.SECONDS)
+            .callTimeout(180, TimeUnit.SECONDS)
+            .build()
+        val body = executeJson("POST", "/api/backups/${encodePathSegment(jobId)}/run", "{}", runClient)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun deleteBackupJob(jobId: String) {
+        deleteJson("/api/backups/${encodePathSegment(jobId)}")
+    }
+
+    suspend fun getBackupJobState(jobId: String): BackupJobStateResponseDto {
+        val body = getJson("/api/backups/${encodePathSegment(jobId)}/state")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun listBackupJobFailures(jobId: String): BackupFailuresResponseDto {
+        val body = getJson("/api/backups/${encodePathSegment(jobId)}/failures")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun previewBackupIgnore(req: BackupIgnorePreviewRequest): BackupIgnorePreviewDto {
+        val payload = json.encodeToString(req)
+        val body = postJson("/api/backups/preview-ignore", payload)
+        return json.decodeFromString(body)
     }
 
     suspend fun listDriveSubtitles(driveId: String, relPath: String): DriveSubtitlesResponseDto {

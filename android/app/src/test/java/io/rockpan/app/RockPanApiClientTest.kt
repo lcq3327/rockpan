@@ -3,6 +3,7 @@ package io.rockpan.app
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.api.RockPanApiException
 import io.rockpan.app.data.model.ArchiveExtractRequest
+import io.rockpan.app.data.model.BackupIgnorePreviewRequest
 import io.rockpan.app.data.model.CreateAccountRequest
 import io.rockpan.app.data.model.CreatePairQrRequest
 import io.rockpan.app.data.model.CreateTempShareMountRequest
@@ -10,6 +11,7 @@ import io.rockpan.app.data.model.DlnaCastRequest
 import io.rockpan.app.data.model.DlnaControlRequest
 import io.rockpan.app.data.model.DriveConnectStartRequest
 import io.rockpan.app.data.model.DriveConnectVerifyRequest
+import io.rockpan.app.data.model.FolderDiffRequest
 import io.rockpan.app.data.model.GlobalProxyUpdateRequest
 import io.rockpan.app.data.model.ImportPairQrRequest
 import io.rockpan.app.data.model.MediaPrefsDto
@@ -18,11 +20,13 @@ import io.rockpan.app.data.model.PatchDriveSettingsRequest
 import io.rockpan.app.data.model.ProxyTestRequest
 import io.rockpan.app.data.model.QuickAccessOrderKeyDto
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
+import io.rockpan.app.data.model.SaveBackupJobRequest
 import io.rockpan.app.data.model.SaveDriveTextRequest
 import io.rockpan.app.data.model.SaveMobilePhotoBackupRequest
 import io.rockpan.app.data.model.ShareDirectLinkRequest
 import io.rockpan.app.data.model.ShareParseRequest
 import io.rockpan.app.data.model.ShareSaveRequest
+import io.rockpan.app.data.model.SyncPairUpsertRequest
 import io.rockpan.app.data.model.TrashPurgeRequest
 import io.rockpan.app.data.model.TrashRestoreRequest
 import io.rockpan.app.data.model.VaultMasterPasswordRequest
@@ -129,7 +133,7 @@ class RockPanApiClientTest {
                         Triple(
                             200,
                             "OK",
-                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.17.0"}"""
+                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.18.0"}"""
                         )
                     } else {
                         Triple(401, "Unauthorized", """{"error":"unauthorized"}""")
@@ -369,7 +373,7 @@ class RockPanApiClientTest {
                 "/api/vault/master-password" -> Triple(
                     200,
                     "OK",
-                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.17.0"}"""
+                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.18.0"}"""
                 )
 
                 "/api/share/settings" -> if (method == "GET") {
@@ -433,13 +437,13 @@ class RockPanApiClientTest {
                 "/api/settings/update" -> Triple(
                     200,
                     "OK",
-                    """{"current_version":"v2.17.0","effective_url":"https://api.github.com/repos/lcq3327/rockpan/releases/latest","last_status":"update_available","last_latest_version":"v2.18.0"}"""
+                    """{"current_version":"v2.18.0","effective_url":"https://api.github.com/repos/lcq3327/rockpan/releases/latest","last_status":"update_available","last_latest_version":"v2.19.0"}"""
                 )
 
                 "/api/settings/update/check" -> Triple(
                     200,
                     "OK",
-                    """{"status":"update_available","current_version":"v2.17.0","latest_version":"v2.18.0","has_update":true,"release_url":"https://github.com/lcq3327/rockpan/releases/tag/v2.18.0","android_tv_arm64_url":"https://dl.example.com/tv-arm64.apk","android_tv_armeabi_url":"https://dl.example.com/tv-armeabi.apk"}"""
+                    """{"status":"update_available","current_version":"v2.18.0","latest_version":"v2.19.0","has_update":true,"release_url":"https://github.com/lcq3327/rockpan/releases/tag/v2.19.0","android_tv_arm64_url":"https://dl.example.com/tv-arm64.apk","android_tv_armeabi_url":"https://dl.example.com/tv-armeabi.apk"}"""
                 )
 
                 "/api/drives/d1/album-timeline" -> Triple(
@@ -578,6 +582,91 @@ class RockPanApiClientTest {
                     """{"ok":true,"item":{"id":11,"batch_id":"b1","op_type":"copy","src_path":"/a","dst_path":"/b","status":"ok","err_msg":"","ts":1700000010}}"""
                 )
 
+                "/api/vfs/diff" -> {
+                    val reqJson = String(reqBodyBytes, Charsets.UTF_8)
+                    val ok = !reqJson.contains("null")
+                    if (!ok) Triple(400, "Bad Request", """{"error":"unexpected null"}""")
+                    else if (reqJson.contains("sync_direction")) Triple(
+                        200,
+                        "OK",
+                        """{"ok":true,"queued":1,"items":[{"rel_path":"a.txt","is_dir":false,"category":"only_left","left_size":10,"right_size":0,"left_mtime":100,"right_mtime":0}],"truncated":false}"""
+                    ) else Triple(
+                        200,
+                        "OK",
+                        """{"items":[{"rel_path":"a.txt","is_dir":false,"category":"only_left","left_size":10,"right_size":0,"left_mtime":100,"right_mtime":0}],"truncated":false}"""
+                    )
+                }
+
+                "/api/sync-pairs" -> {
+                    val reqJson = String(reqBodyBytes, Charsets.UTF_8)
+                    if (method == "POST") {
+                        if (reqJson.contains("null")) Triple(400, "Bad Request", """{"error":"unexpected null"}""")
+                        else Triple(201, "Created", """{"pair":{"id":"sp-1","name":"Docs","local_dir":"/storage/emulated/0/Docs","account_id":"d1","remote_dir":"/d1/Docs","conflict_policy":"keep_both","delete_policy":"trash_only","schedule_cron":"*/15 * * * *","wifi_only":true,"enabled":true}}""")
+                    } else {
+                        Triple(200, "OK", """{"pairs":[{"id":"sp-1","name":"Docs","local_dir":"/storage/emulated/0/Docs","account_id":"d1","remote_dir":"/d1/Docs","conflict_policy":"keep_both","delete_policy":"trash_only","schedule_cron":"*/15 * * * *","wifi_only":true,"enabled":true}]}""")
+                    }
+                }
+
+                "/api/sync-pairs/sp-1" -> {
+                    if (method == "DELETE") Triple(200, "OK", """{"ok":true}""")
+                    else Triple(200, "OK", """{"pair":{"id":"sp-1","name":"Docs","local_dir":"/storage/emulated/0/Docs","account_id":"d1","remote_dir":"/d1/Docs","enabled":false}}""")
+                }
+
+                "/api/sync-pairs/sp-1/dry-run" -> Triple(
+                    200,
+                    "OK",
+                    """{"pair_id":"sp-1","dry_run":true,"pushed":1,"pulled":0,"trashed":0,"deleted":0,"conflicts":0,"skipped":0,"actions":[{"rel_path":"a.txt","is_dir":false,"action":"push","local_size":10}]}"""
+                )
+
+                "/api/sync-pairs/sp-1/run" -> Triple(
+                    200,
+                    "OK",
+                    """{"pair_id":"sp-1","dry_run":false,"pushed":1,"pulled":0,"trashed":0,"deleted":0,"conflicts":0,"skipped":0,"summary":"ok","actions":[]}"""
+                )
+
+                "/api/sync-pairs/sp-1/conflicts" -> Triple(
+                    200,
+                    "OK",
+                    """{"conflicts":[{"id":"c-1","pair_id":"sp-1","rel_path":"a.txt","conflict_path":"a.conflict.txt","side":"both","reason":"both modified","resolved":false,"created_at":1700000000}]}"""
+                )
+
+                "/api/sync-pairs/sp-1/conflicts/c-1/resolve" -> Triple(
+                    200,
+                    "OK",
+                    """{"conflict":{"id":"c-1","pair_id":"sp-1","rel_path":"a.txt","side":"both","resolved":true}}"""
+                )
+
+                "/api/backups" -> {
+                    if (method == "POST") Triple(200, "OK", """{"id":"bk-1","summary":{"job_id":"bk-1","scanned_files":3,"enqueued_count":1,"skipped_count":2,"ignored_count":1,"hash_skipped_count":1,"deleted_count":0,"failed_count":0}}""")
+                    else Triple(200, "OK", """{"jobs":[{"id":"bk-1","account_id":"d1","label":"Backup","local_dir":"/storage/emulated/0/Docs","remote_vfs_dir":"/d1/Backup","source_kind":"local","enabled":true,"delete_policy":"keep","verify_hash":true,"wifi_only":true}]}""")
+                }
+
+                "/api/backups/bk-1" -> Triple(200, "OK", """{"ok":true}""")
+
+                "/api/backups/bk-1/run" -> Triple(
+                    200,
+                    "OK",
+                    """{"job_id":"bk-1","scanned_files":3,"enqueued_count":1,"skipped_count":2,"ignored_count":0,"hash_skipped_count":1,"deleted_count":0,"failed_count":0,"message":"done"}"""
+                )
+
+                "/api/backups/bk-1/state" -> Triple(
+                    200,
+                    "OK",
+                    """{"job_id":"bk-1","total":3,"synced_count":2,"failed_count":1,"states":[{"job_id":"bk-1","rel_path":"a.txt","size":10,"fail_count":0}]}"""
+                )
+
+                "/api/backups/bk-1/failures" -> Triple(
+                    200,
+                    "OK",
+                    """{"job_id":"bk-1","count":1,"failures":[{"rel_path":"bad.bin","fail_count":3,"last_err":"timeout","synced_at":1700000000}]}"""
+                )
+
+                "/api/backups/preview-ignore" -> Triple(
+                    200,
+                    "OK",
+                    """{"included_count":5,"ignored_count":2,"ignored_sample":[".git/config","temp.tmp"]}"""
+                )
+
                 "/api/locked" -> Triple(
                     423,
                     "Locked",
@@ -604,7 +693,7 @@ class RockPanApiClientTest {
         val cli = RockPanApiClient(baseUrl = baseUrl, apiToken = testToken)
         val status = cli.getVaultStatus()
         assertTrue(status.unlocked)
-        assertEquals("v2.17.0", status.appVersion)
+        assertEquals("v2.18.0", status.appVersion)
     }
 
     @Test
@@ -929,12 +1018,12 @@ class RockPanApiClientTest {
         assertFalse(cli.buildSubtitleUrl("d1", "/a.srt", 0).contains("offset_ms"))
 
         val updSt = cli.getUpdateSettings()
-        assertEquals("v2.17.0", updSt.currentVersion)
+        assertEquals("v2.18.0", updSt.currentVersion)
         assertEquals("update_available", updSt.lastStatus)
 
         val updRes = cli.checkForUpdates()
         assertTrue(updRes.hasUpdate)
-        assertEquals("v2.18.0", updRes.latestVersion)
+        assertEquals("v2.19.0", updRes.latestVersion)
         assertEquals("https://dl.example.com/tv-arm64.apk", updRes.androidTvArm64Url)
         assertEquals("https://dl.example.com/tv-armeabi.apk", updRes.androidTvArmeabiUrl)
 
@@ -1012,5 +1101,36 @@ class RockPanApiClientTest {
         val retried = cli.retryOpLog(11L)
         assertTrue(retried.ok)
         assertEquals("ok", retried.item.status)
+
+        val diffRes = cli.diffFolders(FolderDiffRequest("cloud", "/d1", "cloud", "/d2", 12))
+        assertEquals("only_left", diffRes.items.first().category)
+        val diffSync = cli.diffFolders(
+            FolderDiffRequest("cloud", "/d1", "cloud", "/d2", 12, "left_to_right", listOf("a.txt"), "overwrite")
+        )
+        assertEquals(1, diffSync.queued)
+
+        val createdPair = cli.createSyncPair(
+            SyncPairUpsertRequest(name = "Docs", localDir = "/storage/emulated/0/Docs", accountId = "d1", remoteDir = "/d1/Docs")
+        )
+        assertEquals("sp-1", createdPair.pair.id)
+        assertEquals(1, cli.listSyncPairs().pairs.size)
+        assertFalse(cli.patchSyncPair("sp-1", SyncPairUpsertRequest(enabled = false)).pair.enabled)
+        assertTrue(cli.dryRunSyncPair("sp-1").dryRun)
+        assertEquals(1, cli.runSyncPair("sp-1").pushed)
+        assertEquals("c-1", cli.listSyncConflicts("sp-1").conflicts.first().id)
+        assertTrue(cli.resolveSyncConflict("sp-1", "c-1", "keep_both").conflict.resolved)
+        cli.deleteSyncPair("sp-1")
+
+        val savedBk = cli.saveBackupJob(
+            SaveBackupJobRequest(accountId = "d1", label = "Backup", localDir = "/storage/emulated/0/Docs", remoteVfsDir = "/d1/Backup", runNow = true)
+        )
+        assertEquals("bk-1", savedBk.id)
+        assertEquals(1, savedBk.summary?.enqueuedCount)
+        assertEquals(1, cli.listBackupJobs().jobs.size)
+        assertEquals(1, cli.runBackupJob("bk-1").enqueuedCount)
+        assertEquals(3, cli.getBackupJobState("bk-1").total)
+        assertEquals("bad.bin", cli.listBackupJobFailures("bk-1").failures.first().relPath)
+        assertEquals(2, cli.previewBackupIgnore(BackupIgnorePreviewRequest(localDir = "/storage/emulated/0/Docs", ignoreRules = "*.tmp")).ignoredCount)
+        cli.deleteBackupJob("bk-1")
     }
 }

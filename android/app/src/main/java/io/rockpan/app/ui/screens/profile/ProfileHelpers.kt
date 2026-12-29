@@ -13,7 +13,10 @@ enum class ProfileSubPage {
     TRASH_CENTER,
     LAN_PAIRING,
     PROXY_AND_DRIVES,
-    OP_LOGS
+    OP_LOGS,
+    FOLDER_DIFF,
+    TWO_WAY_SYNC,
+    ONE_WAY_BACKUP
 }
 
 data class PairUriPreview(

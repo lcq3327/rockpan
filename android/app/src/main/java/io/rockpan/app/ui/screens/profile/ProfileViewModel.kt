@@ -103,7 +103,11 @@ data class ProfileUiState(
     val updateSettings: UpdateSettingsDto? = null,
     val updateCheckResult: UpdateCheckResultDto? = null,
     val isCheckingUpdate: Boolean = false,
-    val updateError: String? = null
+    val updateError: String? = null,
+    // 目录差异对比、双向同步与单向备份 (A3-01~A3-03)
+    val syncPairsCount: Int = 0,
+    val backupJobsCount: Int = 0,
+    val initialDiffCloudTarget: Pair<String, String>? = null
 )
 
 class ProfileViewModel(
@@ -142,6 +146,11 @@ class ProfileViewModel(
                 val pxDef = async { runCatching { apiClient.getGlobalProxySettings() }.getOrNull() }
                 ProfileQuad(pDef.await(), vDef.await(), uDef.await(), pxDef.await())
             }
+            val (syncPairs, backupJobs) = coroutineScope {
+                val spDef = async { runCatching { apiClient.listSyncPairs() }.getOrNull() }
+                val bkDef = async { runCatching { apiClient.listBackupJobs() }.getOrNull() }
+                spDef.await() to bkDef.await()
+            }
             _state.update { st ->
                 st.copy(
                     offlineCapBytes = offline?.capBytes ?: st.offlineCapBytes,
@@ -155,7 +164,9 @@ class ProfileViewModel(
                     pairedPeers = peers?.peers ?: st.pairedPeers,
                     vfsAllowDelete = vfsSet?.allowDelete ?: st.vfsAllowDelete,
                     updateSettings = updSet ?: st.updateSettings,
-                    globalProxy = proxySet ?: st.globalProxy
+                    globalProxy = proxySet ?: st.globalProxy,
+                    syncPairsCount = syncPairs?.pairs?.size ?: st.syncPairsCount,
+                    backupJobsCount = backupJobs?.jobs?.size ?: st.backupJobsCount
                 )
             }
         }
@@ -170,8 +181,25 @@ class ProfileViewModel(
             ProfileSubPage.LAN_PAIRING -> refreshPairing()
             ProfileSubPage.PROXY_AND_DRIVES -> refreshProxyAndVfsSettings()
             ProfileSubPage.OP_LOGS -> refreshOpLogs(_state.value.opLogsStatusFilter)
-            ProfileSubPage.TRASH_CENTER, ProfileSubPage.NONE -> Unit
+            ProfileSubPage.TRASH_CENTER,
+            ProfileSubPage.FOLDER_DIFF,
+            ProfileSubPage.TWO_WAY_SYNC,
+            ProfileSubPage.ONE_WAY_BACKUP,
+            ProfileSubPage.NONE -> Unit
         }
+    }
+
+    fun openFolderDiffWithCloud(driveId: String, relDir: String) {
+        _state.update {
+            it.copy(
+                subPage = ProfileSubPage.FOLDER_DIFF,
+                initialDiffCloudTarget = driveId to relDir.ifBlank { "/" }
+            )
+        }
+    }
+
+    fun consumeInitialDiffTarget() {
+        _state.update { it.copy(initialDiffCloudTarget = null) }
     }
 
     fun consumeFeedback() {
