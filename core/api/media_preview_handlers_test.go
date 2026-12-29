@@ -341,3 +341,32 @@ func TestDriveThumbnailGenerationCacheAndSecurity(t *testing.T) {
 		t.Fatalf("非图片文档请求缩略图应返回 415，实际=%d", mdResp.StatusCode)
 	}
 }
+
+func TestShiftWebVTTTimestampsAndSubtitleOffset(t *testing.T) {
+	sample := "WEBVTT\n\n00:00:01.000 --> 00:00:03.500 align:start\nHello\n\n00:05.250 --> 00:07.000\nWorld\n"
+
+	// 1. 零偏移原样返回
+	if got := shiftWebVTTTimestamps(sample, 0); got != sample {
+		t.Fatalf("offset=0 should return unchanged text, got:\n%s", got)
+	}
+
+	// 2. 正向偏移保留 cue 后缀并归一化 MM:SS.mmm
+	pos := shiftWebVTTTimestamps(sample, 1500)
+	if !strings.Contains(pos, "00:00:02.500 --> 00:00:05.000 align:start") {
+		t.Fatalf("positive shift mismatch:\n%s", pos)
+	}
+	if !strings.Contains(pos, "00:00:06.750 --> 00:00:08.500") {
+		t.Fatalf("short timestamp shift mismatch:\n%s", pos)
+	}
+
+	// 3. 负向偏移夹紧至 00:00:00.000 且 end >= start
+	neg := shiftWebVTTTimestamps(sample, -2000)
+	if !strings.Contains(neg, "00:00:00.000 --> 00:00:01.500 align:start") {
+		t.Fatalf("negative shift clamp mismatch:\n%s", neg)
+	}
+
+	// 4. 超界偏移夹紧至 ±60000ms
+	if clampSubtitleOffsetMs(999_999) != maxSubtitleOffsetMs || clampSubtitleOffsetMs(-999_999) != -maxSubtitleOffsetMs {
+		t.Fatalf("clamp bounds mismatch")
+	}
+}

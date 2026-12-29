@@ -235,6 +235,8 @@ fun TvHomeScreen(
     thumbnailCacheManager: ThumbnailCacheManager,
     prefsStore: TvPrefsStore,
     refreshTick: Int,
+    updateNoticeVersion: String? = null,
+    onOpenSettings: () -> Unit = {},
     onOpenDrive: (driveId: String, path: String) -> Unit,
     onAddDrive: () -> Unit,
     onPlayVideo: (driveId: String, videos: List<DriveFileEntryDto>, index: Int, posterByPath: Map<String, String>) -> Unit
@@ -435,6 +437,35 @@ fun TvHomeScreen(
                         }
                     }
                     TvPrimaryButton(label = "+ 添加网盘", onClick = onAddDrive)
+                }
+            }
+        }
+
+        if (!updateNoticeVersion.isNullOrBlank()) {
+            item {
+                TvCardSurface(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "发现 RockPan TV 新版本 $updateNoticeVersion",
+                            color = TvPalette.FocusRing,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "按确定前往设置扫码升级",
+                            color = TvPalette.TextSecondary,
+                            fontSize = 13.sp
+                        )
+                    }
                 }
             }
         }

@@ -39,6 +39,7 @@ const (
 	maxMediaResumeItems      = 200
 	maxMediaMetaItems        = 500
 	subtitleMaxBytes         = 2 * 1024 * 1024
+	maxSubtitleOffsetMs      = 60_000
 	thumbMaxSourceBytes      = 20 * 1024 * 1024
 	thumbPassThroughMaxBytes = 2 * 1024 * 1024
 	thumbMaxPixels           = 64_000_000
@@ -363,6 +364,115 @@ func (s *Server) handleListDriveSubtitles(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func parseWebVTTTimestampMs(raw string) (int64, bool) {
+	norm := strings.ReplaceAll(strings.TrimSpace(raw), ",", ".")
+	dotParts := strings.Split(norm, ".")
+	if len(dotParts) != 2 || len(dotParts[1]) != 3 {
+		return 0, false
+	}
+	ms, err := strconv.ParseInt(dotParts[1], 10, 64)
+	if err != nil || ms < 0 || ms > 999 {
+		return 0, false
+	}
+	hms := strings.Split(dotParts[0], ":")
+	var h, m, s int64
+	switch len(hms) {
+	case 2:
+		m, err = strconv.ParseInt(hms[0], 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		s, err = strconv.ParseInt(hms[1], 10, 64)
+		if err != nil {
+			return 0, false
+		}
+	case 3:
+		h, err = strconv.ParseInt(hms[0], 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		m, err = strconv.ParseInt(hms[1], 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		s, err = strconv.ParseInt(hms[2], 10, 64)
+		if err != nil {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	if h < 0 || m < 0 || m > 59 || s < 0 || s > 59 {
+		return 0, false
+	}
+	return ((h*60+m)*60+s)*1000 + ms, true
+}
+
+func formatWebVTTTimestampMs(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	h := ms / 3_600_000
+	rem := ms % 3_600_000
+	m := rem / 60_000
+	rem %= 60_000
+	s := rem / 1000
+	milli := rem % 1000
+	return fmt.Sprintf("%02d:%02d:%02d.%03d", h, m, s, milli)
+}
+
+func clampSubtitleOffsetMs(raw int) int {
+	if raw < -maxSubtitleOffsetMs {
+		return -maxSubtitleOffsetMs
+	}
+	if raw > maxSubtitleOffsetMs {
+		return maxSubtitleOffsetMs
+	}
+	return raw
+}
+
+// shiftWebVTTTimestamps 平移 WebVTT 时间轴（支持 HH:MM:SS.mmm 与 MM:SS.mmm，保留 cue 样式后缀并夹紧至 >= 0）。
+func shiftWebVTTTimestamps(vttBody string, offsetMs int) string {
+	clamped := clampSubtitleOffsetMs(offsetMs)
+	if clamped == 0 {
+		return vttBody
+	}
+	lines := strings.Split(vttBody, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !srtCueTimeLineRE.MatchString(trimmed) {
+			continue
+		}
+		arrowIdx := strings.Index(trimmed, "-->")
+		if arrowIdx < 0 {
+			continue
+		}
+		startStr := strings.TrimSpace(trimmed[:arrowIdx])
+		right := strings.TrimSpace(trimmed[arrowIdx+3:])
+		endStr := right
+		suffix := ""
+		if spIdx := strings.IndexAny(right, " \t"); spIdx >= 0 {
+			endStr = right[:spIdx]
+			suffix = right[spIdx:]
+		}
+		startMs, ok1 := parseWebVTTTimestampMs(startStr)
+		endMs, ok2 := parseWebVTTTimestampMs(endStr)
+		if !ok1 || !ok2 {
+			continue
+		}
+		newStart := startMs + int64(clamped)
+		if newStart < 0 {
+			newStart = 0
+		}
+		newEnd := endMs + int64(clamped)
+		if newEnd < newStart {
+			newEnd = newStart
+		}
+		lines[i] = fmt.Sprintf("%s --> %s%s", formatWebVTTTimestampMs(newStart), formatWebVTTTimestampMs(newEnd), suffix)
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (s *Server) handleServeDriveSubtitle(w http.ResponseWriter, r *http.Request, driveID string) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox")
@@ -443,6 +553,11 @@ func (s *Server) handleServeDriveSubtitle(w http.ResponseWriter, r *http.Request
 	}
 
 	vttBody := convertSubtitleToWebVTT(raw, ext == ".vtt")
+	if rawOffset := strings.TrimSpace(r.URL.Query().Get("offset_ms")); rawOffset != "" {
+		if parsed, parseErr := strconv.Atoi(rawOffset); parseErr == nil {
+			vttBody = shiftWebVTTTimestamps(vttBody, parsed)
+		}
+	}
 	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, vttBody)

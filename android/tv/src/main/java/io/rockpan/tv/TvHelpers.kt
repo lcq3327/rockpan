@@ -6,6 +6,11 @@ import io.rockpan.app.data.model.QuickAccessItemDto
 import io.rockpan.app.ui.screens.preview.PreviewKind
 import io.rockpan.app.ui.screens.preview.classifyPreviewKind
 import io.rockpan.app.ui.screens.preview.formatMediaDuration
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.security.MessageDigest
+import java.security.SecureRandom
+import kotlin.math.abs
 
 /**
  * TV 端免配置大屏原生扫码支持的 5 大主流网盘。
@@ -359,4 +364,203 @@ fun friendlyTvDriverName(driver: String): String {
             "WebDAV" -> "WebDAV"
             else -> driver.ifBlank { "网盘" }
         }
+}
+
+// ---------- TV-04：字幕外观与时间轴偏移 ----------
+
+enum class TvSubtitleSizePreset(val key: String, val label: String, val fraction: Float) {
+    SMALL("small", "小", 0.050f),
+    MEDIUM("medium", "中", 0.065f),
+    LARGE("large", "大", 0.080f),
+    XLARGE("xlarge", "特大", 0.095f);
+
+    fun next(): TvSubtitleSizePreset = entries[(ordinal + 1) % entries.size]
+
+    companion object {
+        fun fromKey(key: String?): TvSubtitleSizePreset =
+            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) } ?: MEDIUM
+    }
+}
+
+enum class TvSubtitleEdgePreset(val key: String, val label: String) {
+    OUTLINE("outline", "黑色描边"),
+    DROP_SHADOW("shadow", "柔和阴影"),
+    NONE("none", "无描边");
+
+    fun next(): TvSubtitleEdgePreset = entries[(ordinal + 1) % entries.size]
+
+    companion object {
+        fun fromKey(key: String?): TvSubtitleEdgePreset =
+            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) } ?: OUTLINE
+    }
+}
+
+enum class TvSubtitleColorPreset(val key: String, val label: String, val argb: Int) {
+    WHITE("white", "纯白", 0xFFFFFFFF.toInt()),
+    YELLOW("yellow", "影院黄", 0xFFFFE066.toInt()),
+    CYAN("cyan", "青白", 0xFFB2F5EA.toInt());
+
+    fun next(): TvSubtitleColorPreset = entries[(ordinal + 1) % entries.size]
+
+    companion object {
+        fun fromKey(key: String?): TvSubtitleColorPreset =
+            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) } ?: WHITE
+    }
+}
+
+enum class TvSubtitleBgPreset(val key: String, val label: String, val argb: Int) {
+    TRANSPARENT("transparent", "透明", 0x00000000),
+    SEMI("semi", "半黑底", 0x88000000.toInt()),
+    SOLID("solid", "深黑底", 0xCC000000.toInt());
+
+    fun next(): TvSubtitleBgPreset = entries[(ordinal + 1) % entries.size]
+
+    companion object {
+        fun fromKey(key: String?): TvSubtitleBgPreset =
+            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) } ?: TRANSPARENT
+    }
+}
+
+data class TvSubtitleStyleConfig(
+    val size: TvSubtitleSizePreset = TvSubtitleSizePreset.MEDIUM,
+    val edge: TvSubtitleEdgePreset = TvSubtitleEdgePreset.OUTLINE,
+    val color: TvSubtitleColorPreset = TvSubtitleColorPreset.WHITE,
+    val background: TvSubtitleBgPreset = TvSubtitleBgPreset.TRANSPARENT
+)
+
+const val TV_SUBTITLE_OFFSET_LIMIT_MS = 60_000
+
+fun clampSubtitleOffsetMs(offsetMs: Int): Int =
+    offsetMs.coerceIn(-TV_SUBTITLE_OFFSET_LIMIT_MS, TV_SUBTITLE_OFFSET_LIMIT_MS)
+
+fun formatSubtitleOffsetLabel(offsetMs: Int): String {
+    val clamped = clampSubtitleOffsetMs(offsetMs)
+    if (clamped == 0) return "0.0s"
+    val sign = if (clamped > 0) "+" else "-"
+    val absMs = abs(clamped)
+    val sec = absMs / 1000
+    val tenths = (absMs % 1000) / 100
+    return "$sign$sec.${tenths}s"
+}
+
+// ---------- TV-04：搜索历史 ----------
+
+private val tvHistoryJson = Json { ignoreUnknownKeys = true }
+
+fun recordTvSearchHistory(
+    existing: List<String>,
+    query: String,
+    maxItems: Int = 12
+): List<String> {
+    val clean = query.trim()
+    if (clean.isEmpty() || clean.length > 80 || maxItems <= 0) return existing
+    val deduped = existing
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && !it.equals(clean, ignoreCase = true) }
+    return (listOf(clean) + deduped).take(maxItems)
+}
+
+fun removeTvSearchHistoryItem(existing: List<String>, target: String): List<String> {
+    val clean = target.trim()
+    return existing.filterNot { it.equals(clean, ignoreCase = true) }
+}
+
+fun encodeTvSearchHistory(items: List<String>): String =
+    tvHistoryJson.encodeToString(items.take(12))
+
+fun decodeTvSearchHistory(raw: String): List<String> {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return emptyList()
+    return runCatching {
+        tvHistoryJson.decodeFromString<List<String>>(trimmed)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.length <= 80 }
+            .distinctBy { it.lowercase() }
+            .take(12)
+    }.getOrDefault(emptyList())
+}
+
+// ---------- TV-04：客厅数字 PIN 锁（随机盐 + 1000 轮 SHA-256，零明文存储） ----------
+
+fun isValidTvPinFormat(pin: String): Boolean =
+    pin.length in 4..6 && pin.all { it in '0'..'9' }
+
+private fun bytesToLowerHex(bytes: ByteArray): String {
+    val chars = CharArray(bytes.size * 2)
+    val hex = "0123456789abcdef"
+    for (i in bytes.indices) {
+        val v = bytes[i].toInt() and 0xFF
+        chars[i * 2] = hex[v ushr 4]
+        chars[i * 2 + 1] = hex[v and 0x0F]
+    }
+    return String(chars)
+}
+
+fun generateTvPinSaltHex(): String {
+    val buf = ByteArray(16)
+    SecureRandom().nextBytes(buf)
+    return bytesToLowerHex(buf)
+}
+
+fun hashTvPin(pin: String, saltHex: String): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    var digest = md.digest("rockpan-tv-pin:$saltHex:$pin".toByteArray(Charsets.UTF_8))
+    repeat(999) {
+        md.reset()
+        digest = md.digest(digest)
+    }
+    return bytesToLowerHex(digest)
+}
+
+fun verifyTvPin(pin: String, saltHex: String, expectedHash: String): Boolean {
+    if (!isValidTvPinFormat(pin) || saltHex.isBlank() || expectedHash.length != 64) {
+        return false
+    }
+    val actual = hashTvPin(pin, saltHex).toByteArray(Charsets.US_ASCII)
+    val expected = expectedHash.lowercase().toByteArray(Charsets.US_ASCII)
+    return MessageDigest.isEqual(actual, expected)
+}
+
+// ---------- TV-04：更新提醒与 ABI 匹配下载 ----------
+
+data class TvUpdateDownloadChoice(
+    val url: String,
+    val abiLabel: String,
+    val isDirectApk: Boolean
+)
+
+fun selectTvApkDownloadChoice(
+    supportedAbis: List<String>,
+    arm64Url: String,
+    armeabiUrl: String,
+    releaseUrl: String
+): TvUpdateDownloadChoice {
+    val cleanArm64 = arm64Url.trim()
+    val cleanArmeabi = armeabiUrl.trim()
+    val cleanRelease = releaseUrl.trim()
+
+    for (rawAbi in supportedAbis) {
+        val abi = rawAbi.trim().lowercase()
+        if (abi == "arm64-v8a" && cleanArm64.isNotEmpty()) {
+            return TvUpdateDownloadChoice(cleanArm64, "arm64-v8a（64位）", true)
+        }
+        if (abi == "armeabi-v7a" && cleanArmeabi.isNotEmpty()) {
+            return TvUpdateDownloadChoice(cleanArmeabi, "armeabi-v7a（32位）", true)
+        }
+    }
+    return when {
+        cleanArm64.isNotEmpty() -> TvUpdateDownloadChoice(cleanArm64, "arm64-v8a（64位）", true)
+        cleanArmeabi.isNotEmpty() -> TvUpdateDownloadChoice(cleanArmeabi, "armeabi-v7a（32位）", true)
+        else -> TvUpdateDownloadChoice(cleanRelease, "官方发布页", false)
+    }
+}
+
+fun shouldShowTvUpdateNotice(
+    hasUpdate: Boolean,
+    latestVersion: String,
+    dismissedVersion: String
+): Boolean {
+    val latest = latestVersion.trim()
+    if (!hasUpdate || latest.isEmpty()) return false
+    return !latest.equals(dismissedVersion.trim(), ignoreCase = true)
 }

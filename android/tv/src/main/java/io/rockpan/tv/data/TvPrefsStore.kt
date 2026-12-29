@@ -2,10 +2,23 @@ package io.rockpan.tv.data
 
 import android.content.Context
 import io.rockpan.tv.TvLastWatchedLocation
+import io.rockpan.tv.TvSubtitleBgPreset
+import io.rockpan.tv.TvSubtitleColorPreset
+import io.rockpan.tv.TvSubtitleEdgePreset
+import io.rockpan.tv.TvSubtitleSizePreset
+import io.rockpan.tv.TvSubtitleStyleConfig
+import io.rockpan.tv.decodeTvSearchHistory
+import io.rockpan.tv.encodeTvSearchHistory
+import io.rockpan.tv.generateTvPinSaltHex
+import io.rockpan.tv.hashTvPin
+import io.rockpan.tv.isValidTvPinFormat
+import io.rockpan.tv.recordTvSearchHistory
+import io.rockpan.tv.removeTvSearchHistoryItem
+import io.rockpan.tv.verifyTvPin
 
 /**
- * TV 端轻量本地偏好存储（开机自动定位上次观看目录、目录视图模式与最近访问目录）。
- * 所有路径落盘前均拦截 `..` 越界片段，且不保存任何加密作用域路径。
+ * TV 端轻量本地偏好存储（开机自动定位、目录视图、字幕外观、搜索历史、PIN 哈希与更新偏好）。
+ * 所有路径落盘前均拦截 `..` 越界片段，PIN 仅保存随机盐与迭代 SHA-256 摘要，绝不落盘明文。
  */
 class TvPrefsStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -21,6 +34,111 @@ class TvPrefsStore(context: Context) {
         set(value) {
             prefs.edit().putBoolean(KEY_BROWSER_GRID_MODE, value).apply()
         }
+
+    var autoCheckUpdates: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATES, value).apply()
+        }
+
+    var dismissedUpdateVersion: String
+        get() = prefs.getString(KEY_DISMISSED_UPDATE_VER, "").orEmpty().trim()
+        set(value) {
+            prefs.edit().putString(KEY_DISMISSED_UPDATE_VER, value.trim()).apply()
+        }
+
+    // ---------- 字幕外观 ----------
+
+    fun getSubtitleStyle(): TvSubtitleStyleConfig {
+        return TvSubtitleStyleConfig(
+            size = TvSubtitleSizePreset.fromKey(prefs.getString(KEY_SUB_SIZE, null)),
+            edge = TvSubtitleEdgePreset.fromKey(prefs.getString(KEY_SUB_EDGE, null)),
+            color = TvSubtitleColorPreset.fromKey(prefs.getString(KEY_SUB_COLOR, null)),
+            background = TvSubtitleBgPreset.fromKey(prefs.getString(KEY_SUB_BG, null))
+        )
+    }
+
+    fun saveSubtitleStyle(style: TvSubtitleStyleConfig) {
+        prefs.edit()
+            .putString(KEY_SUB_SIZE, style.size.key)
+            .putString(KEY_SUB_EDGE, style.edge.key)
+            .putString(KEY_SUB_COLOR, style.color.key)
+            .putString(KEY_SUB_BG, style.background.key)
+            .apply()
+    }
+
+    fun resetSubtitleStyle(): TvSubtitleStyleConfig {
+        val defaults = TvSubtitleStyleConfig()
+        saveSubtitleStyle(defaults)
+        return defaults
+    }
+
+    // ---------- 搜索历史 ----------
+
+    fun getSearchHistory(): List<String> =
+        decodeTvSearchHistory(prefs.getString(KEY_SEARCH_HISTORY, "").orEmpty())
+
+    fun addSearchHistory(query: String): List<String> {
+        val next = recordTvSearchHistory(getSearchHistory(), query)
+        prefs.edit().putString(KEY_SEARCH_HISTORY, encodeTvSearchHistory(next)).apply()
+        return next
+    }
+
+    fun removeSearchHistory(target: String): List<String> {
+        val next = removeTvSearchHistoryItem(getSearchHistory(), target)
+        prefs.edit().putString(KEY_SEARCH_HISTORY, encodeTvSearchHistory(next)).apply()
+        return next
+    }
+
+    fun clearSearchHistory() {
+        prefs.edit().remove(KEY_SEARCH_HISTORY).apply()
+    }
+
+    // ---------- 数字 PIN 锁（随机盐 + SHA-256×1000，零明文） ----------
+
+    fun isPinEnabled(): Boolean {
+        val salt = prefs.getString(KEY_PIN_SALT, "").orEmpty()
+        val digest = prefs.getString(KEY_PIN_HASH, "").orEmpty()
+        return salt.isNotBlank() && digest.length == 64
+    }
+
+    var pinProtectLaunch: Boolean
+        get() = prefs.getBoolean(KEY_PIN_PROTECT_LAUNCH, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_PIN_PROTECT_LAUNCH, value).apply()
+        }
+
+    var pinProtectSettings: Boolean
+        get() = prefs.getBoolean(KEY_PIN_PROTECT_SETTINGS, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_PIN_PROTECT_SETTINGS, value).apply()
+        }
+
+    fun setPin(pin: String): Boolean {
+        if (!isValidTvPinFormat(pin)) return false
+        val salt = generateTvPinSaltHex()
+        val digest = hashTvPin(pin, salt)
+        prefs.edit()
+            .putString(KEY_PIN_SALT, salt)
+            .putString(KEY_PIN_HASH, digest)
+            .apply()
+        return true
+    }
+
+    fun verifyPin(pin: String): Boolean {
+        val salt = prefs.getString(KEY_PIN_SALT, "").orEmpty()
+        val digest = prefs.getString(KEY_PIN_HASH, "").orEmpty()
+        return verifyTvPin(pin, salt, digest)
+    }
+
+    fun clearPin() {
+        prefs.edit()
+            .remove(KEY_PIN_SALT)
+            .remove(KEY_PIN_HASH)
+            .apply()
+    }
+
+    // ---------- 上次观看目录 ----------
 
     fun getLastWatched(): TvLastWatchedLocation? {
         val driveId = prefs.getString(KEY_LAST_DRIVE_ID, "").orEmpty().trim()
@@ -78,6 +196,17 @@ class TvPrefsStore(context: Context) {
         private const val PREFS_NAME = "rockpan_tv_prefs"
         private const val KEY_AUTO_OPEN_LAST_DIR = "auto_open_last_dir"
         private const val KEY_BROWSER_GRID_MODE = "browser_grid_mode"
+        private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
+        private const val KEY_DISMISSED_UPDATE_VER = "dismissed_update_ver"
+        private const val KEY_SUB_SIZE = "sub_size"
+        private const val KEY_SUB_EDGE = "sub_edge"
+        private const val KEY_SUB_COLOR = "sub_color"
+        private const val KEY_SUB_BG = "sub_bg"
+        private const val KEY_SEARCH_HISTORY = "search_history"
+        private const val KEY_PIN_SALT = "pin_salt"
+        private const val KEY_PIN_HASH = "pin_digest"
+        private const val KEY_PIN_PROTECT_LAUNCH = "pin_protect_launch"
+        private const val KEY_PIN_PROTECT_SETTINGS = "pin_protect_settings"
         private const val KEY_LAST_DRIVE_ID = "last_drive_id"
         private const val KEY_LAST_DIR_PATH = "last_dir_path"
         private const val KEY_LAST_DIR_NAME = "last_dir_name"

@@ -57,6 +57,9 @@ import io.rockpan.app.ui.screens.files.parentRelPath
 import io.rockpan.tv.data.TvPrefsStore
 import io.rockpan.tv.isWholeDriveEncrypted
 import io.rockpan.tv.resolveAutoResumeTarget
+import io.rockpan.tv.shouldShowTvUpdateNotice
+import io.rockpan.tv.ui.components.TvPinMode
+import io.rockpan.tv.ui.components.TvPinPadOverlay
 import io.rockpan.tv.ui.screens.TvAddDriveScreen
 import io.rockpan.tv.ui.screens.TvDrivesScreen
 import io.rockpan.tv.ui.screens.TvHomeScreen
@@ -233,23 +236,98 @@ private fun TvReadyShell(
     var autoResumedBanner by remember { mutableStateOf(false) }
     var didAutoResumeLaunch by remember { mutableStateOf(false) }
     var playerPayload by remember { mutableStateOf<TvPlayerPayload?>(null) }
+    var launchPinUnlocked by remember(prefsStore) {
+        mutableStateOf(!(prefsStore.isPinEnabled() && prefsStore.pinProtectLaunch))
+    }
+    var settingsPinUnlocked by remember(prefsStore) {
+        mutableStateOf(!(prefsStore.isPinEnabled() && prefsStore.pinProtectSettings))
+    }
+    var pendingPinGate by remember { mutableStateOf<String?>(null) }
+    var updateNoticeVersion by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(apiClient) {
-        if (didAutoResumeLaunch) return@LaunchedEffect
+    fun requestOpenSettings() {
+        if (prefsStore.isPinEnabled() && prefsStore.pinProtectSettings && !settingsPinUnlocked) {
+            pendingPinGate = "settings"
+        } else {
+            activeTab = TvNavTab.SETTINGS
+        }
+    }
+
+    fun requestOpenAddDrive() {
+        if (prefsStore.isPinEnabled() && prefsStore.pinProtectSettings && !settingsPinUnlocked) {
+            pendingPinGate = "add_drive"
+        } else {
+            showAddDrive = true
+        }
+    }
+
+    LaunchedEffect(apiClient, launchPinUnlocked) {
+        if (!launchPinUnlocked || didAutoResumeLaunch) return@LaunchedEffect
         didAutoResumeLaunch = true
-        val saved = prefsStore.getLastWatched() ?: return@LaunchedEffect
-        if (!prefsStore.autoOpenLastDir) return@LaunchedEffect
-        val visibleDrives = runCatching { apiClient.listDrives().drives }.getOrNull().orEmpty().filter {
-            !it.isTempShare && !isWholeDriveEncrypted(it.crypt.enabled, it.crypt.scopePrefix)
+        val saved = prefsStore.getLastWatched()
+        if (saved != null && prefsStore.autoOpenLastDir) {
+            val visibleDrives = runCatching { apiClient.listDrives().drives }.getOrNull().orEmpty().filter {
+                !it.isTempShare && !isWholeDriveEncrypted(it.crypt.enabled, it.crypt.scopePrefix)
+            }
+            val target = resolveAutoResumeTarget(prefsStore.autoOpenLastDir, saved, visibleDrives)
+            if (target != null) {
+                targetDriveId = target.driveId
+                targetDrivePath = target.dirPath
+                highlightVideoPath = target.videoPath.ifBlank { null }
+                autoResumedBanner = true
+                activeTab = TvNavTab.DRIVES
+            }
         }
-        val target = resolveAutoResumeTarget(prefsStore.autoOpenLastDir, saved, visibleDrives)
-        if (target != null) {
-            targetDriveId = target.driveId
-            targetDrivePath = target.dirPath
-            highlightVideoPath = target.videoPath.ifBlank { null }
-            autoResumedBanner = true
-            activeTab = TvNavTab.DRIVES
+        val latest = if (prefsStore.autoCheckUpdates) {
+            runCatching { apiClient.checkForUpdates() }.getOrNull()?.let { res ->
+                if (shouldShowTvUpdateNotice(res.hasUpdate, res.latestVersion, prefsStore.dismissedUpdateVersion)) {
+                    res.latestVersion
+                } else {
+                    null
+                }
+            }
+        } else {
+            runCatching { apiClient.getUpdateSettings() }.getOrNull()?.let { st ->
+                val hasUpd = st.lastStatus == "update_available"
+                if (shouldShowTvUpdateNotice(hasUpd, st.lastLatestVersion, prefsStore.dismissedUpdateVersion)) {
+                    st.lastLatestVersion
+                } else {
+                    null
+                }
+            }
         }
+        updateNoticeVersion = latest
+    }
+
+    if (!launchPinUnlocked) {
+        TvPinPadOverlay(
+            mode = TvPinMode.UNLOCK,
+            title = "请输入客厅数字 PIN 码",
+            subtitle = "验证通过后即可浏览网盘与播放视频",
+            dismissible = false,
+            onVerify = { prefsStore.verifyPin(it) },
+            onUnlocked = { launchPinUnlocked = true }
+        )
+        return
+    }
+
+    if (pendingPinGate != null) {
+        TvPinPadOverlay(
+            mode = TvPinMode.UNLOCK,
+            title = "需要验证 PIN 码",
+            subtitle = "当前已开启设置与网盘管理保护",
+            dismissible = true,
+            onVerify = { prefsStore.verifyPin(it) },
+            onUnlocked = {
+                settingsPinUnlocked = true
+                val target = pendingPinGate
+                pendingPinGate = null
+                if (target == "add_drive") showAddDrive = true
+                else activeTab = TvNavTab.SETTINGS
+            },
+            onCancel = { pendingPinGate = null }
+        )
+        return
     }
 
     val currentPlayer = playerPayload
@@ -259,6 +337,7 @@ private fun TvReadyShell(
             videos = currentPlayer.videos,
             initialIndex = currentPlayer.initialIndex,
             apiClient = apiClient,
+            prefsStore = prefsStore,
             posterByPath = currentPlayer.posterByPath,
             onVideoStarted = { did, entry ->
                 if (!entry.inCryptScope) {
@@ -328,7 +407,10 @@ private fun TvReadyShell(
                 TvNavTab.entries.forEach { tab ->
                     NavigationDrawerItem(
                         selected = activeTab == tab,
-                        onClick = { activeTab = tab },
+                        onClick = {
+                            if (tab == TvNavTab.SETTINGS) requestOpenSettings()
+                            else activeTab = tab
+                        },
                         leadingContent = {
                             Icon(
                                 imageVector = tab.icon,
@@ -366,6 +448,8 @@ private fun TvReadyShell(
                         thumbnailCacheManager = thumbnailCacheManager,
                         prefsStore = prefsStore,
                         refreshTick = drivesRefreshTick,
+                        updateNoticeVersion = updateNoticeVersion,
+                        onOpenSettings = { requestOpenSettings() },
                         onOpenDrive = { driveId, path ->
                             targetDriveId = driveId
                             targetDrivePath = path
@@ -373,7 +457,7 @@ private fun TvReadyShell(
                             autoResumedBanner = false
                             activeTab = TvNavTab.DRIVES
                         },
-                        onAddDrive = { showAddDrive = true },
+                        onAddDrive = { requestOpenAddDrive() },
                         onPlayVideo = { driveId, videos, index, posterByPath ->
                             playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
                         }
@@ -391,7 +475,7 @@ private fun TvReadyShell(
                         autoResumedBanner = autoResumedBanner,
                         onDismissAutoResumedBanner = { autoResumedBanner = false },
                         refreshTick = drivesRefreshTick,
-                        onAddDrive = { showAddDrive = true },
+                        onAddDrive = { requestOpenAddDrive() },
                         onPlayVideo = { driveId, videos, index, posterByPath ->
                             playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
                         },
@@ -402,6 +486,7 @@ private fun TvReadyShell(
                 TvNavTab.SEARCH -> {
                     TvSearchScreen(
                         apiClient = apiClient,
+                        prefsStore = prefsStore,
                         onPlayVideo = { driveId, entry ->
                             playerPayload = TvPlayerPayload(driveId, listOf(entry), 0)
                         }
@@ -414,8 +499,15 @@ private fun TvReadyShell(
                         thumbnailCacheManager = thumbnailCacheManager,
                         prefsStore = prefsStore,
                         refreshTick = drivesRefreshTick,
-                        onAddDrive = { showAddDrive = true },
-                        onDrivesChanged = { drivesRefreshTick += 1 }
+                        onAddDrive = { requestOpenAddDrive() },
+                        onDrivesChanged = { drivesRefreshTick += 1 },
+                        onRequestLockNow = {
+                            if (prefsStore.isPinEnabled()) {
+                                settingsPinUnlocked = false
+                                launchPinUnlocked = false
+                            }
+                        },
+                        onUpdateDismissed = { updateNoticeVersion = null }
                     )
                 }
             }

@@ -9,9 +9,9 @@
 
 ## 当前状态
 
-- 阶段：桌面端分发、自更新与诊断体验 `D-06` / `v2.15.0`（桌面路线图 `D-01`～`D-06` 全部收官）
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.15.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-06` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-03`（基线 `v2.15.0`）
-- 待开发卡片：无（桌面端路线图已收官）
+- 阶段：安卓 TV 客厅影院精修 `TV-04` / `v2.16.0`
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.16.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-06` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-04`（基线 `v2.16.0`）
+- 待开发卡片：按需进入安卓手机端 Phase 2（`A2-01`～`A2-04`）
 - 进行中：无
 - 阻塞：无
 
@@ -200,5 +200,10 @@
 
 ## D-06 WinFsp 一键安装向导、便携版应用内自更新与诊断包 v1.1（v2.15.0） ✅ 2026-12-29
 - 已完成：`core/api/winfsp_{wizard_handlers,install_windows,install_other}.go` 提供环境检测、WinGet 可见窗口启动、官方 MSI 安全下载（限 GitHub 域名/原子落盘）与打开官网兜底；`core/api/{update_check_handlers,update_self_update}.go` 与 `cmd/rockpan/self_update*.go` 实现便携版 `.zip` 下载、双重 SHA-256 校验、防 Zip-Slip、不可写目录预检、PowerShell UTF-8 BOM 退出替换与失败自动回滚；`core/api/diagnostics.go` 升级至 `schema 1.1` 新增 `perf_runtime.json`/`summary.txt` 与 `/api/diagnostics/summary`；前端落地 `WinFspWizardSheet.vue`、`SettingsDiagnosticsPanel.vue`、`WorkspaceDialogs.vue`、`SettingsView.vue`、`CommandPaletteModal.vue` 及 `a11y-check.mjs` mock，并全端升版 `v2.15.0`（`versionCode = 2150`）
-- 未完成：待本轮校验、推送并确认远端 CI 6/6 全绿与 `v2.15.0` Release 上线
+- 未完成：远端 CI `#54` 已 6/6 全绿并发布 GitHub Release `v2.15.0`（10 项资产）
 - 坑：① `core/api/open_browser_windows.go` 已声明 `procShellExecW` 与 `swShowNormalArg`，新增同包 `*_windows.go` 须直接复用避免重复声明；② Windows PowerShell 5.1 解析含中文用户名路径的 `.ps1` 脚本须前置 UTF-8 BOM（`0xEF 0xBB 0xBF`）；③ `cmd/rockpan/main.go` 跨平台代码不能直接引用 `tray_windows.go` 中的 `prefKey*` 常量
+
+## TV-04 安卓 TV 客厅影院精修（字幕定制/搜索历史/数字 PIN 锁/更新提醒） ✅ 2026-12-29
+- 已完成：Go 后端 `core/api/media_preview_handlers.go` 新增外挂 WebVTT `offset_ms`（`±60s` 夹紧）时间轴平移与 `update_self_update.go`/`update_check_handlers.go` 透出双架构 TV APK 下载地址；`:core` 新增 `buildSubtitleUrl(..., offsetMs)` 与 `getUpdateSettings`/`checkForUpdates`；`:tv` 新增 `TvPinPadOverlay.kt`（遥控器方向键+实体数字键、随机盐 1000 轮 SHA-256 零明文存储、5 次输错 15s 冷却）、字幕字号/描边/颜色/底色实时预览与 `±0.5s/±1.0s` 偏移控制、12 条去重搜索历史、ABI 匹配更新二维码与首页轻量提示横幅；全端升版 `v2.16.0`（`versionCode = 2160`）
+- 未完成：待本轮校验、推送并确认远端 CI 6/6 与 `v2.16.0` Release 上线
+- 坑：Media3 外挂字幕时间轴偏移通过重新请求带 `offset_ms` 的回环 `/subtitle` VTT 端点并保持当前播放位置即可无缝生效，无需引入自定义 SubtitleDecoder 或额外依赖；`android/tv/AndroidManifest.xml` 保持零新增权限

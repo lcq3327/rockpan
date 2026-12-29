@@ -89,6 +89,11 @@ import io.rockpan.app.ui.screens.preview.normalizedVideoQualities
 import io.rockpan.app.ui.screens.preview.pickFallbackVideoQuality
 import io.rockpan.app.ui.screens.preview.pickInitialVideoQuality
 import io.rockpan.app.ui.screens.preview.shouldSaveResumeProgress
+import io.rockpan.tv.TvSubtitleEdgePreset
+import io.rockpan.tv.TvSubtitleStyleConfig
+import io.rockpan.tv.clampSubtitleOffsetMs
+import io.rockpan.tv.data.TvPrefsStore
+import io.rockpan.tv.formatSubtitleOffsetLabel
 import io.rockpan.tv.parseTvVideoTitle
 import io.rockpan.tv.tvSeekDeltaMs
 import io.rockpan.tv.ui.TvCardSurface
@@ -117,12 +122,35 @@ private data class TvEmbeddedTrack(
 )
 
 @OptIn(UnstableApi::class)
+private fun applySubtitleStyleToPlayerView(view: PlayerView?, style: TvSubtitleStyleConfig) {
+    val edgeType = when (style.edge) {
+        TvSubtitleEdgePreset.OUTLINE -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+        TvSubtitleEdgePreset.DROP_SHADOW -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+        TvSubtitleEdgePreset.NONE -> CaptionStyleCompat.EDGE_TYPE_NONE
+    }
+    view?.subtitleView?.apply {
+        setStyle(
+            CaptionStyleCompat(
+                style.color.argb,
+                style.background.argb,
+                AndroidColor.TRANSPARENT,
+                edgeType,
+                AndroidColor.BLACK,
+                null
+            )
+        )
+        setFractionalTextSize(style.size.fraction)
+    }
+}
+
+@OptIn(UnstableApi::class)
 @Composable
 fun TvVideoPlayerScreen(
     driveId: String,
     videos: List<DriveFileEntryDto>,
     initialIndex: Int,
     apiClient: RockPanApiClient,
+    prefsStore: TvPrefsStore,
     posterByPath: Map<String, String> = emptyMap(),
     onVideoStarted: (driveId: String, entry: DriveFileEntryDto) -> Unit = { _, _ -> },
     onClose: () -> Unit
@@ -163,6 +191,9 @@ fun TvVideoPlayerScreen(
     var hudText by remember { mutableStateOf<String?>(null) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
     var nextCountdownSec by remember { mutableIntStateOf(0) }
+    var subtitleStyle by remember(prefsStore) { mutableStateOf(prefsStore.getSubtitleStyle()) }
+    var subtitleOffsetMs by remember { mutableIntStateOf(0) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
 
     val exoPlayer = remember(context, apiClient) {
         val dsFactory = OkHttpDataSource.Factory(apiClient.streamingHttpClient)
@@ -210,7 +241,8 @@ fun TvVideoPlayerScreen(
         url: String,
         entry: DriveFileEntryDto,
         subTrack: DriveSubtitleTrackDto?,
-        streamType: String
+        streamType: String,
+        subOffsetMs: Int = subtitleOffsetMs
     ): MediaItem {
         val b = MediaItem.Builder()
             .setMediaId("$driveId:${entry.path}")
@@ -219,7 +251,7 @@ fun TvVideoPlayerScreen(
             b.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
         if (subTrack != null) {
-            val subUrl = apiClient.buildSubtitleUrl(driveId, subTrack.path)
+            val subUrl = apiClient.buildSubtitleUrl(driveId, subTrack.path, subOffsetMs)
             b.setSubtitleConfigurations(
                 listOf(
                     MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUrl))
@@ -232,6 +264,28 @@ fun TvVideoPlayerScreen(
             )
         }
         return b.build()
+    }
+
+    fun updateSubtitleStyle(next: TvSubtitleStyleConfig, message: String) {
+        subtitleStyle = next
+        prefsStore.saveSubtitleStyle(next)
+        applySubtitleStyleToPlayerView(playerViewRef, next)
+        showHud(message)
+    }
+
+    fun shiftExternalSubtitle(nextOffsetRaw: Int) {
+        val subTrack = selectedSub ?: return
+        val nextOffset = clampSubtitleOffsetMs(nextOffsetRaw)
+        subtitleOffsetMs = nextOffset
+        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        exoPlayer.setMediaItem(
+            buildMediaItem(streamUrl, currentEntry, subTrack, activeQuality?.type.orEmpty(), nextOffset),
+            pos
+        )
+        exoPlayer.setPlaybackSpeed(playbackSpeed)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+        showHud("字幕偏移：${formatSubtitleOffsetLabel(nextOffset)}")
     }
 
     fun tryFallback(): Boolean {
@@ -380,6 +434,7 @@ fun TvVideoPlayerScreen(
         attemptedIds = emptySet()
         readyForAttempt = false
         nextCountdownSec = 0
+        subtitleOffsetMs = 0
         positionMs = 0L
         durationMs = 0L
         audioTracks = emptyList()
@@ -525,26 +580,19 @@ fun TvVideoPlayerScreen(
                     useController = false
                     keepScreenOn = true
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    subtitleView?.apply {
-                        setStyle(
-                            CaptionStyleCompat(
-                                AndroidColor.WHITE,
-                                AndroidColor.TRANSPARENT,
-                                AndroidColor.TRANSPARENT,
-                                CaptionStyleCompat.EDGE_TYPE_OUTLINE,
-                                AndroidColor.BLACK,
-                                null
-                            )
-                        )
-                        setFractionalTextSize(0.065f)
-                    }
+                    applySubtitleStyleToPlayerView(this, subtitleStyle)
+                    playerViewRef = this
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                 }
             },
-            update = { it.player = exoPlayer },
+            update = {
+                it.player = exoPlayer
+                playerViewRef = it
+                applySubtitleStyleToPlayerView(it, subtitleStyle)
+            },
             modifier = Modifier.fillMaxSize()
         )
 
@@ -832,7 +880,7 @@ fun TvVideoPlayerScreen(
                                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                                         .build()
                                     exoPlayer.setMediaItem(
-                                        buildMediaItem(streamUrl, currentEntry, tr, activeQuality?.type.orEmpty()),
+                                        buildMediaItem(streamUrl, currentEntry, tr, activeQuality?.type.orEmpty(), subtitleOffsetMs),
                                         pos
                                     )
                                     exoPlayer.prepare()
@@ -929,6 +977,81 @@ fun TvVideoPlayerScreen(
                                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                                     )
                                 }
+                            }
+                        }
+                    }
+                }
+                if (panelTab == TvPanelTab.SUBTITLE) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(end = 12.dp)
+                    ) {
+                        item {
+                            TvCardSurface(onClick = {
+                                val next = subtitleStyle.copy(size = subtitleStyle.size.next())
+                                updateSubtitleStyle(next, "字号：${next.size.label}")
+                            }) {
+                                Text("字号：${subtitleStyle.size.label}", color = TvPalette.TextPrimary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                            }
+                        }
+                        item {
+                            TvCardSurface(onClick = {
+                                val next = subtitleStyle.copy(edge = subtitleStyle.edge.next())
+                                updateSubtitleStyle(next, "描边：${next.edge.label}")
+                            }) {
+                                Text("描边：${subtitleStyle.edge.label}", color = TvPalette.TextPrimary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                            }
+                        }
+                        item {
+                            TvCardSurface(onClick = {
+                                val next = subtitleStyle.copy(color = subtitleStyle.color.next())
+                                updateSubtitleStyle(next, "颜色：${next.color.label}")
+                            }) {
+                                Text("颜色：${subtitleStyle.color.label}", color = TvPalette.TextPrimary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                            }
+                        }
+                        item {
+                            TvCardSurface(onClick = {
+                                val next = subtitleStyle.copy(background = subtitleStyle.background.next())
+                                updateSubtitleStyle(next, "底色：${next.background.label}")
+                            }) {
+                                Text("底色：${subtitleStyle.background.label}", color = TvPalette.TextPrimary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                            }
+                        }
+                        if (selectedSub != null) {
+                            item {
+                                TvCardSurface(onClick = { shiftExternalSubtitle(subtitleOffsetMs - 1000) }) {
+                                    Text("-1.0s", color = TvPalette.FocusRing, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                                }
+                            }
+                            item {
+                                TvCardSurface(onClick = { shiftExternalSubtitle(subtitleOffsetMs - 500) }) {
+                                    Text("-0.5s", color = TvPalette.FocusRing, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                                }
+                            }
+                            item {
+                                TvCardSurface(onClick = { shiftExternalSubtitle(0) }) {
+                                    Text("偏移 ${formatSubtitleOffsetLabel(subtitleOffsetMs)}（归零）", color = TvPalette.TextPrimary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                                }
+                            }
+                            item {
+                                TvCardSurface(onClick = { shiftExternalSubtitle(subtitleOffsetMs + 500) }) {
+                                    Text("+0.5s", color = TvPalette.FocusRing, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                                }
+                            }
+                            item {
+                                TvCardSurface(onClick = { shiftExternalSubtitle(subtitleOffsetMs + 1000) }) {
+                                    Text("+1.0s", color = TvPalette.FocusRing, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                                }
+                            }
+                        } else if (selectedEmbeddedSubKey != null || textTracks.any { it.selected }) {
+                            item {
+                                Text(
+                                    text = "内封字幕暂不支持时间轴偏移",
+                                    color = TvPalette.TextSecondary,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
                             }
                         }
                     }

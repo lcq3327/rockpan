@@ -74,12 +74,14 @@ type UpdateCheckResultDTO struct {
 	CheckedAt      int64  `json:"checked_at"`
 	EffectiveURL   string `json:"effective_url"`
 	Message        string `json:"message"`
-	CanSelfUpdate  bool   `json:"can_self_update"`
-	AssetName      string `json:"asset_name,omitempty"`
-	AssetURL       string `json:"asset_url,omitempty"`
-	AssetSize      int64  `json:"asset_size,omitempty"`
-	AssetSHA256    string `json:"asset_sha256,omitempty"`
-	ChecksumsURL   string `json:"checksums_url,omitempty"`
+	CanSelfUpdate        bool   `json:"can_self_update"`
+	AssetName            string `json:"asset_name,omitempty"`
+	AssetURL             string `json:"asset_url,omitempty"`
+	AssetSize            int64  `json:"asset_size,omitempty"`
+	AssetSHA256          string `json:"asset_sha256,omitempty"`
+	ChecksumsURL         string `json:"checksums_url,omitempty"`
+	AndroidTVArm64URL    string `json:"android_tv_arm64_url,omitempty"`
+	AndroidTVArmeabiURL  string `json:"android_tv_armeabi_url,omitempty"`
 }
 
 var updateCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
@@ -596,6 +598,7 @@ func (s *Server) handleCheckForUpdates(w http.ResponseWriter, r *http.Request) {
 		manifest.AssetSHA256,
 		manifest.ChecksumsURL,
 	)
+	tvArm64URL, tvArmeabiURL := selectAndroidTVApkURLs(manifest.Assets)
 
 	cmp := compareSemver(curVer, latestVer)
 	hasUpdate := cmp < 0
@@ -637,8 +640,10 @@ func (s *Server) handleCheckForUpdates(w http.ResponseWriter, r *http.Request) {
 		AssetName:      assetName,
 		AssetURL:       assetURL,
 		AssetSize:      assetSize,
-		AssetSHA256:    assetSHA,
-		ChecksumsURL:   checksumsURL,
+		AssetSHA256:         assetSHA,
+		ChecksumsURL:        checksumsURL,
+		AndroidTVArm64URL:   tvArm64URL,
+		AndroidTVArmeabiURL: tvArmeabiURL,
 	}
 	s.persistUpdateCheckResult(ctx, &cfg, cleanURL, useProxy, res)
 	s.RecordAuditEvent("", "settings", "update_check", effURL, time.Since(start), nil, res.Status)

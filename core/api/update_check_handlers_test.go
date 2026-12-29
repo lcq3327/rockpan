@@ -120,7 +120,8 @@ func TestUpdateSettingsAndCheckClosure(t *testing.T) {
 	defer func() { updateCheckAllowTestHTTP = prevHTTP }()
 
 	mode := "github_new"
-	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var mockSrv *httptest.Server
+	mockSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch mode {
 		case "github_new":
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -128,6 +129,10 @@ func TestUpdateSettingsAndCheckClosure(t *testing.T) {
 				"html_url":     "https://github.com/lcq3327/rockpan/releases/tag/v2.4.0",
 				"body":         "## 更新亮点\n- 新增内置音视频预览",
 				"published_at": "2026-12-20T12:00:00Z",
+				"assets": []map[string]any{
+					{"name": "RockPan-v2.4.0-android-tv-arm64-v8a.apk", "browser_download_url": mockSrv.URL + "/tv-arm64.apk"},
+					{"name": "RockPan-v2.4.0-android-tv-armeabi-v7a.apk", "browser_download_url": mockSrv.URL + "/tv-armeabi.apk"},
+				},
 			})
 		case "custom_same":
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -159,6 +164,9 @@ func TestUpdateSettingsAndCheckClosure(t *testing.T) {
 	_ = json.Unmarshal(raw1, &dto1)
 	if dto1.Status != "update_available" || !dto1.HasUpdate || dto1.LatestVersion != "v2.4.0" || dto1.ReleaseURL == "" {
 		t.Fatalf("期望识别出新版 v2.4.0，实际=%+v", dto1)
+	}
+	if dto1.AndroidTVArm64URL == "" || dto1.AndroidTVArmeabiURL == "" {
+		t.Fatalf("期望解析出 TV 双架构 APK 下载地址，实际=%+v", dto1)
 	}
 
 	// 3b. 自定义 latest.json 已是最新

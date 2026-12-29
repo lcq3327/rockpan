@@ -182,6 +182,27 @@ func selectWindowsPortableUpdateAsset(assets []ghReleaseAsset, winAssetURL, fall
 	return name, assetURL, size, shaHex, checksumsURL
 }
 
+func selectAndroidTVApkURLs(assets []ghReleaseAsset) (arm64URL, armeabiURL string) {
+	for _, a := range assets {
+		rawURL := strings.TrimSpace(a.BrowserDownloadURL)
+		if rawURL == "" {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimSpace(a.Name))
+		switch {
+		case strings.HasSuffix(lower, "android-tv-arm64-v8a.apk"):
+			if clean, err := validateUpdateSourceURL(rawURL); err == nil {
+				arm64URL = clean
+			}
+		case strings.HasSuffix(lower, "android-tv-armeabi-v7a.apk"):
+			if clean, err := validateUpdateSourceURL(rawURL); err == nil {
+				armeabiURL = clean
+			}
+		}
+	}
+	return arm64URL, armeabiURL
+}
+
 func parseSHA256Sums(text string) map[string]string {
 	out := make(map[string]string)
 	for _, rawLine := range strings.Split(text, "\n") {

@@ -938,3 +938,33 @@ data class QuickAccessOrderKeyDto(
 data class QuickAccessReorderRequestDto(
     val items: List<QuickAccessOrderKeyDto>
 )
+
+@Serializable
+data class UpdateSettingsDto(
+    @SerialName("current_version") val currentVersion: String = "",
+    @SerialName("git_commit") val gitCommit: String = "",
+    @SerialName("release_api_url") val releaseApiUrl: String = "",
+    @SerialName("effective_url") val effectiveUrl: String = "",
+    @SerialName("use_proxy") val useProxy: Boolean = false,
+    @SerialName("last_checked_at") val lastCheckedAt: Long = 0L,
+    @SerialName("last_status") val lastStatus: String = "",
+    @SerialName("last_latest_version") val lastLatestVersion: String = "",
+    @SerialName("last_release_url") val lastReleaseUrl: String = "",
+    @SerialName("last_message") val lastMessage: String = ""
+)
+
+@Serializable
+data class UpdateCheckResultDto(
+    val status: String = "",
+    @SerialName("current_version") val currentVersion: String = "",
+    @SerialName("latest_version") val latestVersion: String = "",
+    @SerialName("has_update") val hasUpdate: Boolean = false,
+    @SerialName("release_url") val releaseUrl: String = "",
+    @SerialName("release_notes") val releaseNotes: String = "",
+    @SerialName("published_at") val publishedAt: String = "",
+    @SerialName("checked_at") val checkedAt: Long = 0L,
+    @SerialName("effective_url") val effectiveUrl: String = "",
+    val message: String = "",
+    @SerialName("android_tv_arm64_url") val androidTvArm64Url: String = "",
+    @SerialName("android_tv_armeabi_url") val androidTvArmeabiUrl: String = ""
+)

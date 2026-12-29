@@ -172,4 +172,88 @@ class TvHelpersTest {
         assertFalse(isValidPrivateLanIpv4("8.8.8.8"))
         assertFalse(isValidPrivateLanIpv4("172.32.0.1"))
     }
+
+    @Test
+    fun `handles subtitle style presets and timeline offset formatting`() {
+        assertEquals(TvSubtitleSizePreset.LARGE, TvSubtitleSizePreset.MEDIUM.next())
+        assertEquals(TvSubtitleSizePreset.SMALL, TvSubtitleSizePreset.fromKey("small"))
+        assertEquals(TvSubtitleSizePreset.MEDIUM, TvSubtitleSizePreset.fromKey("unknown"))
+        assertEquals(TvSubtitleEdgePreset.DROP_SHADOW, TvSubtitleEdgePreset.OUTLINE.next())
+        assertEquals(TvSubtitleColorPreset.YELLOW, TvSubtitleColorPreset.WHITE.next())
+        assertEquals(TvSubtitleBgPreset.SEMI, TvSubtitleBgPreset.TRANSPARENT.next())
+
+        assertEquals("0.0s", formatSubtitleOffsetLabel(0))
+        assertEquals("+0.5s", formatSubtitleOffsetLabel(500))
+        assertEquals("-1.5s", formatSubtitleOffsetLabel(-1500))
+        assertEquals(60_000, clampSubtitleOffsetMs(120_000))
+        assertEquals(-60_000, clampSubtitleOffsetMs(-120_000))
+    }
+
+    @Test
+    fun `manages search history deduplication and encoding`() {
+        val h1 = recordTvSearchHistory(emptyList(), " Dune ")
+        val h2 = recordTvSearchHistory(h1, "Avatar")
+        val h3 = recordTvSearchHistory(h2, "dune")
+        assertEquals(listOf("dune", "Avatar"), h3)
+
+        val removed = removeTvSearchHistoryItem(h3, "AVATAR")
+        assertEquals(listOf("dune"), removed)
+
+        val encoded = encodeTvSearchHistory(h3)
+        assertEquals(h3, decodeTvSearchHistory(encoded))
+        assertTrue(decodeTvSearchHistory("not-json").isEmpty())
+        assertEquals(12, (1..15).fold(emptyList<String>()) { acc, i -> recordTvSearchHistory(acc, "kw$i") }.size)
+    }
+
+    @Test
+    fun `hashes and verifies pin securely without plaintext`() {
+        assertTrue(isValidTvPinFormat("1234"))
+        assertTrue(isValidTvPinFormat("123456"))
+        assertFalse(isValidTvPinFormat("123"))
+        assertFalse(isValidTvPinFormat("1234567"))
+        assertFalse(isValidTvPinFormat("12ab"))
+
+        val salt1 = generateTvPinSaltHex()
+        val salt2 = generateTvPinSaltHex()
+        val digest = hashTvPin("2580", salt1)
+        assertEquals(64, digest.length)
+        assertFalse(digest.contains("2580"))
+        assertTrue(verifyTvPin("2580", salt1, digest))
+        assertFalse(verifyTvPin("2581", salt1, digest))
+        assertFalse(verifyTvPin("2580", salt2, digest))
+        assertFalse(verifyTvPin("abc", salt1, digest))
+    }
+
+    @Test
+    fun `selects abi matched tv apk and respects dismissed update version`() {
+        val arm64 = selectTvApkDownloadChoice(
+            supportedAbis = listOf("arm64-v8a", "armeabi-v7a"),
+            arm64Url = "https://dl.example.com/arm64.apk",
+            armeabiUrl = "https://dl.example.com/armeabi.apk",
+            releaseUrl = "https://github.com/lcq3327/rockpan/releases/tag/v2.16.0"
+        )
+        assertTrue(arm64.isDirectApk)
+        assertEquals("https://dl.example.com/arm64.apk", arm64.url)
+
+        val arm32 = selectTvApkDownloadChoice(
+            supportedAbis = listOf("armeabi-v7a"),
+            arm64Url = "https://dl.example.com/arm64.apk",
+            armeabiUrl = "https://dl.example.com/armeabi.apk",
+            releaseUrl = "https://github.com/lcq3327/rockpan/releases/tag/v2.16.0"
+        )
+        assertEquals("https://dl.example.com/armeabi.apk", arm32.url)
+
+        val fallback = selectTvApkDownloadChoice(
+            supportedAbis = listOf("x86_64"),
+            arm64Url = "",
+            armeabiUrl = "",
+            releaseUrl = "https://github.com/lcq3327/rockpan/releases/tag/v2.16.0"
+        )
+        assertFalse(fallback.isDirectApk)
+        assertTrue(fallback.url.contains("releases/tag/v2.16.0"))
+
+        assertTrue(shouldShowTvUpdateNotice(true, "v2.16.0", ""))
+        assertFalse(shouldShowTvUpdateNotice(true, "v2.16.0", "v2.16.0"))
+        assertFalse(shouldShowTvUpdateNotice(false, "v2.16.0", ""))
+    }
 }

@@ -62,6 +62,8 @@ import io.rockpan.app.data.model.ShareSettingsResponseDto
 import io.rockpan.app.data.model.SyncOfflineCacheRequest
 import io.rockpan.app.data.model.SyncOfflineCacheResponseDto
 import io.rockpan.app.data.model.TempShareMountDto
+import io.rockpan.app.data.model.UpdateCheckResultDto
+import io.rockpan.app.data.model.UpdateSettingsDto
 import io.rockpan.app.data.model.ValidatePresetDirRequest
 import io.rockpan.app.data.model.ValidatePresetDirResponseDto
 import io.rockpan.app.data.model.VaultMasterPasswordRequest
@@ -417,10 +419,26 @@ class RockPanApiClient(
         return "$normalizedBaseUrl/api/drives/$encId/preview?path=$encPath"
     }
 
-    fun buildSubtitleUrl(driveId: String, relPath: String): String {
+    fun buildSubtitleUrl(driveId: String, relPath: String, offsetMs: Int = 0): String {
         val encId = encodePathSegment(driveId)
         val encPath = encodeQueryValue(relPath)
-        return "$normalizedBaseUrl/api/drives/$encId/subtitle?path=$encPath"
+        val clamped = offsetMs.coerceIn(-60_000, 60_000)
+        val offsetSuffix = if (clamped != 0) "&offset_ms=$clamped" else ""
+        return "$normalizedBaseUrl/api/drives/$encId/subtitle?path=$encPath$offsetSuffix"
+    }
+
+    suspend fun getUpdateSettings(): UpdateSettingsDto {
+        val body = getJson("/api/settings/update")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun checkForUpdates(): UpdateCheckResultDto {
+        val checkClient = metadataHttpClient.newBuilder()
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
+        val body = executeJson("POST", "/api/settings/update/check", "{}", checkClient)
+        return json.decodeFromString(body)
     }
 
     suspend fun listDriveSubtitles(driveId: String, relPath: String): DriveSubtitlesResponseDto {

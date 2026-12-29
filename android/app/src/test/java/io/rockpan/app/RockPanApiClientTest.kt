@@ -28,6 +28,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -115,7 +116,7 @@ class RockPanApiClientTest {
                         Triple(
                             200,
                             "OK",
-                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.15.0"}"""
+                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.16.0"}"""
                         )
                     } else {
                         Triple(401, "Unauthorized", """{"error":"unauthorized"}""")
@@ -355,7 +356,7 @@ class RockPanApiClientTest {
                 "/api/vault/master-password" -> Triple(
                     200,
                     "OK",
-                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.15.0"}"""
+                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.16.0"}"""
                 )
 
                 "/api/share/settings" -> if (method == "GET") {
@@ -416,6 +417,18 @@ class RockPanApiClientTest {
                     """{"conflict_policy":"skip","accounts_restored":3,"accounts_skipped":1,"mounts_restored":2}"""
                 )
 
+                "/api/settings/update" -> Triple(
+                    200,
+                    "OK",
+                    """{"current_version":"v2.16.0","effective_url":"https://api.github.com/repos/lcq3327/rockpan/releases/latest","last_status":"update_available","last_latest_version":"v2.17.0"}"""
+                )
+
+                "/api/settings/update/check" -> Triple(
+                    200,
+                    "OK",
+                    """{"status":"update_available","current_version":"v2.16.0","latest_version":"v2.17.0","has_update":true,"release_url":"https://github.com/lcq3327/rockpan/releases/tag/v2.17.0","android_tv_arm64_url":"https://dl.example.com/tv-arm64.apk","android_tv_armeabi_url":"https://dl.example.com/tv-armeabi.apk"}"""
+                )
+
                 "/api/locked" -> Triple(
                     423,
                     "Locked",
@@ -442,7 +455,7 @@ class RockPanApiClientTest {
         val cli = RockPanApiClient(baseUrl = baseUrl, apiToken = testToken)
         val status = cli.getVaultStatus()
         assertTrue(status.unlocked)
-        assertEquals("v2.15.0", status.appVersion)
+        assertEquals("v2.16.0", status.appVersion)
     }
 
     @Test
@@ -761,5 +774,19 @@ class RockPanApiClientTest {
         assertEquals(3, imported.accountsRestored)
         assertEquals(1, imported.accountsSkipped)
         assertEquals(2, imported.mountsRestored)
+
+        assertTrue(cli.buildSubtitleUrl("d1", "/a.srt", 1500).contains("offset_ms=1500"))
+        assertTrue(cli.buildSubtitleUrl("d1", "/a.srt", 999999).contains("offset_ms=60000"))
+        assertFalse(cli.buildSubtitleUrl("d1", "/a.srt", 0).contains("offset_ms"))
+
+        val updSt = cli.getUpdateSettings()
+        assertEquals("v2.16.0", updSt.currentVersion)
+        assertEquals("update_available", updSt.lastStatus)
+
+        val updRes = cli.checkForUpdates()
+        assertTrue(updRes.hasUpdate)
+        assertEquals("v2.17.0", updRes.latestVersion)
+        assertEquals("https://dl.example.com/tv-arm64.apk", updRes.androidTvArm64Url)
+        assertEquals("https://dl.example.com/tv-armeabi.apk", updRes.androidTvArmeabiUrl)
     }
 }
