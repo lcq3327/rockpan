@@ -38,7 +38,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 
 /**
  * RockPan 安卓纯原生 Jetpack Compose + Material 3 主入口（见 D-024）。
@@ -52,8 +51,9 @@ class MainActivity : ComponentActivity() {
     private val bootState = MutableStateFlow<CoreBootState>(CoreBootState.Booting)
     private val splashDismissed = MutableStateFlow(false)
     private val inPictureInPictureMode = MutableStateFlow(false)
+    private val _pendingPairUri = MutableStateFlow<String?>(null)
 
-    // 供后续 Phase 1.4 / Phase 2.4 订阅系统深链（rockpan://pair 与 rockpan://oauth-done）
+    // 供 Phase 1.4 订阅系统 OAuth 回调（rockpan://oauth-done）
     private val _deepLinkEvents = MutableSharedFlow<Uri>(extraBufferCapacity = 4)
     val deepLinkEvents: SharedFlow<Uri> = _deepLinkEvents.asSharedFlow()
 
@@ -86,6 +86,7 @@ class MainActivity : ComponentActivity() {
             val uiPrefs by appPreferences.state.collectAsState()
             val state by bootState.collectAsState()
             val isInPiP by inPictureInPictureMode.collectAsState()
+            val pendingPairUri by _pendingPairUri.collectAsState()
             val darkTheme = isEffectiveDarkTheme(uiPrefs.themeMode)
             val widthSizeClass = calculateWindowSizeClass(this).widthSizeClass
 
@@ -145,7 +146,9 @@ class MainActivity : ComponentActivity() {
                     onOpenSystemFiles = { openSystemFilesApp() },
                     inPictureInPictureMode = isInPiP,
                     onEnterPiP = { enterVideoPiP() },
-                    deepLinkEvents = deepLinkEvents
+                    deepLinkEvents = deepLinkEvents,
+                    pendingPairUri = pendingPairUri,
+                    onConsumePendingPairUri = { _pendingPairUri.value = null }
                 )
             }
         }
@@ -218,16 +221,7 @@ class MainActivity : ComponentActivity() {
         if (!data.scheme.equals("rockpan", ignoreCase = true)) return
         val host = data.host?.lowercase().orEmpty()
         if (host == "pair") {
-            lifecycleScope.launch(Dispatchers.IO) {
-                runCatching {
-                    CoreBridge.call(
-                        JSONObject()
-                            .put("op", "parse_pair_qr")
-                            .put("qr", data.toString())
-                    )
-                }
-            }
-            _deepLinkEvents.tryEmit(data)
+            _pendingPairUri.value = data.toString()
         } else if (host == "oauth-done") {
             _deepLinkEvents.tryEmit(data)
         }

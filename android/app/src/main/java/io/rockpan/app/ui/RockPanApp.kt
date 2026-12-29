@@ -70,6 +70,9 @@ import io.rockpan.app.ui.components.RockPanErrorView
 import io.rockpan.app.ui.components.RockPanLoadingView
 import io.rockpan.app.ui.screens.VaultUnlockScreen
 import io.rockpan.app.ui.screens.adddrive.AddDriveScreen
+import io.rockpan.app.ui.screens.album.AlbumTimelineScreen
+import io.rockpan.app.ui.screens.archive.ArchiveBrowserScreen
+import io.rockpan.app.ui.screens.dlna.DlnaCastSheet
 import io.rockpan.app.ui.screens.files.FileBrowserViewModel
 import io.rockpan.app.ui.screens.files.FilesScreen
 import io.rockpan.app.ui.screens.files.GlobalSearchViewModel
@@ -137,6 +140,16 @@ private sealed interface ActivePreviewOverlay {
         val kind: PreviewKind,
         val readOnly: Boolean
     ) : ActivePreviewOverlay
+
+    data class AlbumTimeline(
+        val initialDriveId: String?,
+        val initialDir: String = "/"
+    ) : ActivePreviewOverlay
+
+    data class ArchiveBrowser(
+        val driveId: String,
+        val entry: DriveFileEntryDto
+    ) : ActivePreviewOverlay
 }
 
 @Composable
@@ -155,7 +168,9 @@ fun RockPanApp(
     onOpenSystemFiles: () -> Unit,
     inPictureInPictureMode: Boolean = false,
     onEnterPiP: () -> Unit = {},
-    deepLinkEvents: SharedFlow<Uri> = remember { MutableSharedFlow() }
+    deepLinkEvents: SharedFlow<Uri> = remember { MutableSharedFlow() },
+    pendingPairUri: String? = null,
+    onConsumePendingPairUri: () -> Unit = {}
 ) {
     AnimatedContent(
         targetState = bootState,
@@ -225,7 +240,9 @@ fun RockPanApp(
                     onOpenSystemFiles = onOpenSystemFiles,
                     inPictureInPictureMode = inPictureInPictureMode,
                     onEnterPiP = onEnterPiP,
-                    deepLinkEvents = deepLinkEvents
+                    deepLinkEvents = deepLinkEvents,
+                    pendingPairUri = pendingPairUri,
+                    onConsumePendingPairUri = onConsumePendingPairUri
                 )
             }
         }
@@ -248,7 +265,9 @@ private fun RockPanReadyShell(
     onOpenSystemFiles: () -> Unit,
     inPictureInPictureMode: Boolean,
     onEnterPiP: () -> Unit,
-    deepLinkEvents: SharedFlow<Uri>
+    deepLinkEvents: SharedFlow<Uri>,
+    pendingPairUri: String?,
+    onConsumePendingPairUri: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -256,6 +275,7 @@ private fun RockPanReadyShell(
     var activeTab by remember { mutableStateOf(AppTab.HOME) }
     var cacheSizes by remember { mutableStateOf(thumbnailCacheManager.cacheSizeBytes()) }
     var activeOverlay by remember { mutableStateOf<ActivePreviewOverlay?>(null) }
+    var dlnaCastTarget by remember { mutableStateOf<Pair<String, DriveFileEntryDto>?>(null) }
     var showAddDriveWizard by remember { mutableStateOf(false) }
     var audioControllerRef by remember { mutableStateOf<AudioPlayerController?>(null) }
     var profileViewModelRef by remember { mutableStateOf<ProfileViewModel?>(null) }
@@ -265,6 +285,7 @@ private fun RockPanReadyShell(
             audioControllerRef?.stopAndClear()
             profileViewModelRef?.resetOnLock()
             activeOverlay = null
+            dlnaCastTarget = null
             showAddDriveWizard = false
             thumbnailCacheManager.clearCryptCache()
             onVaultLocked()
@@ -369,6 +390,15 @@ private fun RockPanReadyShell(
         profileViewModel.consumeFeedback()
     }
 
+    LaunchedEffect(pendingPairUri) {
+        val uri = pendingPairUri?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        activeOverlay = null
+        showAddDriveWizard = false
+        activeTab = AppTab.PROFILE
+        profileViewModel.receivePendingPairUri(uri)
+        onConsumePendingPairUri()
+    }
+
     val useRail = widthSizeClass != WindowWidthSizeClass.Compact
     val isExpandedWidth = widthSizeClass == WindowWidthSizeClass.Expanded
     val activeTransfersCount = homeState.summary.activeTransfersCount
@@ -406,6 +436,16 @@ private fun RockPanReadyShell(
                 onToggleMount = { drive -> homeViewModel.toggleDriveMount(drive) },
                 onRunProbe = { homeViewModel.runHealthProbe() },
                 onOpenSearch = openGlobalSearch,
+                onOpenAlbum = {
+                    activeOverlay = ActivePreviewOverlay.AlbumTimeline(
+                        initialDriveId = filesState.currentDriveId,
+                        initialDir = "/"
+                    )
+                },
+                onOpenTrash = {
+                    activeTab = AppTab.PROFILE
+                    profileViewModel.openSubPage(ProfileSubPage.TRASH_CENTER)
+                },
                 onOpenAddDrive = { showAddDriveWizard = true },
                 onOpenTransfers = { activeTab = AppTab.TRANSFERS },
                 onOpenSystemFiles = onOpenSystemFiles,
@@ -427,6 +467,15 @@ private fun RockPanReadyShell(
                     val targetAccount = entry.sourceDriveId.ifBlank { driveId }
                     val targetRelPath = entry.sourcePath.ifBlank { entry.path }
                     profileViewModel.pinOfflineCacheFile(targetAccount, targetRelPath)
+                },
+                onOpenAlbum = { driveId, dir ->
+                    activeOverlay = ActivePreviewOverlay.AlbumTimeline(initialDriveId = driveId, initialDir = dir)
+                },
+                onOpenArchive = { driveId, entry ->
+                    activeOverlay = ActivePreviewOverlay.ArchiveBrowser(driveId = driveId, entry = entry)
+                },
+                onDlnaCast = { driveId, entry ->
+                    dlnaCastTarget = driveId to entry
                 },
                 onOpenPreview = { driveId, entry, allEntries ->
                     when (val kind = classifyPreviewKind(entry.name, entry.category)) {
@@ -482,6 +531,7 @@ private fun RockPanReadyShell(
             )
 
             AppTab.PROFILE -> ProfileScreen(
+                apiClient = apiClient,
                 state = profileState,
                 vaultStatus = vaultStatus,
                 preflight = homeState.preflight,
@@ -505,6 +555,8 @@ private fun RockPanReadyShell(
                     showHint("已清空全部缩略图与临时预览缓存")
                 },
                 onLockVault = lockNow,
+                onCoreVaultLocked = handleVaultLocked,
+                onDrivesMutated = { homeViewModel.loadDashboard(isRefresh = true) },
                 onShowHint = showHint,
                 isWideLayout = isExpandedWidth,
                 modifier = contentModifier
@@ -667,7 +719,8 @@ private fun RockPanReadyShell(
                     thumbnailCacheManager = thumbnailCacheManager,
                     onClose = { activeOverlay = null },
                     onDownload = { entry -> filesViewModel.downloadEntries(context, listOf(entry)) },
-                    onOpenExternal = { entry -> filesViewModel.openExternal(context, entry) }
+                    onOpenExternal = { entry -> filesViewModel.openExternal(context, entry) },
+                    onVaultLocked = handleVaultLocked
                 )
             }
 
@@ -701,7 +754,51 @@ private fun RockPanReadyShell(
                 )
             }
 
+            is ActivePreviewOverlay.AlbumTimeline -> {
+                AlbumTimelineScreen(
+                    drives = homeState.drives,
+                    initialDriveId = overlay.initialDriveId,
+                    initialDir = overlay.initialDir,
+                    apiClient = apiClient,
+                    thumbnailCacheManager = thumbnailCacheManager,
+                    isWideLayout = isExpandedWidth,
+                    onClose = { activeOverlay = null },
+                    onVaultLocked = handleVaultLocked,
+                    onDownload = { entry -> filesViewModel.downloadEntries(context, listOf(entry)) },
+                    onOpenExternal = { entry -> filesViewModel.openExternal(context, entry) }
+                )
+            }
+
+            is ActivePreviewOverlay.ArchiveBrowser -> {
+                ArchiveBrowserScreen(
+                    driveId = overlay.driveId,
+                    entry = overlay.entry,
+                    drives = homeState.drives,
+                    apiClient = apiClient,
+                    thumbnailCacheManager = thumbnailCacheManager,
+                    onClose = { activeOverlay = null },
+                    onVaultLocked = handleVaultLocked,
+                    onExtracted = { filesViewModel.refresh() },
+                    onFeedback = showHint
+                )
+            }
+
             null -> Unit
+        }
+
+        val castReq = dlnaCastTarget
+        if (castReq != null) {
+            DlnaCastSheet(
+                driveId = castReq.first,
+                entry = castReq.second,
+                apiClient = apiClient,
+                onVaultLocked = {
+                    dlnaCastTarget = null
+                    handleVaultLocked()
+                },
+                onFeedback = showHint,
+                onDismiss = { dlnaCastTarget = null }
+            )
         }
 
         if (showAddDriveWizard) {

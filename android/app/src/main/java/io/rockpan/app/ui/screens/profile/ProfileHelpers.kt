@@ -1,13 +1,29 @@
 package io.rockpan.app.ui.screens.profile
 
 import io.rockpan.app.data.model.DriveEntityDto
+import io.rockpan.app.data.model.OpLogItemDto
+import java.net.URI
+import java.net.URLDecoder
 
 enum class ProfileSubPage {
     NONE,
     SHARE_PARSER,
     OFFLINE_CACHE,
-    ROM_KEEPALIVE
+    ROM_KEEPALIVE,
+    TRASH_CENTER,
+    LAN_PAIRING,
+    PROXY_AND_DRIVES,
+    OP_LOGS
 }
+
+data class PairUriPreview(
+    val label: String,
+    val davUrl: String,
+    val user: String,
+    val readOnly: Boolean,
+    val expiresAt: Long,
+    val hasKey: Boolean
+)
 
 /**
  * 校验主密码设置输入；合法返回 null，不合法返回中文提示。
@@ -78,4 +94,83 @@ fun formatTempMountRemainingDays(expiresAtSec: Long, nowSec: Long): String {
     if (diff <= 0L) return "已过期"
     val days = diff / 86_400L
     return if (days >= 1L) "剩余 $days 天" else "不足 1 天"
+}
+
+/**
+ * 解析并脱敏预览 rockpan://pair?... 配对链接（严格不返回原始 key 密钥）。
+ */
+fun parsePairUriPreview(rawText: String): PairUriPreview? {
+    val trimmed = rawText.trim()
+    if (trimmed.isEmpty()) return null
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    if (!uri.scheme.equals("rockpan", ignoreCase = true)) return null
+    if (!uri.host.equals("pair", ignoreCase = true)) return null
+    val rawQuery = uri.rawQuery ?: return null
+    val params = linkedMapOf<String, String>()
+    rawQuery.split('&').forEach { part ->
+        val idx = part.indexOf('=')
+        if (idx <= 0) return@forEach
+        val k = runCatching { URLDecoder.decode(part.substring(0, idx), "UTF-8") }.getOrNull() ?: return@forEach
+        val v = runCatching { URLDecoder.decode(part.substring(idx + 1), "UTF-8") }.getOrNull() ?: return@forEach
+        params[k.lowercase()] = v
+    }
+    val davUrl = params["dav_url"].orEmpty().trim()
+    if (davUrl.isEmpty()) return null
+    val roRaw = params["ro"].orEmpty().trim().lowercase()
+    val readOnly = roRaw != "0" && roRaw != "false"
+    val exp = params["exp"]?.toLongOrNull() ?: 0L
+    val hasKey = !params["key"].isNullOrBlank()
+    return PairUriPreview(
+        label = params["label"].orEmpty().ifBlank { "RockPan 节点" },
+        davUrl = davUrl,
+        user = params["user"].orEmpty(),
+        readOnly = readOnly,
+        expiresAt = exp,
+        hasKey = hasKey
+    )
+}
+
+fun formatOpTypeLabel(opType: String): String = when (opType.trim().lowercase()) {
+    "copy" -> "复制"
+    "move" -> "移动"
+    "delete" -> "删除"
+    "rename" -> "重命名"
+    "mkdir" -> "新建目录"
+    "archive_extract" -> "解压"
+    "backup" -> "备份"
+    else -> opType.ifBlank { "操作" }
+}
+
+fun formatOpStatusLabel(status: String): String = when (status.trim().lowercase()) {
+    "ok" -> "成功"
+    "failed" -> "失败"
+    "skipped" -> "已跳过"
+    else -> status.ifBlank { "未知" }
+}
+
+private val RETRYABLE_OP_TYPES = setOf("copy", "move", "delete", "rename", "mkdir")
+
+fun canRetryOpLog(item: OpLogItemDto): Boolean {
+    return item.status.equals("failed", ignoreCase = true) &&
+        item.opType.lowercase() in RETRYABLE_OP_TYPES
+}
+
+fun proxyModeLabel(mode: String): String = when (mode.trim().lowercase()) {
+    "global" -> "跟随全局代理"
+    "custom" -> "独立代理"
+    else -> "直连"
+}
+
+fun profilePresetLabel(profile: String): String = when (profile.trim().lowercase()) {
+    "stream" -> "影音流播"
+    "docs" -> "办公文档"
+    "obsidian" -> "Obsidian 同步"
+    "backup" -> "照片备份"
+    "transfer" -> "资源搬运"
+    else -> profile.ifBlank { "默认" }
+}
+
+fun isSafeHttpsUpdateUrl(url: String): Boolean {
+    val clean = url.trim()
+    return clean.startsWith("https://", ignoreCase = true) && clean.length > 8
 }

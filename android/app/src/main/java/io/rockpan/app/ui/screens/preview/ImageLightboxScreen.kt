@@ -31,11 +31,16 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -63,12 +68,16 @@ import coil3.compose.AsyncImagePainter
 import coil3.compose.SubcomposeAsyncImage
 import coil3.compose.SubcomposeAsyncImageContent
 import io.rockpan.app.data.api.RockPanApiClient
+import io.rockpan.app.data.api.RockPanApiException
 import io.rockpan.app.data.cache.ThumbnailCacheManager
 import io.rockpan.app.data.model.DriveFileEntryDto
+import io.rockpan.app.data.model.PhotoExifResponseDto
+import io.rockpan.app.ui.screens.album.formatExifDetailRows
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.utils.formatByteSize
 import io.rockpan.app.utils.formatMiddleEllipsis
 import io.rockpan.app.utils.formatRelativeTime
+import androidx.compose.foundation.layout.height
 
 /**
  * 全屏暗色看图灯箱：
@@ -76,6 +85,7 @@ import io.rockpan.app.utils.formatRelativeTime
  * - 双指捏合缩放（1x..5x）与双击 1x/2.5x 切换，仅在放大态拦截单指拖动；
  * - 按目录加密作用域隔离 Coil 3 私有磁盘/内存缓存。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ImageLightboxScreen(
     driveId: String,
@@ -85,7 +95,8 @@ fun ImageLightboxScreen(
     thumbnailCacheManager: ThumbnailCacheManager,
     onClose: () -> Unit,
     onDownload: (DriveFileEntryDto) -> Unit,
-    onOpenExternal: (DriveFileEntryDto) -> Unit
+    onOpenExternal: (DriveFileEntryDto) -> Unit,
+    onVaultLocked: () -> Unit = {}
 ) {
     if (images.isEmpty()) {
         LaunchedEffect(Unit) { onClose() }
@@ -96,6 +107,10 @@ fun ImageLightboxScreen(
     val pagerState = rememberPagerState(initialPage = safeStart, pageCount = { images.size })
     var chromeVisible by remember { mutableStateOf(true) }
     var currentPageZoomed by remember { mutableStateOf(false) }
+    var showExifSheet by remember { mutableStateOf(false) }
+    var exifLoading by remember { mutableStateOf(false) }
+    var exifResponse by remember { mutableStateOf<PhotoExifResponseDto?>(null) }
+    var exifError by remember { mutableStateOf<String?>(null) }
 
     BackHandler(onBack = onClose)
 
@@ -103,6 +118,30 @@ fun ImageLightboxScreen(
 
     LaunchedEffect(pagerState.currentPage) {
         currentPageZoomed = false
+        exifResponse = null
+        exifError = null
+        exifLoading = false
+    }
+
+    LaunchedEffect(showExifSheet, currentEntry.path) {
+        if (!showExifSheet) return@LaunchedEffect
+        exifLoading = true
+        exifError = null
+        exifResponse = null
+        try {
+            exifResponse = apiClient.getDrivePhotoExif(driveId, currentEntry.path)
+        } catch (err: RockPanApiException) {
+            if (err.isVaultLocked) {
+                showExifSheet = false
+                onVaultLocked()
+                return@LaunchedEffect
+            }
+            exifError = err.message
+        } catch (err: Exception) {
+            exifError = err.message ?: "读取 EXIF 参数失败"
+        } finally {
+            exifLoading = false
+        }
     }
 
     Box(
@@ -191,6 +230,13 @@ fun ImageLightboxScreen(
                             color = Color.White.copy(alpha = 0.78f)
                         )
                     }
+                    IconButton(onClick = { showExifSheet = true }) {
+                        Icon(
+                            imageVector = Icons.Outlined.Info,
+                            contentDescription = "图片与 EXIF 信息",
+                            tint = Color.White
+                        )
+                    }
                     IconButton(onClick = { onDownload(currentEntry) }) {
                         Icon(
                             imageVector = Icons.Outlined.Download,
@@ -259,6 +305,96 @@ fun ImageLightboxScreen(
                 }
             }
         }
+
+        if (showExifSheet) {
+            ModalBottomSheet(onDismissRequest = { showExifSheet = false }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("图片信息与 EXIF", style = MaterialTheme.typography.titleLarge)
+                    LightboxInfoRow("文件名", currentEntry.name)
+                    LightboxInfoRow("路径", currentEntry.path)
+                    LightboxInfoRow("大小", formatByteSize(currentEntry.size))
+                    val modText = formatRelativeTime(currentEntry.modTime)
+                    if (modText.isNotBlank()) LightboxInfoRow("时间", modText)
+                    LightboxInfoRow(
+                        "缓存策略",
+                        if (currentEntry.inCryptScope) "私密隔离（锁定即清空）" else "标准私有缓存"
+                    )
+                    HorizontalDivider()
+                    Text(
+                        "拍摄参数（纯内存解析，不落盘）",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    when {
+                        exifLoading -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 18.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(strokeWidth = 2.5.dp)
+                            }
+                        }
+
+                        exifError != null -> {
+                            Text(
+                                text = exifError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+
+                        else -> {
+                            val resp = exifResponse
+                            val rows = resp?.takeIf { it.supported }?.let { formatExifDetailRows(it.exif) }.orEmpty()
+                            if (rows.isEmpty()) {
+                                Text(
+                                    text = "该图片不含 JPEG EXIF 拍摄信息或格式非 JPEG。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                rows.forEach { (label, value) ->
+                                    LightboxInfoRow(label, value)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = { showExifSheet = false },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("关闭")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LightboxInfoRow(label: String, value: String) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium.merge(TabularNumberStyle),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

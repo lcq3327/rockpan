@@ -69,6 +69,11 @@ data class DriveEntityDto(
     @SerialName("auto_mount") val autoMount: Boolean = false,
     @SerialName("read_only") val readOnly: Boolean = false,
     val profile: String = "",
+    @SerialName("link_mode") val linkMode: String = "",
+    @SerialName("effective_link_mode") val effectiveLinkMode: String = "",
+    val proxy: String = "",
+    @SerialName("proxy_mode") val proxyMode: String = "",
+    @SerialName("effective_proxy") val effectiveProxy: String = "",
     val quota: DriveQuotaDto = DriveQuotaDto(),
     val crypt: DriveCryptDto = DriveCryptDto(),
     val permissions: DrivePermissionsDto? = null,
@@ -967,4 +972,347 @@ data class UpdateCheckResultDto(
     val message: String = "",
     @SerialName("android_tv_arm64_url") val androidTvArm64Url: String = "",
     @SerialName("android_tv_armeabi_url") val androidTvArmeabiUrl: String = ""
+)
+
+// ---- A2-01 云端相册时间轴与纯内存 EXIF ----
+
+@Serializable
+data class AlbumTimelineItemDto(
+    val path: String = "",
+    val name: String = "",
+    val size: Long = 0L,
+    val mtime: Long = 0L,
+    @SerialName("taken_at") val takenAt: Long = 0L
+)
+
+@Serializable
+data class AlbumTimelineGroupDto(
+    @SerialName("date_key") val dateKey: String = "",
+    val label: String = "",
+    val items: List<AlbumTimelineItemDto> = emptyList()
+)
+
+@Serializable
+data class AlbumTimelineResponseDto(
+    val groups: List<AlbumTimelineGroupDto> = emptyList(),
+    @SerialName("encrypted_isolated") val encryptedIsolated: Boolean = false
+)
+
+@Serializable
+data class PhotoExifDto(
+    val make: String = "",
+    val model: String = "",
+    @SerialName("date_time_original") val dateTimeOriginal: String = "",
+    val orientation: Int = 0,
+    @SerialName("focal_length") val focalLength: String = "",
+    @SerialName("f_number") val fNumber: String = "",
+    val iso: Int = 0
+)
+
+@Serializable
+data class PhotoExifResponseDto(
+    val exif: PhotoExifDto = PhotoExifDto(),
+    val supported: Boolean = false
+)
+
+// ---- A2-02 局域网 DLNA 投屏 ----
+
+@Serializable
+data class DlnaDeviceDto(
+    val udn: String = "",
+    @SerialName("friendly_name") val friendlyName: String = "",
+    @SerialName("control_url") val controlUrl: String = "",
+    @SerialName("host_ip") val hostIp: String = ""
+)
+
+@Serializable
+data class DlnaDevicesResponseDto(
+    val devices: List<DlnaDeviceDto> = emptyList()
+)
+
+@Serializable
+data class DlnaCastRequest(
+    @SerialName("control_url") val controlUrl: String,
+    @SerialName("drive_id") val driveId: String,
+    val path: String,
+    @SerialName("subtitle_path") val subtitlePath: String = ""
+)
+
+@Serializable
+data class DlnaCastResponseDto(
+    val ok: Boolean = false,
+    @SerialName("stream_url") val streamUrl: String = "",
+    @SerialName("subtitle_url") val subtitleUrl: String = ""
+)
+
+@Serializable
+data class DlnaControlRequest(
+    @SerialName("control_url") val controlUrl: String,
+    val action: String,
+    @SerialName("position_sec") val positionSec: Int? = null
+)
+
+@Serializable
+data class DlnaControlResponseDto(
+    val ok: Boolean = false,
+    @SerialName("duration_sec") val durationSec: Int = 0,
+    @SerialName("position_sec") val positionSec: Int = 0
+)
+
+// ---- A2-03 双轨回收站、删除门控与云端压缩包 ----
+
+@Serializable
+data class TrashItemDto(
+    val id: String = "",
+    @SerialName("account_id") val accountId: String = "",
+    val track: String = "",
+    @SerialName("is_encrypted") val isEncrypted: Boolean = false,
+    val locked: Boolean = false,
+    @SerialName("display_name") val displayName: String = "",
+    @SerialName("orig_vfs_path") val origVfsPath: String = "",
+    @SerialName("trash_vfs_path") val trashVfsPath: String = "",
+    @SerialName("size_bytes") val sizeBytes: Long = 0L,
+    @SerialName("is_dir") val isDir: Boolean = false,
+    @SerialName("deleted_at") val deletedAt: Long = 0L,
+    @SerialName("expires_at") val expiresAt: Long = 0L
+)
+
+@Serializable
+data class TrashListResponseDto(
+    val items: List<TrashItemDto> = emptyList(),
+    @SerialName("allow_delete") val allowDelete: Boolean = false
+)
+
+@Serializable
+data class TrashRestoreRequest(
+    val ids: List<String>,
+    @SerialName("on_conflict") val onConflict: String = "rename"
+)
+
+@Serializable
+data class TrashRestoreResponseDto(
+    val ok: Boolean = false,
+    val restored: Int = 0,
+    @SerialName("restored_paths") val restoredPaths: List<String> = emptyList()
+)
+
+@Serializable
+data class TrashPurgeRequest(
+    val ids: List<String>
+)
+
+@Serializable
+data class TrashPurgeResponseDto(
+    val ok: Boolean = false,
+    val purged: Int = 0
+)
+
+@Serializable
+data class VfsSettingsDto(
+    @SerialName("allow_delete") val allowDelete: Boolean = false
+)
+
+@Serializable
+data class ArchiveEntryDto(
+    val name: String = "",
+    val path: String = "",
+    val size: Long = 0L,
+    @SerialName("compressed_size") val compressedSize: Long = 0L,
+    @SerialName("is_dir") val isDir: Boolean = false,
+    @SerialName("mod_time") val modTime: Long = 0L
+)
+
+@Serializable
+data class ArchiveListResponseDto(
+    val ok: Boolean = false,
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("archive_path") val archivePath: String = "",
+    val format: String = "",
+    val truncated: Boolean = false,
+    val entries: List<ArchiveEntryDto> = emptyList(),
+    @SerialName("bytes_read") val bytesRead: Long = 0L,
+    @SerialName("range_calls") val rangeCalls: Long = 0L
+)
+
+@Serializable
+data class ArchiveExtractRequest(
+    @SerialName("archive_path") val archivePath: String,
+    val entries: List<String>,
+    @SerialName("target_kind") val targetKind: String = "cloud",
+    @SerialName("target_drive_id") val targetDriveId: String = "",
+    @SerialName("target_dir") val targetDir: String = "/",
+    @SerialName("on_conflict") val onConflict: String = "rename"
+)
+
+@Serializable
+data class ArchiveExtractResponseDto(
+    val ok: Boolean = false,
+    @SerialName("batch_id") val batchId: String = "",
+    val extracted: Int = 0,
+    val skipped: Int = 0,
+    @SerialName("target_dir") val targetDir: String = ""
+)
+
+// ---- A2-04 局域网配对、全局/单盘代理设置、操作日志 ----
+
+@Serializable
+data class LanCandidatesResponseDto(
+    @SerialName("gateway_addr") val gatewayAddr: String = "",
+    val candidates: List<String> = emptyList(),
+    @SerialName("lan_notice") val lanNotice: String = "",
+    @SerialName("lan_enabled") val lanEnabled: Boolean = false,
+    @SerialName("lan_base_url") val lanBaseUrl: String = "",
+    @SerialName("source_code_path") val sourceCodePath: String = ""
+)
+
+@Serializable
+data class CreatePairQrRequest(
+    @SerialName("target_url") val targetUrl: String = "",
+    val label: String = "",
+    @SerialName("ttl_minutes") val ttlMinutes: Int = 15,
+    @SerialName("read_only") val readOnly: Boolean = true
+)
+
+@Serializable
+data class CreatePairQrResponseDto(
+    @SerialName("pair_uri") val pairUri: String = "",
+    @SerialName("qr_data_url") val qrDataUrl: String = "",
+    @SerialName("dav_url") val davUrl: String = "",
+    val label: String = "",
+    @SerialName("expires_at") val expiresAt: Long = 0L,
+    @SerialName("lan_notice") val lanNotice: String = "",
+    @SerialName("lan_enabled") val lanEnabled: Boolean = false,
+    @SerialName("read_only") val readOnly: Boolean = true,
+    @SerialName("source_code_path") val sourceCodePath: String = ""
+)
+
+@Serializable
+data class ImportPairQrRequest(
+    @SerialName("qr_text") val qrText: String,
+    @SerialName("read_only") val readOnly: Boolean? = null
+)
+
+@Serializable
+data class PairedPeerDto(
+    val id: String = "",
+    val label: String = "",
+    @SerialName("dav_url") val davUrl: String = "",
+    val user: String = "",
+    @SerialName("vfs_path") val vfsPath: String = "",
+    @SerialName("read_only") val readOnly: Boolean = true,
+    val mounted: Boolean = false,
+    @SerialName("mount_error") val mountError: String = "",
+    @SerialName("paired_at") val pairedAt: Long = 0L,
+    @SerialName("lan_notice") val lanNotice: String = ""
+)
+
+@Serializable
+data class ImportPairQrResponseDto(
+    val peer: PairedPeerDto = PairedPeerDto()
+)
+
+@Serializable
+data class PairedPeersResponseDto(
+    val peers: List<PairedPeerDto> = emptyList()
+)
+
+@Serializable
+data class DriveProxyRouteDto(
+    @SerialName("drive_id") val driveId: String = "",
+    val name: String = "",
+    val driver: String = "",
+    @SerialName("driver_title") val driverTitle: String = "",
+    @SerialName("proxy_mode") val proxyMode: String = "direct",
+    @SerialName("custom_proxy") val customProxy: String = "",
+    @SerialName("effective_proxy") val effectiveProxy: String = "",
+    @SerialName("use_proxy") val useProxy: Boolean = false
+)
+
+@Serializable
+data class GlobalProxySettingsDto(
+    val enabled: Boolean = false,
+    val type: String = "http",
+    val host: String = "",
+    val port: Int = 0,
+    val username: String = "",
+    @SerialName("has_auth_pass") val hasAuthPass: Boolean = false,
+    @SerialName("proxied_drive_ids") val proxiedDriveIds: List<String> = emptyList(),
+    @SerialName("effective_url") val effectiveUrl: String = "",
+    val drives: List<DriveProxyRouteDto> = emptyList()
+)
+
+@Serializable
+data class GlobalProxyUpdateRequest(
+    val enabled: Boolean,
+    val type: String = "http",
+    val host: String = "",
+    val port: Int = 0,
+    val username: String = "",
+    @SerialName("auth_pass") val authPass: String = "",
+    @SerialName("clear_auth_pass") val clearAuthPass: Boolean = false,
+    @SerialName("proxied_drive_ids") val proxiedDriveIds: List<String>? = null,
+    @SerialName("drive_modes") val driveModes: Map<String, String>? = null
+)
+
+@Serializable
+data class ProxyTestRequest(
+    @SerialName("proxy_url") val proxyUrl: String = "",
+    val type: String = "",
+    val host: String = "",
+    val port: Int = 0,
+    val username: String = "",
+    @SerialName("auth_pass") val authPass: String = "",
+    @SerialName("target_url") val targetUrl: String = ""
+)
+
+@Serializable
+data class ProxyTestResponseDto(
+    val reachable: Boolean = false,
+    @SerialName("latency_ms") val latencyMs: Long = 0L,
+    @SerialName("status_code") val statusCode: Int = 0,
+    @SerialName("target_url") val targetUrl: String = "",
+    val message: String = ""
+)
+
+@Serializable
+data class PatchDriveSettingsRequest(
+    val name: String? = null,
+    @SerialName("volume_name") val volumeName: String? = null,
+    @SerialName("auto_mount") val autoMount: Boolean? = null,
+    @SerialName("read_only") val readOnly: Boolean? = null,
+    val profile: String? = null,
+    @SerialName("link_mode") val linkMode: String? = null,
+    val proxy: String? = null,
+    @SerialName("proxy_mode") val proxyMode: String? = null
+)
+
+@Serializable
+data class PatchDriveSettingsResponseDto(
+    val ok: Boolean = false,
+    val drive: DriveEntityDto = DriveEntityDto()
+)
+
+@Serializable
+data class OpLogItemDto(
+    val id: Long = 0L,
+    @SerialName("batch_id") val batchId: String = "",
+    @SerialName("op_type") val opType: String = "",
+    @SerialName("src_path") val srcPath: String = "",
+    @SerialName("dst_path") val dstPath: String = "",
+    val status: String = "",
+    @SerialName("err_msg") val errMsg: String = "",
+    val ts: Long = 0L
+)
+
+@Serializable
+data class OpLogListResponseDto(
+    val items: List<OpLogItemDto> = emptyList(),
+    val total: Int = 0
+)
+
+@Serializable
+data class OpLogRetryResponseDto(
+    val ok: Boolean = false,
+    val error: String = "",
+    val item: OpLogItemDto = OpLogItemDto()
 )

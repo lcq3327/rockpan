@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：安卓 TV 客厅影院精修 `TV-04` / `v2.16.0`
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.16.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07` + 桌面端优化 `D-01`～`D-06` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-04`（基线 `v2.16.0`）
+- 阶段：安卓手机/平板 Phase 2（`A2-01`～`A2-04`）/ `v2.17.0`
+- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.17.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07`、`A2-01`～`A2-04` + 桌面端优化 `D-01`～`D-06` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-04`（基线 `v2.17.0`）
 - 待开发卡片：按需进入安卓手机端 Phase 2（`A2-01`～`A2-04`）
 - 进行中：无
 - 阻塞：无
@@ -205,5 +205,10 @@
 
 ## TV-04 安卓 TV 客厅影院精修（字幕定制/搜索历史/数字 PIN 锁/更新提醒） ✅ 2026-12-29
 - 已完成：Go 后端 `core/api/media_preview_handlers.go` 新增外挂 WebVTT `offset_ms`（`±60s` 夹紧）时间轴平移与 `update_self_update.go`/`update_check_handlers.go` 透出双架构 TV APK 下载地址；`:core` 新增 `buildSubtitleUrl(..., offsetMs)` 与 `getUpdateSettings`/`checkForUpdates`；`:tv` 新增 `TvPinPadOverlay.kt`（遥控器方向键+实体数字键、随机盐 1000 轮 SHA-256 零明文存储、5 次输错 15s 冷却）、字幕字号/描边/颜色/底色实时预览与 `±0.5s/±1.0s` 偏移控制、12 条去重搜索历史、ABI 匹配更新二维码与首页轻量提示横幅；全端升版 `v2.16.0`（`versionCode = 2160`）
-- 未完成：待本轮校验、推送并确认远端 CI 6/6 与 `v2.16.0` Release 上线
+- 未完成：远端 CI `#55` 已 6/6 全绿并发布 GitHub Release `v2.16.0`（10 项资产）
 - 坑：Media3 外挂字幕时间轴偏移通过重新请求带 `offset_ms` 的回环 `/subtitle` VTT 端点并保持当前播放位置即可无缝生效，无需引入自定义 SubtitleDecoder 或额外依赖；`android/tv/AndroidManifest.xml` 保持零新增权限
+
+## A2-01～A2-04 安卓手机/平板 Phase 2（相册/DLNA/回收站/压缩包/配对/代理/日志/更新） ✅ 2026-12-29
+- 已完成：复用既有 Go `/api/*` 契约（零 Go 改动、零新依赖、零新权限），`:core` 补齐相册时间轴、纯内存 EXIF、DLNA 发现/推送/遥控、双轨回收站、删除保护开关、压缩包浏览/预览/解压、局域网 `rockpan://pair` 配对、全局与单盘代理路由/场景预设、操作日志重试及 `DriveEntityDto` 扩展字段（部分更新用 `buildJsonObject` 省略空字段）；`:app` 新增 `AlbumTimelineScreen`（严格 D-020 过滤全盘加密盘并走明文缩略图桶）与 `ImageLightboxScreen` 纯内存 EXIF 面板、`DlnaCastSheet`（挂载至视频播放器与文件菜单）、`TrashCenterScreen`、`ArchiveBrowserScreen`（禁用脚本型预览）、`LanPairingSubScreen`（支持 `MainActivity` 冷/热启动 `pendingPairUri` 深链直达）、`ProxyAndDrivesSubScreen`、`OpLogsSubScreen` 及「关于与版本更新」卡片；首页升级 6 宫格快捷入口，平板双栏同步支持全部新子页；全端升版 `v2.17.0`（`versionCode = 2170`）
+- 未完成：待本轮校验、推送并确认远端 CI 6/6 与 `v2.17.0` Release 上线
+- 坑：冷启动 `rockpan://pair` 深链不可用 `MutableSharedFlow(replay = 0)`（Compose 挂载前事件会丢失），改用 `MutableStateFlow<String?>` + 消费回调保证冷/热启动均可靠直达配对页

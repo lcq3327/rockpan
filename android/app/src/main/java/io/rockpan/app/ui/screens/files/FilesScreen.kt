@@ -45,6 +45,7 @@ import androidx.compose.material.icons.automirrored.outlined.ViewList
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Cast
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
@@ -54,11 +55,13 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.OfflinePin
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SelectAll
@@ -120,6 +123,8 @@ import io.rockpan.app.data.model.SearchHitDto
 import io.rockpan.app.ui.components.RockPanEmptyView
 import io.rockpan.app.ui.components.RockPanErrorView
 import io.rockpan.app.ui.components.RockPanLoadingView
+import io.rockpan.app.ui.screens.archive.isSupportedCloudArchive
+import io.rockpan.app.ui.screens.dlna.isDlnaCastableMedia
 import io.rockpan.app.ui.screens.preview.isPreviewableFile
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.ui.theme.resolveCategoryIcon
@@ -143,6 +148,9 @@ fun FilesScreen(
     onOpenSystemFiles: () -> Unit,
     onOpenAddDrive: () -> Unit = {},
     onPinOfflineCache: (driveId: String, entry: DriveFileEntryDto) -> Unit = { _, _ -> },
+    onOpenAlbum: (driveId: String, dir: String) -> Unit = { _, _ -> },
+    onOpenArchive: (driveId: String, entry: DriveFileEntryDto) -> Unit = { _, _ -> },
+    onDlnaCast: (driveId: String, entry: DriveFileEntryDto) -> Unit = { _, _ -> },
     onOpenPreview: (driveId: String, entry: DriveFileEntryDto, allEntries: List<DriveFileEntryDto>) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
@@ -211,10 +219,18 @@ fun FilesScreen(
         } else {
             viewModel.recordRecent(entry)
             val driveId = filesState.currentDriveId
-            if (driveId != null && isPreviewableFile(entry.name, entry.category)) {
-                onOpenPreview(driveId, entry, filesState.entries)
-            } else {
-                viewModel.showActionSheet(entry)
+            when {
+                driveId != null && isSupportedCloudArchive(entry.name) -> {
+                    onOpenArchive(driveId, entry)
+                }
+
+                driveId != null && isPreviewableFile(entry.name, entry.category) -> {
+                    onOpenPreview(driveId, entry, filesState.entries)
+                }
+
+                else -> {
+                    viewModel.showActionSheet(entry)
+                }
             }
         }
     }
@@ -403,6 +419,11 @@ fun FilesScreen(
                                     Icon(Icons.Outlined.Close, contentDescription = "取消多选")
                                 }
                             } else {
+                                IconButton(onClick = {
+                                    onOpenAlbum(filesState.currentDriveId, filesState.currentPath)
+                                }) {
+                                    Icon(Icons.Outlined.PhotoLibrary, contentDescription = "云端相册")
+                                }
                                 Box {
                                     IconButton(onClick = { showSortMenu = true }) {
                                         Icon(Icons.AutoMirrored.Outlined.Sort, contentDescription = "排序")
@@ -695,6 +716,26 @@ fun FilesScreen(
                 if (driveId != null) {
                     viewModel.recordRecent(actionEntry)
                     onOpenPreview(driveId, actionEntry, filesState.entries)
+                }
+            },
+            canOpenArchive = !actionEntry.isDir &&
+                filesState.currentDriveId != null &&
+                isSupportedCloudArchive(actionEntry.name),
+            onOpenArchive = {
+                viewModel.showActionSheet(null)
+                val driveId = filesState.currentDriveId
+                if (driveId != null) {
+                    onOpenArchive(driveId, actionEntry)
+                }
+            },
+            canDlnaCast = !actionEntry.isDir &&
+                filesState.currentDriveId != null &&
+                isDlnaCastableMedia(actionEntry.name, actionEntry.category),
+            onDlnaCast = {
+                viewModel.showActionSheet(null)
+                val driveId = filesState.currentDriveId
+                if (driveId != null) {
+                    onDlnaCast(driveId, actionEntry)
                 }
             },
             onOpenExternal = {
@@ -1446,6 +1487,10 @@ private fun EntryActionSheet(
     canPreview: Boolean,
     onDismiss: () -> Unit,
     onPreview: () -> Unit,
+    canOpenArchive: Boolean,
+    onOpenArchive: () -> Unit,
+    canDlnaCast: Boolean,
+    onDlnaCast: () -> Unit,
     onOpenExternal: () -> Unit,
     onDownload: () -> Unit,
     canPinOffline: Boolean,
@@ -1479,6 +1524,22 @@ private fun EntryActionSheet(
                         headlineContent = { Text("预览 / 播放") },
                         leadingContent = { Icon(Icons.Outlined.Visibility, contentDescription = null) },
                         modifier = Modifier.clickable(onClick = onPreview)
+                    )
+                }
+                if (canOpenArchive) {
+                    ListItem(
+                        headlineContent = { Text("在线浏览压缩包") },
+                        supportingContent = { Text("免整包下载查看目录并按需解压") },
+                        leadingContent = { Icon(Icons.Outlined.FolderZip, contentDescription = null) },
+                        modifier = Modifier.clickable(onClick = onOpenArchive)
+                    )
+                }
+                if (canDlnaCast) {
+                    ListItem(
+                        headlineContent = { Text("DLNA 局域网投屏") },
+                        supportingContent = { Text("一键推送到电视并自动匹配外挂字幕") },
+                        leadingContent = { Icon(Icons.Outlined.Cast, contentDescription = null) },
+                        modifier = Modifier.clickable(onClick = onDlnaCast)
                     )
                 }
                 ListItem(

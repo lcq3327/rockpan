@@ -1,10 +1,21 @@
 package io.rockpan.app.data.api
 
+import io.rockpan.app.data.model.AlbumTimelineResponseDto
 import io.rockpan.app.data.model.ApiErrorBody
+import io.rockpan.app.data.model.ArchiveExtractRequest
+import io.rockpan.app.data.model.ArchiveExtractResponseDto
+import io.rockpan.app.data.model.ArchiveListResponseDto
 import io.rockpan.app.data.model.CreateAccountRequest
 import io.rockpan.app.data.model.CreateAccountResponseDto
+import io.rockpan.app.data.model.CreatePairQrRequest
+import io.rockpan.app.data.model.CreatePairQrResponseDto
 import io.rockpan.app.data.model.CreateTempShareMountRequest
 import io.rockpan.app.data.model.DeleteOfflineCacheResponseDto
+import io.rockpan.app.data.model.DlnaCastRequest
+import io.rockpan.app.data.model.DlnaCastResponseDto
+import io.rockpan.app.data.model.DlnaControlRequest
+import io.rockpan.app.data.model.DlnaControlResponseDto
+import io.rockpan.app.data.model.DlnaDevicesResponseDto
 import io.rockpan.app.data.model.DriveConnectCatalogResponseDto
 import io.rockpan.app.data.model.DriveConnectSessionDto
 import io.rockpan.app.data.model.DriveConnectStartRequest
@@ -18,12 +29,31 @@ import io.rockpan.app.data.model.DriveMountResponseDto
 import io.rockpan.app.data.model.DriveStreamUrlResponseDto
 import io.rockpan.app.data.model.DriveSubtitlesResponseDto
 import io.rockpan.app.data.model.DriveWriteTargetResponseDto
+import io.rockpan.app.data.model.GlobalProxySettingsDto
+import io.rockpan.app.data.model.GlobalProxyUpdateRequest
+import io.rockpan.app.data.model.ImportPairQrRequest
+import io.rockpan.app.data.model.ImportPairQrResponseDto
+import io.rockpan.app.data.model.LanCandidatesResponseDto
 import io.rockpan.app.data.model.ListDrivesResponseDto
 import io.rockpan.app.data.model.ListMountsResponseDto
 import io.rockpan.app.data.model.MediaMetaResponseDto
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.MediaProgressDto
 import io.rockpan.app.data.model.MigrationImportSummaryDto
+import io.rockpan.app.data.model.OpLogListResponseDto
+import io.rockpan.app.data.model.OpLogRetryResponseDto
+import io.rockpan.app.data.model.PairedPeersResponseDto
+import io.rockpan.app.data.model.PatchDriveSettingsRequest
+import io.rockpan.app.data.model.PatchDriveSettingsResponseDto
+import io.rockpan.app.data.model.PhotoExifResponseDto
+import io.rockpan.app.data.model.ProxyTestRequest
+import io.rockpan.app.data.model.ProxyTestResponseDto
+import io.rockpan.app.data.model.TrashListResponseDto
+import io.rockpan.app.data.model.TrashPurgeRequest
+import io.rockpan.app.data.model.TrashPurgeResponseDto
+import io.rockpan.app.data.model.TrashRestoreRequest
+import io.rockpan.app.data.model.TrashRestoreResponseDto
+import io.rockpan.app.data.model.VfsSettingsDto
 import io.rockpan.app.data.model.QuickAccessOrderKeyDto
 import io.rockpan.app.data.model.QuickAccessReorderRequestDto
 import io.rockpan.app.data.model.RecentMediaProgressResponseDto
@@ -85,6 +115,10 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -439,6 +473,280 @@ class RockPanApiClient(
             .build()
         val body = executeJson("POST", "/api/settings/update/check", "{}", checkClient)
         return json.decodeFromString(body)
+    }
+
+    // ---- A2-01 云端相册时间轴与纯内存 EXIF ----
+
+    suspend fun getDriveAlbumTimeline(driveId: String, dir: String = "/"): AlbumTimelineResponseDto {
+        val encId = encodePathSegment(driveId)
+        val cleanDir = dir.ifBlank { "/" }
+        val timelineClient = metadataHttpClient.newBuilder()
+            .readTimeout(45, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .build()
+        val body = executeJson(
+            method = "GET",
+            path = "/api/drives/$encId/album-timeline?dir=${encodeQueryValue(cleanDir)}",
+            jsonBody = null,
+            client = timelineClient
+        )
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getDrivePhotoExif(driveId: String, relPath: String): PhotoExifResponseDto {
+        val encId = encodePathSegment(driveId)
+        val body = getJson("/api/drives/$encId/exif?path=${encodeQueryValue(relPath)}")
+        return json.decodeFromString(body)
+    }
+
+    // ---- A2-02 局域网 DLNA 投屏 ----
+
+    suspend fun listDlnaDevices(): DlnaDevicesResponseDto {
+        val body = getJson("/api/dlna/devices")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun castToDlna(req: DlnaCastRequest): DlnaCastResponseDto {
+        val payload = json.encodeToString(req)
+        val body = postJson("/api/dlna/cast", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun controlDlna(req: DlnaControlRequest): DlnaControlResponseDto {
+        val payload = buildJsonObject {
+            put("control_url", req.controlUrl)
+            put("action", req.action)
+            if (req.positionSec != null) {
+                put("position_sec", req.positionSec)
+            }
+        }.toString()
+        val body = postJson("/api/dlna/control", payload)
+        return json.decodeFromString(body)
+    }
+
+    // ---- A2-03 双轨回收站、全局删除门控与云端压缩包 ----
+
+    suspend fun listTrash(accountId: String = "", track: String = "all"): TrashListResponseDto {
+        val params = buildList {
+            if (accountId.isNotBlank()) add("account_id=${encodeQueryValue(accountId.trim())}")
+            if (track.isNotBlank()) add("track=${encodeQueryValue(track.trim())}")
+        }
+        val qs = if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
+        val body = getJson("/api/trash$qs")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun restoreTrash(req: TrashRestoreRequest): TrashRestoreResponseDto {
+        val payload = json.encodeToString(req)
+        val body = postJson("/api/trash/restore", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun purgeTrash(req: TrashPurgeRequest): TrashPurgeResponseDto {
+        val payload = json.encodeToString(req)
+        val body = postJson("/api/trash/purge", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getVfsSettings(): VfsSettingsDto {
+        val body = getJson("/api/vfs/settings")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun setVfsSettings(allowDelete: Boolean): VfsSettingsDto {
+        val payload = buildJsonObject { put("allow_delete", allowDelete) }.toString()
+        val body = postJson("/api/vfs/settings", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun listArchiveEntries(driveId: String, archivePath: String): ArchiveListResponseDto {
+        val encId = encodePathSegment(driveId)
+        val archiveClient = metadataHttpClient.newBuilder()
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(90, TimeUnit.SECONDS)
+            .build()
+        val body = executeJson(
+            method = "GET",
+            path = "/api/drives/$encId/archive/ls?path=${encodeQueryValue(archivePath)}",
+            jsonBody = null,
+            client = archiveClient
+        )
+        return json.decodeFromString(body)
+    }
+
+    fun buildArchivePreviewUrl(driveId: String, archivePath: String, entryPath: String): String {
+        val encId = encodePathSegment(driveId)
+        return resolveUrl(
+            "/api/drives/$encId/archive/preview?path=${encodeQueryValue(archivePath)}&entry=${encodeQueryValue(entryPath)}"
+        )
+    }
+
+    suspend fun fetchArchivePreviewText(
+        driveId: String,
+        archivePath: String,
+        entryPath: String,
+        maxBytes: Int = DEFAULT_PREVIEW_TEXT_MAX_BYTES
+    ): String = withContext(Dispatchers.IO) {
+        val url = buildArchivePreviewUrl(driveId, archivePath, entryPath)
+        val req = Request.Builder().url(url).get().build()
+        metadataHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw parseApiFailure(resp.code, resp.body?.string().orEmpty())
+            }
+            val stream = resp.body?.byteStream() ?: return@withContext ""
+            val buf = ByteArray(8192)
+            val out = java.io.ByteArrayOutputStream()
+            while (out.size() < maxBytes) {
+                val remain = maxBytes - out.size()
+                val n = stream.read(buf, 0, minOf(buf.size, remain))
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
+            out.toString(Charsets.UTF_8.name())
+        }
+    }
+
+    suspend fun extractArchiveEntries(
+        driveId: String,
+        req: ArchiveExtractRequest
+    ): ArchiveExtractResponseDto {
+        val encId = encodePathSegment(driveId)
+        val payload = json.encodeToString(req)
+        val body = executeJson(
+            method = "POST",
+            path = "/api/drives/$encId/archive/extract",
+            jsonBody = payload,
+            client = streamingHttpClient
+        )
+        return json.decodeFromString(body)
+    }
+
+    // ---- A2-04 跨端局域网配对、全局/单盘代理设置与操作日志 ----
+
+    suspend fun listLanCandidates(): LanCandidatesResponseDto {
+        val body = getJson("/api/mobile/lan-candidates")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun createPairQr(req: CreatePairQrRequest): CreatePairQrResponseDto {
+        val payload = json.encodeToString(req)
+        val body = postJson("/api/mobile/pair/create", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun importPairQr(req: ImportPairQrRequest): ImportPairQrResponseDto {
+        val payload = buildJsonObject {
+            put("qr_text", req.qrText)
+            if (req.readOnly != null) {
+                put("read_only", req.readOnly)
+            }
+        }.toString()
+        val body = postJson("/api/mobile/pair/import", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun listPairedPeers(): PairedPeersResponseDto {
+        val body = getJson("/api/mobile/pair/peers")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun deletePairedPeer(id: String) {
+        deleteJson("/api/mobile/pair/peers/${encodePathSegment(id)}")
+    }
+
+    suspend fun getGlobalProxySettings(): GlobalProxySettingsDto {
+        val body = getJson("/api/settings/proxy")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun saveGlobalProxySettings(req: GlobalProxyUpdateRequest): GlobalProxySettingsDto {
+        val payload = buildJsonObject {
+            put("enabled", req.enabled)
+            put("type", req.type)
+            put("host", req.host)
+            put("port", req.port)
+            put("username", req.username)
+            put("auth_pass", req.authPass)
+            put("clear_auth_pass", req.clearAuthPass)
+            if (req.proxiedDriveIds != null) {
+                put("proxied_drive_ids", buildJsonArray {
+                    req.proxiedDriveIds.forEach { add(JsonPrimitive(it)) }
+                })
+            }
+            if (req.driveModes != null) {
+                put("drive_modes", buildJsonObject {
+                    req.driveModes.forEach { (k, v) -> put(k, v) }
+                })
+            }
+        }.toString()
+        val body = postJson("/api/settings/proxy", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun testGlobalProxySettings(req: ProxyTestRequest): ProxyTestResponseDto {
+        val payload = json.encodeToString(req)
+        val body = postJson("/api/settings/proxy/test", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun patchDriveSettings(
+        driveId: String,
+        req: PatchDriveSettingsRequest
+    ): PatchDriveSettingsResponseDto {
+        val payload = buildJsonObject {
+            req.name?.let { put("name", it) }
+            req.volumeName?.let { put("volume_name", it) }
+            req.autoMount?.let { put("auto_mount", it) }
+            req.readOnly?.let { put("read_only", it) }
+            req.profile?.let { put("profile", it) }
+            req.linkMode?.let { put("link_mode", it) }
+            req.proxy?.let { put("proxy", it) }
+            req.proxyMode?.let { put("proxy_mode", it) }
+        }.toString()
+        val encId = encodePathSegment(driveId)
+        val body = patchJson("/api/drives/$encId/settings", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun listOpLogs(
+        status: String = "",
+        opType: String = "",
+        limit: Int = 50,
+        offset: Int = 0
+    ): OpLogListResponseDto {
+        val params = buildList {
+            if (status.isNotBlank()) add("status=${encodeQueryValue(status.trim())}")
+            if (opType.isNotBlank()) add("op_type=${encodeQueryValue(opType.trim())}")
+            add("limit=${limit.coerceIn(1, 200)}")
+            add("offset=${offset.coerceAtLeast(0)}")
+        }
+        val body = getJson("/api/op-logs?${params.joinToString("&")}")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun retryOpLog(id: Long): OpLogRetryResponseDto {
+        val url = resolveUrl("/api/op-logs/$id/retry")
+        val req = Request.Builder()
+            .url(url)
+            .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return withContext(Dispatchers.IO) {
+            metadataHttpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (resp.code == RockPanApiException.HTTP_LOCKED) {
+                    _vaultLockedEvents.tryEmit(Unit)
+                    throw parseApiFailure(resp.code, raw)
+                }
+                val parsed = runCatching { json.decodeFromString<OpLogRetryResponseDto>(raw) }.getOrNull()
+                if (!resp.isSuccessful) {
+                    if (parsed != null && parsed.error.isNotBlank()) {
+                        return@use parsed
+                    }
+                    throw parseApiFailure(resp.code, raw)
+                }
+                parsed ?: throw parseApiFailure(resp.code, raw)
+            }
+        }
     }
 
     suspend fun listDriveSubtitles(driveId: String, relPath: String): DriveSubtitlesResponseDto {

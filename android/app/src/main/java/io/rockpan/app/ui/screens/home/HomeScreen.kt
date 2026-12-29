@@ -24,9 +24,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddCircleOutline
 import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.OfflinePin
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -84,6 +86,8 @@ fun HomeScreen(
     onToggleMount: (DriveEntityDto) -> Unit,
     onRunProbe: () -> Unit,
     onOpenSearch: () -> Unit,
+    onOpenAlbum: () -> Unit = {},
+    onOpenTrash: () -> Unit = {},
     onOpenAddDrive: () -> Unit,
     onOpenTransfers: () -> Unit,
     onOpenSystemFiles: () -> Unit,
@@ -126,8 +130,11 @@ fun HomeScreen(
 
             item(key = "quick_actions") {
                 QuickActionsStrip(
+                    isWideLayout = isWideLayout,
                     activeTransfersCount = state.summary.activeTransfersCount,
                     onOpenSearch = onOpenSearch,
+                    onOpenAlbum = onOpenAlbum,
+                    onOpenTrash = onOpenTrash,
                     onOpenAddDrive = onOpenAddDrive,
                     onOpenTransfers = onOpenTransfers,
                     onOpenSystemFiles = onOpenSystemFiles
@@ -444,41 +451,57 @@ private fun SummaryInfoChip(
 
 @Composable
 private fun QuickActionsStrip(
+    isWideLayout: Boolean,
     activeTransfersCount: Int,
     onOpenSearch: () -> Unit,
+    onOpenAlbum: () -> Unit,
+    onOpenTrash: () -> Unit,
     onOpenAddDrive: () -> Unit,
     onOpenTransfers: () -> Unit,
     onOpenSystemFiles: () -> Unit
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        QuickActionTile(
-            label = "跨盘搜索",
-            icon = Icons.Outlined.Search,
-            onClick = onOpenSearch,
-            modifier = Modifier.weight(1f)
-        )
-        QuickActionTile(
-            label = "添加网盘",
-            icon = Icons.Outlined.AddCircleOutline,
-            onClick = onOpenAddDrive,
-            modifier = Modifier.weight(1f)
-        )
-        QuickActionTile(
-            label = "传输任务",
-            icon = Icons.Outlined.SwapVert,
-            badgeText = if (activeTransfersCount > 0) activeTransfersCount.toString() else null,
-            onClick = onOpenTransfers,
-            modifier = Modifier.weight(1f)
-        )
-        QuickActionTile(
-            label = "系统文件",
-            icon = Icons.Outlined.FolderOpen,
-            onClick = onOpenSystemFiles,
-            modifier = Modifier.weight(1f)
-        )
+    val actions = listOf(
+        Triple("跨盘搜索", Icons.Outlined.Search, onOpenSearch) to null,
+        Triple("云端相册", Icons.Outlined.PhotoLibrary, onOpenAlbum) to null,
+        Triple("回收站", Icons.Outlined.DeleteOutline, onOpenTrash) to null,
+        Triple("添加网盘", Icons.Outlined.AddCircleOutline, onOpenAddDrive) to null,
+        Triple("传输任务", Icons.Outlined.SwapVert, onOpenTransfers) to (if (activeTransfersCount > 0) activeTransfersCount.toString() else null),
+        Triple("系统文件", Icons.Outlined.FolderOpen, onOpenSystemFiles) to null
+    )
+    if (isWideLayout) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            actions.forEach { (triple, badge) ->
+                QuickActionTile(
+                    label = triple.first,
+                    icon = triple.second,
+                    badgeText = badge,
+                    onClick = triple.third,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    } else {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            actions.chunked(3).forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    rowItems.forEach { (triple, badge) ->
+                        QuickActionTile(
+                            label = triple.first,
+                            icon = triple.second,
+                            badgeText = badge,
+                            onClick = triple.third,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

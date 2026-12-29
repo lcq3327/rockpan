@@ -1,5 +1,7 @@
 package io.rockpan.app.ui.screens.profile
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
@@ -30,8 +32,10 @@ import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.NotificationsActive
@@ -39,6 +43,8 @@ import androidx.compose.material.icons.outlined.OfflinePin
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -91,6 +97,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.PreflightResponseDto
 import io.rockpan.app.data.model.VaultStatusDto
@@ -98,6 +105,7 @@ import io.rockpan.app.data.prefs.ThemeMode
 import io.rockpan.app.data.prefs.UiPreferences
 import io.rockpan.app.data.system.AndroidKeepAliveHelper
 import io.rockpan.app.ui.components.RockPanEmptyView
+import io.rockpan.app.ui.screens.trash.TrashCenterScreen
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.utils.formatByteSize
 import io.rockpan.app.utils.formatMiddleEllipsis
@@ -110,6 +118,7 @@ import io.rockpan.app.utils.formatRelativeTime
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileScreen(
+    apiClient: RockPanApiClient,
     state: ProfileUiState,
     vaultStatus: VaultStatusDto,
     preflight: PreflightResponseDto?,
@@ -124,6 +133,8 @@ fun ProfileScreen(
     onOpenTempShareDrive: (driveId: String) -> Unit,
     onClearAllCache: () -> Unit,
     onLockVault: () -> Unit,
+    onCoreVaultLocked: () -> Unit,
+    onDrivesMutated: () -> Unit,
     onShowHint: (String) -> Unit,
     isWideLayout: Boolean = false,
     modifier: Modifier = Modifier
@@ -172,6 +183,8 @@ fun ProfileScreen(
                 onOpenSystemFiles = onOpenSystemFiles,
                 onClearAllCache = onClearAllCache,
                 onLockVault = onLockVault,
+                onCheckUpdate = { viewModel.checkAppUpdates() },
+                onShowHint = onShowHint,
                 modifier = Modifier.width(360.dp)
             )
             VerticalDivider()
@@ -191,6 +204,44 @@ fun ProfileScreen(
                     viewModel = viewModel,
                     onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
                     onShowHint = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
+                ProfileSubPage.TRASH_CENTER -> TrashCenterScreen(
+                    drives = drives,
+                    apiClient = apiClient,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onOpenDeleteSettings = { viewModel.openSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
+                    onVaultLocked = onCoreVaultLocked,
+                    onDataMutated = onDrivesMutated,
+                    onFeedback = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
+                ProfileSubPage.LAN_PAIRING -> LanPairingSubScreen(
+                    state = state,
+                    viewModel = viewModel,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onShowHint = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
+                ProfileSubPage.PROXY_AND_DRIVES -> ProxyAndDrivesSubScreen(
+                    state = state,
+                    drives = drives,
+                    viewModel = viewModel,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
+                ProfileSubPage.OP_LOGS -> OpLogsSubScreen(
+                    state = state,
+                    viewModel = viewModel,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
                     showBackButton = false,
                     modifier = Modifier.weight(1f)
                 )
@@ -224,6 +275,8 @@ fun ProfileScreen(
                 onOpenSystemFiles = onOpenSystemFiles,
                 onClearAllCache = onClearAllCache,
                 onLockVault = onLockVault,
+                onCheckUpdate = { viewModel.checkAppUpdates() },
+                onShowHint = onShowHint,
                 modifier = modifier
             )
 
@@ -251,6 +304,40 @@ fun ProfileScreen(
                 viewModel = viewModel,
                 onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
                 onShowHint = onShowHint,
+                modifier = modifier
+            )
+
+            ProfileSubPage.TRASH_CENTER -> TrashCenterScreen(
+                drives = drives,
+                apiClient = apiClient,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onOpenDeleteSettings = { viewModel.openSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
+                onVaultLocked = onCoreVaultLocked,
+                onDataMutated = onDrivesMutated,
+                onFeedback = onShowHint,
+                modifier = modifier
+            )
+
+            ProfileSubPage.LAN_PAIRING -> LanPairingSubScreen(
+                state = state,
+                viewModel = viewModel,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onShowHint = onShowHint,
+                modifier = modifier
+            )
+
+            ProfileSubPage.PROXY_AND_DRIVES -> ProxyAndDrivesSubScreen(
+                state = state,
+                drives = drives,
+                viewModel = viewModel,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                modifier = modifier
+            )
+
+            ProfileSubPage.OP_LOGS -> OpLogsSubScreen(
+                state = state,
+                viewModel = viewModel,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
                 modifier = modifier
             )
         }
@@ -309,8 +396,11 @@ private fun ProfileMainContent(
     onOpenSystemFiles: () -> Unit,
     onClearAllCache: () -> Unit,
     onLockVault: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onShowHint: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val appVer = preflight?.appVersion?.takeIf { it.isNotBlank() } ?: vaultStatus.appVersion.ifBlank { "dev" }
 
     LazyColumn(
@@ -459,6 +549,46 @@ private fun ProfileMainContent(
                         trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
                         modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.ROM_KEEPALIVE) }
                     )
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text("防误删回收站") },
+                        supportingContent = { Text("VFS 软删与网盘原生双轨恢复，受删除保护门控") },
+                        leadingContent = { Icon(Icons.Outlined.DeleteOutline, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.TRASH_CENTER) }
+                    )
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text("局域网跨端配对") },
+                        supportingContent = {
+                            Text(
+                                if (state.pairedPeers.isNotEmpty()) "已配对 ${state.pairedPeers.size} 台设备 · 支持扫码直达"
+                                else "与桌面端互连挂载（rockpan://pair）"
+                            )
+                        },
+                        leadingContent = { Icon(Icons.Outlined.Devices, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.LAN_PAIRING) }
+                    )
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text("代理路由与单盘设置") },
+                        supportingContent = {
+                            val pxText = if (state.globalProxy?.enabled == true) "全局代理已启用" else "当前直连"
+                            Text("$pxText · 场景预设与删除保护开关")
+                        },
+                        leadingContent = { Icon(Icons.Outlined.Tune, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.PROXY_AND_DRIVES) }
+                    )
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text("操作日志与失败重试") },
+                        supportingContent = { Text("查看复制、移动、删除、解压记录并一键重试") },
+                        leadingContent = { Icon(Icons.Outlined.History, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.OP_LOGS) }
+                    )
                 }
             }
         }
@@ -559,6 +689,90 @@ private fun ProfileMainContent(
                         Row(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
                             Button(onClick = onLockVault) {
                                 Text("立即锁定")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 关于与版本更新 (A2-04)
+        item {
+            val upd = state.updateCheckResult
+            val lastVer = upd?.latestVersion?.ifBlank { state.updateSettings?.lastLatestVersion.orEmpty() }.orEmpty()
+            val releaseUrl = upd?.releaseUrl?.ifBlank { state.updateSettings?.lastReleaseUrl.orEmpty() }.orEmpty()
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Outlined.SystemUpdate,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("关于与版本更新", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "当前版本：$appVer" +
+                                    if (lastVer.isNotBlank() && upd?.hasUpdate == true) " · 发现新版 $lastVer" else "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    if (!state.updateError.isNullOrBlank()) {
+                        Text(
+                            text = state.updateError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    } else if (upd != null) {
+                        Text(
+                            text = upd.message.ifBlank { if (upd.hasUpdate) "发现可用新版本 $lastVer" else "当前已是最新版本" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (upd.hasUpdate && upd.releaseNotes.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = upd.releaseNotes.trim(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 6,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            enabled = !state.isCheckingUpdate,
+                            onClick = onCheckUpdate
+                        ) {
+                            if (state.isCheckingUpdate) {
+                                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
+                            Text("检查新版本")
+                        }
+                        if (upd?.hasUpdate == true && isSafeHttpsUpdateUrl(releaseUrl)) {
+                            Button(onClick = {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl))
+                                if (runCatching { context.startActivity(intent) }.isFailure) {
+                                    onShowHint("无法打开系统浏览器，请手动访问 GitHub Releases")
+                                }
+                            }) {
+                                Text("前往下载")
                             }
                         }
                     }

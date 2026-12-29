@@ -2,12 +2,20 @@ package io.rockpan.app
 
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.api.RockPanApiException
+import io.rockpan.app.data.model.ArchiveExtractRequest
 import io.rockpan.app.data.model.CreateAccountRequest
+import io.rockpan.app.data.model.CreatePairQrRequest
 import io.rockpan.app.data.model.CreateTempShareMountRequest
+import io.rockpan.app.data.model.DlnaCastRequest
+import io.rockpan.app.data.model.DlnaControlRequest
 import io.rockpan.app.data.model.DriveConnectStartRequest
 import io.rockpan.app.data.model.DriveConnectVerifyRequest
+import io.rockpan.app.data.model.GlobalProxyUpdateRequest
+import io.rockpan.app.data.model.ImportPairQrRequest
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.OAuthAppSaveRequest
+import io.rockpan.app.data.model.PatchDriveSettingsRequest
+import io.rockpan.app.data.model.ProxyTestRequest
 import io.rockpan.app.data.model.QuickAccessOrderKeyDto
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
 import io.rockpan.app.data.model.SaveDriveTextRequest
@@ -15,6 +23,8 @@ import io.rockpan.app.data.model.SaveMobilePhotoBackupRequest
 import io.rockpan.app.data.model.ShareDirectLinkRequest
 import io.rockpan.app.data.model.ShareParseRequest
 import io.rockpan.app.data.model.ShareSaveRequest
+import io.rockpan.app.data.model.TrashPurgeRequest
+import io.rockpan.app.data.model.TrashRestoreRequest
 import io.rockpan.app.data.model.VaultMasterPasswordRequest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -99,7 +109,7 @@ class RockPanApiClientTest {
                 }
             }
             val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
-            if (contentLen > 0) {
+            val reqBodyBytes = if (contentLen > 0) {
                 val buf = ByteArray(contentLen)
                 var readTotal = 0
                 while (readTotal < contentLen) {
@@ -107,6 +117,9 @@ class RockPanApiClientTest {
                     if (n < 0) break
                     readTotal += n
                 }
+                buf.copyOf(readTotal)
+            } else {
+                ByteArray(0)
             }
             val auth = headers["authorization"]
             val clientHdr = headers["x-rockpan-client"]
@@ -116,7 +129,7 @@ class RockPanApiClientTest {
                         Triple(
                             200,
                             "OK",
-                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.16.0"}"""
+                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.17.0"}"""
                         )
                     } else {
                         Triple(401, "Unauthorized", """{"error":"unauthorized"}""")
@@ -356,7 +369,7 @@ class RockPanApiClientTest {
                 "/api/vault/master-password" -> Triple(
                     200,
                     "OK",
-                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.16.0"}"""
+                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.17.0"}"""
                 )
 
                 "/api/share/settings" -> if (method == "GET") {
@@ -420,13 +433,149 @@ class RockPanApiClientTest {
                 "/api/settings/update" -> Triple(
                     200,
                     "OK",
-                    """{"current_version":"v2.16.0","effective_url":"https://api.github.com/repos/lcq3327/rockpan/releases/latest","last_status":"update_available","last_latest_version":"v2.17.0"}"""
+                    """{"current_version":"v2.17.0","effective_url":"https://api.github.com/repos/lcq3327/rockpan/releases/latest","last_status":"update_available","last_latest_version":"v2.18.0"}"""
                 )
 
                 "/api/settings/update/check" -> Triple(
                     200,
                     "OK",
-                    """{"status":"update_available","current_version":"v2.16.0","latest_version":"v2.17.0","has_update":true,"release_url":"https://github.com/lcq3327/rockpan/releases/tag/v2.17.0","android_tv_arm64_url":"https://dl.example.com/tv-arm64.apk","android_tv_armeabi_url":"https://dl.example.com/tv-armeabi.apk"}"""
+                    """{"status":"update_available","current_version":"v2.17.0","latest_version":"v2.18.0","has_update":true,"release_url":"https://github.com/lcq3327/rockpan/releases/tag/v2.18.0","android_tv_arm64_url":"https://dl.example.com/tv-arm64.apk","android_tv_armeabi_url":"https://dl.example.com/tv-armeabi.apk"}"""
+                )
+
+                "/api/drives/d1/album-timeline" -> Triple(
+                    200,
+                    "OK",
+                    """{"groups":[{"date_key":"2026-12-28","label":"2026年12月28日","items":[{"path":"/p.jpg","name":"p.jpg","size":1024,"mtime":1700000000,"taken_at":1700000100}]}],"encrypted_isolated":true}"""
+                )
+
+                "/api/drives/d1/exif" -> Triple(
+                    200,
+                    "OK",
+                    """{"exif":{"make":"Sony","model":"A7M4","date_time_original":"2026:12:28 10:00:00","focal_length":"35mm","f_number":"f/1.4","iso":200,"orientation":1},"supported":true}"""
+                )
+
+                "/api/dlna/devices" -> Triple(
+                    200,
+                    "OK",
+                    """{"devices":[{"udn":"uuid:tv1","friendly_name":"客厅电视","control_url":"http://192.168.1.20:8200/ctl","host_ip":"192.168.1.20"}]}"""
+                )
+
+                "/api/dlna/cast" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"stream_url":"http://192.168.1.10:9000/s/1","subtitle_url":"http://192.168.1.10:9000/sub/1"}"""
+                )
+
+                "/api/dlna/control" -> {
+                    val reqJson = String(reqBodyBytes, Charsets.UTF_8)
+                    val ok = if (reqJson.contains("\"action\":\"position\"")) {
+                        """{"ok":true,"duration_sec":600,"position_sec":125}"""
+                    } else {
+                        """{"ok":true}"""
+                    }
+                    Triple(200, "OK", ok)
+                }
+
+                "/api/trash" -> Triple(
+                    200,
+                    "OK",
+                    """{"items":[{"id":"tr-1","account_id":"d1","track":"vfs_soft","is_encrypted":false,"display_name":"old.txt","orig_vfs_path":"/d1/old.txt","trash_vfs_path":"/d1/.rockpan_trash/old.txt","size_bytes":256,"is_dir":false,"deleted_at":1700000000,"expires_at":1800000000}],"allow_delete":true}"""
+                )
+
+                "/api/trash/restore" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"restored":1,"restored_paths":["/d1/old.txt"]}"""
+                )
+
+                "/api/trash/purge" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"purged":1}"""
+                )
+
+                "/api/vfs/settings" -> Triple(
+                    200,
+                    "OK",
+                    """{"allow_delete":${if (method == "POST") String(reqBodyBytes, Charsets.UTF_8).contains("true") else true}}"""
+                )
+
+                "/api/drives/d1/archive/ls" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"drive_id":"d1","archive_path":"/demo.zip","format":"zip","truncated":false,"entries":[{"name":"readme.md","path":"readme.md","size":12,"compressed_size":10,"is_dir":false,"mod_time":1700000000}],"bytes_read":512,"range_calls":2}"""
+                )
+
+                "/api/drives/d1/archive/preview" -> Triple(200, "OK", "hello archive")
+
+                "/api/drives/d1/archive/extract" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"batch_id":"arx-1","extracted":1,"skipped":0,"target_dir":"/out"}"""
+                )
+
+                "/api/mobile/lan-candidates" -> Triple(
+                    200,
+                    "OK",
+                    """{"gateway_addr":"192.168.1.5:8730","candidates":["http://192.168.1.5:8730/"],"lan_notice":"LAN notice","lan_enabled":true,"lan_base_url":"http://192.168.1.5:8730","source_code_path":"/SOURCE-CODE.txt"}"""
+                )
+
+                "/api/mobile/pair/create" -> Triple(
+                    200,
+                    "OK",
+                    """{"pair_uri":"rockpan://pair?v=1&dav_url=http%3A%2F%2F192.168.1.5%3A8730%2F","qr_data_url":"data:image/png;base64,AA==","dav_url":"http://192.168.1.5:8730/","label":"Phone","expires_at":1900000000,"lan_notice":"LAN","lan_enabled":true,"read_only":true}"""
+                )
+
+                "/api/mobile/pair/import" -> Triple(
+                    200,
+                    "OK",
+                    """{"peer":{"id":"peer-1","label":"PC","dav_url":"http://192.168.1.8:8730/","user":"rockpan","vfs_path":"/peer-1","read_only":true,"mounted":true,"paired_at":1700000000}}"""
+                )
+
+                "/api/mobile/pair/peers" -> Triple(
+                    200,
+                    "OK",
+                    """{"peers":[{"id":"peer-1","label":"PC","dav_url":"http://192.168.1.8:8730/","user":"rockpan","vfs_path":"/peer-1","read_only":true,"mounted":true,"paired_at":1700000000}]}"""
+                )
+
+                "/api/mobile/pair/peers/peer-1" -> Triple(200, "OK", """{"ok":true}""")
+
+                "/api/settings/proxy" -> Triple(
+                    200,
+                    "OK",
+                    """{"enabled":true,"type":"socks5","host":"127.0.0.1","port":7890,"username":"u","has_auth_pass":true,"proxied_drive_ids":["d1"],"effective_url":"socks5://u:***@127.0.0.1:7890","drives":[{"drive_id":"d1","name":"Drive 1","driver":"GoogleDrive","driver_title":"Google Drive","proxy_mode":"global","effective_proxy":"socks5://u:***@127.0.0.1:7890","use_proxy":true}]}"""
+                )
+
+                "/api/settings/proxy/test" -> Triple(
+                    200,
+                    "OK",
+                    """{"reachable":true,"latency_ms":42,"status_code":204,"target_url":"https://www.googleapis.com/generate_204","message":"ok"}"""
+                )
+
+                "/api/drives/d1/settings" -> {
+                    val reqJson = String(reqBodyBytes, Charsets.UTF_8)
+                    val ok = method == "PATCH" && !reqJson.contains("null")
+                    if (!ok) {
+                        Triple(400, "Bad Request", """{"error":"unexpected null or method"}""")
+                    } else {
+                        Triple(
+                            200,
+                            "OK",
+                            """{"ok":true,"drive":{"id":"d1","name":"Renamed","driver":"BaiduNetdisk","driver_title":"百度网盘","profile":"obsidian","link_mode":"proxy","proxy_mode":"global","auto_mount":true,"read_only":true}}"""
+                        )
+                    }
+                }
+
+                "/api/op-logs" -> Triple(
+                    200,
+                    "OK",
+                    """{"items":[{"id":11,"batch_id":"b1","op_type":"copy","src_path":"/a","dst_path":"/b","status":"failed","err_msg":"timeout","ts":1700000000}],"total":1}"""
+                )
+
+                "/api/op-logs/11/retry" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"item":{"id":11,"batch_id":"b1","op_type":"copy","src_path":"/a","dst_path":"/b","status":"ok","err_msg":"","ts":1700000010}}"""
                 )
 
                 "/api/locked" -> Triple(
@@ -455,7 +604,7 @@ class RockPanApiClientTest {
         val cli = RockPanApiClient(baseUrl = baseUrl, apiToken = testToken)
         val status = cli.getVaultStatus()
         assertTrue(status.unlocked)
-        assertEquals("v2.16.0", status.appVersion)
+        assertEquals("v2.17.0", status.appVersion)
     }
 
     @Test
@@ -780,13 +929,88 @@ class RockPanApiClientTest {
         assertFalse(cli.buildSubtitleUrl("d1", "/a.srt", 0).contains("offset_ms"))
 
         val updSt = cli.getUpdateSettings()
-        assertEquals("v2.16.0", updSt.currentVersion)
+        assertEquals("v2.17.0", updSt.currentVersion)
         assertEquals("update_available", updSt.lastStatus)
 
         val updRes = cli.checkForUpdates()
         assertTrue(updRes.hasUpdate)
-        assertEquals("v2.17.0", updRes.latestVersion)
+        assertEquals("v2.18.0", updRes.latestVersion)
         assertEquals("https://dl.example.com/tv-arm64.apk", updRes.androidTvArm64Url)
         assertEquals("https://dl.example.com/tv-armeabi.apk", updRes.androidTvArmeabiUrl)
+
+        val album = cli.getDriveAlbumTimeline("d1", "/")
+        assertTrue(album.encryptedIsolated)
+        assertEquals(1, album.groups.first().items.size)
+
+        val exif = cli.getDrivePhotoExif("d1", "/p.jpg")
+        assertTrue(exif.supported)
+        assertEquals("Sony", exif.exif.make)
+
+        val dlnaDevs = cli.listDlnaDevices()
+        assertEquals("客厅电视", dlnaDevs.devices.first().friendlyName)
+        val castRes = cli.castToDlna(DlnaCastRequest("http://192.168.1.20:8200/ctl", "d1", "/m.mp4"))
+        assertTrue(castRes.ok)
+        assertTrue(castRes.subtitleUrl.isNotBlank())
+        val posRes = cli.controlDlna(DlnaControlRequest("http://192.168.1.20:8200/ctl", "position"))
+        assertEquals(600, posRes.durationSec)
+        assertEquals(125, posRes.positionSec)
+        assertTrue(cli.controlDlna(DlnaControlRequest("http://192.168.1.20:8200/ctl", "seek", 200)).ok)
+
+        val trashList = cli.listTrash(accountId = "d1", track = "vfs_soft")
+        assertTrue(trashList.allowDelete)
+        assertEquals("old.txt", trashList.items.first().displayName)
+        assertEquals(1, cli.restoreTrash(TrashRestoreRequest(listOf("tr-1"), "rename")).restored)
+        assertEquals(1, cli.purgeTrash(TrashPurgeRequest(listOf("tr-1"))).purged)
+        assertTrue(cli.getVfsSettings().allowDelete)
+        assertFalse(cli.setVfsSettings(false).allowDelete)
+
+        val arcList = cli.listArchiveEntries("d1", "/demo.zip")
+        assertEquals("zip", arcList.format)
+        assertEquals(512L, arcList.bytesRead)
+        assertEquals("hello archive", cli.fetchArchivePreviewText("d1", "/demo.zip", "readme.md"))
+        val arcExt = cli.extractArchiveEntries(
+            "d1",
+            ArchiveExtractRequest(
+                archivePath = "/demo.zip",
+                entries = listOf("readme.md"),
+                targetKind = "cloud",
+                targetDriveId = "d1",
+                targetDir = "/out"
+            )
+        )
+        assertEquals(1, arcExt.extracted)
+
+        val lanCands = cli.listLanCandidates()
+        assertTrue(lanCands.lanEnabled)
+        val createdQr = cli.createPairQr(CreatePairQrRequest(label = "Phone"))
+        assertTrue(createdQr.pairUri.startsWith("rockpan://pair?"))
+        val importedPeer = cli.importPairQr(ImportPairQrRequest(qrText = "rockpan://pair?v=1", readOnly = true))
+        assertTrue(importedPeer.peer.mounted)
+        assertEquals(1, cli.listPairedPeers().peers.size)
+        cli.deletePairedPeer("peer-1")
+
+        val proxyCfg = cli.getGlobalProxySettings()
+        assertTrue(proxyCfg.enabled)
+        assertEquals("socks5", proxyCfg.type)
+        val savedProxy = cli.saveGlobalProxySettings(
+            GlobalProxyUpdateRequest(enabled = true, type = "socks5", host = "127.0.0.1", port = 7890)
+        )
+        assertTrue(savedProxy.hasAuthPass)
+        val testedProxy = cli.testGlobalProxySettings(ProxyTestRequest(type = "socks5", host = "127.0.0.1", port = 7890))
+        assertTrue(testedProxy.reachable)
+
+        val patched = cli.patchDriveSettings(
+            "d1",
+            PatchDriveSettingsRequest(name = "Renamed", profile = "obsidian", linkMode = "proxy", readOnly = true)
+        )
+        assertTrue(patched.ok)
+        assertEquals("obsidian", patched.drive.profile)
+
+        val opLogs = cli.listOpLogs(status = "failed", limit = 20, offset = 0)
+        assertEquals(1, opLogs.total)
+        assertEquals("copy", opLogs.items.first().opType)
+        val retried = cli.retryOpLog(11L)
+        assertTrue(retried.ok)
+        assertEquals("ok", retried.item.status)
     }
 }

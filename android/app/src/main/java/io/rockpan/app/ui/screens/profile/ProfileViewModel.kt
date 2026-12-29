@@ -6,15 +6,27 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.api.RockPanApiException
+import io.rockpan.app.data.model.CreatePairQrRequest
+import io.rockpan.app.data.model.CreatePairQrResponseDto
 import io.rockpan.app.data.model.CreateTempShareMountRequest
 import io.rockpan.app.data.model.DetectedShareDto
+import io.rockpan.app.data.model.GlobalProxySettingsDto
+import io.rockpan.app.data.model.GlobalProxyUpdateRequest
+import io.rockpan.app.data.model.ImportPairQrRequest
 import io.rockpan.app.data.model.OfflineCacheItemDto
+import io.rockpan.app.data.model.OpLogItemDto
+import io.rockpan.app.data.model.PairedPeerDto
+import io.rockpan.app.data.model.PatchDriveSettingsRequest
+import io.rockpan.app.data.model.ProxyTestRequest
+import io.rockpan.app.data.model.ProxyTestResponseDto
 import io.rockpan.app.data.model.RomGuideDto
 import io.rockpan.app.data.model.ShareDirectLinkRequest
 import io.rockpan.app.data.model.ShareNodeDto
 import io.rockpan.app.data.model.ShareParseRequest
 import io.rockpan.app.data.model.ShareSaveRequest
 import io.rockpan.app.data.model.TempShareMountDto
+import io.rockpan.app.data.model.UpdateCheckResultDto
+import io.rockpan.app.data.model.UpdateSettingsDto
 import io.rockpan.app.data.model.VaultMasterPasswordRequest
 import io.rockpan.app.data.model.VaultStatusDto
 import kotlinx.coroutines.async
@@ -63,7 +75,35 @@ data class ProfileUiState(
     // 主密码保险箱弹窗
     val showMasterPasswordSheet: Boolean = false,
     val isSavingMasterPassword: Boolean = false,
-    val masterPasswordError: String? = null
+    val masterPasswordError: String? = null,
+    // 局域网配对 (A2-04)
+    val lanCandidates: List<String> = emptyList(),
+    val lanNotice: String = "",
+    val pairedPeers: List<PairedPeerDto> = emptyList(),
+    val pairInputText: String = "",
+    val pairImportReadOnly: Boolean = true,
+    val createdPairQr: CreatePairQrResponseDto? = null,
+    val isLoadingPairing: Boolean = false,
+    val isMutatingPair: Boolean = false,
+    val pairError: String? = null,
+    // 全局代理、删除门控与单盘高级设置 (A2-04)
+    val globalProxy: GlobalProxySettingsDto? = null,
+    val proxyTestResult: ProxyTestResponseDto? = null,
+    val isTestingProxy: Boolean = false,
+    val isSavingProxy: Boolean = false,
+    val vfsAllowDelete: Boolean = false,
+    val isSavingDriveSettings: Boolean = false,
+    // 操作日志与失败重试 (A2-04)
+    val opLogs: List<OpLogItemDto> = emptyList(),
+    val opLogsTotal: Int = 0,
+    val opLogsStatusFilter: String = "",
+    val isLoadingOpLogs: Boolean = false,
+    val retryingOpLogId: Long? = null,
+    // 应用更新检测 (A2-04)
+    val updateSettings: UpdateSettingsDto? = null,
+    val updateCheckResult: UpdateCheckResultDto? = null,
+    val isCheckingUpdate: Boolean = false,
+    val updateError: String? = null
 )
 
 class ProfileViewModel(
@@ -95,6 +135,13 @@ class ProfileViewModel(
                 }
                 Triple(oDef.await(), sDef.await(), gDef.await())
             }
+            val (peers, vfsSet, updSet, proxySet) = coroutineScope {
+                val pDef = async { runCatching { apiClient.listPairedPeers() }.getOrNull() }
+                val vDef = async { runCatching { apiClient.getVfsSettings() }.getOrNull() }
+                val uDef = async { runCatching { apiClient.getUpdateSettings() }.getOrNull() }
+                val pxDef = async { runCatching { apiClient.getGlobalProxySettings() }.getOrNull() }
+                ProfileQuad(pDef.await(), vDef.await(), uDef.await(), pxDef.await())
+            }
             _state.update { st ->
                 st.copy(
                     offlineCapBytes = offline?.capBytes ?: st.offlineCapBytes,
@@ -104,7 +151,11 @@ class ProfileViewModel(
                     tempMounts = share?.tempMounts ?: st.tempMounts,
                     matchedRomGuide = guides?.matched ?: st.matchedRomGuide,
                     allRomGuides = guides?.guides ?: st.allRomGuides,
-                    selectedRomKey = st.selectedRomKey.ifBlank { guides?.matched?.vendorKey.orEmpty() }
+                    selectedRomKey = st.selectedRomKey.ifBlank { guides?.matched?.vendorKey.orEmpty() },
+                    pairedPeers = peers?.peers ?: st.pairedPeers,
+                    vfsAllowDelete = vfsSet?.allowDelete ?: st.vfsAllowDelete,
+                    updateSettings = updSet ?: st.updateSettings,
+                    globalProxy = proxySet ?: st.globalProxy
                 )
             }
         }
@@ -116,7 +167,10 @@ class ProfileViewModel(
             ProfileSubPage.OFFLINE_CACHE -> refreshOfflineCache()
             ProfileSubPage.SHARE_PARSER -> refreshShareSettings()
             ProfileSubPage.ROM_KEEPALIVE -> loadRomGuides()
-            ProfileSubPage.NONE -> Unit
+            ProfileSubPage.LAN_PAIRING -> refreshPairing()
+            ProfileSubPage.PROXY_AND_DRIVES -> refreshProxyAndVfsSettings()
+            ProfileSubPage.OP_LOGS -> refreshOpLogs(_state.value.opLogsStatusFilter)
+            ProfileSubPage.TRASH_CENTER, ProfileSubPage.NONE -> Unit
         }
     }
 
@@ -631,6 +685,341 @@ class ProfileViewModel(
         }
     }
 
+    // ---- 局域网跨端配对 (A2-04) ----
+
+    fun refreshPairing() {
+        viewModelScope.launch {
+            _state.update { it.copy(isLoadingPairing = true, pairError = null) }
+            try {
+                val (cands, peers) = coroutineScope {
+                    val cDef = async { runCatching { apiClient.listLanCandidates() }.getOrNull() }
+                    val pDef = async { apiClient.listPairedPeers() }
+                    cDef.await() to pDef.await()
+                }
+                _state.update { st ->
+                    st.copy(
+                        isLoadingPairing = false,
+                        lanCandidates = cands?.candidates ?: st.lanCandidates,
+                        lanNotice = cands?.lanNotice ?: st.lanNotice,
+                        pairedPeers = peers.peers
+                    )
+                }
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(isLoadingPairing = false, pairError = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(isLoadingPairing = false, pairError = err.message ?: "读取配对信息失败") }
+            }
+        }
+    }
+
+    fun receivePendingPairUri(uri: String) {
+        _state.update {
+            it.copy(
+                subPage = ProfileSubPage.LAN_PAIRING,
+                pairInputText = uri.trim(),
+                pairError = null
+            )
+        }
+        refreshPairing()
+    }
+
+    fun updatePairInput(text: String) {
+        _state.update { it.copy(pairInputText = text, pairError = null) }
+    }
+
+    fun updatePairImportReadOnly(readOnly: Boolean) {
+        _state.update { it.copy(pairImportReadOnly = readOnly) }
+    }
+
+    fun importPairUri() {
+        val raw = _state.value.pairInputText.trim()
+        if (raw.isEmpty()) {
+            _state.update { it.copy(pairError = "请粘贴桌面端生成的 rockpan://pair 配对链接") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isMutatingPair = true, pairError = null) }
+            try {
+                val res = apiClient.importPairQr(
+                    ImportPairQrRequest(qrText = raw, readOnly = _state.value.pairImportReadOnly)
+                )
+                val peer = res.peer
+                val tip = if (peer.mounted) {
+                    "已配对并挂载「${peer.label.ifBlank { peer.davUrl }}」"
+                } else {
+                    "已保存配对「${peer.label.ifBlank { peer.davUrl }}」${if (peer.mountError.isNotBlank()) "（${peer.mountError}）" else ""}"
+                }
+                _state.update {
+                    it.copy(
+                        isMutatingPair = false,
+                        pairInputText = "",
+                        feedbackMessage = tip
+                    )
+                }
+                refreshPairing()
+                onDrivesMutated()
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(isMutatingPair = false, pairError = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(isMutatingPair = false, pairError = err.message ?: "导入配对链接失败") }
+            }
+        }
+    }
+
+    fun generatePairQr(targetUrl: String, label: String, readOnly: Boolean) {
+        viewModelScope.launch {
+            _state.update { it.copy(isMutatingPair = true, pairError = null) }
+            try {
+                val qr = apiClient.createPairQr(
+                    CreatePairQrRequest(
+                        targetUrl = targetUrl.trim(),
+                        label = label.trim(),
+                        ttlMinutes = 15,
+                        readOnly = readOnly
+                    )
+                )
+                _state.update {
+                    it.copy(
+                        isMutatingPair = false,
+                        createdPairQr = qr,
+                        feedbackMessage = "已生成 15 分钟有效的局域网配对二维码"
+                    )
+                }
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(isMutatingPair = false, pairError = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(isMutatingPair = false, pairError = err.message ?: "生成配对二维码失败") }
+            }
+        }
+    }
+
+    fun deletePairedPeer(id: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(isMutatingPair = true, pairError = null) }
+            try {
+                apiClient.deletePairedPeer(id)
+                _state.update {
+                    it.copy(
+                        isMutatingPair = false,
+                        pairedPeers = it.pairedPeers.filterNot { p -> p.id == id },
+                        feedbackMessage = "已解除局域网配对"
+                    )
+                }
+                onDrivesMutated()
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(isMutatingPair = false, pairError = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(isMutatingPair = false, pairError = err.message ?: "解除配对失败") }
+            }
+        }
+    }
+
+    // ---- 全局代理、删除门控与单盘设置 (A2-04) ----
+
+    fun refreshProxyAndVfsSettings() {
+        viewModelScope.launch {
+            try {
+                val (proxy, vfs) = coroutineScope {
+                    val pDef = async { apiClient.getGlobalProxySettings() }
+                    val vDef = async { apiClient.getVfsSettings() }
+                    pDef.await() to vDef.await()
+                }
+                _state.update { it.copy(globalProxy = proxy, vfsAllowDelete = vfs.allowDelete) }
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                postFeedback(err.message)
+            } catch (err: Exception) {
+                postFeedback(err.message ?: "读取代理与安全设置失败")
+            }
+        }
+    }
+
+    fun saveGlobalProxy(req: GlobalProxyUpdateRequest, onSaved: () -> Unit = {}) {
+        viewModelScope.launch {
+            _state.update { it.copy(isSavingProxy = true) }
+            try {
+                val dto = apiClient.saveGlobalProxySettings(req)
+                _state.update {
+                    it.copy(
+                        isSavingProxy = false,
+                        globalProxy = dto,
+                        feedbackMessage = "全局代理设置已保存"
+                    )
+                }
+                onSaved()
+                onDrivesMutated()
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(isSavingProxy = false, feedbackMessage = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(isSavingProxy = false, feedbackMessage = err.message ?: "保存代理设置失败") }
+            }
+        }
+    }
+
+    fun testGlobalProxy(req: ProxyTestRequest) {
+        viewModelScope.launch {
+            _state.update { it.copy(isTestingProxy = true, proxyTestResult = null) }
+            try {
+                val res = apiClient.testGlobalProxySettings(req)
+                _state.update { it.copy(isTestingProxy = false, proxyTestResult = res) }
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(isTestingProxy = false, feedbackMessage = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(isTestingProxy = false, feedbackMessage = err.message ?: "测试代理失败") }
+            }
+        }
+    }
+
+    fun toggleVfsAllowDelete(allow: Boolean) {
+        viewModelScope.launch {
+            try {
+                val res = apiClient.setVfsSettings(allow)
+                _state.update {
+                    it.copy(
+                        vfsAllowDelete = res.allowDelete,
+                        feedbackMessage = if (res.allowDelete) "已开启全局云端删除权限" else "已关闭全局云端删除权限（防误删已生效）"
+                    )
+                }
+                onDrivesMutated()
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                postFeedback(err.message)
+            } catch (err: Exception) {
+                postFeedback(err.message ?: "更新删除保护开关失败")
+            }
+        }
+    }
+
+    fun patchDriveSettings(driveId: String, req: PatchDriveSettingsRequest, onSuccess: () -> Unit = {}) {
+        viewModelScope.launch {
+            _state.update { it.copy(isSavingDriveSettings = true) }
+            try {
+                apiClient.patchDriveSettings(driveId, req)
+                _state.update {
+                    it.copy(
+                        isSavingDriveSettings = false,
+                        feedbackMessage = "网盘高级设置已生效"
+                    )
+                }
+                onSuccess()
+                onDrivesMutated()
+                refreshProxyAndVfsSettings()
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(isSavingDriveSettings = false, feedbackMessage = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(isSavingDriveSettings = false, feedbackMessage = err.message ?: "保存网盘设置失败") }
+            }
+        }
+    }
+
+    // ---- 操作日志与失败重试 (A2-04) ----
+
+    fun refreshOpLogs(statusFilter: String = _state.value.opLogsStatusFilter) {
+        viewModelScope.launch {
+            _state.update { it.copy(isLoadingOpLogs = true, opLogsStatusFilter = statusFilter) }
+            try {
+                val res = apiClient.listOpLogs(status = statusFilter, limit = 50, offset = 0)
+                _state.update {
+                    it.copy(
+                        isLoadingOpLogs = false,
+                        opLogs = res.items,
+                        opLogsTotal = res.total
+                    )
+                }
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(isLoadingOpLogs = false, feedbackMessage = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(isLoadingOpLogs = false, feedbackMessage = err.message ?: "读取操作日志失败") }
+            }
+        }
+    }
+
+    fun loadMoreOpLogs() {
+        val st = _state.value
+        if (st.isLoadingOpLogs || st.opLogs.size >= st.opLogsTotal) return
+        viewModelScope.launch {
+            _state.update { it.copy(isLoadingOpLogs = true) }
+            try {
+                val res = apiClient.listOpLogs(
+                    status = st.opLogsStatusFilter,
+                    limit = 50,
+                    offset = st.opLogs.size
+                )
+                _state.update {
+                    it.copy(
+                        isLoadingOpLogs = false,
+                        opLogs = it.opLogs + res.items,
+                        opLogsTotal = res.total
+                    )
+                }
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(isLoadingOpLogs = false, feedbackMessage = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(isLoadingOpLogs = false, feedbackMessage = err.message ?: "加载更多日志失败") }
+            }
+        }
+    }
+
+    fun retryOpLog(id: Long) {
+        viewModelScope.launch {
+            _state.update { it.copy(retryingOpLogId = id) }
+            try {
+                val res = apiClient.retryOpLog(id)
+                _state.update { st ->
+                    val updatedList = st.opLogs.map { if (it.id == id) res.item else it }
+                    st.copy(
+                        retryingOpLogId = null,
+                        opLogs = updatedList,
+                        feedbackMessage = if (res.ok) "重试成功" else "重试失败：${res.error.ifBlank { res.item.errMsg }}"
+                    )
+                }
+                if (res.ok) onDrivesMutated()
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(retryingOpLogId = null, feedbackMessage = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(retryingOpLogId = null, feedbackMessage = err.message ?: "重试操作失败") }
+            }
+        }
+    }
+
+    // ---- 版本更新检查 (A2-04) ----
+
+    fun checkAppUpdates() {
+        if (_state.value.isCheckingUpdate) return
+        viewModelScope.launch {
+            _state.update { it.copy(isCheckingUpdate = true, updateError = null) }
+            try {
+                val res = apiClient.checkForUpdates()
+                _state.update {
+                    it.copy(
+                        isCheckingUpdate = false,
+                        updateCheckResult = res,
+                        feedbackMessage = if (res.hasUpdate) {
+                            "发现新版本 ${res.latestVersion}"
+                        } else {
+                            res.message.ifBlank { "当前已是最新版本" }
+                        }
+                    )
+                }
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(isCheckingUpdate = false, updateError = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(isCheckingUpdate = false, updateError = err.message ?: "检查更新失败") }
+            }
+        }
+    }
+
     private fun postFeedback(msg: String) {
         _state.update { it.copy(feedbackMessage = msg) }
     }
@@ -661,3 +1050,10 @@ class ProfileViewModel(
         }
     }
 }
+
+private data class ProfileQuad<A, B, C, D>(
+    val first: A,
+    val second: B,
+    val third: C,
+    val fourth: D
+)

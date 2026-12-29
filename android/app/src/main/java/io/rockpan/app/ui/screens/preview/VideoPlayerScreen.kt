@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.AspectRatio
 import androidx.compose.material.icons.outlined.Audiotrack
 import androidx.compose.material.icons.outlined.BrightnessHigh
+import androidx.compose.material.icons.outlined.Cast
 import androidx.compose.material.icons.outlined.Forward10
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Lock
@@ -110,6 +111,7 @@ import io.rockpan.app.data.model.DriveSubtitleTrackDto
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.VideoQualityOptionDto
 import io.rockpan.app.data.transfer.AndroidFileBridge
+import io.rockpan.app.ui.screens.dlna.DlnaCastSheet
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.utils.formatMiddleEllipsis
 import kotlinx.coroutines.async
@@ -190,6 +192,7 @@ fun VideoPlayerScreen(
     var showQualityMenu by remember { mutableStateOf(false) }
     var showAudioTrackMenu by remember { mutableStateOf(false) }
     var showSubtitleMenu by remember { mutableStateOf(false) }
+    var showDlnaCastSheet by remember { mutableStateOf(false) }
     var zoomCrop by remember { mutableStateOf(false) }
     var isLandscape by remember { mutableStateOf(false) }
     var playerSize by remember { mutableStateOf(IntSize.Zero) }
@@ -1051,6 +1054,9 @@ fun VideoPlayerScreen(
                             }
                         }
                     }
+                    IconButton(onClick = { showDlnaCastSheet = true }) {
+                        Icon(Icons.Outlined.Cast, contentDescription = "DLNA 投屏", tint = Color.White)
+                    }
                     IconButton(onClick = onEnterPiP) {
                         Icon(Icons.Outlined.PictureInPictureAlt, contentDescription = "画中画", tint = Color.White)
                     }
@@ -1227,6 +1233,23 @@ fun VideoPlayerScreen(
                     }
                 }
             }
+        }
+
+        if (showDlnaCastSheet) {
+            DlnaCastSheet(
+                driveId = driveId,
+                entry = currentEntry,
+                subtitlePath = selectedSubtitle?.path.orEmpty(),
+                apiClient = apiClient,
+                onVaultLocked = {
+                    showDlnaCastSheet = false
+                    exoPlayer.stop()
+                    onVaultLocked()
+                },
+                onCastStarted = { exoPlayer.pause() },
+                onFeedback = { msg -> showTransientHud(GestureHudKind.SEEK, msg) },
+                onDismiss = { showDlnaCastSheet = false }
+            )
         }
     }
 }
