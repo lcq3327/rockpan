@@ -300,6 +300,7 @@
   1. **主/备双模式传输**：主模式采用离线 `RPSM1` 二进制信封（`flate` + `Argon2id(6位随机PIN)` + `AES-256-GCM`，`AAD` 绑定明文头），单码 `≤950B` 走 `rockpan://sync-mount?v=1&m=off&d=...`，超限自动切分 RFC 9285 Base45 动态分片轮播（`RPSM1:<idx>/<total>:<JTI8>:<base45>`）；备选模式采用局域网一次性加密拉取（HKDF-SHA256 三正交子密钥、原子 `pending→claimed(30s宽限)→consumed`、临时私网端口严禁通配绑定、5 次错签吊销）。
   2. **强制 6 位数字 PIN 与 Crypt 显式勾选**：离线模式强制要求输入屏幕独立展示的 6 位随机数字口令（绝不写入二维码）；透明加密（Crypt）网盘默认不勾选，仅允许用户手动勾选并经端到端密文同步至目标端硬件 Vault 重封。
   3. **Android 扫码依赖**：引入 Apache-2.0 许可的 `androidx.camera:camera-{core,camera2,lifecycle,view}:1.3.4` 与 `com.google.zxing:core:3.5.3`（兼容 `compileSdk=34`，零 Google Play Services），并保留相册识码（复用 `core/share` `DecodeQRText`）、剪贴板粘贴与系统相机 `rockpan://sync-mount` 深链。
+  4. **v2.22.0 补充 — TV / 对端推送接收协议（`m=push`）**：支持接收端（Android TV 等）在临时私网端口创建一次性接收会话并展示 `rockpan://sync-mount?v=1&m=push&...` 二维码与 6 位数字口令；发送端支持 `qr_pin`（扫码+口令双因子 HKDF）与 `pin`（手动私网 `IP:端口`+口令）两种正交子密钥模式，强制校验私网/CGNAT/回环地址防 SSRF，接收端 `allow_crypt=false`（TV 默认锁死）在服务端与发送端双重硬拦截加密盘，响应 200 落盘刷新后再异步关闭临时端口。
 - 理由：彻底摆脱局域网/防火墙限制，让绝大多数网盘扫码即同步，同时在跨多机强阅后即焚场景提供局域网一次性通道。
 - 影响：新增 `core/syncmount/`、`core/api/sync_mount_{handlers,test}.go`、`ui/src/components/SyncMountToMobileModal.vue`、`android/app/src/main/java/io/rockpan/app/ui/screens/syncmount/*`，更新 `core/share/qrcode.go`、`core/api/server.go`、`SettingsLanPanel.vue`、`DriveWorkspaceView.vue` 与 Android 导航/权限配置。
 

@@ -47,6 +47,8 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 @Composable
 internal fun QrCameraScannerView(
@@ -68,8 +70,8 @@ internal fun QrCameraScannerView(
 
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     var torchEnabled by remember { mutableStateOf(false) }
-    var lastText by remember { mutableStateOf("") }
-    var lastEmitMs by remember { mutableStateOf(0L) }
+    val lastText = remember { AtomicReference("") }
+    val lastEmitMs = remember { AtomicLong(0L) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -119,9 +121,9 @@ internal fun QrCameraScannerView(
                             val txt = result?.text?.trim().orEmpty()
                             if (txt.isNotEmpty()) {
                                 val now = System.currentTimeMillis()
-                                if (txt != lastText || now - lastEmitMs > 1200L) {
-                                    lastText = txt
-                                    lastEmitMs = now
+                                if (txt != lastText.get() || now - lastEmitMs.get() > 1200L) {
+                                    lastText.set(txt)
+                                    lastEmitMs.set(now)
                                     ContextCompat.getMainExecutor(ctx).execute {
                                         onQrDetected(txt)
                                     }

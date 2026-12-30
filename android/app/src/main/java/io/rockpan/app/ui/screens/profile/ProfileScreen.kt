@@ -785,8 +785,8 @@ private fun ProfileMainContent(
                     )
                     HorizontalDivider()
                     ListItem(
-                        headlineContent = { Text("扫码同步网盘") },
-                        supportingContent = { Text("扫描电脑端同步二维码自动挂载网盘（离线 PIN 直传 / 局域网备选）") },
+                        headlineContent = { Text("多端扫码同步") },
+                        supportingContent = { Text("桌面 / 手机 / 电视多端加密互传与自动挂载") },
                         leadingContent = { Icon(Icons.Outlined.QrCodeScanner, contentDescription = null) },
                         trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
                         modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.SYNC_MOUNT) }

@@ -2,8 +2,9 @@ package syncmount
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
-	"errors"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -288,7 +289,153 @@ func TestLANTicketSignatureOneTimeClaimGraceAckAndRevoke(t *testing.T) {
 	if s2, _ := mgr.GetStatus(sid2); s2.Status != StatusRevoked {
 		t.Fatalf("expected revoked after %d failures, got %s", MaxAuthFailures, s2.Status)
 	}
-	_ = errors.Is
+}
+
+func TestPushTicketAndReceiveSessionBothModesAndAutoRevoke(t *testing.T) {
+	var nowUnix atomic.Int64
+	nowUnix.Store(time.Now().Unix())
+	nowFn := func() time.Time { return time.Unix(nowUnix.Load(), 0) }
+	lightKDF := KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+
+	masterKey, _ := randBytes(32)
+	salt, _ := randBytes(saltBytes)
+	sid, _ := GenerateRandomID()
+	exp := nowUnix.Load() + 180
+	pin := "482917"
+	dfp := DeriveDeviceFingerprint("RockPan TV")
+	pinKey := testArgon([]byte(pin), salt, lightKDF)
+
+	// 1. Push ticket encode/verify + tamper + expiry
+	uri, err := EncodePushTicketURI(PushTicket{
+		V:          FormatVersion,
+		SID:        sid,
+		Endpoints:  []string{"192.168.1.50:54321"},
+		Key:        masterKey,
+		Exp:        exp,
+		DeviceFP:   dfp,
+		AllowCrypt: false,
+	})
+	if err != nil {
+		t.Fatalf("EncodePushTicketURI: %v", err)
+	}
+	ticket, err := ParseAndVerifyPushTicketURI(uri, nowFn())
+	if err != nil || ticket.AllowCrypt || ticket.SID != sid {
+		t.Fatalf("ParseAndVerifyPushTicketURI failed: ticket=%+v err=%v", ticket, err)
+	}
+	if _, err := ParseAndVerifyPushTicketURI(strings.Replace(uri, "crypt=0", "crypt=1", 1), nowFn()); err == nil {
+		t.Fatal("expected tampered crypt flag rejection")
+	}
+	if _, err := ParseAndVerifyPushTicketURI(uri, nowFn().Add(5*time.Minute)); err == nil {
+		t.Fatal("expected expired push ticket rejection")
+	}
+
+	// 2. Seal/Open mode separation + wrong PIN failure
+	bundle := SyncMountBundle{
+		SourceDevice: "Phone-A",
+		Drives: []DriveSyncItem{{
+			AccountID:          "acc-tv",
+			Driver:             "Quark",
+			Label:              "QuarkTV",
+			VFSPath:            "/quark",
+			CredentialPlainB64: base64.StdEncoding.EncodeToString([]byte(`{"cookie":"ok"}`)),
+		}},
+	}
+	qrKeys, err := DerivePushSessionKeys(pinKey, salt, masterKey, AuthModeQRPIN)
+	if err != nil {
+		t.Fatalf("DerivePushSessionKeys qr_pin: %v", err)
+	}
+	pinKeys, err := DerivePushSessionKeys(pinKey, salt, nil, AuthModePIN)
+	if err != nil {
+		t.Fatalf("DerivePushSessionKeys pin: %v", err)
+	}
+	sealedQR, err := SealPushPayload(bundle, qrKeys.Enc, sid, exp, dfp, AuthModeQRPIN)
+	if err != nil {
+		t.Fatalf("SealPushPayload qr_pin: %v", err)
+	}
+	if _, err := OpenPushPayload(sealedQR, pinKeys.Enc, sid, exp, dfp, AuthModePIN); err == nil {
+		t.Fatal("expected cross-mode open failure")
+	}
+	openedQR, err := OpenPushPayload(sealedQR, qrKeys.Enc, sid, exp, dfp, AuthModeQRPIN)
+	if err != nil || openedQR.Drives[0].AccountID != "acc-tv" {
+		t.Fatalf("OpenPushPayload qr_pin failed: %v", err)
+	}
+
+	// 3. Receive session HTTP flow (qr_pin mode + replay 410)
+	mgr := NewSessionManager(nowFn)
+	defer mgr.CloseAll()
+	var received atomic.Int32
+	if _, err := mgr.CreateReceiveSession(sid, exp, false, "RockPan TV", dfp, lightKDF, salt, masterKey, pinKey, ticket.Endpoints, nil, nil,
+		func(_ context.Context, b SyncMountBundle) (ReceiveApplyResult, error) {
+			received.Store(int32(len(b.Drives)))
+			return ReceiveApplyResult{SyncedCount: len(b.Drives), MountedCount: len(b.Drives)}, nil
+		}); err != nil {
+		t.Fatalf("CreateReceiveSession: %v", err)
+	}
+	infoRec := httptest.NewRecorder()
+	mgr.ServeReceiveHTTP(sid, infoRec, httptest.NewRequest(http.MethodGet, "/sync/v1/receive-info", nil))
+	if infoRec.Code != http.StatusOK {
+		t.Fatalf("receive-info expected 200, got %d %s", infoRec.Code, infoRec.Body.String())
+	}
+	var infoJSON map[string]any
+	_ = json.Unmarshal(infoRec.Body.Bytes(), &infoJSON)
+	if infoJSON["allow_crypt"] != false {
+		t.Fatalf("expected allow_crypt=false, got %v", infoJSON["allow_crypt"])
+	}
+
+	sendPush := func(targetSID, mode string, kAuth, payload []byte) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		tsVal := formatInt(nowUnix.Load())
+		r := httptest.NewRequest(http.MethodPost, "/sync/v1/push", bytes.NewReader(payload))
+		r.Header.Set(HeaderSID, targetSID)
+		r.Header.Set(HeaderNonce, "n-1")
+		r.Header.Set(HeaderTS, tsVal)
+		r.Header.Set(HeaderAuthMode, mode)
+		r.Header.Set(HeaderProof, SignLANRequest(kAuth, http.MethodPost, "/sync/v1/push", targetSID, "n-1", tsVal, payload))
+		mgr.ServeReceiveHTTP(targetSID, w, r)
+		return w
+	}
+
+	res1 := sendPush(sid, AuthModeQRPIN, qrKeys.Auth, sealedQR)
+	if res1.Code != http.StatusOK || received.Load() != 1 {
+		t.Fatalf("push qr_pin expected 200 synced=1, got %d %s", res1.Code, res1.Body.String())
+	}
+	if snap, _ := mgr.GetStatus(sid); snap.Status != StatusConsumed || snap.MountedCount != 1 {
+		t.Fatalf("expected consumed snapshot, got %+v", snap)
+	}
+	// Replay rejected with 410
+	if res2 := sendPush(sid, AuthModeQRPIN, qrKeys.Auth, sealedQR); res2.Code != http.StatusGone {
+		t.Fatalf("duplicate push expected 410, got %d", res2.Code)
+	}
+
+	// 4. Manual PIN-only mode succeeds, and wrong PIN 5x auto-revokes
+	sidPin, _ := GenerateRandomID()
+	sealedPIN, err := SealPushPayload(bundle, pinKeys.Enc, sidPin, exp, dfp, AuthModePIN)
+	if err != nil {
+		t.Fatalf("SealPushPayload pin: %v", err)
+	}
+	_, _ = mgr.CreateReceiveSession(sidPin, exp, false, "RockPan TV", dfp, lightKDF, salt, masterKey, pinKey, ticket.Endpoints, nil, nil,
+		func(_ context.Context, b SyncMountBundle) (ReceiveApplyResult, error) {
+			return ReceiveApplyResult{SyncedCount: len(b.Drives), MountedCount: len(b.Drives)}, nil
+		})
+	if resPin := sendPush(sidPin, AuthModePIN, pinKeys.Auth, sealedPIN); resPin.Code != http.StatusOK {
+		t.Fatalf("push pin mode expected 200, got %d %s", resPin.Code, resPin.Body.String())
+	}
+
+	sidFail, _ := GenerateRandomID()
+	_, _ = mgr.CreateReceiveSession(sidFail, exp, false, "RockPan TV", dfp, lightKDF, salt, masterKey, pinKey, ticket.Endpoints, nil, nil, nil)
+	badKey := make([]byte, 32)
+	for i := 0; i < MaxAuthFailures; i++ {
+		w := sendPush(sidFail, AuthModePIN, badKey, sealedPIN)
+		if i < MaxAuthFailures-1 && w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i+1, w.Code)
+		}
+		if i == MaxAuthFailures-1 && w.Code != http.StatusTooManyRequests {
+			t.Fatalf("attempt %d expected 429, got %d", i+1, w.Code)
+		}
+	}
+	if sf, _ := mgr.GetStatus(sidFail); sf.Status != StatusRevoked {
+		t.Fatalf("expected revoked after %d wrong PINs, got %s", MaxAuthFailures, sf.Status)
+	}
 }
 
 func formatInt(v int64) string {

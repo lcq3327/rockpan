@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"runtime"
@@ -827,6 +828,10 @@ func (s *Server) handlePreviewLANSyncMount(w http.ResponseWriter, ctx context.Co
 	}
 	ch := make(chan probeRes, len(ticket.Endpoints))
 	for _, ep := range ticket.Endpoints {
+		validEP, vErr := validatePrivateLANEndpoint(ep)
+		if vErr != nil {
+			continue
+		}
 		go func(endpoint string) {
 			tsStr := strconv.FormatInt(time.Now().Unix(), 10)
 			u := "http://" + endpoint + "/sync/v1/ping"
@@ -847,13 +852,23 @@ func (s *Server) handlePreviewLANSyncMount(w http.ResponseWriter, ctx context.Co
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			ch <- probeRes{ep: endpoint, status: resp.StatusCode, body: b}
-		}(ep)
+		}(validEP)
 	}
 
 	var chosenEP string
 	var lastErrStatus int
 	var lastErrBody []byte
-	for i := 0; i < len(ticket.Endpoints); i++ {
+	validCount := 0
+	for _, ep := range ticket.Endpoints {
+		if _, vErr := validatePrivateLANEndpoint(ep); vErr == nil {
+			validCount++
+		}
+	}
+	if validCount == 0 {
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeLANUnreachable, "同步二维码不包含合法的局域网私网地址")
+		return
+	}
+	for i := 0; i < validCount; i++ {
 		res := <-ch
 		if res.err != nil {
 			continue
@@ -934,59 +949,29 @@ func (s *Server) handlePreviewLANSyncMount(w http.ResponseWriter, ctx context.Co
 	})
 }
 
-func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
-	s.ensureSyncMountInfra()
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-	defer cancel()
+type syncMountApplySummary struct {
+	SyncedCount      int
+	MountedCount     int
+	SkippedCount     int
+	FailedMountCount int
+	Results          []SyncMountApplyDriveResultDTO
+}
 
-	if s.isVaultLocked() {
-		writeJSONErrorWithCode(w, http.StatusLocked, syncmount.CodeVaultLocked, "保险箱已锁定，请先解锁主密码后再执行同步挂载")
-		return
-	}
-
-	var req struct {
-		StagingID          string   `json:"staging_id"`
-		SelectedAccountIDs []string `json:"selected_account_ids"`
-		ConflictPolicy     string   `json:"conflict_policy"` // skip | overwrite | keep_new
-		AutoMount          *bool    `json:"auto_mount"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
-		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "应用同步请求参数非法")
-		return
-	}
-
-	entry, ok := s.syncMountStage.take(strings.TrimSpace(req.StagingID))
-	if !ok {
-		writeJSONErrorWithCode(w, http.StatusGone, syncmount.CodeTicketExpired, "预览会话已过期，请重新扫码")
-		return
-	}
-	defer entry.wipe()
-
-	policy := strings.ToLower(strings.TrimSpace(req.ConflictPolicy))
-	if policy == "" {
-		policy = "skip"
-	}
-	if policy != "skip" && policy != "overwrite" && policy != "keep_new" {
-		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "conflict_policy 仅支持 skip / overwrite / keep_new")
-		return
-	}
-	autoMount := true
-	if req.AutoMount != nil {
-		autoMount = *req.AutoMount
-	}
-
-	selectedSet := make(map[string]bool)
-	for _, id := range req.SelectedAccountIDs {
-		selectedSet[strings.TrimSpace(id)] = true
-	}
-
-	results := make([]SyncMountApplyDriveResultDTO, 0, len(entry.bundle.Drives))
+func (s *Server) applySyncMountBundle(
+	ctx context.Context,
+	bundle syncmount.SyncMountBundle,
+	selectedSet map[string]bool,
+	policy string,
+	autoMount bool,
+	allowCrypt bool,
+) syncMountApplySummary {
+	results := make([]SyncMountApplyDriveResultDTO, 0, len(bundle.Drives))
 	syncedCount := 0
 	mountedCount := 0
 	skippedCount := 0
 	failedMountCount := 0
 
-	for _, d := range entry.bundle.Drives {
+	for _, d := range bundle.Drives {
 		if len(selectedSet) > 0 && !selectedSet[d.AccountID] {
 			continue
 		}
@@ -996,6 +981,18 @@ func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 		mntID := "mnt-sync-" + accID
 		if len(mntID) > 64 {
 			mntID = mntID[:64]
+		}
+
+		if !allowCrypt && d.Crypt != nil && d.Crypt.Enabled {
+			skippedCount++
+			results = append(results, SyncMountApplyDriveResultDTO{
+				AccountID: accID,
+				Label:     d.Label,
+				VFSPath:   vfsPath,
+				Status:    "skipped",
+				Message:   "接收端（电视）禁止同步加密网盘，已自动跳过",
+			})
+			continue
 		}
 
 		_, accErr := s.cfg.Store.GetAccount(ctx, accID)
@@ -1107,7 +1104,7 @@ func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		if d.Crypt != nil && d.Crypt.Enabled {
+		if allowCrypt && d.Crypt != nil && d.Crypt.Enabled {
 			env := cryptMountEnvelope{
 				Enabled:      true,
 				EncryptNames: d.Crypt.EncryptNames,
@@ -1130,13 +1127,17 @@ func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 		}
 
 		syncedCount++
-		if !autoMount {
+		if !autoMount || s.cfg.DriverMgr == nil {
+			msg := "已同步配置与凭证，可稍后手动挂载"
+			if autoMount && s.cfg.DriverMgr == nil {
+				msg = "已同步配置与凭证（当前实例未初始化挂载驱动）"
+			}
 			results = append(results, SyncMountApplyDriveResultDTO{
 				AccountID: accID,
 				Label:     d.Label,
 				VFSPath:   vfsPath,
 				Status:    "synced_pending",
-				Message:   "已同步配置与凭证，可稍后手动挂载",
+				Message:   msg,
 			})
 			continue
 		}
@@ -1166,6 +1167,63 @@ func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	return syncMountApplySummary{
+		SyncedCount:      syncedCount,
+		MountedCount:     mountedCount,
+		SkippedCount:     skippedCount,
+		FailedMountCount: failedMountCount,
+		Results:          results,
+	}
+}
+
+func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
+	s.ensureSyncMountInfra()
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+
+	if s.isVaultLocked() {
+		writeJSONErrorWithCode(w, http.StatusLocked, syncmount.CodeVaultLocked, "保险箱已锁定，请先解锁主密码后再执行同步挂载")
+		return
+	}
+
+	var req struct {
+		StagingID          string   `json:"staging_id"`
+		SelectedAccountIDs []string `json:"selected_account_ids"`
+		ConflictPolicy     string   `json:"conflict_policy"` // skip | overwrite | keep_new
+		AutoMount          *bool    `json:"auto_mount"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "应用同步请求参数非法")
+		return
+	}
+
+	entry, ok := s.syncMountStage.take(strings.TrimSpace(req.StagingID))
+	if !ok {
+		writeJSONErrorWithCode(w, http.StatusGone, syncmount.CodeTicketExpired, "预览会话已过期，请重新扫码")
+		return
+	}
+	defer entry.wipe()
+
+	policy := strings.ToLower(strings.TrimSpace(req.ConflictPolicy))
+	if policy == "" {
+		policy = "skip"
+	}
+	if policy != "skip" && policy != "overwrite" && policy != "keep_new" {
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "conflict_policy 仅支持 skip / overwrite / keep_new")
+		return
+	}
+	autoMount := true
+	if req.AutoMount != nil {
+		autoMount = *req.AutoMount
+	}
+
+	selectedSet := make(map[string]bool)
+	for _, id := range req.SelectedAccountIDs {
+		selectedSet[strings.TrimSpace(id)] = true
+	}
+
+	summary := s.applySyncMountBundle(ctx, entry.bundle, selectedSet, policy, autoMount, true)
+
 	s.markSyncMountTicketConsumed(ctx, entry.ticketID, entry.expiresAt)
 
 	if entry.mode == "lan" && entry.lanEndpoint != "" && len(entry.lanKAuth) > 0 {
@@ -1188,17 +1246,17 @@ func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, resp.Body)
 				_ = resp.Body.Close()
 			}
-		}(entry.lanEndpoint, entry.ticketID, entry.lanNonce, append([]byte(nil), entry.lanKAuth...), syncedCount)
+		}(entry.lanEndpoint, entry.ticketID, entry.lanNonce, append([]byte(nil), entry.lanKAuth...), summary.SyncedCount)
 	}
 
-	s.RecordAuditEvent("", "sync_mount", "apply", "/", 0, nil, fmt.Sprintf("mode=%s synced=%d mounted=%d skipped=%d", entry.mode, syncedCount, mountedCount, skippedCount))
+	s.RecordAuditEvent("", "sync_mount", "apply", "/", 0, nil, fmt.Sprintf("mode=%s synced=%d mounted=%d skipped=%d", entry.mode, summary.SyncedCount, summary.MountedCount, summary.SkippedCount))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,
-		"synced_count":       syncedCount,
-		"mounted_count":      mountedCount,
-		"skipped_count":      skippedCount,
-		"failed_mount_count": failedMountCount,
-		"results":            results,
+		"synced_count":       summary.SyncedCount,
+		"mounted_count":      summary.MountedCount,
+		"skipped_count":      summary.SkippedCount,
+		"failed_mount_count": summary.FailedMountCount,
+		"results":            summary.Results,
 	})
 }
 
@@ -1270,4 +1328,554 @@ func writeSyncMountErr(w http.ResponseWriter, defaultStatus int, err error) {
 		return
 	}
 	writeJSONError(w, errs.HTTPStatus(err), err.Error())
+}
+
+// validatePrivateLANEndpoint 校验目标地址为合法的私网、CGNAT(Tailscale) 或回环 IP:端口（防范 SSRF）。
+func validatePrivateLANEndpoint(ep string) (string, error) {
+	trimmed := strings.TrimSpace(ep)
+	trimmed = strings.TrimPrefix(trimmed, "http://")
+	trimmed = strings.TrimPrefix(trimmed, "https://")
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("目标地址格式非法（应为 局域网IP:端口）")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("目标端口非法（1-65535）")
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil {
+		return "", fmt.Errorf("仅允许使用局域网 IP 地址，不支持域名或公网地址")
+	}
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+	}
+	if !addr.IsPrivate() && !apiCGNATPrefix.Contains(addr) && !addr.IsLoopback() {
+		return "", fmt.Errorf("出于安全限制，仅允许连接同一局域网私网或 Tailscale 地址")
+	}
+	return net.JoinHostPort(addr.String(), strconv.Itoa(port)), nil
+}
+
+type syncMountReceiveInfoDTO struct {
+	OK           bool                `json:"ok"`
+	SID          string              `json:"sid"`
+	TargetDevice string              `json:"target_device"`
+	DFP          string              `json:"dfp"`
+	AllowCrypt   bool                `json:"allow_crypt"`
+	ExpiresAt    int64               `json:"expires_at"`
+	ServerTime   int64               `json:"server_time"`
+	KDF          syncmount.KDFParams `json:"kdf"`
+	Salt         string              `json:"salt"`
+}
+
+type syncMountProbeResult struct {
+	Endpoint  string
+	AuthMode  string
+	Info      syncMountReceiveInfoDTO
+	MasterKey []byte
+}
+
+func (s *Server) handleCreateSyncMountReceiveSession(w http.ResponseWriter, r *http.Request) {
+	s.ensureSyncMountInfra()
+	if s.isVaultLocked() {
+		writeJSONErrorWithCode(w, http.StatusLocked, syncmount.CodeVaultLocked, "保险箱已锁定，请先解锁主密码后再开启接收配对")
+		return
+	}
+
+	var req struct {
+		TTLSeconds     int      `json:"ttl_seconds"`
+		AllowCrypt     bool     `json:"allow_crypt"`
+		ConflictPolicy string   `json:"conflict_policy"`
+		BindIPs        []string `json:"bind_ips"`
+		TargetDevice   string   `json:"target_device"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "创建接收配对参数非法")
+			return
+		}
+	}
+
+	policy := strings.ToLower(strings.TrimSpace(req.ConflictPolicy))
+	if policy == "" {
+		policy = "skip"
+	}
+	if policy != "skip" && policy != "overwrite" && policy != "keep_new" {
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "conflict_policy 仅支持 skip / overwrite / keep_new")
+		return
+	}
+
+	ttlSec := req.TTLSeconds
+	if ttlSec <= 0 {
+		ttlSec = syncmount.DefaultTTLSec
+	}
+	if ttlSec < syncmount.MinTTLSec {
+		ttlSec = syncmount.MinTTLSec
+	}
+	if ttlSec > syncmount.MaxTTLSec {
+		ttlSec = syncmount.MaxTTLSec
+	}
+	expUnix := time.Now().Unix() + int64(ttlSec)
+
+	ips := make([]string, 0, 3)
+	for _, rawIP := range req.BindIPs {
+		trimmed := strings.TrimSpace(rawIP)
+		if trimmed != "" {
+			ips = append(ips, trimmed)
+		}
+		if len(ips) >= 3 {
+			break
+		}
+	}
+	if len(ips) == 0 {
+		for _, uStr := range discoverPrivateLANURLs("8730") {
+			if u, uErr := url.Parse(uStr); uErr == nil {
+				if host := u.Hostname(); host != "" {
+					ips = append(ips, host)
+				}
+			}
+			if len(ips) >= 3 {
+				break
+			}
+		}
+	}
+	if len(ips) == 0 {
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeLANUnreachable, "未检测到可用局域网私网网卡，请确认设备已连接同一 Wi-Fi 或网线")
+		return
+	}
+
+	sid, err := syncmount.GenerateRandomID()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	pin, err := syncmount.GeneratePIN6()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	masterKey := make([]byte, 32)
+	if _, err := rand.Read(masterKey); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer vault.WipeBytes(masterKey)
+
+	kdf := activeSyncMountKDF()
+	pinBytes := []byte(pin)
+	pinKey := syncMountArgonDerive(pinBytes, salt, kdf)
+	vault.WipeBytes(pinBytes)
+	defer vault.WipeBytes(pinKey)
+
+	targetDevice := strings.TrimSpace(req.TargetDevice)
+	if targetDevice == "" {
+		hostName, _ := os.Hostname()
+		if hostName == "" {
+			hostName = "RockPan"
+		}
+		targetDevice = fmt.Sprintf("%s (%s)", hostName, runtime.GOOS)
+	}
+	dfp := syncmount.DeriveDeviceFingerprint(targetDevice)
+	allowCrypt := req.AllowCrypt
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/sync/v1/", func(rw http.ResponseWriter, rq *http.Request) {
+		s.syncMountMgr.ServeReceiveHTTP(sid, rw, rq)
+	})
+
+	var endpoints []string
+	var servers []*http.Server
+	var listeners []net.Listener
+	for _, ip := range ips {
+		normAddr, _, vErr := gw.ValidateLANListenAddr(net.JoinHostPort(ip, "0"))
+		if vErr != nil {
+			continue
+		}
+		ln, lErr := net.Listen("tcp", normAddr)
+		if lErr != nil {
+			continue
+		}
+		hs := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		listeners = append(listeners, ln)
+		servers = append(servers, hs)
+		endpoints = append(endpoints, ln.Addr().String())
+		go func(srv *http.Server, l net.Listener) {
+			_ = srv.Serve(l)
+		}(hs, ln)
+	}
+	if len(endpoints) == 0 {
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeLANUnreachable, "无法在局域网网卡创建临时接收端口")
+		return
+	}
+
+	onReceive := func(cbCtx context.Context, bundle syncmount.SyncMountBundle) (syncmount.ReceiveApplyResult, error) {
+		if s.isVaultLocked() {
+			return syncmount.ReceiveApplyResult{}, errors.New("vault_locked")
+		}
+		applyCtx, cancel := context.WithTimeout(cbCtx, 60*time.Second)
+		defer cancel()
+		sum := s.applySyncMountBundle(applyCtx, bundle, nil, policy, true, allowCrypt)
+		s.RecordAuditEvent("", "sync_mount", "receive_push", "/", 0, nil,
+			fmt.Sprintf("from=%s synced=%d mounted=%d skipped=%d", bundle.SourceDevice, sum.SyncedCount, sum.MountedCount, sum.SkippedCount))
+		return syncmount.ReceiveApplyResult{
+			SyncedCount:      sum.SyncedCount,
+			MountedCount:     sum.MountedCount,
+			SkippedCount:     sum.SkippedCount,
+			FailedMountCount: sum.FailedMountCount,
+			Results:          sum.Results,
+		}, nil
+	}
+
+	if _, err := s.syncMountMgr.CreateReceiveSession(sid, expUnix, allowCrypt, targetDevice, dfp, kdf, salt, masterKey, pinKey, endpoints, servers, listeners, onReceive); err != nil {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	uri, err := syncmount.EncodePushTicketURI(syncmount.PushTicket{
+		V:          syncmount.FormatVersion,
+		SID:        sid,
+		Endpoints:  endpoints,
+		Key:        masterKey,
+		Exp:        expUnix,
+		DeviceFP:   dfp,
+		AllowCrypt: allowCrypt,
+	})
+	if err != nil {
+		s.syncMountMgr.Revoke(sid)
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	png, err := qrcode.Encode(uri, qrcode.Medium, 280)
+	if err != nil {
+		s.syncMountMgr.Revoke(sid)
+		writeJSONError(w, http.StatusInternalServerError, "生成接收配对二维码失败")
+		return
+	}
+	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+	s.RecordAuditEvent("", "sync_mount", "create_receive_session", "/", 0, nil, fmt.Sprintf("allow_crypt=%v eps=%d", allowCrypt, len(endpoints)))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id":    sid,
+		"mode":          "push",
+		"status":        syncmount.StatusPending,
+		"pin":           pin,
+		"expires_at":    expUnix,
+		"allow_crypt":   allowCrypt,
+		"target_device": targetDevice,
+		"endpoints":     endpoints,
+		"qr_uri":        uri,
+		"qr_data_url":   dataURL,
+	})
+}
+
+func (s *Server) handleGetSyncMountReceiveSession(w http.ResponseWriter, _ *http.Request, id string) {
+	s.ensureSyncMountInfra()
+	snap, ok := s.syncMountMgr.GetStatus(strings.TrimSpace(id))
+	if !ok || snap.Mode != "push" {
+		writeJSONErrorWithCode(w, http.StatusNotFound, syncmount.CodeTicketExpired, "接收配对会话不存在或已清理")
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleRevokeSyncMountReceiveSession(w http.ResponseWriter, _ *http.Request, id string) {
+	s.ensureSyncMountInfra()
+	s.syncMountMgr.Revoke(strings.TrimSpace(id))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": syncmount.StatusRevoked})
+}
+
+func (s *Server) probePushReceiver(ctx context.Context, rawQRURI, rawEndpoint string) (syncMountProbeResult, int, string, []byte) {
+	trimmedQR := strings.TrimSpace(rawQRURI)
+	trimmedEP := strings.TrimSpace(rawEndpoint)
+
+	var candidates []string
+	var authMode string
+	var ticket *syncmount.PushTicket
+
+	if trimmedQR != "" {
+		t, err := syncmount.ParseAndVerifyPushTicketURI(trimmedQR, time.Now())
+		if err != nil {
+			var se *syncmount.SyncError
+			code := syncmount.CodeInvalidQRFormat
+			if errors.As(err, &se) {
+				code = se.Code
+			}
+			return syncMountProbeResult{}, http.StatusBadRequest, code, mustMarshalSyncErr(code, err.Error())
+		}
+		ticket = &t
+		authMode = syncmount.AuthModeQRPIN
+		for _, ep := range t.Endpoints {
+			if validEP, vErr := validatePrivateLANEndpoint(ep); vErr == nil {
+				candidates = append(candidates, validEP)
+			}
+		}
+		if len(candidates) == 0 {
+			vault.WipeBytes(t.Key)
+			return syncMountProbeResult{}, http.StatusBadRequest, syncmount.CodeLANUnreachable, mustMarshalSyncErr(syncmount.CodeLANUnreachable, "配对二维码不包含合法的局域网私网地址")
+		}
+	} else {
+		validEP, vErr := validatePrivateLANEndpoint(trimmedEP)
+		if vErr != nil {
+			return syncMountProbeResult{}, http.StatusBadRequest, syncmount.CodeLANUnreachable, mustMarshalSyncErr(syncmount.CodeLANUnreachable, vErr.Error())
+		}
+		authMode = syncmount.AuthModePIN
+		candidates = []string{validEP}
+	}
+
+	probeCtx, probeCancel := context.WithTimeout(ctx, syncMountOverallTimeout)
+	defer probeCancel()
+	httpCli := &http.Client{Timeout: syncMountPingTimeout}
+
+	type probeResp struct {
+		ep     string
+		status int
+		body   []byte
+		err    error
+	}
+	ch := make(chan probeResp, len(candidates))
+	for _, ep := range candidates {
+		go func(endpoint string) {
+			req, rErr := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://"+endpoint+"/sync/v1/receive-info", nil)
+			if rErr != nil {
+				ch <- probeResp{ep: endpoint, err: rErr}
+				return
+			}
+			resp, dErr := httpCli.Do(req)
+			if dErr != nil {
+				ch <- probeResp{ep: endpoint, err: dErr}
+				return
+			}
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+			_ = resp.Body.Close()
+			ch <- probeResp{ep: endpoint, status: resp.StatusCode, body: b}
+		}(ep)
+	}
+
+	var chosenEP string
+	var chosenBody []byte
+	var lastStatus int
+	var lastBody []byte
+	for i := 0; i < len(candidates); i++ {
+		res := <-ch
+		if res.err != nil {
+			continue
+		}
+		if res.status == http.StatusOK {
+			chosenEP = res.ep
+			chosenBody = res.body
+			probeCancel()
+			break
+		}
+		lastStatus = res.status
+		lastBody = res.body
+	}
+
+	if chosenEP == "" {
+		if ticket != nil {
+			vault.WipeBytes(ticket.Key)
+		}
+		if lastStatus > 0 {
+			return syncMountProbeResult{}, lastStatus, "", lastBody
+		}
+		return syncMountProbeResult{}, http.StatusBadGateway, syncmount.CodeLANUnreachable, mustMarshalSyncErr(syncmount.CodeLANUnreachable, "无法连接目标设备，请确认双方在同一 Wi-Fi 并停留在电视「手机 / 电脑一键同步」页面")
+	}
+
+	var info syncMountReceiveInfoDTO
+	if err := json.Unmarshal(chosenBody, &info); err != nil || !info.OK || strings.TrimSpace(info.SID) == "" {
+		if ticket != nil {
+			vault.WipeBytes(ticket.Key)
+		}
+		return syncMountProbeResult{}, http.StatusBadGateway, syncmount.CodeInvalidQRFormat, mustMarshalSyncErr(syncmount.CodeInvalidQRFormat, "目标设备返回了非法的同步配对信息")
+	}
+	if ticket != nil {
+		if info.SID != ticket.SID || info.AllowCrypt != ticket.AllowCrypt {
+			vault.WipeBytes(ticket.Key)
+			return syncMountProbeResult{}, http.StatusBadRequest, syncmount.CodeSignatureMismatch, mustMarshalSyncErr(syncmount.CodeSignatureMismatch, "接收端会话与二维码签名不匹配，已拦截推送")
+		}
+	}
+
+	var masterKey []byte
+	if ticket != nil {
+		masterKey = ticket.Key
+	}
+	return syncMountProbeResult{
+		Endpoint:  chosenEP,
+		AuthMode:  authMode,
+		Info:      info,
+		MasterKey: masterKey,
+	}, http.StatusOK, "", nil
+}
+
+func mustMarshalSyncErr(code, msg string) []byte {
+	b, _ := json.Marshal(map[string]any{"code": code, "error": msg})
+	return b
+}
+
+func (s *Server) handleProbeSyncMountPush(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	var req struct {
+		QRURI    string `json:"qr_uri"`
+		Endpoint string `json:"endpoint"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "探测请求参数非法")
+		return
+	}
+	if strings.TrimSpace(req.QRURI) == "" && strings.TrimSpace(req.Endpoint) == "" {
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "请提供电视配对二维码内容或局域网 IP:端口")
+		return
+	}
+
+	probe, status, _, errBody := s.probePushReceiver(ctx, req.QRURI, req.Endpoint)
+	defer vault.WipeBytes(probe.MasterKey)
+	if status != http.StatusOK {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_, _ = w.Write(errBody)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"mode":          probe.AuthMode,
+		"sid":           probe.Info.SID,
+		"endpoint":      probe.Endpoint,
+		"target_device": probe.Info.TargetDevice,
+		"allow_crypt":   probe.Info.AllowCrypt,
+		"expires_at":    probe.Info.ExpiresAt,
+	})
+}
+
+func (s *Server) handlePushSyncMountToPeer(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	if s.isVaultLocked() {
+		writeJSONErrorWithCode(w, http.StatusLocked, syncmount.CodeVaultLocked, "保险箱已锁定，请先解锁主密码后再推送网盘")
+		return
+	}
+
+	var req struct {
+		QRURI        string   `json:"qr_uri"`
+		Endpoint     string   `json:"endpoint"`
+		PIN          string   `json:"pin"`
+		DriveIDs     []string `json:"drive_ids"`
+		IncludeCrypt bool     `json:"include_crypt"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "推送请求参数格式非法")
+		return
+	}
+	if len(req.DriveIDs) == 0 {
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "请至少选择一个要推送的网盘")
+		return
+	}
+	if err := syncmount.ValidatePIN6(req.PIN); err != nil {
+		writeSyncMountErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if strings.TrimSpace(req.QRURI) == "" && strings.TrimSpace(req.Endpoint) == "" {
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "请提供目标设备配对二维码或局域网 IP:端口")
+		return
+	}
+
+	probe, status, _, errBody := s.probePushReceiver(ctx, req.QRURI, req.Endpoint)
+	defer vault.WipeBytes(probe.MasterKey)
+	if status != http.StatusOK {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_, _ = w.Write(errBody)
+		return
+	}
+
+	if !probe.Info.AllowCrypt && req.IncludeCrypt {
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "目标设备（电视端）禁止同步加密网盘，请取消勾选加密盘")
+		return
+	}
+
+	bundle, err := s.buildSyncMountBundle(ctx, req.DriveIDs, req.IncludeCrypt && probe.Info.AllowCrypt, probe.Info.SID)
+	if err != nil {
+		if err.Error() == "vault_locked" {
+			writeJSONErrorWithCode(w, http.StatusLocked, syncmount.CodeVaultLocked, "保险箱已锁定")
+			return
+		}
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, err.Error())
+		return
+	}
+	defer func() {
+		for i := range bundle.Drives {
+			bundle.Drives[i].CredentialPlainB64 = ""
+			if bundle.Drives[i].Crypt != nil {
+				bundle.Drives[i].Crypt.PassphrasePlainB64 = ""
+			}
+		}
+	}()
+
+	salt, err := base64.RawURLEncoding.DecodeString(probe.Info.Salt)
+	if err != nil || len(salt) != 16 {
+		writeJSONErrorWithCode(w, http.StatusBadGateway, syncmount.CodeInvalidQRFormat, "接收端盐值损坏，请刷新电视配对码")
+		return
+	}
+	pinBytes := []byte(strings.TrimSpace(req.PIN))
+	pinKey := syncMountArgonDerive(pinBytes, salt, probe.Info.KDF)
+	vault.WipeBytes(pinBytes)
+	defer vault.WipeBytes(pinKey)
+
+	keys, err := syncmount.DerivePushSessionKeys(pinKey, salt, probe.MasterKey, probe.AuthMode)
+	if err != nil {
+		writeSyncMountErr(w, http.StatusBadRequest, err)
+		return
+	}
+	defer keys.Wipe()
+
+	sealed, err := syncmount.SealPushPayload(bundle, keys.Enc, probe.Info.SID, probe.Info.ExpiresAt, probe.Info.DFP, probe.AuthMode)
+	if err != nil {
+		writeSyncMountErr(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	clientNonce, _ := syncmount.GenerateRandomID()
+	tsStr := strconv.FormatInt(time.Now().Unix(), 10)
+	pushReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+probe.Endpoint+"/sync/v1/push", bytes.NewReader(sealed))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	pushReq.Header.Set("Content-Type", "application/octet-stream")
+	pushReq.Header.Set(syncmount.HeaderSID, probe.Info.SID)
+	pushReq.Header.Set(syncmount.HeaderNonce, clientNonce)
+	pushReq.Header.Set(syncmount.HeaderTS, tsStr)
+	pushReq.Header.Set(syncmount.HeaderAuthMode, probe.AuthMode)
+	pushReq.Header.Set(syncmount.HeaderProof, syncmount.SignLANRequest(keys.Auth, http.MethodPost, "/sync/v1/push", probe.Info.SID, clientNonce, tsStr, sealed))
+
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(pushReq)
+	if err != nil {
+		writeJSONErrorWithCode(w, http.StatusBadGateway, syncmount.CodeLANUnreachable, "向目标设备发送同步数据时连接中断，请检查网络后重试")
+		return
+	}
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(respBody)
+		return
+	}
+
+	s.RecordAuditEvent("", "sync_mount", "push_to_peer", "/", 0, nil,
+		fmt.Sprintf("mode=%s target=%s drives=%d", probe.AuthMode, probe.Info.TargetDevice, len(bundle.Drives)))
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(respBody)
 }

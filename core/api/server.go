@@ -827,6 +827,18 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/sync-mount/sessions/") && r.Method == http.MethodDelete:
 		id := strings.TrimPrefix(path, "/api/sync-mount/sessions/")
 		s.handleRevokeSyncMountSession(w, r, id)
+	case path == "/api/sync-mount/receive-sessions" && r.Method == http.MethodPost:
+		s.handleCreateSyncMountReceiveSession(w, r)
+	case strings.HasPrefix(path, "/api/sync-mount/receive-sessions/") && r.Method == http.MethodGet:
+		id := strings.TrimPrefix(path, "/api/sync-mount/receive-sessions/")
+		s.handleGetSyncMountReceiveSession(w, r, id)
+	case strings.HasPrefix(path, "/api/sync-mount/receive-sessions/") && r.Method == http.MethodDelete:
+		id := strings.TrimPrefix(path, "/api/sync-mount/receive-sessions/")
+		s.handleRevokeSyncMountReceiveSession(w, r, id)
+	case path == "/api/sync-mount/push-probe" && r.Method == http.MethodPost:
+		s.handleProbeSyncMountPush(w, r)
+	case path == "/api/sync-mount/push" && r.Method == http.MethodPost:
+		s.handlePushSyncMountToPeer(w, r)
 	case path == "/api/sync-mount/preview" && r.Method == http.MethodPost:
 		s.handlePreviewSyncMount(w, r)
 	case path == "/api/sync-mount/apply" && r.Method == http.MethodPost:

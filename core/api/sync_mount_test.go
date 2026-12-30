@@ -247,3 +247,171 @@ func TestSyncMountOfflineSingleMultiFrameLANAndSecurity(t *testing.T) {
 		t.Fatalf("expected 423 when vault locked, got %d", stCode)
 	}
 }
+
+func TestSyncMountPushToTVQRAndManualPINAndSecurity(t *testing.T) {
+	lightKDF := syncmount.KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+	prevKDF := syncMountTestKDF
+	syncMountTestKDF = &lightKDF
+	defer func() { syncMountTestKDF = prevKDF }()
+
+	ctx := context.Background()
+	srcSealer, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatalf("src sealer: %v", err)
+	}
+	tvSealer, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatalf("tv sealer: %v", err)
+	}
+	srcSrv, srcStore, srcVault := newTestDeviceServer(t, srcSealer, "src-master-pass-1234")
+	tvSrv, tvStore, tvVault := newTestDeviceServer(t, tvSealer, "tv-master-pass-5678")
+	defer func() { _ = srcSrv.Close(context.Background()) }()
+	defer func() { _ = tvSrv.Close(context.Background()) }()
+
+	plainCredJSON := `{"address":"http://127.0.0.1:9998/","username":"tvuser"}`
+	c1, n1, _ := srcVault.SealCredential("acc-plain-tv", []byte(plainCredJSON))
+	if err := srcStore.SaveAccountWithCredential(ctx, store.Account{ID: "acc-plain-tv", Driver: "WebDAV", Label: "CinemaNAS", Status: "ok"}, store.Credential{AccountID: "acc-plain-tv", Cipher: c1, Nonce: n1}); err != nil {
+		t.Fatalf("save acc-plain-tv: %v", err)
+	}
+	_ = srcStore.SaveMount(ctx, store.Mount{ID: "mnt-plain-tv", AccountID: "acc-plain-tv", VFSPath: "/cinema", Letter: "Z:", VolumeName: "CinemaNAS"})
+
+	c2, n2, _ := srcVault.SealCredential("acc-crypt-tv", []byte(`{"cookie":"secret-val"}`))
+	_ = srcStore.SaveAccountWithCredential(ctx, store.Account{ID: "acc-crypt-tv", Driver: "Quark", Label: "SecretTV", Status: "ok"}, store.Credential{AccountID: "acc-crypt-tv", Cipher: c2, Nonce: n2})
+	_ = srcStore.SaveMount(ctx, store.Mount{ID: "mnt-crypt-tv", AccountID: "acc-crypt-tv", VFSPath: "/secret-tv", VolumeName: "SecretTV"})
+	cp, cn, _ := srcVault.SealCredential("crypt:mnt-crypt-tv", []byte("vault-pass-99"))
+	cryptEnv, _ := json.Marshal(cryptMountEnvelope{
+		Enabled:      true,
+		EncryptNames: true,
+		SaltB64:      base64.RawStdEncoding.EncodeToString([]byte("0123456789abcdef")),
+		CipherB64:    base64.RawStdEncoding.EncodeToString(cp),
+		NonceB64:     base64.RawStdEncoding.EncodeToString(cn),
+	})
+	_ = srcStore.SetPref(ctx, prefCryptMountPrefix+"mnt-crypt-tv", string(cryptEnv))
+
+	createReceive := func() map[string]any {
+		st, raw, _ := tvSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/receive-sessions", map[string]any{
+			"allow_crypt":   false,
+			"bind_ips":      []string{"127.0.0.1"},
+			"target_device": "RockPan TV Test",
+		}, tvSrv.handleCreateSyncMountReceiveSession)
+		if st != http.StatusOK {
+			t.Fatalf("create receive session failed: %d %s", st, string(raw))
+		}
+		var out map[string]any
+		_ = json.Unmarshal(raw, &out)
+		return out
+	}
+
+	// 1. SSRF rejection on public IP and domain names
+	for _, badEP := range []string{"8.8.8.8:8080", "example.com:80"} {
+		st, _, _ := srcSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/push-probe", map[string]any{
+			"endpoint": badEP,
+		}, srcSrv.handleProbeSyncMountPush)
+		if st != http.StatusBadRequest {
+			t.Fatalf("expected SSRF 400 for %s, got %d", badEP, st)
+		}
+	}
+
+	// 2. Create TV receive session & probe via both QR URI and manual endpoint
+	r1 := createReceive()
+	qrURI1, _ := r1["qr_uri"].(string)
+	pin1, _ := r1["pin"].(string)
+	sid1, _ := r1["session_id"].(string)
+	ep1 := r1["endpoints"].([]any)[0].(string)
+
+	for _, body := range []map[string]any{{"qr_uri": qrURI1}, {"endpoint": ep1}} {
+		st, raw, _ := srcSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/push-probe", body, srcSrv.handleProbeSyncMountPush)
+		if st != http.StatusOK || !strings.Contains(string(raw), `"allow_crypt":false`) {
+			t.Fatalf("probe failed for %v: %d %s", body, st, string(raw))
+		}
+	}
+
+	// 3. Reject pushing crypt drive to TV
+	st, _, _ := srcSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/push", map[string]any{
+		"qr_uri":        qrURI1,
+		"pin":           pin1,
+		"drive_ids":     []string{"acc-crypt-tv"},
+		"include_crypt": true,
+	}, srcSrv.handlePushSyncMountToPeer)
+	if st != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting crypt push to TV, got %d", st)
+	}
+
+	// 4. Wrong PIN 4x -> 401, 5th -> 429 & revoked
+	wrongPIN := "111111"
+	if pin1 == wrongPIN {
+		wrongPIN = "222222"
+	}
+	for i := 0; i < syncmount.MaxAuthFailures; i++ {
+		st, _, _ := srcSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/push", map[string]any{
+			"qr_uri":    qrURI1,
+			"pin":       wrongPIN,
+			"drive_ids": []string{"acc-plain-tv"},
+		}, srcSrv.handlePushSyncMountToPeer)
+		if i < syncmount.MaxAuthFailures-1 && st != http.StatusUnauthorized {
+			t.Fatalf("wrong PIN attempt %d expected 401, got %d", i+1, st)
+		}
+		if i == syncmount.MaxAuthFailures-1 && st != http.StatusTooManyRequests {
+			t.Fatalf("wrong PIN attempt %d expected 429, got %d", i+1, st)
+		}
+	}
+	if snap, ok := tvSrv.syncMountMgr.GetStatus(sid1); !ok || snap.Status != syncmount.StatusRevoked {
+		t.Fatalf("expected revoked status after 5 bad PINs, got %+v", snap)
+	}
+
+	// 5. QR + PIN push succeeds end-to-end & seals under TV vault
+	r2 := createReceive()
+	qrURI2, _ := r2["qr_uri"].(string)
+	pin2, _ := r2["pin"].(string)
+	sid2, _ := r2["session_id"].(string)
+	st, pushRaw2, _ := srcSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/push", map[string]any{
+		"qr_uri":    qrURI2,
+		"pin":       pin2,
+		"drive_ids": []string{"acc-plain-tv"},
+	}, srcSrv.handlePushSyncMountToPeer)
+	if st != http.StatusOK || !strings.Contains(string(pushRaw2), `"synced_count":1`) {
+		t.Fatalf("qr_pin push failed: %d %s", st, string(pushRaw2))
+	}
+	tvCred, err := tvStore.GetCredential(ctx, "acc-plain-tv")
+	if err != nil {
+		t.Fatalf("TV cred missing: %v", err)
+	}
+	opened, err := tvVault.OpenCredential("acc-plain-tv", tvCred.Cipher, tvCred.Nonce)
+	if err != nil || string(opened) != plainCredJSON {
+		t.Fatalf("TV re-sealed credential mismatch: err=%v", err)
+	}
+	if snap, ok := tvSrv.syncMountMgr.GetStatus(sid2); !ok || snap.Status != syncmount.StatusConsumed {
+		t.Fatalf("expected consumed status after push, got %+v", snap)
+	}
+
+	// 6. Manual endpoint + PIN push (no QR URI) succeeds
+	r3 := createReceive()
+	ep3 := r3["endpoints"].([]any)[0].(string)
+	pin3, _ := r3["pin"].(string)
+	st, pushRaw3, _ := srcSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/push", map[string]any{
+		"endpoint":  ep3,
+		"pin":       pin3,
+		"drive_ids": []string{"acc-plain-tv"},
+	}, srcSrv.handlePushSyncMountToPeer)
+	if st != http.StatusOK || !strings.Contains(string(pushRaw3), `"skipped_count":1`) {
+		t.Fatalf("manual endpoint push failed: %d %s", st, string(pushRaw3))
+	}
+
+	// 7. Defense-in-depth: receiver with allowCrypt=false skips crypt drive even if embedded in bundle
+	sum := tvSrv.applySyncMountBundle(ctx, syncmount.SyncMountBundle{
+		Drives: []syncmount.DriveSyncItem{{
+			AccountID:          "rogue-crypt",
+			Driver:             "Quark",
+			Label:              "RogueCrypt",
+			VFSPath:            "/rogue",
+			CredentialPlainB64: base64.StdEncoding.EncodeToString([]byte(`{}`)),
+			Crypt:              &syncmount.DriveCryptSyncPayload{Enabled: true},
+		}},
+	}, nil, "overwrite", false, false)
+	if sum.SkippedCount != 1 || sum.SyncedCount != 0 {
+		t.Fatalf("expected crypt drive skipped when allowCrypt=false, got %+v", sum)
+	}
+	if _, err := tvStore.GetAccount(ctx, "rogue-crypt"); err == nil {
+		t.Fatal("rogue crypt account must not be stored on TV")
+	}
+}

@@ -32,6 +32,10 @@ import io.rockpan.app.data.model.SaveMobilePhotoBackupRequest
 import io.rockpan.app.data.model.ShareDirectLinkRequest
 import io.rockpan.app.data.model.ShareParseRequest
 import io.rockpan.app.data.model.ShareSaveRequest
+import io.rockpan.app.data.model.SyncMountCreateSessionRequest
+import io.rockpan.app.data.model.SyncMountPushProbeRequest
+import io.rockpan.app.data.model.SyncMountPushRequest
+import io.rockpan.app.data.model.SyncMountReceiveCreateRequest
 import io.rockpan.app.data.model.SyncPairUpsertRequest
 import io.rockpan.app.data.model.TrashPurgeRequest
 import io.rockpan.app.data.model.TrashRestoreRequest
@@ -1334,5 +1338,93 @@ class RockPanApiClientTest {
         assertEquals("round_robin", cli.patchUnionPool("un-1", upReq.copy(writePolicy = "round_robin")).writePolicy)
         assertFalse(cli.toggleUnionPool("un-1", false).enabled)
         cli.deleteUnionPool("un-1")
+    }
+
+    @Test
+    fun `serializes sync mount send receive and push requests with explicit booleans`() = runBlocking {
+        val captured = mutableListOf<Triple<String, String, String>>()
+        val srv = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val exec = Executors.newSingleThreadExecutor()
+        val running = AtomicBoolean(true)
+        exec.submit {
+            while (running.get() && !srv.isClosed) {
+                val sock = runCatching { srv.accept() }.getOrNull() ?: break
+                sock.use { s ->
+                    val input = s.getInputStream()
+                    val headerBuf = ByteArrayOutputStream()
+                    while (true) {
+                        val b = input.read()
+                        if (b == -1) break
+                        headerBuf.write(b)
+                        val arr = headerBuf.toByteArray()
+                        val n = arr.size
+                        if (n >= 4 && arr[n - 4] == 13.toByte() && arr[n - 3] == 10.toByte() && arr[n - 2] == 13.toByte() && arr[n - 1] == 10.toByte()) {
+                            break
+                        }
+                    }
+                    val hdrStr = headerBuf.toString("UTF-8")
+                    val lines = hdrStr.split("\r\n")
+                    val reqParts = lines.firstOrNull().orEmpty().split(" ")
+                    val method = reqParts.getOrNull(0).orEmpty()
+                    val path = reqParts.getOrNull(1).orEmpty()
+                    val contentLen = lines.firstOrNull { it.lowercase().startsWith("content-length:") }
+                        ?.substringAfter(":")?.trim()?.toIntOrNull() ?: 0
+                    val bodyBytes = ByteArray(contentLen)
+                    var read = 0
+                    while (read < contentLen) {
+                        val r = input.read(bodyBytes, read, contentLen - read)
+                        if (r <= 0) break
+                        read += r
+                    }
+                    captured.add(Triple(method, path, String(bodyBytes, Charsets.UTF_8)))
+
+                    val respJson = when {
+                        method == "POST" && path == "/api/sync-mount/sessions" ->
+                            """{"session_id":"s-1","mode":"offline","status":"pending","pin":"123456","expires_at":9999999999,"drive_count":1,"frame_count":1,"frames":[],"size_bytes":100}"""
+                        method == "POST" && path == "/api/sync-mount/receive-sessions" ->
+                            """{"session_id":"tv-1","mode":"push","status":"pending","pin":"654321","expires_at":9999999999,"allow_crypt":false,"target_device":"RockPan TV","endpoints":["192.168.1.50:54321"],"qr_uri":"rockpan://sync-mount?m=push","qr_data_url":"data:image/png;base64,AA=="}"""
+                        method == "POST" && path == "/api/sync-mount/push-probe" ->
+                            """{"ok":true,"mode":"pin","sid":"tv-1","endpoint":"192.168.1.50:54321","target_device":"RockPan TV","allow_crypt":false,"expires_at":9999999999}"""
+                        method == "POST" && path == "/api/sync-mount/push" ->
+                            """{"ok":true,"target_device":"RockPan TV","synced_count":1,"mounted_count":1,"skipped_count":0,"failed_mount_count":0,"results":[]}"""
+                        else -> """{"ok":true}"""
+                    }
+                    val respBytes = respJson.toByteArray(Charsets.UTF_8)
+                    val out = s.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${respBytes.size}\r\nConnection: close\r\n\r\n")
+                            .toByteArray(Charsets.US_ASCII)
+                    )
+                    out.write(respBytes)
+                    out.flush()
+                }
+            }
+        }
+        try {
+            val cli = RockPanApiClient("http://127.0.0.1:${srv.localPort}", "")
+            val sendRes = cli.createSyncMountSession(
+                SyncMountCreateSessionRequest(driveIds = listOf("d1"), mode = "offline", ttlSeconds = 180, includeCrypt = false)
+            )
+            assertEquals("s-1", sendRes.sessionId)
+            val recvRes = cli.createSyncMountReceiveSession(
+                SyncMountReceiveCreateRequest(ttlSeconds = 180, allowCrypt = false, conflictPolicy = "skip", bindIps = listOf("192.168.1.50"), targetDevice = "RockPan TV")
+            )
+            assertEquals("tv-1", recvRes.sessionId)
+            assertFalse(recvRes.allowCrypt)
+            val probe = cli.probeSyncMountPushTarget(SyncMountPushProbeRequest(endpoint = "192.168.1.50:54321"))
+            assertEquals("RockPan TV", probe.targetDevice)
+            val push = cli.pushSyncMountToPeer(
+                SyncMountPushRequest(endpoint = "192.168.1.50:54321", pin = "654321", driveIds = listOf("d1"), includeCrypt = false)
+            )
+            assertEquals(1, push.syncedCount)
+
+            assertTrue(captured.any { it.second == "/api/sync-mount/sessions" && it.third.contains("\"include_crypt\":false") })
+            assertTrue(captured.any { it.second == "/api/sync-mount/receive-sessions" && it.third.contains("\"allow_crypt\":false") })
+            assertTrue(captured.any { it.second == "/api/sync-mount/push" && it.third.contains("\"include_crypt\":false") })
+        } finally {
+            running.set(false)
+            runCatching { srv.close() }
+            exec.shutdownNow()
+        }
     }
 }

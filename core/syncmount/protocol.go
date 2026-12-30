@@ -58,12 +58,20 @@ const (
 	saltBytes     = 16
 	keyBytes      = 32
 
-	hkdfInfoQRSig  = "rockpan-sm-qr-sig"
-	hkdfInfoHTTP   = "rockpan-sm-http-auth"
-	hkdfInfoAEAD   = "rockpan-sm-aead-enc"
-	defaultKDFTime = uint32(2)
-	defaultKDFMem  = uint32(32 * 1024)
-	defaultKDFThr  = uint8(2)
+	hkdfInfoQRSig     = "rockpan-sm-qr-sig"
+	hkdfInfoHTTP      = "rockpan-sm-http-auth"
+	hkdfInfoAEAD      = "rockpan-sm-aead-enc"
+	hkdfInfoPushQRSig = "rockpan-sm-push-qr-sig"
+	hkdfInfoPushAuth  = "rockpan-sm-push-auth"
+	hkdfInfoPushEnc   = "rockpan-sm-push-aead"
+	defaultKDFTime    = uint32(2)
+	defaultKDFMem     = uint32(32 * 1024)
+	defaultKDFThr     = uint8(2)
+
+	// AuthModeQRPIN 表示扫码获取临时主密钥 + 6 位 PIN 双因子模式。
+	AuthModeQRPIN = "qr_pin"
+	// AuthModePIN 表示手动输入局域网地址 + 6 位 PIN 模式。
+	AuthModePIN = "pin"
 )
 
 // KDFParams 定义离线 PIN 派生的 Argon2id 参数。
@@ -187,6 +195,33 @@ type LANTicket struct {
 	Cnt       int      `json:"cnt"`
 	DeviceFP  string   `json:"dfp"`
 	Sig       []byte   `json:"-"`
+}
+
+// PushTicket 描述电视端或接收端展示的推送配对二维码票据。
+type PushTicket struct {
+	V          int      `json:"v"`
+	SID        string   `json:"sid"`
+	Endpoints  []string `json:"ep"`
+	Key        []byte   `json:"-"`
+	Exp        int64    `json:"exp"`
+	DeviceFP   string   `json:"dfp"`
+	AllowCrypt bool     `json:"allow_crypt"`
+	Sig        []byte   `json:"-"`
+}
+
+// PushKeySet 保存推送配对会话派生的鉴权与 AEAD 加密子密钥。
+type PushKeySet struct {
+	Auth []byte
+	Enc  []byte
+}
+
+// Wipe 清零推送会话子密钥内存。
+func (s *PushKeySet) Wipe() {
+	if s == nil {
+		return
+	}
+	wipe(s.Auth)
+	wipe(s.Enc)
 }
 
 // ChunkFrame 表示动态分片二维码的单帧解析结果。
@@ -886,4 +921,282 @@ func VerifyLANRequest(kAuth []byte, method, path, sid, nonce, tsStr string, body
 		return newSyncErr(CodeSignatureMismatch, "局域网同步请求签名无效", nil)
 	}
 	return nil
+}
+
+// DerivePushQRSigKey 从接收端临时主密钥派生二维码防篡改签名子密钥。
+func DerivePushQRSigKey(masterKey []byte) ([]byte, error) {
+	if len(masterKey) != keyBytes {
+		return nil, errors.New("syncmount: 接收端主密钥长度必须为 32 字节")
+	}
+	return hkdf.Key(sha256.New, masterKey, nil, hkdfInfoPushQRSig, keyBytes)
+}
+
+// DerivePushSessionKeys 根据 authMode（qr_pin / pin）派生推送会话的 Auth 与 Enc 正交子密钥。
+func DerivePushSessionKeys(pinKey, salt, masterKey []byte, authMode string) (PushKeySet, error) {
+	if len(pinKey) != keyBytes {
+		return PushKeySet{}, errors.New("syncmount: PIN 派生密钥长度必须为 32 字节")
+	}
+	if len(salt) != saltBytes {
+		return PushKeySet{}, errors.New("syncmount: 盐值长度必须为 16 字节")
+	}
+	var ikm []byte
+	switch authMode {
+	case AuthModeQRPIN:
+		if len(masterKey) != keyBytes {
+			return PushKeySet{}, errors.New("syncmount: qr_pin 模式主密钥长度必须为 32 字节")
+		}
+		ikm = make([]byte, 0, keyBytes*2)
+		ikm = append(ikm, pinKey...)
+		ikm = append(ikm, masterKey...)
+	case AuthModePIN:
+		ikm = append([]byte(nil), pinKey...)
+	default:
+		return PushKeySet{}, newSyncErr(CodeInvalidQRFormat, "不支持的推送认证模式", nil)
+	}
+	defer wipe(ikm)
+
+	kAuth, err := hkdf.Key(sha256.New, ikm, salt, hkdfInfoPushAuth, keyBytes)
+	if err != nil {
+		return PushKeySet{}, err
+	}
+	kEnc, err := hkdf.Key(sha256.New, ikm, salt, hkdfInfoPushEnc, keyBytes)
+	if err != nil {
+		wipe(kAuth)
+		return PushKeySet{}, err
+	}
+	return PushKeySet{Auth: kAuth, Enc: kEnc}, nil
+}
+
+func pushCanonicalQuery(v int, sid, epJoined, keyB64 string, exp int64, dfp string, allowCrypt int) string {
+	return fmt.Sprintf("v=%d&m=push&sid=%s&ep=%s&k=%s&exp=%d&dfp=%s&crypt=%d", v, sid, epJoined, keyB64, exp, dfp, allowCrypt)
+}
+
+// EncodePushTicketURI 构造并签署电视端/接收端推送配对二维码 URI。
+func EncodePushTicketURI(t PushTicket) (string, error) {
+	if len(t.Key) != keyBytes || len(t.Endpoints) == 0 || strings.TrimSpace(t.SID) == "" {
+		return "", errors.New("syncmount: 推送配对票据参数不完整")
+	}
+	sigKey, err := DerivePushQRSigKey(t.Key)
+	if err != nil {
+		return "", err
+	}
+	defer wipe(sigKey)
+
+	cryptInt := 0
+	if t.AllowCrypt {
+		cryptInt = 1
+	}
+	epJoined := strings.Join(t.Endpoints, ",")
+	keyB64 := base64.RawURLEncoding.EncodeToString(t.Key)
+	canonical := pushCanonicalQuery(FormatVersion, t.SID, epJoined, keyB64, t.Exp, t.DeviceFP, cryptInt)
+	mac := hmac.New(sha256.New, sigKey)
+	mac.Write([]byte(canonical))
+	sig := mac.Sum(nil)[:16]
+
+	q := url.Values{}
+	q.Set("v", strconv.Itoa(FormatVersion))
+	q.Set("m", "push")
+	q.Set("sid", t.SID)
+	q.Set("ep", epJoined)
+	q.Set("k", keyB64)
+	q.Set("exp", strconv.FormatInt(t.Exp, 10))
+	q.Set("dfp", t.DeviceFP)
+	q.Set("crypt", strconv.Itoa(cryptInt))
+	q.Set("sig", base64.RawURLEncoding.EncodeToString(sig))
+	return URISchemeHost + "?" + q.Encode(), nil
+}
+
+// ParseAndVerifyPushTicketURI 离线解析并校验推送配对二维码 HMAC 签名与有效期。
+func ParseAndVerifyPushTicketURI(rawURI string, now time.Time) (PushTicket, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURI))
+	if err != nil || !strings.EqualFold(u.Scheme, "rockpan") || !strings.EqualFold(u.Host, "sync-mount") {
+		return PushTicket{}, newSyncErr(CodeInvalidQRFormat, "未识别为 RockPan 同步二维码", err)
+	}
+	q := u.Query()
+	if q.Get("v") != strconv.Itoa(FormatVersion) || q.Get("m") != "push" {
+		return PushTicket{}, newSyncErr(CodeInvalidQRFormat, "同步二维码模式或版本不支持", nil)
+	}
+	sid := strings.TrimSpace(q.Get("sid"))
+	epRaw := strings.TrimSpace(q.Get("ep"))
+	keyB64 := strings.TrimSpace(q.Get("k"))
+	expStr := strings.TrimSpace(q.Get("exp"))
+	dfp := strings.TrimSpace(q.Get("dfp"))
+	cryptStr := strings.TrimSpace(q.Get("crypt"))
+	sigB64 := strings.TrimSpace(q.Get("sig"))
+	if sid == "" || epRaw == "" || keyB64 == "" || expStr == "" || dfp == "" || cryptStr == "" || sigB64 == "" {
+		return PushTicket{}, newSyncErr(CodeInvalidQRFormat, "推送配对二维码缺少必要字段", nil)
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil {
+		return PushTicket{}, newSyncErr(CodeInvalidQRFormat, "推送配对二维码过期时间格式非法", err)
+	}
+	var cryptInt int
+	switch cryptStr {
+	case "0":
+		cryptInt = 0
+	case "1":
+		cryptInt = 1
+	default:
+		return PushTicket{}, newSyncErr(CodeInvalidQRFormat, "推送配对二维码加密标志非法", nil)
+	}
+	key, err := base64.RawURLEncoding.DecodeString(keyB64)
+	if err != nil || len(key) != keyBytes {
+		return PushTicket{}, newSyncErr(CodeInvalidQRFormat, "推送配对二维码密钥长度非法", err)
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil || len(sig) != 16 {
+		wipe(key)
+		return PushTicket{}, newSyncErr(CodeSignatureMismatch, "二维码签名字段损坏，请重新生成", err)
+	}
+
+	sigKey, err := DerivePushQRSigKey(key)
+	if err != nil {
+		wipe(key)
+		return PushTicket{}, err
+	}
+	defer wipe(sigKey)
+
+	canonical := pushCanonicalQuery(FormatVersion, sid, epRaw, keyB64, exp, dfp, cryptInt)
+	mac := hmac.New(sha256.New, sigKey)
+	mac.Write([]byte(canonical))
+	expected := mac.Sum(nil)[:16]
+	if subtle.ConstantTimeCompare(sig, expected) != 1 {
+		wipe(key)
+		return PushTicket{}, newSyncErr(CodeSignatureMismatch, "二维码完整性校验失败，内容可能被篡改或截断，请勿继续推送", nil)
+	}
+	if err := checkExpiry(exp, now.Unix()); err != nil {
+		wipe(key)
+		return PushTicket{}, err
+	}
+	eps := make([]string, 0, 3)
+	for _, p := range strings.Split(epRaw, ",") {
+		s := strings.TrimSpace(p)
+		if s != "" {
+			eps = append(eps, s)
+		}
+	}
+	if len(eps) == 0 {
+		wipe(key)
+		return PushTicket{}, newSyncErr(CodeInvalidQRFormat, "推送配对二维码缺少接收端地址", nil)
+	}
+	return PushTicket{
+		V:          FormatVersion,
+		SID:        sid,
+		Endpoints:  eps,
+		Key:        key,
+		Exp:        exp,
+		DeviceFP:   dfp,
+		AllowCrypt: cryptInt == 1,
+		Sig:        sig,
+	}, nil
+}
+
+func pushPayloadAAD(sid string, exp int64, dfp, authMode string) []byte {
+	return []byte(fmt.Sprintf("push|%d|%s|%d|%s|%s", FormatVersion, sid, exp, dfp, authMode))
+}
+
+// SealPushPayload 使用会话 Enc 子密钥封装推送端到端 AES-256-GCM 密文载荷。
+func SealPushPayload(bundle SyncMountBundle, encKey []byte, sid string, exp int64, dfp, authMode string) ([]byte, error) {
+	if len(encKey) != keyBytes {
+		return nil, errors.New("syncmount: 推送加密密钥长度必须为 32 字节")
+	}
+	if authMode != AuthModeQRPIN && authMode != AuthModePIN {
+		return nil, newSyncErr(CodeInvalidQRFormat, "不支持的推送认证模式", nil)
+	}
+	if len(bundle.Drives) == 0 {
+		return nil, errors.New("syncmount: 至少选择一个待推送网盘")
+	}
+	bundle.SchemaVersion = FormatVersion
+	bundle.SessionID = sid
+	plainJSON, err := json.Marshal(bundle)
+	if err != nil {
+		return nil, err
+	}
+	defer wipe(plainJSON)
+	if int64(len(plainJSON)) > MaxBundleBytes {
+		return nil, newSyncErr(CodePayloadTooLarge, "推送数据包超过 4 MiB 上限", nil)
+	}
+	compressed, err := compressFlate(plainJSON)
+	if err != nil {
+		return nil, err
+	}
+	defer wipe(compressed)
+
+	nonce, err := randBytes(gcmNonceBytes)
+	if err != nil {
+		return nil, err
+	}
+	hdr := map[string]any{
+		"v":     FormatVersion,
+		"m":     "push",
+		"mode":  authMode,
+		"sid":   sid,
+		"exp":   exp,
+		"dfp":   dfp,
+		"nonce": base64.RawURLEncoding.EncodeToString(nonce),
+		"cnt":   len(bundle.Drives),
+	}
+	hdrBytes, err := json.Marshal(hdr)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := newGCM(encKey)
+	if err != nil {
+		return nil, err
+	}
+	aad := append(append([]byte(nil), pushPayloadAAD(sid, exp, dfp, authMode)...), hdrBytes...)
+	ct := gcm.Seal(nil, nonce, compressed, aad)
+	return packEnvelope(hdrBytes, ct)
+}
+
+// OpenPushPayload 验证 AAD 并解密接收端收到的 RPSM1 推送载荷。
+func OpenPushPayload(raw, encKey []byte, sid string, exp int64, dfp, authMode string) (SyncMountBundle, error) {
+	if len(encKey) != keyBytes {
+		return SyncMountBundle{}, newSyncErr(CodeSignatureMismatch, "推送解密密钥长度非法", nil)
+	}
+	hdrBytes, ct, err := unpackEnvelope(raw)
+	if err != nil {
+		return SyncMountBundle{}, err
+	}
+	var hdr struct {
+		V     int    `json:"v"`
+		M     string `json:"m"`
+		Mode  string `json:"mode"`
+		SID   string `json:"sid"`
+		Exp   int64  `json:"exp"`
+		DFP   string `json:"dfp"`
+		Nonce string `json:"nonce"`
+	}
+	if json.Unmarshal(hdrBytes, &hdr) != nil ||
+		hdr.V != FormatVersion || hdr.M != "push" || hdr.Mode != authMode ||
+		hdr.SID != sid || hdr.Exp != exp || hdr.DFP != dfp {
+		return SyncMountBundle{}, newSyncErr(CodeSignatureMismatch, "推送同步载荷绑定校验失败", nil)
+	}
+	nonce, err := base64.RawURLEncoding.DecodeString(hdr.Nonce)
+	if err != nil || len(nonce) != gcmNonceBytes {
+		return SyncMountBundle{}, newSyncErr(CodeInvalidQRFormat, "推送同步载荷 nonce 损坏", err)
+	}
+	gcm, err := newGCM(encKey)
+	if err != nil {
+		return SyncMountBundle{}, err
+	}
+	aad := append(append([]byte(nil), pushPayloadAAD(sid, exp, dfp, authMode)...), hdrBytes...)
+	compressed, err := gcm.Open(nil, nonce, ct, aad)
+	if err != nil {
+		return SyncMountBundle{}, newSyncErr(CodeInvalidPIN, "配对口令错误或同步数据校验失败", err)
+	}
+	defer wipe(compressed)
+	plainJSON, err := decompressFlate(compressed, MaxBundleBytes)
+	if err != nil {
+		return SyncMountBundle{}, err
+	}
+	defer wipe(plainJSON)
+	var bundle SyncMountBundle
+	if err := json.Unmarshal(plainJSON, &bundle); err != nil {
+		return SyncMountBundle{}, newSyncErr(CodeInvalidQRFormat, "推送同步载荷 JSON 损坏", err)
+	}
+	if !utf8.Valid(plainJSON) || bundle.SchemaVersion != FormatVersion || len(bundle.Drives) == 0 {
+		return SyncMountBundle{}, newSyncErr(CodeInvalidQRFormat, "推送同步载荷结构非法", nil)
+	}
+	return bundle, nil
 }

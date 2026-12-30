@@ -1,6 +1,6 @@
 // 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
 
-export const APP_RELEASE_VERSION = 'v2.21.0'
+export const APP_RELEASE_VERSION = 'v2.22.0'
 
 export interface PreflightItem {
   key: string
@@ -2099,6 +2099,62 @@ export const api = {
     )
   },
 
+  async previewSyncMount(payload: {
+    qr_uri?: string
+    frames?: string[]
+    pin?: string
+  }): Promise<SyncMountPreviewResponseDTO> {
+    return requestJSON<SyncMountPreviewResponseDTO>('/api/sync-mount/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    })
+  },
+
+  async applySyncMount(payload: {
+    staging_id: string
+    selected_account_ids?: string[]
+    conflict_policy?: 'skip' | 'overwrite' | 'keep_new'
+    auto_mount?: boolean
+  }): Promise<SyncMountApplyResponseDTO> {
+    return requestJSON<SyncMountApplyResponseDTO>('/api/sync-mount/apply', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    })
+  },
+
+  async decodeSyncMountImage(file: Blob): Promise<{ raw_text: string }> {
+    const form = new FormData()
+    const fileName = file instanceof File && file.name ? file.name : 'sync_qr.png'
+    form.append('file', file, fileName)
+    return requestJSON<{ raw_text: string }>('/api/sync-mount/decode-image', {
+      method: 'POST',
+      body: form
+    })
+  },
+
+  async probeSyncMountPush(payload: {
+    qr_uri?: string
+    endpoint?: string
+  }): Promise<SyncMountPushProbeResponseDTO> {
+    return requestJSON<SyncMountPushProbeResponseDTO>('/api/sync-mount/push-probe', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    })
+  },
+
+  async pushSyncMountToPeer(payload: {
+    qr_uri?: string
+    endpoint?: string
+    pin: string
+    drive_ids: string[]
+    include_crypt?: boolean
+  }): Promise<SyncMountPushResponseDTO> {
+    return requestJSON<SyncMountPushResponseDTO>('/api/sync-mount/push', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    })
+  },
+
   async downloadSelfUpdate(payload?: {
     target_version?: string
     asset_name?: string
@@ -3041,14 +3097,77 @@ export interface SyncMountSessionCreateDTO {
 
 export interface SyncMountSessionSnapshotDTO {
   session_id: string
-  mode: 'offline' | 'lan'
-  status: 'pending' | 'claimed' | 'consumed' | 'expired' | 'revoked'
+  mode: 'offline' | 'lan' | 'push'
+  status: 'pending' | 'claimed' | 'receiving' | 'consumed' | 'expired' | 'revoked'
   drive_count: number
   endpoints?: string[]
   expires_at: number
   synced_count: number
   client_info?: string
   fail_count: number
+}
+
+export interface SyncMountDrivePreviewDTO {
+  account_id: string
+  driver: string
+  label: string
+  volume_name: string
+  vfs_path: string
+  profile: string
+  read_only: boolean
+  auto_mount: boolean
+  has_crypt: boolean
+  conflict: 'none' | 'account_exists' | 'path_exists'
+  existing_label?: string
+}
+
+export interface SyncMountPreviewResponseDTO {
+  needs_pin?: boolean
+  staging_id?: string
+  ticket_id: string
+  mode: 'offline' | 'lan'
+  source_device?: string
+  expires_at: number
+  drive_count: number
+  drives: SyncMountDrivePreviewDTO[]
+}
+
+export interface SyncMountApplyDriveResultDTO {
+  account_id: string
+  label: string
+  vfs_path: string
+  status: 'synced_mounted' | 'synced_pending' | 'skipped' | 'failed'
+  mount_error?: string
+  message?: string
+}
+
+export interface SyncMountApplyResponseDTO {
+  ok: boolean
+  synced_count: number
+  mounted_count: number
+  skipped_count: number
+  failed_mount_count: number
+  results: SyncMountApplyDriveResultDTO[]
+}
+
+export interface SyncMountPushProbeResponseDTO {
+  ok: boolean
+  mode: 'qr_pin' | 'pin'
+  sid: string
+  endpoint: string
+  target_device: string
+  allow_crypt: boolean
+  expires_at: number
+}
+
+export interface SyncMountPushResponseDTO {
+  ok: boolean
+  target_device?: string
+  synced_count: number
+  mounted_count: number
+  skipped_count: number
+  failed_mount_count: number
+  results: SyncMountApplyDriveResultDTO[]
 }
 
 export interface AdaptiveMountSnapshot {

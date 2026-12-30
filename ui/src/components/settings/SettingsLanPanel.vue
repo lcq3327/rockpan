@@ -29,6 +29,7 @@ const showSyncMountModal = ref(false)
 
 const emit = defineEmits<{
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
+  synced: []
 }>()
 
 const lanCandidates = ref<string[]>([])
@@ -202,8 +203,8 @@ onMounted(() => {
     footer="局域网共享仅允许绑定 RFC1918 私网或 Tailscale (100.64/10) IP，须配合 ≥12 位强共享口令。"
   >
     <RpRow
-      title="同步网盘到手机（扫码直传）"
-      subtitle="将当前已挂载网盘加密生成二维码，手机扫码后脱离电脑独立挂载（默认免局域网 + 6 位数字 PIN）"
+      title="多端网盘同步（手机 / 电视）"
+      subtitle="支持桌面端 ↔ 手机端双向扫码互传，以及向 Android TV 一键加密推送普通网盘"
       status-dot="ok"
     >
       <template #icon>
@@ -440,6 +441,7 @@ onMounted(() => {
     :open="showSyncMountModal"
     :drives="props.drives"
     @close="showSyncMountModal = false"
+    @synced="emit('synced')"
     @notify="(t, m) => emit('notify', t, m)"
   />
 </template>

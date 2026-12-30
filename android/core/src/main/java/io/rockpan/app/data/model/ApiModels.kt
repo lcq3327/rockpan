@@ -2032,3 +2032,128 @@ data class SyncMountApplyResponseDto(
 data class SyncMountDecodeImageResponseDto(
     @SerialName("raw_text") val rawText: String = ""
 )
+
+@Serializable
+data class SyncMountCreateSessionRequest(
+    @SerialName("drive_ids") val driveIds: List<String>,
+    val mode: String = "offline",
+    @SerialName("ttl_seconds") val ttlSeconds: Int = 180,
+    @SerialName("include_crypt") val includeCrypt: Boolean = false,
+    @SerialName("bind_ips") val bindIps: List<String> = emptyList()
+)
+
+@Serializable
+data class SyncMountQRFrameDto(
+    val index: Int = 1,
+    val total: Int = 1,
+    @SerialName("raw_text") val rawText: String = "",
+    @SerialName("qr_data_url") val qrDataUrl: String = ""
+)
+
+@Serializable
+data class SyncMountSessionCreateDto(
+    @SerialName("session_id") val sessionId: String = "",
+    val mode: String = "offline",
+    val status: String = "pending",
+    val pin: String = "",
+    @SerialName("expires_at") val expiresAt: Long = 0L,
+    @SerialName("drive_count") val driveCount: Int = 0,
+    @SerialName("frame_count") val frameCount: Int = 1,
+    val frames: List<SyncMountQRFrameDto> = emptyList(),
+    @SerialName("qr_uri") val qrUri: String = "",
+    @SerialName("qr_data_url") val qrDataUrl: String = "",
+    val endpoints: List<String> = emptyList(),
+    @SerialName("size_bytes") val sizeBytes: Int = 0
+)
+
+@Serializable
+data class SyncMountSessionSnapshotDto(
+    @SerialName("session_id") val sessionId: String = "",
+    val mode: String = "offline",
+    val status: String = "pending",
+    @SerialName("drive_count") val driveCount: Int = 0,
+    val endpoints: List<String> = emptyList(),
+    @SerialName("expires_at") val expiresAt: Long = 0L,
+    @SerialName("synced_count") val syncedCount: Int = 0,
+    @SerialName("client_info") val clientInfo: String = "",
+    @SerialName("fail_count") val failCount: Int = 0
+)
+
+@Serializable
+data class SyncMountReceiveCreateRequest(
+    @SerialName("ttl_seconds") val ttlSeconds: Int = 180,
+    @SerialName("allow_crypt") val allowCrypt: Boolean = false,
+    @SerialName("conflict_policy") val conflictPolicy: String = "skip",
+    @SerialName("bind_ips") val bindIps: List<String> = emptyList(),
+    @SerialName("target_device") val targetDevice: String = "RockPan TV"
+)
+
+@Serializable
+data class SyncMountReceiveCreateDto(
+    @SerialName("session_id") val sessionId: String = "",
+    val mode: String = "push",
+    val status: String = "pending",
+    val pin: String = "",
+    @SerialName("expires_at") val expiresAt: Long = 0L,
+    @SerialName("allow_crypt") val allowCrypt: Boolean = false,
+    @SerialName("target_device") val targetDevice: String = "",
+    val endpoints: List<String> = emptyList(),
+    @SerialName("qr_uri") val qrUri: String = "",
+    @SerialName("qr_data_url") val qrDataUrl: String = ""
+)
+
+@Serializable
+data class SyncMountReceiveSnapshotDto(
+    @SerialName("session_id") val sessionId: String = "",
+    val mode: String = "push",
+    val status: String = "pending",
+    @SerialName("drive_count") val driveCount: Int = 0,
+    val endpoints: List<String> = emptyList(),
+    @SerialName("expires_at") val expiresAt: Long = 0L,
+    @SerialName("synced_count") val syncedCount: Int = 0,
+    @SerialName("mounted_count") val mountedCount: Int = 0,
+    @SerialName("skipped_count") val skippedCount: Int = 0,
+    @SerialName("failed_mount_count") val failedMountCount: Int = 0,
+    @SerialName("source_device") val sourceDevice: String = "",
+    @SerialName("fail_count") val failCount: Int = 0,
+    @SerialName("allow_crypt") val allowCrypt: Boolean = false,
+    @SerialName("target_device") val targetDevice: String = "",
+    val results: List<SyncMountApplyDriveResultDto> = emptyList()
+)
+
+@Serializable
+data class SyncMountPushProbeRequest(
+    @SerialName("qr_uri") val qrUri: String? = null,
+    val endpoint: String? = null
+)
+
+@Serializable
+data class SyncMountPushProbeResponseDto(
+    val ok: Boolean = false,
+    val mode: String = "pin",
+    val sid: String = "",
+    val endpoint: String = "",
+    @SerialName("target_device") val targetDevice: String = "",
+    @SerialName("allow_crypt") val allowCrypt: Boolean = false,
+    @SerialName("expires_at") val expiresAt: Long = 0L
+)
+
+@Serializable
+data class SyncMountPushRequest(
+    @SerialName("qr_uri") val qrUri: String? = null,
+    val endpoint: String? = null,
+    val pin: String,
+    @SerialName("drive_ids") val driveIds: List<String>,
+    @SerialName("include_crypt") val includeCrypt: Boolean = false
+)
+
+@Serializable
+data class SyncMountPushResponseDto(
+    val ok: Boolean = false,
+    @SerialName("target_device") val targetDevice: String = "",
+    @SerialName("synced_count") val syncedCount: Int = 0,
+    @SerialName("mounted_count") val mountedCount: Int = 0,
+    @SerialName("skipped_count") val skippedCount: Int = 0,
+    @SerialName("failed_mount_count") val failedMountCount: Int = 0,
+    val results: List<SyncMountApplyDriveResultDto> = emptyList()
+)

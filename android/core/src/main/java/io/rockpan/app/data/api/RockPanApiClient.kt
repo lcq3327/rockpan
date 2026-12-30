@@ -80,6 +80,16 @@ import io.rockpan.app.data.model.SaveBackupJobRequest
 import io.rockpan.app.data.model.SaveBackupJobResponseDto
 import io.rockpan.app.data.model.SyncConflictResolveResponseDto
 import io.rockpan.app.data.model.SyncConflictsListResponseDto
+import io.rockpan.app.data.model.SyncMountCreateSessionRequest
+import io.rockpan.app.data.model.SyncMountPushProbeRequest
+import io.rockpan.app.data.model.SyncMountPushProbeResponseDto
+import io.rockpan.app.data.model.SyncMountPushRequest
+import io.rockpan.app.data.model.SyncMountPushResponseDto
+import io.rockpan.app.data.model.SyncMountReceiveCreateDto
+import io.rockpan.app.data.model.SyncMountReceiveCreateRequest
+import io.rockpan.app.data.model.SyncMountReceiveSnapshotDto
+import io.rockpan.app.data.model.SyncMountSessionCreateDto
+import io.rockpan.app.data.model.SyncMountSessionSnapshotDto
 import io.rockpan.app.data.model.SyncPairMutationResponseDto
 import io.rockpan.app.data.model.SyncPairUpsertRequest
 import io.rockpan.app.data.model.SyncPairsListResponseDto
@@ -1779,6 +1789,103 @@ class RockPanApiClient(
                 }
                 json.decodeFromString(raw)
             }
+        }
+
+    suspend fun createSyncMountSession(req: SyncMountCreateSessionRequest): SyncMountSessionCreateDto =
+        withContext(Dispatchers.IO) {
+            val payload = kotlinx.serialization.json.buildJsonObject {
+                put("drive_ids", kotlinx.serialization.json.buildJsonArray {
+                    req.driveIds.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                })
+                put("mode", kotlinx.serialization.json.JsonPrimitive(req.mode))
+                put("ttl_seconds", kotlinx.serialization.json.JsonPrimitive(req.ttlSeconds))
+                put("include_crypt", kotlinx.serialization.json.JsonPrimitive(req.includeCrypt))
+                if (req.bindIps.isNotEmpty()) {
+                    put("bind_ips", kotlinx.serialization.json.buildJsonArray {
+                        req.bindIps.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                    })
+                }
+            }.toString()
+            val raw = postJson("/api/sync-mount/sessions", payload)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun getSyncMountSession(id: String): SyncMountSessionSnapshotDto =
+        withContext(Dispatchers.IO) {
+            val raw = getJson("/api/sync-mount/sessions/${encodePathSegment(id)}")
+            json.decodeFromString(raw)
+        }
+
+    suspend fun revokeSyncMountSession(id: String) {
+        withContext(Dispatchers.IO) {
+            deleteJson("/api/sync-mount/sessions/${encodePathSegment(id)}")
+        }
+    }
+
+    suspend fun createSyncMountReceiveSession(req: SyncMountReceiveCreateRequest): SyncMountReceiveCreateDto =
+        withContext(Dispatchers.IO) {
+            val payload = kotlinx.serialization.json.buildJsonObject {
+                put("ttl_seconds", kotlinx.serialization.json.JsonPrimitive(req.ttlSeconds))
+                put("allow_crypt", kotlinx.serialization.json.JsonPrimitive(req.allowCrypt))
+                put("conflict_policy", kotlinx.serialization.json.JsonPrimitive(req.conflictPolicy))
+                put("target_device", kotlinx.serialization.json.JsonPrimitive(req.targetDevice))
+                if (req.bindIps.isNotEmpty()) {
+                    put("bind_ips", kotlinx.serialization.json.buildJsonArray {
+                        req.bindIps.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                    })
+                }
+            }.toString()
+            val raw = postJson("/api/sync-mount/receive-sessions", payload)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun getSyncMountReceiveSession(id: String): SyncMountReceiveSnapshotDto =
+        withContext(Dispatchers.IO) {
+            val raw = getJson("/api/sync-mount/receive-sessions/${encodePathSegment(id)}")
+            json.decodeFromString(raw)
+        }
+
+    suspend fun revokeSyncMountReceiveSession(id: String) {
+        withContext(Dispatchers.IO) {
+            deleteJson("/api/sync-mount/receive-sessions/${encodePathSegment(id)}")
+        }
+    }
+
+    suspend fun probeSyncMountPushTarget(req: SyncMountPushProbeRequest): SyncMountPushProbeResponseDto =
+        withContext(Dispatchers.IO) {
+            val payload = kotlinx.serialization.json.buildJsonObject {
+                req.qrUri?.takeIf { it.isNotBlank() }?.let {
+                    put("qr_uri", kotlinx.serialization.json.JsonPrimitive(it))
+                }
+                req.endpoint?.takeIf { it.isNotBlank() }?.let {
+                    put("endpoint", kotlinx.serialization.json.JsonPrimitive(it))
+                }
+            }.toString()
+            val raw = postJson("/api/sync-mount/push-probe", payload)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun pushSyncMountToPeer(req: SyncMountPushRequest): SyncMountPushResponseDto =
+        withContext(Dispatchers.IO) {
+            val payload = kotlinx.serialization.json.buildJsonObject {
+                req.qrUri?.takeIf { it.isNotBlank() }?.let {
+                    put("qr_uri", kotlinx.serialization.json.JsonPrimitive(it))
+                }
+                req.endpoint?.takeIf { it.isNotBlank() }?.let {
+                    put("endpoint", kotlinx.serialization.json.JsonPrimitive(it))
+                }
+                put("pin", kotlinx.serialization.json.JsonPrimitive(req.pin))
+                put("drive_ids", kotlinx.serialization.json.buildJsonArray {
+                    req.driveIds.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                })
+                put("include_crypt", kotlinx.serialization.json.JsonPrimitive(req.includeCrypt))
+            }.toString()
+            val pushClient = metadataHttpClient.newBuilder()
+                .readTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
+                .callTimeout(50, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            val raw = executeJson("POST", "/api/sync-mount/push", payload, pushClient)
+            json.decodeFromString(raw)
         }
 
     suspend fun getJson(path: String): String = executeJson("GET", path, null)

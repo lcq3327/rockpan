@@ -256,4 +256,12 @@ class TvHelpersTest {
         assertFalse(shouldShowTvUpdateNotice(true, "v2.16.0", "v2.16.0"))
         assertFalse(shouldShowTvUpdateNotice(false, "v2.16.0", ""))
     }
+
+    @Test
+    fun `formats tv sync pin and countdown cleanly`() {
+        assertEquals("482 917", formatTvSyncPin("482917"))
+        assertEquals("1234", formatTvSyncPin("1234"))
+        assertEquals("2:55", formatTvSyncCountdown(175L))
+        assertEquals("0:00", formatTvSyncCountdown(-5L))
+    }
 }

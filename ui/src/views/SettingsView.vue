@@ -1297,6 +1297,7 @@ onUnmounted(() => {
             ref="lanPanelRef"
             :gateway-addr="gatewayAddr"
             :drives="drivesList"
+            @synced="emit('refreshPreflight')"
             @notify="(t, m) => emit('notify', t, m)"
           />
           <MobileOfflinePanel

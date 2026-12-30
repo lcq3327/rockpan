@@ -610,7 +610,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         @click="showSyncMountModal = true"
       >
         <Smartphone :size="14" :stroke-width="1.6" />
-        <span>同步到手机</span>
+        <span>多端同步</span>
       </button>
     </div>
 
@@ -795,6 +795,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
       :open="showSyncMountModal"
       :drives="drives"
       @close="showSyncMountModal = false"
+      @synced="emit('reload')"
       @notify="(t, m) => emit('notify', t, m)"
     />
   </section>

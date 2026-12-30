@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：安卓手机/平板 Phase 3 高级整理与迁移工具（`A3-04`～`A3-08`）/ `v2.19.0`
-- 已完成卡片与里程碑：74 张卡片 + `v2.6.2`～`v2.19.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07`、`A2-01`～`A2-04`、`A3-01`～`A3-08` + 桌面端优化 `D-01`～`D-06` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-04`（基线 `v2.19.0`）
+- 阶段：多端扫码同步闭环升级（TV 一键接收 + 双向互传 + 单盘重挂与分片调速）/ `v2.22.0`
+- 已完成卡片与里程碑：74 张卡片 + `v2.6.2`～`v2.22.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07`、`A2-01`～`A2-04`、`A3-01`～`A3-08` + 桌面端优化 `D-01`～`D-06` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-04` + MCP `v2.20.0` + 扫码同步 `v2.21.0`～`v2.22.0`（基线 `v2.22.0`）
 - 待开发卡片：按需进入安卓手机端 Phase 2（`A2-01`～`A2-04`）
 - 进行中：无
 - 阻塞：无
@@ -242,3 +242,8 @@
 - 已完成：新增纯 Go `core/syncmount/`（RFC 9285 Base45、`RPSM1` 离线 `flate+Argon2id(6位PIN)+AES-256-GCM` 单码/动态分片、局域网 HKDF 三子密钥 + 原子 `pending→claimed→consumed` 一次性拉取会话机）；`core/share/qrcode.go` 抽出 `DecodeQRText` 复用 10 MiB/4096px 炸弹防护；`core/api/sync_mount_handlers.go` 挂载桌面发码/查询/吊销与手机预览/应用/图片识码接口（重封 Vault、清零 Windows 盘符、自动 `ActivateMount`、本地 `jti/sid` 防重放与 5 次错 PIN 锁定）；桌面新增 `SyncMountToMobileModal.vue`（接线 `SettingsLanPanel` 与 `DriveWorkspaceView`）；Android 引入 CameraX 1.3.4 + ZXing 3.5.3（Apache-2.0），新增 `SyncMountScreen`、`QrCameraScannerView`、`SyncMountHelpers` 与 `rockpan://sync-mount` 深链及首页顶栏/「我的」入口；全端升版 `v2.21.0`（`versionCode = 2210`）
 - 未完成：待本轮全量本地验证后提交并推送 `main`（按规则免等远端 CI）
 - 坑：高重复度伪 Cookie 会被 `flate` 压到单码上限内，测试动态分片需使用高熵随机字节；`DriveWorkspaceView.vue` 有欢迎页与工作区两个 `<section>`，弹窗只应挂载在工作区 `<section>` 内
+
+## v2.22.0 多端扫码同步闭环升级（TV 一键接收 / 双向互传 / 单盘重挂 / 分片调速） ✅ 2026-12-30
+- 已完成：`core/syncmount/` 新增 `m=push` 双向推送协议（`qr_pin` 与 `pin` 双模 HKDF 密钥隔离、`ServeReceiveHTTP` 先写 200 响应再异步关端口、5 次错 PIN 自动锁定）；`core/api/` 新增 `receive-sessions`/`push-probe`/`push` 5 路由、私网/CGNAT SSRF 防护、`allowCrypt=false` 服务端硬拦截与 `s.cfg.DriverMgr == nil` 防空指针保护；桌面 `SyncMountToMobileModal.vue` 升级三标签（同步手机+分片调速 / 推送电视 / 从手机导入+重试挂载）；Android `:core` 新增 `LanNetworkHelper` 与 8 个发送/接收/推送 API 方法，`:app` 升级双标签互传枢纽、CameraX 原子防抖、失败单盘原地/批量重试挂载，`:tv` 默认首项上线「手机 / 电脑一键同步」；全端升版 `v2.22.0`（`versionCode = 2220`）
+- 未完成：待本地全量验证后提交推送 `main`（免等远端 CI）
+- 坑：`s.cfg` 驱动管理器字段为 `DriverMgr`（非 `Drivers`），最小化测试服务器未装配时需显式跳过自动挂载以免空指针；Android `kotlinx.serialization` 默认省略 `false`，`allow_crypt`/`include_crypt` 必须经 `buildJsonObject` 显式编码

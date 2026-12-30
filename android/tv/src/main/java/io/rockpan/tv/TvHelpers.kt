@@ -564,3 +564,25 @@ fun shouldShowTvUpdateNotice(
     if (!hasUpdate || latest.isEmpty()) return false
     return !latest.equals(dismissedVersion.trim(), ignoreCase = true)
 }
+
+/**
+ * 将 6 位数字配对口令格式化为适合大屏阅读的两组数字（例如 "482917" -> "482 917"）。
+ */
+fun formatTvSyncPin(pin: String): String {
+    val digits = pin.filter { it.isDigit() }
+    return if (digits.length == 6) {
+        "${digits.substring(0, 3)} ${digits.substring(3, 6)}"
+    } else {
+        digits.ifBlank { pin }
+    }
+}
+
+/**
+ * 格式化配对会话剩余秒数为 mm:ss。
+ */
+fun formatTvSyncCountdown(remainingSec: Long): String {
+    val safe = remainingSec.coerceAtLeast(0L)
+    val min = safe / 60L
+    val sec = safe % 60L
+    return "$min:${sec.toString().padStart(2, '0')}"
+}
