@@ -1,6 +1,6 @@
 // 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
 
-export const APP_RELEASE_VERSION = 'v2.19.0'
+export const APP_RELEASE_VERSION = 'v2.20.0'
 
 export interface PreflightItem {
   key: string
@@ -2056,6 +2056,24 @@ export const api = {
     return requestJSON('/api/settings/update/status')
   },
 
+  async getMCPSettings(reveal = false): Promise<MCPSettingsDTO> {
+    const suffix = reveal ? '?reveal=1' : ''
+    return requestJSON<MCPSettingsDTO>(`/api/settings/mcp${suffix}`)
+  },
+
+  async saveMCPSettings(payload: MCPSettingsUpdatePayload): Promise<MCPSettingsDTO> {
+    return requestJSON<MCPSettingsDTO>('/api/settings/mcp', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    })
+  },
+
+  async rotateMCPAuth(): Promise<MCPSettingsDTO> {
+    return requestJSON<MCPSettingsDTO>('/api/settings/mcp/rotate', {
+      method: 'POST'
+    })
+  },
+
   async downloadSelfUpdate(payload?: {
     target_version?: string
     asset_name?: string
@@ -2927,6 +2945,52 @@ export interface CryptMigrateResponse {
 }
 
 export type MediaBufferProfile = 'low_mem' | 'balanced' | 'cinema'
+
+export type MCPMode = 'read_only' | 'read_write' | 'full'
+
+export interface MCPClientSnippetsDTO {
+  streamable_http: string
+  claude_desktop: string
+  cursor: string
+  stdio_command: string
+}
+
+export interface MCPSettingsDTO {
+  enabled: boolean
+  running: boolean
+  listen_addr: string
+  actual_addr: string
+  endpoint_url: string
+  allow_lan: boolean
+  mode: MCPMode
+  restrict_drives: boolean
+  allowed_drive_ids: string[]
+  allowed_local_dirs: string[]
+  auth_configured: boolean
+  auth_key_masked: string
+  auth_key?: string
+  auth_from_env: boolean
+  tool_count: number
+  resource_count: number
+  vault_locked: boolean
+  request_count: number
+  last_call_at: number
+  last_tool?: string
+  active_sessions: number
+  last_error?: string
+  updated_at: number
+  client_snippets: MCPClientSnippetsDTO
+}
+
+export interface MCPSettingsUpdatePayload {
+  enabled?: boolean
+  listen_addr?: string
+  allow_lan?: boolean
+  mode?: MCPMode
+  restrict_drives?: boolean
+  allowed_drive_ids?: string[]
+  allowed_local_dirs?: string[]
+}
 
 export interface AdaptiveMountSnapshot {
   mount_prefix: string

@@ -95,6 +95,7 @@ type Config struct {
 	SearchIndexInitialDelay time.Duration
 	SearchIndexTickInterval time.Duration
 	WebConsole              WebConsoleConfig
+	MCPOverride             MCPRuntimeOverride
 }
 
 // Server 提供受随机会话保护的本机 UI 桥接服务。
@@ -143,6 +144,7 @@ type Server struct {
 	stagedUpdate        *stagedPortableUpdate
 	lastCheckedUpdate   *cachedUpdateCandidate
 	selfUpdateCancel    context.CancelFunc
+	mcpState            mcpRuntimeState
 	httpSrv             *http.Server
 	ln                  net.Listener
 }
@@ -240,14 +242,43 @@ func (s *Server) webConsoleEnabled() bool {
 }
 
 func (s *Server) isPathCryptConfiguredInStore(ctx context.Context, vfsPath string) bool {
-	if s.cfg.VFS == nil || s.cfg.Store == nil {
+	if s.cfg.Store == nil {
 		return false
 	}
-	binding, cloudPath, err := s.cfg.VFS.Resolve(vfsPath)
-	if err != nil || binding.Mount.ID == "" {
-		return false
+	var mountID, cloudPath string
+	if s.cfg.VFS != nil {
+		if binding, cp, err := s.cfg.VFS.Resolve(vfsPath); err == nil && binding.Mount.ID != "" {
+			mountID = binding.Mount.ID
+			cloudPath = cp
+		}
 	}
-	env, ok := s.loadCryptMountEnvelope(ctx, binding.Mount.ID)
+	if mountID == "" {
+		clean := normalizeBrowserVFSPath(vfsPath)
+		mounts, err := s.cfg.Store.ListMounts(ctx)
+		if err != nil {
+			return false
+		}
+		var bestMP string
+		for _, m := range mounts {
+			mp := normalizeBrowserVFSPath(m.VFSPath)
+			if mp == "/" || mp == "" {
+				continue
+			}
+			if (clean == mp || strings.HasPrefix(clean, mp+"/")) && len(mp) > len(bestMP) {
+				bestMP = mp
+				mountID = m.ID
+			}
+		}
+		if mountID == "" {
+			return false
+		}
+		if clean == bestMP {
+			cloudPath = "/"
+		} else {
+			cloudPath = "/" + strings.TrimPrefix(clean, bestMP+"/")
+		}
+	}
+	env, ok := s.loadCryptMountEnvelope(ctx, mountID)
 	if !ok || !env.Enabled {
 		return false
 	}
@@ -267,6 +298,7 @@ func (s *Server) Start() error {
 	s.ln = ln
 	s.syncExternalFFmpegPath()
 	s.startSearchIndexer()
+	s.initMCPOnStart()
 	go func() {
 		_ = s.httpSrv.Serve(ln)
 	}()
@@ -275,6 +307,7 @@ func (s *Server) Start() error {
 
 // Close 优雅停止服务。
 func (s *Server) Close(ctx context.Context) error {
+	s.stopMCPServer(ctx)
 	s.stopSearchIndexer()
 	s.cancelAllDedupeScans()
 	s.cancelAllEmptyDirScans()
@@ -775,6 +808,12 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleDownloadSelfUpdate(w, r)
 	case path == "/api/settings/update/apply" && r.Method == http.MethodPost:
 		s.handleApplySelfUpdate(w, r)
+	case path == "/api/settings/mcp" && r.Method == http.MethodGet:
+		s.handleGetMCPSettings(w, r)
+	case path == "/api/settings/mcp" && r.Method == http.MethodPost:
+		s.handleSaveMCPSettings(w, r)
+	case path == "/api/settings/mcp/rotate" && r.Method == http.MethodPost:
+		s.handleRotateMCPAuth(w, r)
 	case path == "/api/drives/connect/catalog" && r.Method == http.MethodGet:
 		s.handleDriveConnectCatalog(w, r)
 	case path == "/api/drives/connect/start" && r.Method == http.MethodPost:
@@ -1586,7 +1625,7 @@ func (s *Server) ActivateMount(ctx context.Context, m store.Mount) error {
 	if s.cfg.Platform == nil || s.cfg.Gateway == nil {
 		return nil
 	}
-	if m.AutoMount && strings.TrimSpace(m.Letter) == "" {
+	if m.AutoMount && strings.TrimSpace(m.Letter) == "" && !(s.webConsole != nil && s.webConsole.headless) {
 		if chosen, lErr := s.pickDriveLetterForMount(ctx, "", ""); lErr == nil && chosen != "" {
 			m.Letter = chosen
 			if s.cfg.Store != nil {

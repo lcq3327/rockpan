@@ -166,6 +166,7 @@ class Phase3ToolsHelpersTest {
         assertNull(validateMigrationImportInput(2048L, "long-pass-1234"))
         assertEquals("网盘账号凭据", formatMigrationDomainLabel("account"))
         assertEquals("加密回收站密钥", formatMigrationDomainLabel("trash"))
+        assertEquals("MCP 接入密钥", formatMigrationDomainLabel("mcp"))
         assertEquals(RockPanApiClient.MAX_MIGRATION_BUNDLE_BYTES, MAX_MIGRATION_BUNDLE_BYTES)
     }
 }

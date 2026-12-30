@@ -282,6 +282,17 @@
 - 理由：彻底消除 WebView 套壳质感、转场生硬、媒体预览受限与手势冲突等移动体验痛点，同时最大化复用既有 Go 核心与 SAF/保活基础层。
 - 影响：更新 `AGENTS.md` §1、新增 [docs/android-compose-plan.md](docs/android-compose-plan.md)，改动 `core/platform/android/bridge.go`、`core/api/server.go` 与 `android/` 工程；`third_party/openlist/` 与 `ui/` 保持不动。
 
+### D-025 内置零依赖 MCP 服务端（Streamable HTTP + stdio 桥接）与四大安全红线
+- 日期：2026-12-30
+- 状态：locked
+- 决定：
+  1. **纯 Go 标准库零新依赖引擎**：新增 `core/mcp/` 实现 JSON-RPC 2.0 MCP `2025-03-26` Streamable HTTP（兼容 `2024-11-05`）与 stdio 桥接，保持 AGPL-3.0 零许可风险且零新增 Go/npm/Gradle 依赖。
+  2. **单文件分发不破约束**：`RockPan.exe --mcp-stdio` 直接复用桌面主入口（单实例锁与 DB 初始化前短路退出），Windows 发布包保持纯 GUI 单 `.exe`；无头核心 `rockpan-core --mcp-stdio` 与 `rockpan-cli mcp` 共享同一桥接实现。
+  3. **独立密钥与迁移域 #9**：默认关闭、默认 `127.0.0.1:8732`（可选 RFC1918 私网 IP，严禁通配绑定），Bearer 密钥 `rpmcp_<64hex>` 封存于 Vault（`mcp:auth`）并纳入 `.rpbak` 迁移域 `MigrationDomainMCP = "mcp"`。
+  4. **不可覆盖的四大安全红线**：① D-020 Crypt 永久隔离不可见且直连拒绝 `-32003`；② 永久禁止 `purge_trash`、`mirror` 备份与 `encrypt_in` 规则；③ Vault 锁定拒绝全部调用 `-32001`；④ 网盘 + 本地目录双重白名单（本地默认空=拒绝读写，叠加 `validateAutoRuleLocalSafePath` 与软链接逃逸防护）。
+- 理由：在安全可控前提下让第三方 AI Agent 直接复用 RockPan 多网盘能力与既有 API 校验逻辑。
+- 影响：新增 `core/mcp/`、`core/api/mcp_*.go`、`docs/MCP.md`、`ui/src/components/settings/SettingsMcpPanel.vue`，更新 `core/vault/migration.go`、`core/api/{server,migration_handlers}.go`、`cmd/{rockpan,rockpan-core,rockpan-cli}/main.go` 与 `SettingsView.vue`。
+
 ---
 
 ## 新增格式

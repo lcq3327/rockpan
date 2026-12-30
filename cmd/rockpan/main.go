@@ -37,6 +37,7 @@ import (
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/gw"
 	"github.com/lcq3327/rockpan/core/logx"
+	"github.com/lcq3327/rockpan/core/mcp"
 	"github.com/lcq3327/rockpan/core/platform"
 	_ "github.com/lcq3327/rockpan/core/platform/windows"
 	"github.com/lcq3327/rockpan/core/store"
@@ -92,6 +93,9 @@ func main() {
 		startMinimized bool
 		loginHelper    bool
 		showVer        bool
+		mcpStdio       bool
+		mcpURL         string
+		mcpAuthFlag    string
 		uploadPaths    stringListFlag
 	)
 	flag.StringVar(&dataDir, "data-dir", defaultData, "本地加密数据库与暂存目录")
@@ -100,11 +104,31 @@ func main() {
 	flag.BoolVar(&startMinimized, "minimized", false, "启动后隐藏主窗口并驻留系统托盘（常用于开机自启）")
 	flag.BoolVar(&loginHelper, "login-helper", false, "内部子进程模式：运行独立隔离的官方扫码登录 WebView2 窗口")
 	flag.BoolVar(&showVer, "version", false, "打印版本与源码提交信息后退出")
+	flag.BoolVar(&mcpStdio, "mcp-stdio", false, "以 MCP stdio 桥接模式运行（透传至本机 RockPan MCP Streamable HTTP 端点）")
+	flag.StringVar(&mcpURL, "mcp-url", "http://127.0.0.1:8732/mcp", "MCP Streamable HTTP 端点 URL（配合 --mcp-stdio）")
+	flag.StringVar(&mcpAuthFlag, "mcp-token", "", "MCP Bearer 密钥（推荐改用环境变量 ROCKPAN_MCP_TOKEN）")
 	flag.Var(&uploadPaths, "upload", "从资源管理器右键快速上传指定的本地文件或文件夹（可重复传入）")
 	flag.Parse()
 
 	if showVer {
 		fmt.Println(version.String())
+		return
+	}
+
+	if mcpStdio {
+		authKey := strings.TrimSpace(os.Getenv("ROCKPAN_MCP_TOKEN"))
+		if authKey == "" {
+			authKey = strings.TrimSpace(mcpAuthFlag)
+		}
+		sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stopSig()
+		if err := mcp.RunStdioBridge(sigCtx, mcp.StdioBridgeConfig{
+			EndpointURL: mcpURL,
+			AuthKey:     authKey,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "MCP stdio 桥接退出: %v\n", err)
+			os.Exit(1)
+		}
 		return
 	}
 

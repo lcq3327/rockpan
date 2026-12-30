@@ -299,5 +299,6 @@ fun formatMigrationDomainLabel(domain: String): String = when (domain.trim().low
     "proxy" -> "代理认证信息"
     "oauth_app" -> "OAuth 应用配置"
     "trash" -> "加密回收站密钥"
+    "mcp" -> "MCP 接入密钥"
     else -> domain.ifBlank { "未知凭据域" }
 }

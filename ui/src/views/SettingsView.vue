@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
 import {
+  Bot,
   ChevronLeft,
   ChevronRight,
   Code2,
@@ -50,6 +51,9 @@ const SettingsExternalPanel = defineAsyncComponent(
 const SettingsLanPanel = defineAsyncComponent(
   () => import('../components/settings/SettingsLanPanel.vue')
 )
+const SettingsMcpPanel = defineAsyncComponent(
+  () => import('../components/settings/SettingsMcpPanel.vue')
+)
 const SettingsNetworkPanel = defineAsyncComponent(
   () => import('../components/settings/SettingsNetworkPanel.vue')
 )
@@ -70,6 +74,7 @@ export type SettingsGroupKey =
   | 'security'
   | 'network'
   | 'lan'
+  | 'mcp'
   | 'external'
   | 'diagnostics'
   | 'advanced'
@@ -86,6 +91,7 @@ const SETTINGS_GROUPS: SettingsGroupSpec[] = [
   { key: 'security', label: '安全与保险箱', desc: '主密码双因子与云端防误删护栏', icon: ShieldCheck },
   { key: 'network', label: '网络与代理', desc: '全局代理与按网盘路由策略', icon: Globe },
   { key: 'lan', label: '跨端与局域网', desc: '私网共享、设备配对、离线缓存、相册备份与无头外链', icon: Wifi },
+  { key: 'mcp', label: 'AI / MCP 接入', desc: 'Streamable HTTP、stdio 桥接与 Agent 安全护栏', icon: Bot },
   { key: 'external', label: '下载与播放', desc: '下载路径、限速、Aria2 / Motrix 与外部播放器', icon: Download },
   { key: 'diagnostics', label: '系统体检与诊断', desc: '挂载自检、探针巡检与诊断包', icon: Stethoscope },
   { key: 'advanced', label: '高级（开发者）', desc: '开发者模式与原始调试凭据入口', icon: Code2 }
@@ -673,6 +679,18 @@ onUnmounted(() => {
                 <Wifi :size="16" :stroke-width="1.9" />
               </span>
               <span class="rp-set-ios__row-label">跨端与局域网</span>
+              <ChevronRight :size="17" :stroke-width="2" class="rp-set-ios__chev" aria-hidden="true" />
+            </button>
+            <button
+              id="settings-mobile-row-mcp"
+              type="button"
+              class="rp-set-ios__row"
+              @click="openMobileSection('mcp')"
+            >
+              <span class="rp-set-ios__badge rp-set-ios__badge--indigo" aria-hidden="true">
+                <Bot :size="16" :stroke-width="1.9" />
+              </span>
+              <span class="rp-set-ios__row-label">AI / MCP 接入</span>
               <ChevronRight :size="17" :stroke-width="2" class="rp-set-ios__chev" aria-hidden="true" />
             </button>
             <button
@@ -1289,6 +1307,12 @@ onUnmounted(() => {
             @notify="(t, m) => emit('notify', t, m)"
           />
         </div>
+
+        <SettingsMcpPanel
+          v-else-if="activeGroup === 'mcp'"
+          :drives="drivesList"
+          @notify="(t, m) => emit('notify', t, m)"
+        />
 
         <template v-else-if="activeGroup === 'external'">
           <SettingsExternalPanel @notify="(t, m) => emit('notify', t, m)" />

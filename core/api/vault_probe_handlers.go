@@ -155,6 +155,7 @@ func (s *Server) handleVaultUnlock(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.RecordAuditEvent("", "vault", "vault_unlock", "/", 0, nil, "unlocked")
+	s.applyMCPStateFromStore(ctx)
 	if s.cfg.OnVaultUnlocked != nil {
 		s.cfg.OnVaultUnlocked(ctx)
 	}

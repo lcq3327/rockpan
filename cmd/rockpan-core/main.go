@@ -40,6 +40,7 @@ import (
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/gw"
 	"github.com/lcq3327/rockpan/core/logx"
+	"github.com/lcq3327/rockpan/core/mcp"
 	"github.com/lcq3327/rockpan/core/platform"
 	linuxplat "github.com/lcq3327/rockpan/core/platform/linux"
 	_ "github.com/lcq3327/rockpan/core/platform/windows"
@@ -74,6 +75,7 @@ type HeadlessConfig struct {
 	MountRO         bool
 	CleanupStale    bool
 	SmokeTest       bool
+	MCPOverride     api.MCPRuntimeOverride
 	OnReady         func(gwAddr, apiAddr string)
 }
 
@@ -196,6 +198,14 @@ func pickFirstRFC1918IPv4(addrs []net.Addr) (netip.Addr, error) {
 func main() {
 	var cfg HeadlessConfig
 	var showVer bool
+	var mcpStdio bool
+	var mcpURL string
+	var mcpEnableSet bool
+	var mcpAllowLANSet bool
+	var mcpEnableVal bool
+	var mcpAllowLANVal bool
+	var mcpAddrRaw string
+	var mcpModeRaw string
 	allowedHostsRaw := strings.TrimSpace(os.Getenv("ROCKPAN_ALLOWED_HOSTS"))
 	trustedProxiesRaw := strings.TrimSpace(os.Getenv("ROCKPAN_TRUSTED_PROXIES"))
 
@@ -213,11 +223,38 @@ func main() {
 	flag.BoolVar(&cfg.MountRO, "mount-ro", false, "是否以只读模式挂载 --mount 指定的目标路径")
 	flag.BoolVar(&cfg.CleanupStale, "cleanup-stale", true, "Linux 启动时自动扫描 /proc/mounts 并清理异常退出残留的 FUSE 挂载点")
 	flag.BoolVar(&cfg.SmokeTest, "smoke-test", false, "执行全栈无头自检（Store/Vault/WebDAV/API）后立即干净退出")
+	flag.BoolVar(&mcpStdio, "mcp-stdio", false, "以 MCP stdio 桥接模式运行（透传至本机 RockPan MCP Streamable HTTP 端点）")
+	flag.StringVar(&mcpURL, "mcp-url", "http://127.0.0.1:8732/mcp", "MCP Streamable HTTP 端点 URL（配合 --mcp-stdio）")
+	flag.BoolVar(&mcpEnableVal, "mcp-enable", parseEnvBool("ROCKPAN_MCP_ENABLE"), "覆盖启用/关闭 MCP Streamable HTTP 服务（环境变量 ROCKPAN_MCP_ENABLE）")
+	flag.StringVar(&mcpAddrRaw, "mcp-addr", strings.TrimSpace(os.Getenv("ROCKPAN_MCP_ADDR")), "覆盖 MCP 监听地址（环境变量 ROCKPAN_MCP_ADDR，默认 127.0.0.1:8732）")
+	flag.BoolVar(&mcpAllowLANVal, "mcp-allow-lan", parseEnvBool("ROCKPAN_MCP_ALLOW_LAN"), "允许 MCP 监听私网 IP（环境变量 ROCKPAN_MCP_ALLOW_LAN）")
+	flag.StringVar(&mcpModeRaw, "mcp-mode", strings.TrimSpace(os.Getenv("ROCKPAN_MCP_MODE")), "覆盖 MCP 权限档位：read_only | read_write | full（环境变量 ROCKPAN_MCP_MODE）")
 	flag.BoolVar(&showVer, "version", false, "打印版本与源码提交信息后退出")
 	flag.Parse()
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "mcp-enable":
+			mcpEnableSet = true
+		case "mcp-allow-lan":
+			mcpAllowLANSet = true
+		}
+	})
 
 	if showVer {
 		fmt.Println(version.String())
+		return
+	}
+
+	if mcpStdio {
+		sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stopSig()
+		if err := mcp.RunStdioBridge(sigCtx, mcp.StdioBridgeConfig{
+			EndpointURL: mcpURL,
+			AuthKey:     strings.TrimSpace(os.Getenv("ROCKPAN_MCP_TOKEN")),
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "MCP stdio 桥接退出: %v\n", err)
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -226,6 +263,17 @@ func main() {
 	cfg.AdminPassphrase = strings.TrimSpace(os.Getenv(adminPassEnvName))
 	cfg.AllowedHosts = parseCSVFlagList(allowedHostsRaw)
 	cfg.TrustedProxies = parseCSVFlagList(trustedProxiesRaw)
+	if mcpEnableSet || strings.TrimSpace(os.Getenv("ROCKPAN_MCP_ENABLE")) != "" {
+		v := mcpEnableVal
+		cfg.MCPOverride.Enable = &v
+	}
+	if mcpAllowLANSet || strings.TrimSpace(os.Getenv("ROCKPAN_MCP_ALLOW_LAN")) != "" {
+		v := mcpAllowLANVal
+		cfg.MCPOverride.AllowLAN = &v
+	}
+	cfg.MCPOverride.Addr = strings.TrimSpace(mcpAddrRaw)
+	cfg.MCPOverride.Mode = strings.TrimSpace(mcpModeRaw)
+	cfg.MCPOverride.AuthKey = strings.TrimSpace(os.Getenv("ROCKPAN_MCP_TOKEN"))
 
 	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
@@ -410,8 +458,9 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		Xfer:       xferEng,
 		Gateway:    gwSrv,
 		Platform:   plat,
-		StaticFS:   distFS,
-		WebConsole: wcCfg,
+		StaticFS:    distFS,
+		WebConsole:  wcCfg,
+		MCPOverride: cfg.MCPOverride,
 	})
 	if err != nil {
 		_ = gwSrv.Close(bootCtx)
@@ -421,16 +470,17 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 	if err := apiSrv.Start(); err != nil && !apiAllowLAN && apiAddr == defaultHeadlessAPIAddr {
 		// 默认 8731 已被本机桌面端实例占用时，无头核心自动回退随机回环端口避免冲突。
 		apiSrv, err = api.NewServer(api.Config{
-			ListenAddr: "127.0.0.1:0",
-			Store:      st,
-			Vault:      v,
-			DriverMgr:  drvMgr,
-			VFS:        vfsInst,
-			Xfer:       xferEng,
-			Gateway:    gwSrv,
-			Platform:   plat,
-			StaticFS:   distFS,
-			WebConsole: wcCfg,
+			ListenAddr:  "127.0.0.1:0",
+			Store:       st,
+			Vault:       v,
+			DriverMgr:   drvMgr,
+			VFS:         vfsInst,
+			Xfer:        xferEng,
+			Gateway:     gwSrv,
+			Platform:    plat,
+			StaticFS:    distFS,
+			WebConsole:  wcCfg,
+			MCPOverride: cfg.MCPOverride,
 		})
 		if err == nil {
 			err = apiSrv.Start()

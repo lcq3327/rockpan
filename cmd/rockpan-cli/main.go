@@ -32,6 +32,7 @@ import (
 	"github.com/lcq3327/rockpan/core/driver/wopan"
 	"github.com/lcq3327/rockpan/core/driver/yun139"
 	"github.com/lcq3327/rockpan/core/errs"
+	"github.com/lcq3327/rockpan/core/mcp"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
 	"github.com/lcq3327/rockpan/core/version"
@@ -126,6 +127,7 @@ func printUsage() {
   proxy-check     <proxy_url>                       探测账号代理连通性与往返延迟（5s 超时）
   ls              [--limit 20] <account_id> [path]
   link-probe      <account_id> <file_path>          探测直链策略、所需 Header 与裸 302 Range 兼容性
+  mcp             [--url http://127.0.0.1:8732/mcp] [--token-file <path>]   以 MCP stdio 桥接模式连接运行中的 RockPan
 `)
 }
 
@@ -187,10 +189,36 @@ func main() {
 			fmt.Fprintf(os.Stderr, "错误 [%s]: %v\n", errs.Class(err), err)
 			os.Exit(1)
 		}
+	case "mcp":
+		if err := handleMCPCmd(args[1:]); err != nil {
+			fmt.Fprintf(os.Stderr, "MCP stdio 桥接退出: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		printUsage()
 		os.Exit(2)
 	}
+}
+
+func handleMCPCmd(args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	endpoint := fs.String("url", "http://127.0.0.1:8732/mcp", "RockPan MCP Streamable HTTP 端点 URL")
+	authFile := fs.String("token-file", "", "可选：包含 MCP Bearer 密钥的文件路径（默认读取 ROCKPAN_MCP_TOKEN）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	authKey := strings.TrimSpace(os.Getenv("ROCKPAN_MCP_TOKEN"))
+	if authKey == "" && strings.TrimSpace(*authFile) != "" {
+		raw, err := os.ReadFile(strings.TrimSpace(*authFile))
+		if err != nil {
+			return fmt.Errorf("读取密钥文件失败: %w", err)
+		}
+		authKey = strings.TrimSpace(string(raw))
+	}
+	return mcp.RunStdioBridge(context.Background(), mcp.StdioBridgeConfig{
+		EndpointURL: *endpoint,
+		AuthKey:     authKey,
+	})
 }
 
 func handleAccountCmd(ctx context.Context, dataDir, masterPwd string, args []string) error {

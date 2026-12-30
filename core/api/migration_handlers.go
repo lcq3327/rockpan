@@ -304,6 +304,28 @@ func (s *Server) buildMigrationExportPayload(ctx context.Context) (vault.Migrati
 		}
 	}
 
+	// 5b. 域 9：MCP 服务配置与独立 Bearer 密钥（mcp:auth）
+	if mcpEnv, ok := s.loadMCPSettingsEnvelope(ctx); ok {
+		if mcpEnv.AuthCipherB64 != "" && mcpEnv.AuthNonceB64 != "" {
+			plain, oErr := s.unsealMCPAuthBytes(mcpEnv)
+			if oErr != nil {
+				return vault.MigrationPayload{}, fmt.Errorf("解封 MCP 接入密钥失败: %w", oErr)
+			}
+			payload.VaultEntries = append(payload.VaultEntries, vault.MigrationVaultEntry{
+				Domain:   vault.MigrationDomainMCP,
+				KeyID:    vaultMCPCredAAD,
+				ValueB64: base64.StdEncoding.EncodeToString(plain),
+			})
+			vault.WipeBytes(plain)
+		}
+		strippedMCP := mcpEnv
+		strippedMCP.AuthCipherB64 = ""
+		strippedMCP.AuthNonceB64 = ""
+		if rawMCP, mErr := json.Marshal(strippedMCP); mErr == nil {
+			payload.Prefs[prefMCPSettings] = string(rawMCP)
+		}
+	}
+
 	// 6. 域 5：已配对设备凭据列表（pair:<peerID>）
 	peers := s.loadPairedPeers(ctx)
 	if len(peers) > 0 {
@@ -723,6 +745,7 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 	var sealedExt *resealedPair
 	var sealedLAN *resealedPair
 	var sealedProxy *resealedPair
+	var sealedMCP *resealedPair
 	sealedDomainSet := make(map[string]bool)
 
 	for _, entry := range payload.VaultEntries {
@@ -762,6 +785,8 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 				return MigrationImportSummaryDTO{}, http.StatusBadRequest, errors.New("迁移载荷 trash 凭据缺少条目 ID")
 			}
 			aad = vfs.TrashVaultAADPrefix + cleanTrashID
+		case vault.MigrationDomainMCP:
+			aad = vaultMCPCredAAD
 		default:
 			vault.WipeBytes(plain)
 			return MigrationImportSummaryDTO{}, http.StatusBadRequest, fmt.Errorf("未知凭据域: %s", entry.Domain)
@@ -791,6 +816,8 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 			sealedOAuthApps[aad] = resealedPair{Cipher: cBlob, Nonce: nonce}
 		case vault.MigrationDomainTrash:
 			sealedTrash[cleanTrashID] = resealedPair{Cipher: cBlob, Nonce: nonce}
+		case vault.MigrationDomainMCP:
+			sealedMCP = &resealedPair{Cipher: cBlob, Nonce: nonce}
 		}
 	}
 
@@ -1114,6 +1141,21 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 			}
 			finalVal = string(b)
 
+		case k == prefMCPSettings:
+			var mcpEnv mcpSettingsEnvelope
+			if uErr := json.Unmarshal([]byte(rawVal), &mcpEnv); uErr != nil {
+				return MigrationImportSummaryDTO{}, http.StatusBadRequest, uErr
+			}
+			if sealedMCP != nil {
+				mcpEnv.AuthCipherB64 = base64.RawStdEncoding.EncodeToString(sealedMCP.Cipher)
+				mcpEnv.AuthNonceB64 = base64.RawStdEncoding.EncodeToString(sealedMCP.Nonce)
+			}
+			b, err := json.Marshal(mcpEnv)
+			if err != nil {
+				return MigrationImportSummaryDTO{}, http.StatusInternalServerError, err
+			}
+			finalVal = string(b)
+
 		case k == prefMobilePairedPeers:
 			var incoming []PairedPeerRecord
 			if uErr := json.Unmarshal([]byte(rawVal), &incoming); uErr != nil {
@@ -1247,6 +1289,7 @@ func (s *Server) applyMigrationImport(ctx context.Context, payload vault.Migrati
 	if s.cfg.DriverMgr != nil {
 		_ = s.cfg.DriverMgr.RefreshProxyRouting(ctx)
 	}
+	s.applyMCPStateFromStore(ctx)
 
 	domains := make([]string, 0, len(sealedDomainSet))
 	for d := range sealedDomainSet {

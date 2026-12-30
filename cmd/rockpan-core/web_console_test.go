@@ -160,6 +160,7 @@ func TestWebConsoleHeadlessSmokeTestNoRegression(t *testing.T) {
 func TestWebConsoleHeadlessFullStackE2ERateLimitProxyAndReadOnlyShares(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
+	t.Setenv("ROCKPAN_VAULT_KEY_FILE", filepath.Join(dataDir, "vault.key"))
 	t.Setenv("ROCKPAN_MASTER_PASSWORD", "HeadlessMasterPass-2026")
 	t.Setenv("ROCKPAN_ADMIN_PASSWORD", "HeadlessAdminPass-2026")
 

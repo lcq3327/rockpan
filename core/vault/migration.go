@@ -31,7 +31,7 @@ const (
 	maxMigrationBundleBytes = 32 * 1024 * 1024 // 32 MiB 迁移包体上限
 	gcmMinTagBytes          = 16
 
-	// 以下 8 类常量枚举导出与新设备导入重封时覆盖的全部 Vault 凭据域（兼容 V2.1 五域 + V2.2 代理/OAuth 域 + V2.5 加密回收站域）：
+	// 以下 9 类常量枚举导出与新设备导入重封时覆盖的全部 Vault 凭据域（兼容 V2.1 五域 + V2.2 代理/OAuth 域 + V2.5 加密回收站域 + MCP 密钥域）：
 	MigrationDomainAccount     = "account"
 	MigrationDomainCrypt       = "crypt"
 	MigrationDomainExternalRPC = "external_rpc"
@@ -40,6 +40,7 @@ const (
 	MigrationDomainProxy       = "proxy"
 	MigrationDomainOAuthApp    = "oauth_app"
 	MigrationDomainTrash       = "trash"
+	MigrationDomainMCP         = "mcp"
 )
 
 var (
