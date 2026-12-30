@@ -45,6 +45,7 @@ import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.OfflinePin
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Sync
@@ -113,6 +114,7 @@ import io.rockpan.app.ui.components.RockPanEmptyView
 import io.rockpan.app.ui.screens.sync.FolderDiffScreen
 import io.rockpan.app.ui.screens.sync.OneWayBackupScreen
 import io.rockpan.app.ui.screens.sync.TwoWaySyncScreen
+import io.rockpan.app.ui.screens.syncmount.SyncMountScreen
 import io.rockpan.app.ui.screens.tools.AutoRulesScreen
 import io.rockpan.app.ui.screens.tools.DedupeCleanupScreen
 import io.rockpan.app.ui.screens.tools.MigrationBackupScreen
@@ -148,6 +150,8 @@ fun ProfileScreen(
     onCoreVaultLocked: () -> Unit,
     onDrivesMutated: () -> Unit,
     onShowHint: (String) -> Unit,
+    pendingSyncMountUri: String? = null,
+    onConsumePendingSyncMountUri: () -> Unit = {},
     isWideLayout: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -237,6 +241,21 @@ fun ProfileScreen(
                     viewModel = viewModel,
                     onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
                     onShowHint = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
+                ProfileSubPage.SYNC_MOUNT -> SyncMountScreen(
+                    apiClient = apiClient,
+                    initialUri = pendingSyncMountUri,
+                    onConsumeInitialUri = onConsumePendingSyncMountUri,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onVaultLocked = onCoreVaultLocked,
+                    onDrivesSynced = {
+                        viewModel.refreshOverview()
+                        onDrivesMutated()
+                    },
+                    onFeedback = onShowHint,
                     showBackButton = false,
                     modifier = Modifier.weight(1f)
                 )
@@ -429,6 +448,20 @@ fun ProfileScreen(
                 viewModel = viewModel,
                 onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
                 onShowHint = onShowHint,
+                modifier = modifier
+            )
+
+            ProfileSubPage.SYNC_MOUNT -> SyncMountScreen(
+                apiClient = apiClient,
+                initialUri = pendingSyncMountUri,
+                onConsumeInitialUri = onConsumePendingSyncMountUri,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onVaultLocked = onCoreVaultLocked,
+                onDrivesSynced = {
+                    viewModel.refreshOverview()
+                    onDrivesMutated()
+                },
+                onFeedback = onShowHint,
                 modifier = modifier
             )
 
@@ -749,6 +782,14 @@ private fun ProfileMainContent(
                         leadingContent = { Icon(Icons.Outlined.DeleteOutline, contentDescription = null) },
                         trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
                         modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.TRASH_CENTER) }
+                    )
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text("扫码同步网盘") },
+                        supportingContent = { Text("扫描电脑端同步二维码自动挂载网盘（离线 PIN 直传 / 局域网备选）") },
+                        leadingContent = { Icon(Icons.Outlined.QrCodeScanner, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.SYNC_MOUNT) }
                     )
                     HorizontalDivider()
                     ListItem(

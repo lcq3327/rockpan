@@ -129,6 +129,11 @@ import io.rockpan.app.data.model.ShareParseResponseDto
 import io.rockpan.app.data.model.ShareSaveRequest
 import io.rockpan.app.data.model.ShareSaveResponseDto
 import io.rockpan.app.data.model.ShareSettingsResponseDto
+import io.rockpan.app.data.model.SyncMountApplyRequest
+import io.rockpan.app.data.model.SyncMountApplyResponseDto
+import io.rockpan.app.data.model.SyncMountDecodeImageResponseDto
+import io.rockpan.app.data.model.SyncMountPreviewRequest
+import io.rockpan.app.data.model.SyncMountPreviewResponseDto
 import io.rockpan.app.data.model.SyncOfflineCacheRequest
 import io.rockpan.app.data.model.SyncOfflineCacheResponseDto
 import io.rockpan.app.data.model.TempShareMountDto
@@ -1731,6 +1736,50 @@ class RockPanApiClient(
     suspend fun recordRecent(req: QuickAccessUpsertRequestDto) {
         postJson("/api/quick-access/recents", json.encodeToString(req))
     }
+
+    suspend fun previewSyncMount(req: SyncMountPreviewRequest): SyncMountPreviewResponseDto =
+        withContext(Dispatchers.IO) {
+            val raw = postJson("/api/sync-mount/preview", json.encodeToString(req))
+            json.decodeFromString(raw)
+        }
+
+    suspend fun applySyncMount(req: SyncMountApplyRequest): SyncMountApplyResponseDto =
+        withContext(Dispatchers.IO) {
+            val payload = kotlinx.serialization.json.buildJsonObject {
+                put("staging_id", kotlinx.serialization.json.JsonPrimitive(req.stagingId))
+                put("selected_account_ids", kotlinx.serialization.json.buildJsonArray {
+                    req.selectedAccountIds.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                })
+                put("conflict_policy", kotlinx.serialization.json.JsonPrimitive(req.conflictPolicy))
+                put("auto_mount", kotlinx.serialization.json.JsonPrimitive(req.autoMount))
+            }.toString()
+            val raw = postJson("/api/sync-mount/apply", payload)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun decodeSyncMountQrImage(imageBytes: ByteArray, fileName: String = "qr.png"): SyncMountDecodeImageResponseDto =
+        withContext(Dispatchers.IO) {
+            val url = resolveUrl("/api/sync-mount/decode-image")
+            val multipart = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart(
+                    "file",
+                    fileName,
+                    imageBytes.toRequestBody("image/*".toMediaType())
+                )
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .post(multipart)
+                .build()
+            metadataHttpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw parseApiFailure(resp.code, raw)
+                }
+                json.decodeFromString(raw)
+            }
+        }
 
     suspend fun getJson(path: String): String = executeJson("GET", path, null)
 

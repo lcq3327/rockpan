@@ -196,6 +196,7 @@ class ProfileViewModel(
             ProfileSubPage.AUTO_RULES,
             ProfileSubPage.UNION_POOLS,
             ProfileSubPage.MIGRATION_BACKUP,
+            ProfileSubPage.SYNC_MOUNT,
             ProfileSubPage.NONE -> Unit
         }
     }

@@ -20,7 +20,8 @@ enum class ProfileSubPage {
     DEDUPE_CLEANUP,
     AUTO_RULES,
     UNION_POOLS,
-    MIGRATION_BACKUP
+    MIGRATION_BACKUP,
+    SYNC_MOUNT
 }
 
 data class PairUriPreview(

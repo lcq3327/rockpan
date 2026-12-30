@@ -1965,3 +1965,70 @@ data class UnionPoolUpsertRequest(
 data class UnionPoolToggleRequest(
     val enabled: Boolean
 )
+
+@Serializable
+data class SyncMountPreviewRequest(
+    @SerialName("qr_uri") val qrUri: String? = null,
+    val frames: List<String>? = null,
+    val pin: String? = null
+)
+
+@Serializable
+data class SyncMountDrivePreviewDto(
+    @SerialName("account_id") val accountId: String = "",
+    val driver: String = "",
+    val label: String = "",
+    @SerialName("volume_name") val volumeName: String = "",
+    @SerialName("vfs_path") val vfsPath: String = "",
+    val profile: String = "",
+    @SerialName("read_only") val readOnly: Boolean = false,
+    @SerialName("auto_mount") val autoMount: Boolean = true,
+    @SerialName("has_crypt") val hasCrypt: Boolean = false,
+    val conflict: String = "none",
+    @SerialName("existing_label") val existingLabel: String = ""
+)
+
+@Serializable
+data class SyncMountPreviewResponseDto(
+    @SerialName("needs_pin") val needsPin: Boolean = false,
+    @SerialName("staging_id") val stagingId: String = "",
+    @SerialName("ticket_id") val ticketId: String = "",
+    val mode: String = "offline",
+    @SerialName("source_device") val sourceDevice: String = "",
+    @SerialName("expires_at") val expiresAt: Long = 0L,
+    @SerialName("drive_count") val driveCount: Int = 0,
+    val drives: List<SyncMountDrivePreviewDto> = emptyList()
+)
+
+@Serializable
+data class SyncMountApplyRequest(
+    @SerialName("staging_id") val stagingId: String,
+    @SerialName("selected_account_ids") val selectedAccountIds: List<String> = emptyList(),
+    @SerialName("conflict_policy") val conflictPolicy: String = "skip",
+    @SerialName("auto_mount") val autoMount: Boolean = true
+)
+
+@Serializable
+data class SyncMountApplyDriveResultDto(
+    @SerialName("account_id") val accountId: String = "",
+    val label: String = "",
+    @SerialName("vfs_path") val vfsPath: String = "",
+    val status: String = "",
+    @SerialName("mount_error") val mountError: String = "",
+    val message: String = ""
+)
+
+@Serializable
+data class SyncMountApplyResponseDto(
+    val ok: Boolean = false,
+    @SerialName("synced_count") val syncedCount: Int = 0,
+    @SerialName("mounted_count") val mountedCount: Int = 0,
+    @SerialName("skipped_count") val skippedCount: Int = 0,
+    @SerialName("failed_mount_count") val failedMountCount: Int = 0,
+    val results: List<SyncMountApplyDriveResultDto> = emptyList()
+)
+
+@Serializable
+data class SyncMountDecodeImageResponseDto(
+    @SerialName("raw_text") val rawText: String = ""
+)

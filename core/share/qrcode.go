@@ -31,35 +31,33 @@ type DecodedShareQR struct {
 	Detected DetectedShare `json:"detected"`
 }
 
-// DecodeShareQR 在本机纯内存中安全解码 PNG / JPEG / GIF 二维码截图并提取网盘分享链接与提取码。
-// 严守设计方案 §21.8 零遥测红线：全流程零外部网络请求，图片与解码结果绝不离开本机内存。
-func DecodeShareQR(r io.Reader, explicitPasscode string) (DecodedShareQR, error) {
+// DecodeQRText 在本机纯内存中安全解码 PNG / JPEG / GIF 二维码图像并返回原始文本与尺寸元数据。
+func DecodeQRText(r io.Reader) (qrText, format string, width, height int, err error) {
 	if r == nil {
-		return DecodedShareQR{}, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "empty_image", "未提供二维码图片数据", nil)
+		return "", "", 0, 0, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "empty_image", "未提供二维码图片数据", nil)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(r, MaxQRImageBytes+1))
 	if err != nil {
-		return DecodedShareQR{}, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "read_failed", "读取二维码图片流失败", err)
+		return "", "", 0, 0, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "read_failed", "读取二维码图片流失败", err)
 	}
 	if len(raw) == 0 {
-		return DecodedShareQR{}, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "empty_image", "二维码图片内容为空", nil)
+		return "", "", 0, 0, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "empty_image", "二维码图片内容为空", nil)
 	}
 	if int64(len(raw)) > MaxQRImageBytes {
-		return DecodedShareQR{}, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "image_too_large", "二维码图片大小超过 10 MiB 安全上限", nil)
+		return "", "", 0, 0, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "image_too_large", "二维码图片大小超过 10 MiB 安全上限", nil)
 	}
 
-	// 前置仅解析头部宽高与格式，避免恶意解压炸弹在 image.Decode 阶段分配海量像素缓冲区。
-	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	cfg, fmtName, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
-		return DecodedShareQR{}, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "invalid_image", "不支持的图片格式或图片已损坏（仅支持 PNG / JPEG / GIF）", err)
+		return "", "", 0, 0, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "invalid_image", "不支持的图片格式或图片已损坏（仅支持 PNG / JPEG / GIF）", err)
 	}
-	formatLower := strings.ToLower(strings.TrimSpace(format))
+	formatLower := strings.ToLower(strings.TrimSpace(fmtName))
 	if formatLower != "png" && formatLower != "jpeg" && formatLower != "gif" {
-		return DecodedShareQR{}, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "unsupported_format", fmt.Sprintf("不支持的图片编码格式 %s（仅支持 PNG / JPEG / GIF）", format), nil)
+		return "", "", 0, 0, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "unsupported_format", fmt.Sprintf("不支持的图片编码格式 %s（仅支持 PNG / JPEG / GIF）", fmtName), nil)
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > MaxQRImageDimension || cfg.Height > MaxQRImageDimension {
-		return DecodedShareQR{}, errs.WrapWithDetail(
+		return "", "", 0, 0, errs.WrapWithDetail(
 			errs.ErrNotSupported,
 			"share",
 			"decode_qr",
@@ -71,19 +69,29 @@ func DecodeShareQR(r io.Reader, explicitPasscode string) (DecodedShareQR, error)
 
 	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
-		return DecodedShareQR{}, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "decode_pixels_failed", "解码图片像素失败", err)
+		return "", "", 0, 0, errs.WrapWithDetail(errs.ErrNotSupported, "share", "decode_qr", "decode_pixels_failed", "解码图片像素失败", err)
 	}
 
-	qrText, err := extractQRTextFromImage(img)
+	text, err := extractQRTextFromImage(img)
 	if err != nil {
-		return DecodedShareQR{}, errs.WrapWithDetail(errs.ErrNotFound, "share", "decode_qr", "qr_not_found", "未在图片中识别到有效的二维码", err)
+		return "", "", 0, 0, errs.WrapWithDetail(errs.ErrNotFound, "share", "decode_qr", "qr_not_found", "未在图片中识别到有效的二维码", err)
+	}
+	return text, formatLower, cfg.Width, cfg.Height, nil
+}
+
+// DecodeShareQR 在本机纯内存中安全解码 PNG / JPEG / GIF 二维码截图并提取网盘分享链接与提取码。
+// 严守设计方案 §21.8 零遥测红线：全流程零外部网络请求，图片与解码结果绝不离开本机内存。
+func DecodeShareQR(r io.Reader, explicitPasscode string) (DecodedShareQR, error) {
+	qrText, formatLower, width, height, err := DecodeQRText(r)
+	if err != nil {
+		return DecodedShareQR{}, err
 	}
 
 	out := DecodedShareQR{
 		RawText: qrText,
 		Format:  formatLower,
-		Width:   cfg.Width,
-		Height:  cfg.Height,
+		Width:   width,
+		Height:  height,
 	}
 	det, err := DetectShareLink(qrText, explicitPasscode)
 	if err != nil {

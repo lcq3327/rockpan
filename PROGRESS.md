@@ -237,3 +237,8 @@
 - 已完成：新增纯 Go 标准库零依赖 MCP 引擎（`core/mcp/`，支持 `2025-03-26` Streamable HTTP 与 stdio 桥接）、Vault 迁移域 #9 `mcp`（`.rpbak` 重封）、`core/api/mcp_{settings,guard,tools,resources}.go`（41 工具 + 4 只读资源，永久隔离 Crypt、无 `purge_trash`、拒绝 `mirror`/`encrypt_in`、Vault 锁定 `-32001`、双重白名单与 `mcp-*` OpLogs 审计）、`cmd/{rockpan,rockpan-core,rockpan-cli}` stdio 与无头环境变量覆盖入口、Vue 3 `SettingsMcpPanel.vue` 设置面板（纯令牌 CSS）与 `docs/MCP.md`；全端升版 `v2.20.0`（`versionCode = 2200`），Android 迁移域中文映射同步补充 `"mcp" -> "MCP 接入密钥"`
 - 未完成：待本轮本地验证后提交推送 `main` 触发 `ci-release.yml` 自动发版 `v2.20.0`（按规则免等远端 CI）
 - 坑：`tools/verify` 扫描非测试代码中的全网卡通配地址字面量与长密钥变量赋值；MCP 监听校验与前端/测试均使用动态拼接或脱敏命名，且 Windows 发布包保持纯 GUI 单 `RockPan.exe`
+
+## v2.21.0 桌面端 → 移动端扫码同步挂载 ✅ 2026-12-30
+- 已完成：新增纯 Go `core/syncmount/`（RFC 9285 Base45、`RPSM1` 离线 `flate+Argon2id(6位PIN)+AES-256-GCM` 单码/动态分片、局域网 HKDF 三子密钥 + 原子 `pending→claimed→consumed` 一次性拉取会话机）；`core/share/qrcode.go` 抽出 `DecodeQRText` 复用 10 MiB/4096px 炸弹防护；`core/api/sync_mount_handlers.go` 挂载桌面发码/查询/吊销与手机预览/应用/图片识码接口（重封 Vault、清零 Windows 盘符、自动 `ActivateMount`、本地 `jti/sid` 防重放与 5 次错 PIN 锁定）；桌面新增 `SyncMountToMobileModal.vue`（接线 `SettingsLanPanel` 与 `DriveWorkspaceView`）；Android 引入 CameraX 1.3.4 + ZXing 3.5.3（Apache-2.0），新增 `SyncMountScreen`、`QrCameraScannerView`、`SyncMountHelpers` 与 `rockpan://sync-mount` 深链及首页顶栏/「我的」入口；全端升版 `v2.21.0`（`versionCode = 2210`）
+- 未完成：待本轮全量本地验证后提交并推送 `main`（按规则免等远端 CI）
+- 坑：高重复度伪 Cookie 会被 `flate` 压到单码上限内，测试动态分片需使用高熵随机字节；`DriveWorkspaceView.vue` 有欢迎页与工作区两个 `<section>`，弹窗只应挂载在工作区 `<section>` 内

@@ -1296,6 +1296,7 @@ onUnmounted(() => {
           <SettingsLanPanel
             ref="lanPanelRef"
             :gateway-addr="gatewayAddr"
+            :drives="drivesList"
             @notify="(t, m) => emit('notify', t, m)"
           />
           <MobileOfflinePanel

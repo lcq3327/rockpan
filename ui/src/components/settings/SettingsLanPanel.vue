@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { Copy, Link2, QrCode, RefreshCw, Save, ShieldAlert, Trash2, Wifi } from 'lucide-vue-next'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
+import { Copy, Link2, QrCode, RefreshCw, Save, ShieldAlert, Smartphone, Trash2, Wifi } from 'lucide-vue-next'
 import {
   api,
+  type DriveEntityDTO,
   type LANGatewayStatus,
   type PairedPeerItem,
   type PairQRCreateResponse
@@ -12,9 +13,19 @@ import RpRow from '../RpRow.vue'
 import RpSheet from '../RpSheet.vue'
 import RpSwitch from '../RpSwitch.vue'
 
-defineProps<{
-  gatewayAddr: string
-}>()
+const SyncMountToMobileModal = defineAsyncComponent(() => import('../SyncMountToMobileModal.vue'))
+
+const props = withDefaults(
+  defineProps<{
+    gatewayAddr: string
+    drives?: DriveEntityDTO[]
+  }>(),
+  {
+    drives: () => []
+  }
+)
+
+const showSyncMountModal = ref(false)
 
 const emit = defineEmits<{
   notify: [tone: 'info' | 'success' | 'warn' | 'error', msg: string]
@@ -190,6 +201,26 @@ onMounted(() => {
     title="跨端协同：局域网 WebDAV 与设备扫码配对"
     footer="局域网共享仅允许绑定 RFC1918 私网或 Tailscale (100.64/10) IP，须配合 ≥12 位强共享口令。"
   >
+    <RpRow
+      title="同步网盘到手机（扫码直传）"
+      subtitle="将当前已挂载网盘加密生成二维码，手机扫码后脱离电脑独立挂载（默认免局域网 + 6 位数字 PIN）"
+      status-dot="ok"
+    >
+      <template #icon>
+        <Smartphone :size="18" :stroke-width="1.6" />
+      </template>
+      <template #trailing>
+        <button
+          type="button"
+          class="rp-btn rp-btn--primary rp-btn--sm"
+          @click="showSyncMountModal = true"
+        >
+          <QrCode :size="15" :stroke-width="1.6" />
+          <span>生成同步二维码</span>
+        </button>
+      </template>
+    </RpRow>
+
     <RpRow
       title="可信局域网 WebDAV 共享"
       :subtitle="
@@ -403,6 +434,14 @@ onMounted(() => {
       </button>
     </div>
   </RpSheet>
+
+  <SyncMountToMobileModal
+    v-if="showSyncMountModal"
+    :open="showSyncMountModal"
+    :drives="props.drives"
+    @close="showSyncMountModal = false"
+    @notify="(t, m) => emit('notify', t, m)"
+  />
 </template>
 
 <style scoped>

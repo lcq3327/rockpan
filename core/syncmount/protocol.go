@@ -1,0 +1,889 @@
+package syncmount
+
+import (
+	"bytes"
+	"compress/flate"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	// Magic 标识 RPSM1 二进制加密信封固定 5 字节魔数。
+	Magic = "RPSM1"
+	// FormatVersion 为当前同步协议版本号。
+	FormatVersion = 1
+	// URISchemeHost 为单码/局域网深链前缀。
+	URISchemeHost = "rockpan://sync-mount"
+
+	// DefaultTTLSec 为默认票据有效期（3 分钟）。
+	DefaultTTLSec = 180
+	// MinTTLSec 为允许配置的最小有效期（1 分钟）。
+	MinTTLSec = 60
+	// MaxTTLSec 为允许配置的最大有效期（5 分钟）。
+	MaxTTLSec = 300
+	// ClockSkewToleranceSec 为设备间时钟偏移容差（±60 秒）。
+	ClockSkewToleranceSec = 60
+
+	// SingleQRRawLimit 为单张静态二维码承载的原始密文上限字节数。
+	SingleQRRawLimit = 950
+	// MultiChunkRawSize 为动态分片模式下单片原始密文字节数（Base45 编码后约 975 字符，高容错易扫）。
+	MultiChunkRawSize = 650
+	// MaxBundleBytes 为解压后同步载荷大小安全上限（4 MiB，防压缩炸弹）。
+	MaxBundleBytes = 4 * 1024 * 1024
+	// MaxAuthFailures 为单会话连续签名/PIN 校验失败吊销阈值。
+	MaxAuthFailures = 5
+	// ClaimGraceWindow 为同一客户端网络抖动重拉宽限窗。
+	ClaimGraceWindow = 30 * time.Second
+
+	gcmNonceBytes = 12
+	gcmTagBytes   = 16
+	saltBytes     = 16
+	keyBytes      = 32
+
+	hkdfInfoQRSig  = "rockpan-sm-qr-sig"
+	hkdfInfoHTTP   = "rockpan-sm-http-auth"
+	hkdfInfoAEAD   = "rockpan-sm-aead-enc"
+	defaultKDFTime = uint32(2)
+	defaultKDFMem  = uint32(32 * 1024)
+	defaultKDFThr  = uint8(2)
+)
+
+// KDFParams 定义离线 PIN 派生的 Argon2id 参数。
+type KDFParams struct {
+	Time    uint32 `json:"t"`
+	Memory  uint32 `json:"m"`
+	Threads uint8  `json:"p"`
+}
+
+// DefaultOfflineKDF 返回兼顾手机端解锁速度与抗爆破强度的 Argon2id 参数。
+func DefaultOfflineKDF() KDFParams {
+	return KDFParams{
+		Time:    defaultKDFTime,
+		Memory:  defaultKDFMem,
+		Threads: defaultKDFThr,
+	}
+}
+
+func isValidKDF(p KDFParams) bool {
+	return p.Time >= 1 && p.Time <= 12 &&
+		p.Memory >= 1024 && p.Memory <= 256*1024 &&
+		p.Threads >= 1 && p.Threads <= 16
+}
+
+// SyncErrorCode 为前后端统一识别的错误码常量。
+const (
+	CodeInvalidQRFormat   = "invalid_qr_format"
+	CodeSignatureMismatch = "signature_mismatch"
+	CodeTicketExpired     = "ticket_expired"
+	CodeTicketAlreadyUsed = "ticket_already_used"
+	CodeInvalidPIN        = "invalid_pin"
+	CodeClockSkew         = "clock_skew"
+	CodeVaultLocked       = "vault_locked"
+	CodeLANUnreachable    = "lan_unreachable"
+	CodePayloadTooLarge   = "payload_too_large"
+	CodeRateLimited       = "rate_limited"
+)
+
+// SyncError 携带结构化错误码与中文用户提示。
+type SyncError struct {
+	Code    string
+	Message string
+	Err     error
+}
+
+func (e *SyncError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	return e.Code
+}
+
+func (e *SyncError) Unwrap() error { return e.Err }
+
+func newSyncErr(code, msg string, err error) *SyncError {
+	return &SyncError{Code: code, Message: msg, Err: err}
+}
+
+// DriveCryptSyncPayload 描述单盘透明加密配置（仅在 AEAD 密文内部传递）。
+type DriveCryptSyncPayload struct {
+	Enabled            bool   `json:"enabled"`
+	EncryptNames       bool   `json:"encrypt_names"`
+	ScopePrefix        string `json:"scope_prefix,omitempty"`
+	SaltB64            string `json:"salt_b64,omitempty"`
+	PassphrasePlainB64 string `json:"passphrase_plain_b64,omitempty"`
+}
+
+// DriveSyncItem 描述单个同步网盘的完整元数据与加密内凭证载荷。
+type DriveSyncItem struct {
+	AccountID          string                 `json:"account_id"`
+	Driver             string                 `json:"driver"`
+	PrimaryDriver      string                 `json:"primary_driver,omitempty"`
+	BackupDriver       string                 `json:"backup_driver,omitempty"`
+	Label              string                 `json:"label"`
+	VolumeName         string                 `json:"volume_name,omitempty"`
+	VFSPath            string                 `json:"vfs_path"`
+	RootID             string                 `json:"root_id,omitempty"`
+	Profile            string                 `json:"profile,omitempty"`
+	ReadOnly           bool                   `json:"read_only,omitempty"`
+	AutoMount          bool                   `json:"auto_mount,omitempty"`
+	LinkMode           string                 `json:"link_mode,omitempty"`
+	Proxy              string                 `json:"proxy,omitempty"`
+	UseOnlineAPI       bool                   `json:"use_online_api,omitempty"`
+	ExtraJSON          string                 `json:"extra_json,omitempty"`
+	CredentialPlainB64 string                 `json:"credential_plain_b64"`
+	Crypt              *DriveCryptSyncPayload `json:"crypt,omitempty"`
+}
+
+// SyncMountBundle 为端到端密文内部携带的网盘同步包。
+type SyncMountBundle struct {
+	SchemaVersion int             `json:"schema_version"`
+	SessionID     string          `json:"session_id"`
+	ExportedAt    int64           `json:"exported_at"`
+	SourceDevice  string          `json:"source_device,omitempty"`
+	Drives        []DriveSyncItem `json:"drives"`
+}
+
+// OfflineEnvelopeHeader 为 RPSM1 离线信封明文头（整体作为 AES-256-GCM AAD 防篡改绑定）。
+type OfflineEnvelopeHeader struct {
+	V         int       `json:"v"`
+	Mode      string    `json:"m"` // "off"
+	JTI       string    `json:"jti"`
+	Exp       int64     `json:"exp"`
+	KDF       string    `json:"kdf"`
+	KDFParams KDFParams `json:"kp"`
+	SaltB64   string    `json:"salt"`
+	NonceB64  string    `json:"nonce"`
+	Cnt       int       `json:"cnt"`
+}
+
+// LANTicket 描述局域网备选模式二维码承载的轻量签名票据。
+type LANTicket struct {
+	V         int      `json:"v"`
+	SID       string   `json:"sid"`
+	Endpoints []string `json:"ep"`
+	Key       []byte   `json:"-"`
+	Exp       int64    `json:"exp"`
+	Cnt       int      `json:"cnt"`
+	DeviceFP  string   `json:"dfp"`
+	Sig       []byte   `json:"-"`
+}
+
+// ChunkFrame 表示动态分片二维码的单帧解析结果。
+type ChunkFrame struct {
+	Index    int
+	Total    int
+	JTIShort string
+	Data     []byte
+}
+
+// LANSubkeys 保存由临时主密钥通过 HKDF-SHA256 派生的三把正交子密钥。
+type LANSubkeys struct {
+	Sig  []byte
+	Auth []byte
+	Enc  []byte
+}
+
+// Wipe 清零三把子密钥内存。
+func (s *LANSubkeys) Wipe() {
+	if s == nil {
+		return
+	}
+	wipe(s.Sig)
+	wipe(s.Auth)
+	wipe(s.Enc)
+}
+
+func wipe(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func randBytes(n int) ([]byte, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// GeneratePIN6 使用密码学安全随机数生成固定 6 位数字临时同步口令。
+func GeneratePIN6() (string, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%06d", n.Int64()), nil
+}
+
+// ValidatePIN6 校验用户输入的离线同步口令是否为 6 位数字。
+func ValidatePIN6(pin string) error {
+	trimmed := strings.TrimSpace(pin)
+	if len(trimmed) != 6 {
+		return newSyncErr(CodeInvalidPIN, "请输入桌面端显示的 6 位数字同步口令", nil)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return newSyncErr(CodeInvalidPIN, "同步口令必须为 6 位纯数字", nil)
+		}
+	}
+	return nil
+}
+
+// GenerateRandomID 生成 Base64URL 编码的 16 字节随机唯一标识。
+func GenerateRandomID() (string, error) {
+	b, err := randBytes(16)
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// DeriveDeviceFingerprint 计算设备标签的稳定 16 字符十六进制摘要（绑定 AAD）。
+func DeriveDeviceFingerprint(label string) string {
+	sum := sha256.Sum256([]byte("rockpan-sync-mount-fp:" + strings.TrimSpace(label)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// DeriveLANSubkeys 使用 HKDF-SHA256 从 256-bit 主密钥派生三把正交子密钥。
+func DeriveLANSubkeys(masterKey []byte) (LANSubkeys, error) {
+	if len(masterKey) != keyBytes {
+		return LANSubkeys{}, errors.New("syncmount: 主密钥长度必须为 32 字节")
+	}
+	kSig, err := hkdf.Key(sha256.New, masterKey, nil, hkdfInfoQRSig, keyBytes)
+	if err != nil {
+		return LANSubkeys{}, err
+	}
+	kAuth, err := hkdf.Key(sha256.New, masterKey, nil, hkdfInfoHTTP, keyBytes)
+	if err != nil {
+		wipe(kSig)
+		return LANSubkeys{}, err
+	}
+	kEnc, err := hkdf.Key(sha256.New, masterKey, nil, hkdfInfoAEAD, keyBytes)
+	if err != nil {
+		wipe(kSig)
+		wipe(kAuth)
+		return LANSubkeys{}, err
+	}
+	return LANSubkeys{Sig: kSig, Auth: kAuth, Enc: kEnc}, nil
+}
+
+func compressFlate(plain []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	zw, err := flate.NewWriter(&buf, flate.BestCompression)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := zw.Write(plain); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func decompressFlate(compressed []byte, maxBytes int64) ([]byte, error) {
+	zr := flate.NewReader(bytes.NewReader(compressed))
+	defer func() { _ = zr.Close() }()
+	out, err := io.ReadAll(io.LimitReader(zr, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(out)) > maxBytes {
+		wipe(out)
+		return nil, newSyncErr(CodePayloadTooLarge, "同步数据包解压后超出安全上限", nil)
+	}
+	return out, nil
+}
+
+func newGCM(key []byte) (cipher.AEAD, error) {
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(blk)
+}
+
+func packEnvelope(hdrBytes, ciphertext []byte) ([]byte, error) {
+	if len(hdrBytes) < 2 || len(hdrBytes) > 65535 {
+		return nil, newSyncErr(CodeInvalidQRFormat, "同步信封头长度非法", nil)
+	}
+	out := make([]byte, 0, len(Magic)+2+len(hdrBytes)+len(ciphertext))
+	out = append(out, Magic...)
+	var lb [2]byte
+	binary.BigEndian.PutUint16(lb[:], uint16(len(hdrBytes)))
+	out = append(out, lb[:]...)
+	out = append(out, hdrBytes...)
+	out = append(out, ciphertext...)
+	return out, nil
+}
+
+func unpackEnvelope(raw []byte) (hdrBytes, ciphertext []byte, err error) {
+	minLen := len(Magic) + 2 + 2 + gcmTagBytes
+	if len(raw) < minLen || len(raw) > MaxBundleBytes {
+		return nil, nil, newSyncErr(CodeInvalidQRFormat, "未识别为有效的 RockPan 同步数据包", nil)
+	}
+	if !bytes.Equal(raw[:len(Magic)], []byte(Magic)) {
+		return nil, nil, newSyncErr(CodeInvalidQRFormat, "同步数据包协议头不匹配", nil)
+	}
+	hdrLen := int(binary.BigEndian.Uint16(raw[len(Magic) : len(Magic)+2]))
+	start := len(Magic) + 2 + hdrLen
+	if hdrLen < 2 || start+gcmTagBytes > len(raw) {
+		return nil, nil, newSyncErr(CodeInvalidQRFormat, "同步数据包头长度损坏", nil)
+	}
+	return raw[len(Magic)+2 : start], raw[start:], nil
+}
+
+func checkExpiry(expUnix, nowUnix int64) error {
+	if expUnix <= 0 {
+		return newSyncErr(CodeInvalidQRFormat, "同步票据缺少有效期字段", nil)
+	}
+	if nowUnix > expUnix+ClockSkewToleranceSec {
+		return newSyncErr(CodeTicketExpired, "该同步二维码已过期，请在桌面端重新生成后重试", nil)
+	}
+	return nil
+}
+
+// SealOfflineEnvelope 将网盘同步包以 flate 压缩 + Argon2id(6位PIN) + AES-256-GCM 封装为 RPSM1 二进制流。
+func SealOfflineEnvelope(bundle SyncMountBundle, pin string, expUnix int64, kdf KDFParams, argonDeriveFn func(pwd, salt []byte, p KDFParams) []byte) ([]byte, OfflineEnvelopeHeader, error) {
+	if err := ValidatePIN6(pin); err != nil {
+		return nil, OfflineEnvelopeHeader{}, err
+	}
+	if len(bundle.Drives) == 0 {
+		return nil, OfflineEnvelopeHeader{}, errors.New("syncmount: 至少选择一个待同步网盘")
+	}
+	if kdf.Time == 0 || kdf.Memory == 0 || kdf.Threads == 0 {
+		kdf = DefaultOfflineKDF()
+	}
+	if !isValidKDF(kdf) {
+		return nil, OfflineEnvelopeHeader{}, errors.New("syncmount: 非法 Argon2id 参数")
+	}
+	jti := strings.TrimSpace(bundle.SessionID)
+	if jti == "" {
+		var err error
+		jti, err = GenerateRandomID()
+		if err != nil {
+			return nil, OfflineEnvelopeHeader{}, err
+		}
+		bundle.SessionID = jti
+	}
+	bundle.SchemaVersion = FormatVersion
+	plainJSON, err := json.Marshal(bundle)
+	if err != nil {
+		return nil, OfflineEnvelopeHeader{}, err
+	}
+	defer wipe(plainJSON)
+
+	if int64(len(plainJSON)) > MaxBundleBytes {
+		return nil, OfflineEnvelopeHeader{}, newSyncErr(CodePayloadTooLarge, "同步数据包超过 4 MiB 上限", nil)
+	}
+	compressed, err := compressFlate(plainJSON)
+	if err != nil {
+		return nil, OfflineEnvelopeHeader{}, err
+	}
+	defer wipe(compressed)
+
+	salt, err := randBytes(saltBytes)
+	if err != nil {
+		return nil, OfflineEnvelopeHeader{}, err
+	}
+	nonce, err := randBytes(gcmNonceBytes)
+	if err != nil {
+		return nil, OfflineEnvelopeHeader{}, err
+	}
+	hdr := OfflineEnvelopeHeader{
+		V:         FormatVersion,
+		Mode:      "off",
+		JTI:       jti,
+		Exp:       expUnix,
+		KDF:       "argon2id",
+		KDFParams: kdf,
+		SaltB64:   base64.RawURLEncoding.EncodeToString(salt),
+		NonceB64:  base64.RawURLEncoding.EncodeToString(nonce),
+		Cnt:       len(bundle.Drives),
+	}
+	hdrBytes, err := json.Marshal(hdr)
+	if err != nil {
+		return nil, OfflineEnvelopeHeader{}, err
+	}
+	pinBytes := []byte(strings.TrimSpace(pin))
+	defer wipe(pinBytes)
+
+	key := argonDeriveFn(pinBytes, salt, kdf)
+	defer wipe(key)
+	gcm, err := newGCM(key)
+	if err != nil {
+		return nil, OfflineEnvelopeHeader{}, err
+	}
+	ct := gcm.Seal(nil, nonce, compressed, hdrBytes)
+	raw, err := packEnvelope(hdrBytes, ct)
+	if err != nil {
+		return nil, OfflineEnvelopeHeader{}, err
+	}
+	return raw, hdr, nil
+}
+
+// ParseOfflineEnvelopeHeader 在要求用户输入 PIN 前预解析并校验信封格式与有效期。
+func ParseOfflineEnvelopeHeader(raw []byte, now time.Time) (OfflineEnvelopeHeader, error) {
+	hdrBytes, _, err := unpackEnvelope(raw)
+	if err != nil {
+		return OfflineEnvelopeHeader{}, err
+	}
+	var hdr OfflineEnvelopeHeader
+	if json.Unmarshal(hdrBytes, &hdr) != nil {
+		return OfflineEnvelopeHeader{}, newSyncErr(CodeInvalidQRFormat, "同步信封头 JSON 解析失败", nil)
+	}
+	if hdr.V != FormatVersion || hdr.Mode != "off" || hdr.KDF != "argon2id" || !isValidKDF(hdr.KDFParams) || strings.TrimSpace(hdr.JTI) == "" {
+		return OfflineEnvelopeHeader{}, newSyncErr(CodeInvalidQRFormat, "不支持的离线同步信封版本或参数", nil)
+	}
+	if err := checkExpiry(hdr.Exp, now.Unix()); err != nil {
+		return hdr, err
+	}
+	return hdr, nil
+}
+
+// OpenOfflineEnvelope 校验有效期并用 6 位数字 PIN 解密 RPSM1 离线信封。
+func OpenOfflineEnvelope(raw []byte, pin string, now time.Time, argonDeriveFn func(pwd, salt []byte, p KDFParams) []byte) (SyncMountBundle, OfflineEnvelopeHeader, error) {
+	if err := ValidatePIN6(pin); err != nil {
+		return SyncMountBundle{}, OfflineEnvelopeHeader{}, err
+	}
+	hdrBytes, ct, err := unpackEnvelope(raw)
+	if err != nil {
+		return SyncMountBundle{}, OfflineEnvelopeHeader{}, err
+	}
+	var hdr OfflineEnvelopeHeader
+	if json.Unmarshal(hdrBytes, &hdr) != nil {
+		return SyncMountBundle{}, OfflineEnvelopeHeader{}, newSyncErr(CodeInvalidQRFormat, "同步信封头 JSON 解析失败", nil)
+	}
+	if hdr.V != FormatVersion || hdr.Mode != "off" || hdr.KDF != "argon2id" || !isValidKDF(hdr.KDFParams) || strings.TrimSpace(hdr.JTI) == "" {
+		return SyncMountBundle{}, OfflineEnvelopeHeader{}, newSyncErr(CodeInvalidQRFormat, "不支持的离线同步信封版本或参数", nil)
+	}
+	if err := checkExpiry(hdr.Exp, now.Unix()); err != nil {
+		return SyncMountBundle{}, hdr, err
+	}
+	salt, err := base64.RawURLEncoding.DecodeString(hdr.SaltB64)
+	if err != nil || len(salt) != saltBytes {
+		return SyncMountBundle{}, hdr, newSyncErr(CodeInvalidQRFormat, "离线同步信封盐值损坏", err)
+	}
+	nonce, err := base64.RawURLEncoding.DecodeString(hdr.NonceB64)
+	if err != nil || len(nonce) != gcmNonceBytes {
+		return SyncMountBundle{}, hdr, newSyncErr(CodeInvalidQRFormat, "离线同步信封 nonce 损坏", err)
+	}
+	pinBytes := []byte(strings.TrimSpace(pin))
+	defer wipe(pinBytes)
+
+	key := argonDeriveFn(pinBytes, salt, hdr.KDFParams)
+	defer wipe(key)
+	gcm, err := newGCM(key)
+	if err != nil {
+		return SyncMountBundle{}, hdr, err
+	}
+	compressed, err := gcm.Open(nil, nonce, ct, hdrBytes)
+	if err != nil {
+		return SyncMountBundle{}, hdr, newSyncErr(CodeInvalidPIN, "6 位同步口令错误或二维码内容已被篡改", err)
+	}
+	defer wipe(compressed)
+
+	plainJSON, err := decompressFlate(compressed, MaxBundleBytes)
+	if err != nil {
+		return SyncMountBundle{}, hdr, err
+	}
+	defer wipe(plainJSON)
+
+	var bundle SyncMountBundle
+	if err := json.Unmarshal(plainJSON, &bundle); err != nil {
+		return SyncMountBundle{}, hdr, newSyncErr(CodeInvalidQRFormat, "同步载荷 JSON 损坏", err)
+	}
+	if bundle.SchemaVersion != FormatVersion || len(bundle.Drives) == 0 {
+		return SyncMountBundle{}, hdr, newSyncErr(CodeInvalidQRFormat, "同步载荷结构不完整", nil)
+	}
+	return bundle, hdr, nil
+}
+
+// ShortJTI 返回用于分片头匹配的 8 字符大写 JTI 短标识。
+func ShortJTI(jti string) string {
+	sum := sha256.Sum256([]byte(jti))
+	return strings.ToUpper(hex.EncodeToString(sum[:4]))
+}
+
+// EncodeOfflineQRFrames 根据密文字节长度自动选择单码 URI 或 Base45 动态分片列表。
+func EncodeOfflineQRFrames(rawEnvelope []byte, jti string) []string {
+	if len(rawEnvelope) <= SingleQRRawLimit {
+		q := url.Values{}
+		q.Set("v", strconv.Itoa(FormatVersion))
+		q.Set("m", "off")
+		q.Set("d", base64.RawURLEncoding.EncodeToString(rawEnvelope))
+		return []string{URISchemeHost + "?" + q.Encode()}
+	}
+	jtiShort := ShortJTI(jti)
+	total := (len(rawEnvelope) + MultiChunkRawSize - 1) / MultiChunkRawSize
+	frames := make([]string, 0, total)
+	for i := 0; i < total; i++ {
+		start := i * MultiChunkRawSize
+		end := start + MultiChunkRawSize
+		if end > len(rawEnvelope) {
+			end = len(rawEnvelope)
+		}
+		chunkStr := EncodeBase45(rawEnvelope[start:end])
+		frames = append(frames, fmt.Sprintf("%s:%d/%d:%s:%s", Magic, i+1, total, jtiShort, chunkStr))
+	}
+	return frames
+}
+
+// ParseOfflineSingleURI 解析单码离线 URI（rockpan://sync-mount?v=1&m=off&d=...）。
+func ParseOfflineSingleURI(rawURI string) ([]byte, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURI))
+	if err != nil || !strings.EqualFold(u.Scheme, "rockpan") || !strings.EqualFold(u.Host, "sync-mount") {
+		return nil, newSyncErr(CodeInvalidQRFormat, "未识别为 RockPan 同步二维码", err)
+	}
+	q := u.Query()
+	if q.Get("v") != strconv.Itoa(FormatVersion) || q.Get("m") != "off" {
+		return nil, newSyncErr(CodeInvalidQRFormat, "同步二维码模式或版本不支持", nil)
+	}
+	d := strings.TrimSpace(q.Get("d"))
+	if d == "" {
+		return nil, newSyncErr(CodeInvalidQRFormat, "离线同步二维码缺少密文载荷", nil)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(d)
+	if err != nil {
+		return nil, newSyncErr(CodeInvalidQRFormat, "离线同步二维码密文编码损坏", err)
+	}
+	return raw, nil
+}
+
+// ParseChunkFrame 解析单帧动态分片（RPSM1:<idx>/<total>:<JTI8>:<base45>）。
+func ParseChunkFrame(text string) (ChunkFrame, error) {
+	trimmed := strings.TrimSpace(text)
+	parts := strings.SplitN(trimmed, ":", 4)
+	if len(parts) != 4 || parts[0] != Magic {
+		return ChunkFrame{}, newSyncErr(CodeInvalidQRFormat, "未识别为 RockPan 分片二维码", nil)
+	}
+	ratio := strings.SplitN(parts[1], "/", 2)
+	if len(ratio) != 2 {
+		return ChunkFrame{}, newSyncErr(CodeInvalidQRFormat, "分片序号格式非法", nil)
+	}
+	idx, err1 := strconv.Atoi(ratio[0])
+	total, err2 := strconv.Atoi(ratio[1])
+	if err1 != nil || err2 != nil || total < 1 || total > 64 || idx < 1 || idx > total {
+		return ChunkFrame{}, newSyncErr(CodeInvalidQRFormat, "分片序号越界", nil)
+	}
+	jtiShort := strings.ToUpper(strings.TrimSpace(parts[2]))
+	if len(jtiShort) != 8 {
+		return ChunkFrame{}, newSyncErr(CodeInvalidQRFormat, "分片会话摘要长度非法", nil)
+	}
+	data, err := DecodeBase45(parts[3])
+	if err != nil || len(data) == 0 {
+		return ChunkFrame{}, newSyncErr(CodeInvalidQRFormat, "分片 Base45 数据损坏", err)
+	}
+	return ChunkFrame{Index: idx, Total: total, JTIShort: jtiShort, Data: data}, nil
+}
+
+// ReassembleFrames 将乱序收集的动态分片重组为完整的 RPSM1 二进制信封。
+func ReassembleFrames(rawFrames []string) ([]byte, error) {
+	if len(rawFrames) == 0 {
+		return nil, newSyncErr(CodeInvalidQRFormat, "缺少同步二维码分片", nil)
+	}
+	if len(rawFrames) == 1 && strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawFrames[0])), "rockpan://") {
+		return ParseOfflineSingleURI(rawFrames[0])
+	}
+	var expectedTotal int
+	var expectedJTI string
+	chunks := make(map[int][]byte, len(rawFrames))
+	for _, rf := range rawFrames {
+		f, err := ParseChunkFrame(rf)
+		if err != nil {
+			return nil, err
+		}
+		if expectedTotal == 0 {
+			expectedTotal = f.Total
+			expectedJTI = f.JTIShort
+		} else if f.Total != expectedTotal || f.JTIShort != expectedJTI {
+			return nil, newSyncErr(CodeInvalidQRFormat, "检测到混合或不一致的同步分片，请重新扫码", nil)
+		}
+		chunks[f.Index] = f.Data
+	}
+	if len(chunks) != expectedTotal {
+		return nil, newSyncErr(CodeInvalidQRFormat, fmt.Sprintf("分片未收齐（当前 %d/%d），请继续扫描", len(chunks), expectedTotal), nil)
+	}
+	var out bytes.Buffer
+	for i := 1; i <= expectedTotal; i++ {
+		out.Write(chunks[i])
+	}
+	return out.Bytes(), nil
+}
+
+func lanCanonicalQuery(v int, sid, epJoined, keyB64 string, exp int64, cnt int, dfp string) string {
+	return fmt.Sprintf("v=%d&m=lan&sid=%s&ep=%s&k=%s&exp=%d&cnt=%d&dfp=%s", v, sid, epJoined, keyB64, exp, cnt, dfp)
+}
+
+// EncodeLANTicketURI 构造并签署局域网备选模式二维码 URI。
+func EncodeLANTicketURI(t LANTicket) (string, error) {
+	if len(t.Key) != keyBytes || len(t.Endpoints) == 0 || strings.TrimSpace(t.SID) == "" {
+		return "", errors.New("syncmount: 局域网票据参数不完整")
+	}
+	keys, err := DeriveLANSubkeys(t.Key)
+	if err != nil {
+		return "", err
+	}
+	defer keys.Wipe()
+
+	epJoined := strings.Join(t.Endpoints, ",")
+	keyB64 := base64.RawURLEncoding.EncodeToString(t.Key)
+	canonical := lanCanonicalQuery(FormatVersion, t.SID, epJoined, keyB64, t.Exp, t.Cnt, t.DeviceFP)
+	mac := hmac.New(sha256.New, keys.Sig)
+	mac.Write([]byte(canonical))
+	sig := mac.Sum(nil)[:16]
+
+	q := url.Values{}
+	q.Set("v", strconv.Itoa(FormatVersion))
+	q.Set("m", "lan")
+	q.Set("sid", t.SID)
+	q.Set("ep", epJoined)
+	q.Set("k", keyB64)
+	q.Set("exp", strconv.FormatInt(t.Exp, 10))
+	q.Set("cnt", strconv.Itoa(t.Cnt))
+	q.Set("dfp", t.DeviceFP)
+	q.Set("sig", base64.RawURLEncoding.EncodeToString(sig))
+	return URISchemeHost + "?" + q.Encode(), nil
+}
+
+// ParseAndVerifyLANTicketURI 离线解析并校验局域网票据 HMAC 签名与有效期（不发任何网络请求）。
+func ParseAndVerifyLANTicketURI(rawURI string, now time.Time) (LANTicket, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURI))
+	if err != nil || !strings.EqualFold(u.Scheme, "rockpan") || !strings.EqualFold(u.Host, "sync-mount") {
+		return LANTicket{}, newSyncErr(CodeInvalidQRFormat, "未识别为 RockPan 同步二维码", err)
+	}
+	q := u.Query()
+	if q.Get("v") != strconv.Itoa(FormatVersion) || q.Get("m") != "lan" {
+		return LANTicket{}, newSyncErr(CodeInvalidQRFormat, "同步二维码模式或版本不支持", nil)
+	}
+	sid := strings.TrimSpace(q.Get("sid"))
+	epRaw := strings.TrimSpace(q.Get("ep"))
+	keyB64 := strings.TrimSpace(q.Get("k"))
+	expStr := strings.TrimSpace(q.Get("exp"))
+	cntStr := strings.TrimSpace(q.Get("cnt"))
+	dfp := strings.TrimSpace(q.Get("dfp"))
+	sigB64 := strings.TrimSpace(q.Get("sig"))
+	if sid == "" || epRaw == "" || keyB64 == "" || expStr == "" || cntStr == "" || dfp == "" || sigB64 == "" {
+		return LANTicket{}, newSyncErr(CodeInvalidQRFormat, "局域网同步二维码缺少必要字段", nil)
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil {
+		return LANTicket{}, newSyncErr(CodeInvalidQRFormat, "同步二维码过期时间格式非法", err)
+	}
+	cnt, err := strconv.Atoi(cntStr)
+	if err != nil || cnt < 1 || cnt > 64 {
+		return LANTicket{}, newSyncErr(CodeInvalidQRFormat, "同步二维码网盘数量非法", err)
+	}
+	key, err := base64.RawURLEncoding.DecodeString(keyB64)
+	if err != nil || len(key) != keyBytes {
+		return LANTicket{}, newSyncErr(CodeInvalidQRFormat, "同步二维码密钥长度非法", err)
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil || len(sig) != 16 {
+		wipe(key)
+		return LANTicket{}, newSyncErr(CodeSignatureMismatch, "二维码签名字段损坏，请重新生成", err)
+	}
+
+	keys, err := DeriveLANSubkeys(key)
+	if err != nil {
+		wipe(key)
+		return LANTicket{}, err
+	}
+	defer keys.Wipe()
+
+	canonical := lanCanonicalQuery(FormatVersion, sid, epRaw, keyB64, exp, cnt, dfp)
+	mac := hmac.New(sha256.New, keys.Sig)
+	mac.Write([]byte(canonical))
+	expected := mac.Sum(nil)[:16]
+	if subtle.ConstantTimeCompare(sig, expected) != 1 {
+		wipe(key)
+		return LANTicket{}, newSyncErr(CodeSignatureMismatch, "二维码完整性校验失败，内容可能被篡改或截断，请勿继续导入", nil)
+	}
+	if err := checkExpiry(exp, now.Unix()); err != nil {
+		wipe(key)
+		return LANTicket{}, err
+	}
+	eps := make([]string, 0, 3)
+	for _, p := range strings.Split(epRaw, ",") {
+		s := strings.TrimSpace(p)
+		if s != "" {
+			eps = append(eps, s)
+		}
+	}
+	if len(eps) == 0 {
+		wipe(key)
+		return LANTicket{}, newSyncErr(CodeInvalidQRFormat, "局域网同步二维码缺少桌面端地址", nil)
+	}
+	return LANTicket{
+		V:         FormatVersion,
+		SID:       sid,
+		Endpoints: eps,
+		Key:       key,
+		Exp:       exp,
+		Cnt:       cnt,
+		DeviceFP:  dfp,
+		Sig:       sig,
+	}, nil
+}
+
+func lanPayloadAAD(sid string, exp int64, dfp string) []byte {
+	return []byte(fmt.Sprintf("lan|%d|%s|%d|%s", FormatVersion, sid, exp, dfp))
+}
+
+// SealLANPayload 用 HKDF 派生的 Enc 子密钥封装局域网传输 RPSM1 密文。
+func SealLANPayload(bundle SyncMountBundle, masterKey []byte, sid string, exp int64, dfp string) ([]byte, error) {
+	keys, err := DeriveLANSubkeys(masterKey)
+	if err != nil {
+		return nil, err
+	}
+	defer keys.Wipe()
+
+	bundle.SchemaVersion = FormatVersion
+	bundle.SessionID = sid
+	plainJSON, err := json.Marshal(bundle)
+	if err != nil {
+		return nil, err
+	}
+	defer wipe(plainJSON)
+	compressed, err := compressFlate(plainJSON)
+	if err != nil {
+		return nil, err
+	}
+	defer wipe(compressed)
+
+	nonce, err := randBytes(gcmNonceBytes)
+	if err != nil {
+		return nil, err
+	}
+	hdr := map[string]any{
+		"v":     FormatVersion,
+		"m":     "lan",
+		"sid":   sid,
+		"exp":   exp,
+		"dfp":   dfp,
+		"nonce": base64.RawURLEncoding.EncodeToString(nonce),
+		"cnt":   len(bundle.Drives),
+	}
+	hdrBytes, err := json.Marshal(hdr)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := newGCM(keys.Enc)
+	if err != nil {
+		return nil, err
+	}
+	aad := append(append([]byte(nil), lanPayloadAAD(sid, exp, dfp)...), hdrBytes...)
+	ct := gcm.Seal(nil, nonce, compressed, aad)
+	return packEnvelope(hdrBytes, ct)
+}
+
+// OpenLANPayload 验证 AAD 并解密局域网拉取到的 RPSM1 载荷。
+func OpenLANPayload(raw, masterKey []byte, sid string, exp int64, dfp string) (SyncMountBundle, error) {
+	hdrBytes, ct, err := unpackEnvelope(raw)
+	if err != nil {
+		return SyncMountBundle{}, err
+	}
+	var hdr struct {
+		V     int    `json:"v"`
+		M     string `json:"m"`
+		SID   string `json:"sid"`
+		Exp   int64  `json:"exp"`
+		DFP   string `json:"dfp"`
+		Nonce string `json:"nonce"`
+	}
+	if json.Unmarshal(hdrBytes, &hdr) != nil || hdr.V != FormatVersion || hdr.M != "lan" || hdr.SID != sid || hdr.Exp != exp || hdr.DFP != dfp {
+		return SyncMountBundle{}, newSyncErr(CodeSignatureMismatch, "局域网同步载荷绑定校验失败", nil)
+	}
+	nonce, err := base64.RawURLEncoding.DecodeString(hdr.Nonce)
+	if err != nil || len(nonce) != gcmNonceBytes {
+		return SyncMountBundle{}, newSyncErr(CodeInvalidQRFormat, "局域网同步载荷 nonce 损坏", err)
+	}
+	keys, err := DeriveLANSubkeys(masterKey)
+	if err != nil {
+		return SyncMountBundle{}, err
+	}
+	defer keys.Wipe()
+	gcm, err := newGCM(keys.Enc)
+	if err != nil {
+		return SyncMountBundle{}, err
+	}
+	aad := append(append([]byte(nil), lanPayloadAAD(sid, exp, dfp)...), hdrBytes...)
+	compressed, err := gcm.Open(nil, nonce, ct, aad)
+	if err != nil {
+		return SyncMountBundle{}, newSyncErr(CodeSignatureMismatch, "局域网同步载荷解密或防篡改校验失败", err)
+	}
+	defer wipe(compressed)
+	plainJSON, err := decompressFlate(compressed, MaxBundleBytes)
+	if err != nil {
+		return SyncMountBundle{}, err
+	}
+	defer wipe(plainJSON)
+	var bundle SyncMountBundle
+	if err := json.Unmarshal(plainJSON, &bundle); err != nil {
+		return SyncMountBundle{}, newSyncErr(CodeInvalidQRFormat, "同步载荷 JSON 损坏", err)
+	}
+	if !utf8.Valid(plainJSON) || bundle.SchemaVersion != FormatVersion || len(bundle.Drives) == 0 {
+		return SyncMountBundle{}, newSyncErr(CodeInvalidQRFormat, "同步载荷结构非法", nil)
+	}
+	return bundle, nil
+}
+
+// SignLANRequest 计算局域网同步 HTTP 请求的 HMAC-SHA256 证明。
+func SignLANRequest(kAuth []byte, method, path, sid, nonce, tsStr string, body []byte) string {
+	bodySum := sha256.Sum256(body)
+	msg := strings.Join([]string{
+		strings.ToUpper(strings.TrimSpace(method)),
+		strings.TrimSpace(path),
+		strings.TrimSpace(sid),
+		strings.TrimSpace(nonce),
+		strings.TrimSpace(tsStr),
+		hex.EncodeToString(bodySum[:]),
+	}, "|")
+	mac := hmac.New(sha256.New, kAuth)
+	mac.Write([]byte(msg))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyLANRequest 常量时间校验局域网同步 HTTP 请求 HMAC 证明与时间戳。
+func VerifyLANRequest(kAuth []byte, method, path, sid, nonce, tsStr string, body []byte, proofB64 string, nowUnix int64) error {
+	ts, err := strconv.ParseInt(strings.TrimSpace(tsStr), 10, 64)
+	if err != nil {
+		return newSyncErr(CodeSignatureMismatch, "请求时间戳格式非法", err)
+	}
+	diff := nowUnix - ts
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > ClockSkewToleranceSec {
+		return newSyncErr(CodeClockSkew, "手机与电脑系统时间偏差超过 60 秒，请开启自动校准时间后重试", nil)
+	}
+	expected := SignLANRequest(kAuth, method, path, sid, nonce, tsStr, body)
+	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(proofB64)), []byte(expected)) != 1 {
+		return newSyncErr(CodeSignatureMismatch, "局域网同步请求签名无效", nil)
+	}
+	return nil
+}

@@ -1,6 +1,6 @@
 // 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
 
-export const APP_RELEASE_VERSION = 'v2.20.0'
+export const APP_RELEASE_VERSION = 'v2.21.0'
 
 export interface PreflightItem {
   key: string
@@ -2074,6 +2074,31 @@ export const api = {
     })
   },
 
+  async createSyncMountSession(payload: {
+    drive_ids: string[]
+    mode: 'offline' | 'lan'
+    ttl_seconds?: number
+    include_crypt?: boolean
+  }): Promise<SyncMountSessionCreateDTO> {
+    return requestJSON<SyncMountSessionCreateDTO>('/api/sync-mount/sessions', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    })
+  },
+
+  async getSyncMountSession(id: string): Promise<SyncMountSessionSnapshotDTO> {
+    return requestJSON<SyncMountSessionSnapshotDTO>(
+      `/api/sync-mount/sessions/${encodeURIComponent(id)}`
+    )
+  },
+
+  async revokeSyncMountSession(id: string): Promise<{ ok: boolean; status: string }> {
+    return requestJSON<{ ok: boolean; status: string }>(
+      `/api/sync-mount/sessions/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    )
+  },
+
   async downloadSelfUpdate(payload?: {
     target_version?: string
     asset_name?: string
@@ -2990,6 +3015,40 @@ export interface MCPSettingsUpdatePayload {
   restrict_drives?: boolean
   allowed_drive_ids?: string[]
   allowed_local_dirs?: string[]
+}
+
+export interface SyncMountQRFrameDTO {
+  index: number
+  total: number
+  raw_text: string
+  qr_data_url: string
+}
+
+export interface SyncMountSessionCreateDTO {
+  session_id: string
+  mode: 'offline' | 'lan'
+  status: string
+  pin?: string
+  expires_at: number
+  drive_count: number
+  frame_count: number
+  frames: SyncMountQRFrameDTO[]
+  qr_uri?: string
+  qr_data_url?: string
+  endpoints?: string[]
+  size_bytes: number
+}
+
+export interface SyncMountSessionSnapshotDTO {
+  session_id: string
+  mode: 'offline' | 'lan'
+  status: 'pending' | 'claimed' | 'consumed' | 'expired' | 'revoked'
+  drive_count: number
+  endpoints?: string[]
+  expires_at: number
+  synced_count: number
+  client_info?: string
+  fail_count: number
 }
 
 export interface AdaptiveMountSnapshot {

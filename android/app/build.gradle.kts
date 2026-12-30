@@ -13,8 +13,8 @@ android {
         applicationId = "io.rockpan.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2200
-        versionName = "2.20.0"
+        versionCode = 2210
+        versionName = "2.21.0"
 
         ndk {
             // 对齐设计方案 §22.8：由 cmd/rockpan-android -buildmode=c-shared 产出对应 ABI 的 librockpan.so
@@ -83,6 +83,13 @@ dependencies {
 
     // 保留给 LoginWebViewActivity 受控官方网页登录容器
     implementation("androidx.webkit:webkit:1.11.0")
+
+    // 原生相机实时二维码扫码与动态分片识别（Apache-2.0，零 Google Play Services）
+    implementation("androidx.camera:camera-core:1.3.4")
+    implementation("androidx.camera:camera-camera2:1.3.4")
+    implementation("androidx.camera:camera-lifecycle:1.3.4")
+    implementation("androidx.camera:camera-view:1.3.4")
+    implementation("com.google.zxing:core:3.5.3")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 

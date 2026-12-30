@@ -52,6 +52,7 @@ class MainActivity : ComponentActivity() {
     private val splashDismissed = MutableStateFlow(false)
     private val inPictureInPictureMode = MutableStateFlow(false)
     private val _pendingPairUri = MutableStateFlow<String?>(null)
+    private val _pendingSyncMountUri = MutableStateFlow<String?>(null)
 
     // 供 Phase 1.4 订阅系统 OAuth 回调（rockpan://oauth-done）
     private val _deepLinkEvents = MutableSharedFlow<Uri>(extraBufferCapacity = 4)
@@ -87,6 +88,7 @@ class MainActivity : ComponentActivity() {
             val state by bootState.collectAsState()
             val isInPiP by inPictureInPictureMode.collectAsState()
             val pendingPairUri by _pendingPairUri.collectAsState()
+            val pendingSyncMountUri by _pendingSyncMountUri.collectAsState()
             val darkTheme = isEffectiveDarkTheme(uiPrefs.themeMode)
             val widthSizeClass = calculateWindowSizeClass(this).widthSizeClass
 
@@ -148,7 +150,9 @@ class MainActivity : ComponentActivity() {
                     onEnterPiP = { enterVideoPiP() },
                     deepLinkEvents = deepLinkEvents,
                     pendingPairUri = pendingPairUri,
-                    onConsumePendingPairUri = { _pendingPairUri.value = null }
+                    onConsumePendingPairUri = { _pendingPairUri.value = null },
+                    pendingSyncMountUri = pendingSyncMountUri,
+                    onConsumePendingSyncMountUri = { _pendingSyncMountUri.value = null }
                 )
             }
         }
@@ -222,6 +226,8 @@ class MainActivity : ComponentActivity() {
         val host = data.host?.lowercase().orEmpty()
         if (host == "pair") {
             _pendingPairUri.value = data.toString()
+        } else if (host == "sync-mount") {
+            _pendingSyncMountUri.value = data.toString()
         } else if (host == "oauth-done") {
             _deepLinkEvents.tryEmit(data)
         }

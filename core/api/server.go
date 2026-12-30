@@ -34,6 +34,7 @@ import (
 	"github.com/lcq3327/rockpan/core/platform"
 	"github.com/lcq3327/rockpan/core/share"
 	"github.com/lcq3327/rockpan/core/store"
+	"github.com/lcq3327/rockpan/core/syncmount"
 	"github.com/lcq3327/rockpan/core/vault"
 	"github.com/lcq3327/rockpan/core/version"
 	"github.com/lcq3327/rockpan/core/vfs"
@@ -145,6 +146,9 @@ type Server struct {
 	lastCheckedUpdate   *cachedUpdateCandidate
 	selfUpdateCancel    context.CancelFunc
 	mcpState            mcpRuntimeState
+	syncMountMu         sync.Mutex
+	syncMountMgr        *syncmount.SessionManager
+	syncMountStage      *syncMountStagingStore
 	httpSrv             *http.Server
 	ln                  net.Listener
 }
@@ -307,6 +311,7 @@ func (s *Server) Start() error {
 
 // Close 优雅停止服务。
 func (s *Server) Close(ctx context.Context) error {
+	s.closeSyncMountInfra()
 	s.stopMCPServer(ctx)
 	s.stopSearchIndexer()
 	s.cancelAllDedupeScans()
@@ -814,6 +819,20 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleSaveMCPSettings(w, r)
 	case path == "/api/settings/mcp/rotate" && r.Method == http.MethodPost:
 		s.handleRotateMCPAuth(w, r)
+	case path == "/api/sync-mount/sessions" && r.Method == http.MethodPost:
+		s.handleCreateSyncMountSession(w, r)
+	case strings.HasPrefix(path, "/api/sync-mount/sessions/") && r.Method == http.MethodGet:
+		id := strings.TrimPrefix(path, "/api/sync-mount/sessions/")
+		s.handleGetSyncMountSession(w, r, id)
+	case strings.HasPrefix(path, "/api/sync-mount/sessions/") && r.Method == http.MethodDelete:
+		id := strings.TrimPrefix(path, "/api/sync-mount/sessions/")
+		s.handleRevokeSyncMountSession(w, r, id)
+	case path == "/api/sync-mount/preview" && r.Method == http.MethodPost:
+		s.handlePreviewSyncMount(w, r)
+	case path == "/api/sync-mount/apply" && r.Method == http.MethodPost:
+		s.handleApplySyncMount(w, r)
+	case path == "/api/sync-mount/decode-image" && r.Method == http.MethodPost:
+		s.handleDecodeSyncMountImage(w, r)
 	case path == "/api/drives/connect/catalog" && r.Method == http.MethodGet:
 		s.handleDriveConnectCatalog(w, r)
 	case path == "/api/drives/connect/start" && r.Method == http.MethodPost:

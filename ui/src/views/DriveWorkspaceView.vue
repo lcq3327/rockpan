@@ -10,6 +10,7 @@ import {
   GitCompareArrows,
   HardDrive,
   QrCode,
+  Smartphone,
   Trash2
 } from 'lucide-vue-next'
 import {
@@ -44,6 +45,10 @@ const OfflineDownloadSheet = defineAsyncComponent(
 )
 const TrashCenterSheet = defineAsyncComponent(() => import('../components/TrashCenterSheet.vue'))
 const StoragePoolsView = defineAsyncComponent(() => import('./StoragePoolsView.vue'))
+const SyncMountToMobileModal = defineAsyncComponent(
+  () => import('../components/SyncMountToMobileModal.vue')
+)
+const showSyncMountModal = ref(false)
 
 interface FallbackProviderCard {
   driver: string
@@ -599,6 +604,14 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         <Database :size="14" :stroke-width="1.6" />
         <span>合并池与配额</span>
       </button>
+      <button
+        type="button"
+        class="rp-btn rp-btn--subtle rp-btn--sm"
+        @click="showSyncMountModal = true"
+      >
+        <Smartphone :size="14" :stroke-width="1.6" />
+        <span>同步到手机</span>
+      </button>
     </div>
 
     <!-- 主浏览区：单栏或左右双栏并排 -->
@@ -777,6 +790,13 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
         />
       </RpSheet>
     </Teleport>
+    <SyncMountToMobileModal
+      v-if="showSyncMountModal"
+      :open="showSyncMountModal"
+      :drives="drives"
+      @close="showSyncMountModal = false"
+      @notify="(t, m) => emit('notify', t, m)"
+    />
   </section>
 </template>
 

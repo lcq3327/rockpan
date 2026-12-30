@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SwapVert
@@ -170,7 +171,9 @@ fun RockPanApp(
     onEnterPiP: () -> Unit = {},
     deepLinkEvents: SharedFlow<Uri> = remember { MutableSharedFlow() },
     pendingPairUri: String? = null,
-    onConsumePendingPairUri: () -> Unit = {}
+    onConsumePendingPairUri: () -> Unit = {},
+    pendingSyncMountUri: String? = null,
+    onConsumePendingSyncMountUri: () -> Unit = {}
 ) {
     AnimatedContent(
         targetState = bootState,
@@ -242,7 +245,9 @@ fun RockPanApp(
                     onEnterPiP = onEnterPiP,
                     deepLinkEvents = deepLinkEvents,
                     pendingPairUri = pendingPairUri,
-                    onConsumePendingPairUri = onConsumePendingPairUri
+                    onConsumePendingPairUri = onConsumePendingPairUri,
+                    pendingSyncMountUri = pendingSyncMountUri,
+                    onConsumePendingSyncMountUri = onConsumePendingSyncMountUri
                 )
             }
         }
@@ -267,7 +272,9 @@ private fun RockPanReadyShell(
     onEnterPiP: () -> Unit,
     deepLinkEvents: SharedFlow<Uri>,
     pendingPairUri: String?,
-    onConsumePendingPairUri: () -> Unit
+    onConsumePendingPairUri: () -> Unit,
+    pendingSyncMountUri: String?,
+    onConsumePendingSyncMountUri: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -397,6 +404,14 @@ private fun RockPanReadyShell(
         activeTab = AppTab.PROFILE
         profileViewModel.receivePendingPairUri(uri)
         onConsumePendingPairUri()
+    }
+
+    LaunchedEffect(pendingSyncMountUri) {
+        val uri = pendingSyncMountUri?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        activeOverlay = null
+        showAddDriveWizard = false
+        activeTab = AppTab.PROFILE
+        profileViewModel.openSubPage(ProfileSubPage.SYNC_MOUNT)
     }
 
     val useRail = widthSizeClass != WindowWidthSizeClass.Compact
@@ -573,6 +588,8 @@ private fun RockPanReadyShell(
                     transfersViewModel.refreshQueueOnly()
                 },
                 onShowHint = showHint,
+                pendingSyncMountUri = pendingSyncMountUri,
+                onConsumePendingSyncMountUri = onConsumePendingSyncMountUri,
                 isWideLayout = isExpandedWidth,
                 modifier = contentModifier
             )
@@ -586,6 +603,12 @@ private fun RockPanReadyShell(
             },
             actions = {
                 if (activeTab == AppTab.HOME) {
+                    IconButton(onClick = {
+                        activeTab = AppTab.PROFILE
+                        profileViewModel.openSubPage(ProfileSubPage.SYNC_MOUNT)
+                    }) {
+                        Icon(Icons.Outlined.QrCodeScanner, contentDescription = "扫码同步网盘")
+                    }
                     IconButton(onClick = openGlobalSearch) {
                         Icon(Icons.Outlined.Search, contentDescription = "跨盘搜索")
                     }
