@@ -48,6 +48,8 @@ import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.cache.ThumbnailCacheManager
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.DriveFileEntryDto
+import io.rockpan.app.data.model.MediaLibrarySourceCreateRequest
+import io.rockpan.app.data.model.MediaLibrarySourceDto
 import io.rockpan.app.data.model.MediaMetaItemDto
 import io.rockpan.app.data.model.QuickAccessUpsertRequestDto
 import io.rockpan.app.ui.screens.files.parentRelPath
@@ -83,7 +85,8 @@ fun TvDrivesScreen(
     refreshTick: Int,
     onAddDrive: () -> Unit,
     onPlayVideo: (driveId: String, videos: List<DriveFileEntryDto>, index: Int, posterByPath: Map<String, String>) -> Unit,
-    onFavoriteChanged: () -> Unit
+    onFavoriteChanged: () -> Unit,
+    onLibraryChanged: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
@@ -99,6 +102,7 @@ fun TvDrivesScreen(
     var rawEntries by remember { mutableStateOf<List<DriveFileEntryDto>>(emptyList()) }
     var mediaMetaMap by remember { mutableStateOf<Map<String, MediaMetaItemDto>>(emptyMap()) }
     var pinnedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var librarySources by remember { mutableStateOf<Map<String, MediaLibrarySourceDto>>(emptyMap()) }
     var statusTip by remember { mutableStateOf<String?>(null) }
     var localReloadTick by remember { mutableStateOf(0) }
 
@@ -121,6 +125,8 @@ fun TvDrivesScreen(
             }
             val qa = apiClient.getQuickAccess()
             pinnedPaths = qa.favorites.filter { it.isDir }.map { "${it.driveId}:${it.path}" }.toSet()
+            val libSrcs = runCatching { apiClient.listMediaLibrarySources().sources }.getOrNull().orEmpty()
+            librarySources = libSrcs.associateBy { "${it.driveId}:${it.path}" }
         }.onFailure { errorMsg = it.message ?: "读取网盘列表失败" }
     }
 
@@ -337,6 +343,50 @@ fun TvDrivesScreen(
                         fontSize = 13.sp,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                     )
+                }
+                if (curDriveId != null) {
+                    val libKey = "$curDriveId:$currentPath"
+                    val inLibrary = librarySources[libKey]
+                    TvCardSurface(
+                        onClick = {
+                            scope.launch {
+                                if (inLibrary != null) {
+                                    runCatching { apiClient.deleteMediaLibrarySource(inLibrary.id) }
+                                        .onSuccess {
+                                            librarySources = librarySources - libKey
+                                            statusTip = "已从影视库移除当前目录"
+                                            onLibraryChanged()
+                                        }
+                                        .onFailure { statusTip = it.message ?: "移除失败" }
+                                } else {
+                                    val dirName = currentPath.substringAfterLast('/').ifBlank {
+                                        drives.firstOrNull { it.id == curDriveId }?.name ?: "影视目录"
+                                    }
+                                    runCatching {
+                                        apiClient.addMediaLibrarySource(
+                                            MediaLibrarySourceCreateRequest(
+                                                driveId = curDriveId,
+                                                path = currentPath,
+                                                name = dirName,
+                                                kind = "auto"
+                                            )
+                                        )
+                                    }.onSuccess { added ->
+                                        librarySources = librarySources + (libKey to added)
+                                        statusTip = "已加入影视库，前往「影视库」点击扫描即可生成海报墙"
+                                        onLibraryChanged()
+                                    }.onFailure { statusTip = it.message ?: "加入影视库失败" }
+                                }
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = if (inLibrary != null) "已在影视库" else "加入影视库",
+                            color = if (inLibrary != null) TvPalette.Success else TvPalette.FocusRing,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        )
+                    }
                 }
                 if (curDriveId != null && currentPath != "/") {
                     TvCardSurface(

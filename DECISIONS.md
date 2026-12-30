@@ -306,6 +306,18 @@
 
 ---
 
+### D-027 零依赖本地影视库解析引擎（`core/medialib/`）与 TV-05 隐私边界
+- 日期：2026-12-30
+- 状态：locked
+- 决定：
+  1. **纯 Go 标准库零新依赖解析**：新增 `core/medialib/` 负责中英文片名/季集识别、Kodi/Emby 本地 XML `.nfo`（限 `128 KiB`，容错剥离 BOM/控制字符/尾部刮削链接）解析、海报/背景图优先级匹配及跨网盘剧集聚合。
+  2. **无新表增量持久化**：影视库源目录与扫描索引经 `media.library.{sources,index}.v1` 写入现有 `store.prefs`，零 SQLite Schema 变更、零新增第三方依赖与 Android 权限。
+  3. **Crypt 隐私隔离与单盘播放队列契约**：源目录添加、递归扫描及读取阶段均双重拦截加密盘与局部 Crypt 目录；跨盘剧集在详情页完整合并多季，播放时自动收敛为当前点击剧集所属网盘的同季队列以复用既有 Media3 播放器。
+- 理由：零成本为客厅 TV 端带来海报墙、评分简介与跨盘自动追剧体验，同时严守 D-020 与 AGPL-3.0 零风险边界。
+- 影响：新增 `core/medialib/`、`core/api/media_library_{handlers,test}.go`、`android/tv/.../TvMediaLibraryScreen.kt`，更新 `core/api/server.go`、`android/core/` DTO 与客户端、`TvApp.kt`、`TvHomeScreen.kt`、`TvDrivesScreen.kt`。
+
+---
+
 ## 新增格式
 
 ```markdown

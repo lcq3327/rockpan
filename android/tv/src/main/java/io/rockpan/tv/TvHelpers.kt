@@ -2,6 +2,7 @@ package io.rockpan.tv
 
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.DriveFileEntryDto
+import io.rockpan.app.data.model.MediaLibraryItemDto
 import io.rockpan.app.data.model.QuickAccessItemDto
 import io.rockpan.app.ui.screens.preview.PreviewKind
 import io.rockpan.app.ui.screens.preview.classifyPreviewKind
@@ -585,4 +586,132 @@ fun formatTvSyncCountdown(remainingSec: Long): String {
     val min = safe / 60L
     val sec = safe % 60L
     return "$min:${sec.toString().padStart(2, '0')}"
+}
+
+// ---------- TV-05：客厅影视库（海报墙 / 季集分组 / 本地 NFO / 跨盘续播） ----------
+
+data class TvSeriesPrimaryAction(
+    val label: String,
+    val seasonIndex: Int,
+    val episodeIndex: Int
+)
+
+data class TvSeasonPlaybackBundle(
+    val driveId: String,
+    val videos: List<DriveFileEntryDto>,
+    val initialIndex: Int,
+    val posterByPath: Map<String, String>
+)
+
+private fun formatSeasonEpTag(season: Int, episode: Int): String {
+    val s = season.coerceAtLeast(0).toString().padStart(2, '0')
+    val e = episode.coerceAtLeast(0).toString().padStart(2, '0')
+    return "S${s}E${e}"
+}
+
+fun formatTvRatingBadge(rating: Double): String {
+    if (rating.isNaN() || rating <= 0.0) return ""
+    val rounded = kotlin.math.round(rating * 10.0) / 10.0
+    return "★ $rounded"
+}
+
+fun buildTvSeasonLabel(seasonNumber: Int): String =
+    if (seasonNumber == 0) "特别篇" else "第 $seasonNumber 季"
+
+fun formatTvLibraryScanTime(scannedAtUnix: Long, nowUnix: Long): String {
+    if (scannedAtUnix <= 0L) return "尚未扫描"
+    val diff = (nowUnix - scannedAtUnix).coerceAtLeast(0L)
+    return when {
+        diff < 60L -> "刚刚扫描"
+        diff < 3600L -> "${diff / 60L} 分钟前扫描"
+        diff < 86_400L -> "${diff / 3600L} 小时前扫描"
+        else -> "${diff / 86_400L} 天前扫描"
+    }
+}
+
+/**
+ * 计算剧集详情页主播放按钮：优先在看断点 -> 下一集未看 -> 第 1 集。
+ */
+fun resolveTvSeriesPrimaryAction(item: MediaLibraryItemDto): TvSeriesPrimaryAction? {
+    if (item.seasons.isEmpty()) return null
+    data class EpRef(val si: Int, val ei: Int, val season: Int, val episode: Int, val pos: Double, val completed: Boolean, val updatedAt: Long)
+    val flat = buildList {
+        item.seasons.forEachIndexed { si, sc ->
+            sc.episodes.forEachIndexed { ei, ep ->
+                add(EpRef(si, ei, ep.season, ep.episode, ep.positionSec, ep.completed, ep.updatedAt))
+            }
+        }
+    }
+    if (flat.isEmpty()) return null
+
+    val inProgress = flat
+        .filter { it.pos >= 3.0 && !it.completed }
+        .maxByOrNull { it.updatedAt }
+    if (inProgress != null) {
+        return TvSeriesPrimaryAction(
+            label = "继续观看 ${formatSeasonEpTag(inProgress.season, inProgress.episode)}",
+            seasonIndex = inProgress.si,
+            episodeIndex = inProgress.ei
+        )
+    }
+
+    val latestCompletedIdx = flat.indices
+        .filter { flat[it].completed }
+        .maxWithOrNull(compareBy<Int>({ flat[it].updatedAt }, { flat[it].season }, { flat[it].episode }))
+    if (latestCompletedIdx != null) {
+        val next = flat.drop(latestCompletedIdx + 1).firstOrNull { !it.completed }
+        if (next != null) {
+            return TvSeriesPrimaryAction(
+                label = "播放下一集 ${formatSeasonEpTag(next.season, next.episode)}",
+                seasonIndex = next.si,
+                episodeIndex = next.ei
+            )
+        }
+    }
+
+    val first = flat.first()
+    return TvSeriesPrimaryAction(
+        label = "从 ${formatSeasonEpTag(first.season, first.episode)} 播放",
+        seasonIndex = first.si,
+        episodeIndex = first.ei
+    )
+}
+
+/**
+ * 组装单季播放队列（保持单网盘播放队列契约：跨盘剧集自动取当前点击剧集所属网盘的同季剧集）。
+ */
+fun collectTvSeasonPlaybackPayload(
+    item: MediaLibraryItemDto,
+    seasonIndex: Int,
+    episodeIndex: Int
+): TvSeasonPlaybackBundle? {
+    val season = item.seasons.getOrNull(seasonIndex) ?: return null
+    val clicked = season.episodes.getOrNull(episodeIndex) ?: return null
+    val targetDriveId = clicked.driveId
+    val sameDriveEps = season.episodes.filter { it.driveId == targetDriveId }
+    if (sameDriveEps.isEmpty()) return null
+    val initialIdx = sameDriveEps.indexOfFirst { it.path == clicked.path }.coerceAtLeast(0)
+    val videos = sameDriveEps.map { ep ->
+        DriveFileEntryDto(
+            name = ep.fileName.ifBlank { ep.title },
+            path = ep.path,
+            isDir = false,
+            size = ep.size,
+            category = "video"
+        )
+    }
+    val posters = buildMap {
+        sameDriveEps.forEach { ep ->
+            val p = ep.posterPath.ifBlank { season.posterPath }.ifBlank {
+                if (item.driveId == targetDriveId) item.posterPath else ""
+            }
+            if (p.isNotBlank()) put(ep.path, p)
+        }
+    }
+    return TvSeasonPlaybackBundle(
+        driveId = targetDriveId,
+        videos = videos,
+        initialIndex = initialIdx,
+        posterByPath = posters
+    )
 }

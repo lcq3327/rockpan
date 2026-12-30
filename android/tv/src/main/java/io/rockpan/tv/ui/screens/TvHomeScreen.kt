@@ -51,6 +51,7 @@ import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.cache.ThumbnailCacheManager
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.DriveFileEntryDto
+import io.rockpan.app.data.model.MediaLibraryItemDto
 import io.rockpan.app.data.model.QuickAccessItemDto
 import io.rockpan.app.data.model.QuickAccessOrderKeyDto
 import io.rockpan.app.data.model.RecentMediaProgressItemDto
@@ -238,6 +239,8 @@ fun TvHomeScreen(
     updateNoticeVersion: String? = null,
     onOpenSettings: () -> Unit = {},
     onOpenDrive: (driveId: String, path: String) -> Unit,
+    onOpenLibrary: () -> Unit = {},
+    onOpenLibraryItem: (itemId: String) -> Unit = {},
     onAddDrive: () -> Unit,
     onPlayVideo: (driveId: String, videos: List<DriveFileEntryDto>, index: Int, posterByPath: Map<String, String>) -> Unit
 ) {
@@ -247,6 +250,7 @@ fun TvHomeScreen(
     var statusTip by remember { mutableStateOf<String?>(null) }
     var drives by remember { mutableStateOf<List<DriveEntityDto>>(emptyList()) }
     var recents by remember { mutableStateOf<List<RecentMediaProgressItemDto>>(emptyList()) }
+    var libraryHighlights by remember { mutableStateOf<List<MediaLibraryItemDto>>(emptyList()) }
     var favFolders by remember { mutableStateOf<List<QuickAccessItemDto>>(emptyList()) }
     var manageFavSort by remember { mutableStateOf(false) }
     var launchingKey by remember { mutableStateOf<String?>(null) }
@@ -262,12 +266,19 @@ fun TvHomeScreen(
                 val drivesDef = async { apiClient.listDrives() }
                 val recentDef = async { runCatching { apiClient.getRecentMediaProgress(16) }.getOrNull() }
                 val qaDef = async { runCatching { apiClient.getQuickAccess() }.getOrNull() }
+                val libDef = async { runCatching { apiClient.getMediaLibrary() }.getOrNull() }
                 val visibleDrives = drivesDef.await().drives.filter {
                     !it.isTempShare && !isWholeDriveEncrypted(it.crypt.enabled, it.crypt.scopePrefix)
                 }
                 drives = visibleDrives
                 val visibleIds = visibleDrives.map { it.id }.toSet()
                 recents = recentDef.await()?.items.orEmpty().filter { it.driveId in visibleIds }
+                val libRes = libDef.await()
+                libraryHighlights = if (libRes != null) {
+                    (libRes.series + libRes.movies).take(10)
+                } else {
+                    emptyList()
+                }
                 favFolders = filterTvFavoriteFolders(qaDef.await()?.favorites.orEmpty())
                     .filter { it.driveId in visibleIds }
                 lastResumeTarget = resolveAutoResumeTarget(
@@ -436,6 +447,14 @@ fun TvHomeScreen(
                             )
                         }
                     }
+                    TvCardSurface(onClick = onOpenLibrary) {
+                        Text(
+                            text = "进入影视库",
+                            color = TvPalette.FocusRing,
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                        )
+                    }
                     TvPrimaryButton(label = "+ 添加网盘", onClick = onAddDrive)
                 }
             }
@@ -578,6 +597,41 @@ fun TvHomeScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        if (libraryHighlights.isNotEmpty()) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SectionHeading("影视库精选")
+                    TvCardSurface(onClick = onOpenLibrary) {
+                        Text(
+                            text = "查看全部",
+                            color = TvPalette.FocusRing,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    contentPadding = PaddingValues(end = 16.dp)
+                ) {
+                    items(libraryHighlights, key = { it.id }) { libItem ->
+                        TvVerticalPosterCard(
+                            apiClient = apiClient,
+                            thumbnailCacheManager = thumbnailCacheManager,
+                            item = libItem,
+                            onClick = { onOpenLibraryItem(libItem.id) },
+                            modifier = Modifier.width(156.dp)
+                        )
                     }
                 }
             }

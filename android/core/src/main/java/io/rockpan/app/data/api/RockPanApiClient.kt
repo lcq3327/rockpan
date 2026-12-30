@@ -63,6 +63,11 @@ import io.rockpan.app.data.model.ImportPairQrResponseDto
 import io.rockpan.app.data.model.LanCandidatesResponseDto
 import io.rockpan.app.data.model.ListDrivesResponseDto
 import io.rockpan.app.data.model.ListMountsResponseDto
+import io.rockpan.app.data.model.MediaLibraryResponseDto
+import io.rockpan.app.data.model.MediaLibrarySourceAddResponseDto
+import io.rockpan.app.data.model.MediaLibrarySourceCreateRequest
+import io.rockpan.app.data.model.MediaLibrarySourceDto
+import io.rockpan.app.data.model.MediaLibrarySourcesResponseDto
 import io.rockpan.app.data.model.MediaMetaResponseDto
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.MediaProgressDto
@@ -1885,6 +1890,61 @@ class RockPanApiClient(
                 .callTimeout(50, java.util.concurrent.TimeUnit.SECONDS)
                 .build()
             val raw = executeJson("POST", "/api/sync-mount/push", payload, pushClient)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun listMediaLibrarySources(): MediaLibrarySourcesResponseDto =
+        withContext(Dispatchers.IO) {
+            val raw = getJson("/api/media/library/sources")
+            json.decodeFromString(raw)
+        }
+
+    suspend fun addMediaLibrarySource(req: MediaLibrarySourceCreateRequest): MediaLibrarySourceDto =
+        withContext(Dispatchers.IO) {
+            val payload = kotlinx.serialization.json.buildJsonObject {
+                put("drive_id", kotlinx.serialization.json.JsonPrimitive(req.driveId))
+                put("path", kotlinx.serialization.json.JsonPrimitive(req.path))
+                put("name", kotlinx.serialization.json.JsonPrimitive(req.name))
+                put("kind", kotlinx.serialization.json.JsonPrimitive(req.kind))
+            }.toString()
+            val raw = postJson("/api/media/library/sources", payload)
+            json.decodeFromString<MediaLibrarySourceAddResponseDto>(raw).source
+        }
+
+    suspend fun deleteMediaLibrarySource(id: String) {
+        withContext(Dispatchers.IO) {
+            deleteJson("/api/media/library/sources/${encodePathSegment(id)}")
+        }
+    }
+
+    suspend fun scanMediaLibrary(sourceId: String? = null): MediaLibraryResponseDto =
+        withContext(Dispatchers.IO) {
+            val payload = kotlinx.serialization.json.buildJsonObject {
+                sourceId?.takeIf { it.isNotBlank() }?.let {
+                    put("source_id", kotlinx.serialization.json.JsonPrimitive(it))
+                }
+            }.toString()
+            val scanClient = metadataHttpClient.newBuilder()
+                .readTimeout(180, java.util.concurrent.TimeUnit.SECONDS)
+                .callTimeout(185, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            val raw = executeJson("POST", "/api/media/library/scan", payload, scanClient)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun getMediaLibrary(
+        kind: String = "all",
+        driveId: String? = null,
+        query: String? = null
+    ): MediaLibraryResponseDto =
+        withContext(Dispatchers.IO) {
+            val qs = buildList {
+                if (kind.isNotBlank()) add("kind=${encodeQueryValue(kind)}")
+                driveId?.takeIf { it.isNotBlank() }?.let { add("drive_id=${encodeQueryValue(it)}") }
+                query?.takeIf { it.isNotBlank() }?.let { add("q=${encodeQueryValue(it)}") }
+            }.joinToString("&")
+            val path = if (qs.isNotEmpty()) "/api/media/library?$qs" else "/api/media/library"
+            val raw = getJson(path)
             json.decodeFromString(raw)
         }
 

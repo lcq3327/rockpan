@@ -2157,3 +2157,137 @@ data class SyncMountPushResponseDto(
     @SerialName("failed_mount_count") val failedMountCount: Int = 0,
     val results: List<SyncMountApplyDriveResultDto> = emptyList()
 )
+
+// ---- TV-05 客厅影视库（海报墙 / 季集分组 / 本地 NFO / 跨盘续播） ----
+
+@Serializable
+data class MediaLibrarySourceDto(
+    val id: String = "",
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("drive_label") val driveLabel: String = "",
+    val path: String = "/",
+    val name: String = "",
+    val kind: String = "auto",
+    @SerialName("created_at") val createdAt: Long = 0L
+)
+
+@Serializable
+data class MediaLibrarySourceCreateRequest(
+    @SerialName("drive_id") val driveId: String,
+    val path: String = "/",
+    val name: String = "",
+    val kind: String = "auto"
+)
+
+@Serializable
+data class MediaLibrarySourcesResponseDto(
+    val ok: Boolean = false,
+    val sources: List<MediaLibrarySourceDto> = emptyList()
+)
+
+@Serializable
+data class MediaLibrarySourceAddResponseDto(
+    val ok: Boolean = false,
+    val source: MediaLibrarySourceDto = MediaLibrarySourceDto()
+)
+
+@Serializable
+data class MediaLibraryEpisodeDto(
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("drive_label") val driveLabel: String = "",
+    val path: String = "",
+    @SerialName("file_name") val fileName: String = "",
+    val title: String = "",
+    val season: Int = 1,
+    val episode: Int = 0,
+    val size: Long = 0L,
+    @SerialName("mod_time") val modTime: Long = 0L,
+    @SerialName("poster_path") val posterPath: String = "",
+    @SerialName("backdrop_path") val backdropPath: String = "",
+    val plot: String = "",
+    val rating: Double = 0.0,
+    @SerialName("quality_tags") val qualityTags: List<String> = emptyList(),
+    @SerialName("audio_tags") val audioTags: List<String> = emptyList(),
+    @SerialName("position_sec") val positionSec: Double = 0.0,
+    @SerialName("duration_sec") val durationSec: Double = 0.0,
+    val completed: Boolean = false,
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class MediaLibrarySeasonDto(
+    val season: Int = 1,
+    val label: String = "",
+    @SerialName("poster_path") val posterPath: String = "",
+    val episodes: List<MediaLibraryEpisodeDto> = emptyList()
+)
+
+@Serializable
+data class MediaLibraryItemDto(
+    val id: String = "",
+    val kind: String = "movie",
+    @SerialName("group_key") val groupKey: String = "",
+    val title: String = "",
+    @SerialName("original_title") val originalTitle: String = "",
+    val year: Int = 0,
+    val rating: Double = 0.0,
+    val plot: String = "",
+    val genres: List<String> = emptyList(),
+    val actors: List<String> = emptyList(),
+    @SerialName("quality_tags") val qualityTags: List<String> = emptyList(),
+    @SerialName("audio_tags") val audioTags: List<String> = emptyList(),
+    @SerialName("poster_path") val posterPath: String = "",
+    @SerialName("backdrop_path") val backdropPath: String = "",
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("drive_label") val driveLabel: String = "",
+    @SerialName("drive_ids") val driveIds: List<String> = emptyList(),
+    @SerialName("dir_path") val dirPath: String = "/",
+    @SerialName("video_path") val videoPath: String = "",
+    @SerialName("file_name") val fileName: String = "",
+    val size: Long = 0L,
+    @SerialName("mod_time") val modTime: Long = 0L,
+    @SerialName("position_sec") val positionSec: Double = 0.0,
+    @SerialName("duration_sec") val durationSec: Double = 0.0,
+    val completed: Boolean = false,
+    @SerialName("total_episodes") val totalEpisodes: Int = 0,
+    @SerialName("watched_episodes") val watchedEpisodes: Int = 0,
+    val seasons: List<MediaLibrarySeasonDto> = emptyList(),
+    @SerialName("source_ids") val sourceIds: List<String> = emptyList(),
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class MediaContinueWatchingDto(
+    val key: String = "",
+    val kind: String = "movie",
+    @SerialName("is_up_next") val isUpNext: Boolean = false,
+    @SerialName("library_item_id") val libraryItemId: String = "",
+    val title: String = "",
+    val subtitle: String = "",
+    @SerialName("episode_badge") val episodeBadge: String = "",
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("drive_label") val driveLabel: String = "",
+    val path: String = "",
+    @SerialName("file_name") val fileName: String = "",
+    @SerialName("poster_path") val posterPath: String = "",
+    @SerialName("backdrop_path") val backdropPath: String = "",
+    val season: Int = 0,
+    val episode: Int = 0,
+    @SerialName("position_sec") val positionSec: Double = 0.0,
+    @SerialName("duration_sec") val durationSec: Double = 0.0,
+    @SerialName("quality_tags") val qualityTags: List<String> = emptyList(),
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class MediaLibraryResponseDto(
+    val ok: Boolean = false,
+    @SerialName("scanned_at") val scannedAt: Long = 0L,
+    @SerialName("total_movies") val totalMovies: Int = 0,
+    @SerialName("total_series") val totalSeries: Int = 0,
+    @SerialName("total_episodes") val totalEpisodes: Int = 0,
+    val sources: List<MediaLibrarySourceDto> = emptyList(),
+    @SerialName("continue_watching") val continueWatching: List<MediaContinueWatchingDto> = emptyList(),
+    val movies: List<MediaLibraryItemDto> = emptyList(),
+    val series: List<MediaLibraryItemDto> = emptyList()
+)

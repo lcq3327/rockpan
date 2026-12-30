@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：多端扫码同步闭环升级（TV 一键接收 + 双向互传 + 单盘重挂与分片调速）/ `v2.22.0`
-- 已完成卡片与里程碑：74 张卡片 + `v2.6.2`～`v2.22.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07`、`A2-01`～`A2-04`、`A3-01`～`A3-08` + 桌面端优化 `D-01`～`D-06` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-04` + MCP `v2.20.0` + 扫码同步 `v2.21.0`～`v2.22.0`（基线 `v2.22.0`）
+- 阶段：Android TV 影视库海报墙与跨盘智能续播（`TV-05`）/ `v2.23.0`
+- 已完成卡片与里程碑：74 张卡片 + `v2.6.2`～`v2.23.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07`、`A2-01`～`A2-04`、`A3-01`～`A3-08` + 桌面端优化 `D-01`～`D-06` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-05` + MCP `v2.20.0` + 扫码同步 `v2.21.0`～`v2.22.0`（基线 `v2.23.0`）
 - 待开发卡片：按需进入安卓手机端 Phase 2（`A2-01`～`A2-04`）
 - 进行中：无
 - 阻塞：无
@@ -247,3 +247,8 @@
 - 已完成：`core/syncmount/` 新增 `m=push` 双向推送协议（`qr_pin` 与 `pin` 双模 HKDF 密钥隔离、`ServeReceiveHTTP` 先写 200 响应再异步关端口、5 次错 PIN 自动锁定）；`core/api/` 新增 `receive-sessions`/`push-probe`/`push` 5 路由、私网/CGNAT SSRF 防护、`allowCrypt=false` 服务端硬拦截与 `s.cfg.DriverMgr == nil` 防空指针保护；桌面 `SyncMountToMobileModal.vue` 升级三标签（同步手机+分片调速 / 推送电视 / 从手机导入+重试挂载）；Android `:core` 新增 `LanNetworkHelper` 与 8 个发送/接收/推送 API 方法，`:app` 升级双标签互传枢纽、CameraX 原子防抖、失败单盘原地/批量重试挂载，`:tv` 默认首项上线「手机 / 电脑一键同步」；全端升版 `v2.22.0`（`versionCode = 2220`）
 - 未完成：待本地全量验证后提交推送 `main`（免等远端 CI）
 - 坑：`s.cfg` 驱动管理器字段为 `DriverMgr`（非 `Drivers`），最小化测试服务器未装配时需显式跳过自动挂载以免空指针；Android `kotlinx.serialization` 默认省略 `false`，`allow_crypt`/`include_crypt` 必须经 `buildJsonObject` 显式编码
+
+## TV-05 Android TV 影视库升级（海报墙 / 季集自动分组 / `.nfo` 解析 / 跨盘续播）（v2.23.0） ✅ 2026-12-30
+- 已完成：新增纯 Go 标准库 `core/medialib/`（中英文季集与音画质解析、容错 Kodi/Emby XML `.nfo` 解析、海报/背景图优先级匹配、跨网盘剧集聚合及「下一集待看」合成）；`core/api/media_library_handlers.go` 挂入 5 路由并复用 `store.prefs` 零迁移持久化（双重拦截加密作用域与局部 Crypt 目录）；Android `:core` 补齐 5 个影视库客户端方法，`:tv` 新增「影视库」导航 tab、`TvMediaLibraryScreen`（5 列海报墙、沉浸详情页、目录管理与一键导入常看目录）、首页精选海报栏及网盘浏览页「加入影视库」按钮；全端升版 `v2.23.0`（`versionCode = 2230`）
+- 未完成：待本地全量验证后提交推送 `main`（免等远端 CI）
+- 坑：`fakedriver.FakeDriver.Put` 需显式传 `(ctx, dir, name, reader, size, modTime)` 并先用 `MakeDir` 逐级建目录；跨盘剧集在播放器启动前通过 `collectTvSeasonPlaybackPayload` 收敛为当前所点剧集所属网盘的同季列表，避免破坏单网盘播放器队列契约

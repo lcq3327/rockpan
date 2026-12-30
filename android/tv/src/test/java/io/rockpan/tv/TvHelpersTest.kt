@@ -3,6 +3,9 @@ package io.rockpan.tv
 import io.rockpan.app.data.model.DriveCryptDto
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.DriveFileEntryDto
+import io.rockpan.app.data.model.MediaLibraryEpisodeDto
+import io.rockpan.app.data.model.MediaLibraryItemDto
+import io.rockpan.app.data.model.MediaLibrarySeasonDto
 import io.rockpan.app.data.model.QuickAccessItemDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -263,5 +266,52 @@ class TvHelpersTest {
         assertEquals("1234", formatTvSyncPin("1234"))
         assertEquals("2:55", formatTvSyncCountdown(175L))
         assertEquals("0:00", formatTvSyncCountdown(-5L))
+    }
+
+    @Test
+    fun `resolves series primary action and cross drive season queue`() {
+        assertEquals("★ 8.6", formatTvRatingBadge(8.64))
+        assertEquals("", formatTvRatingBadge(0.0))
+        assertEquals("特别篇", buildTvSeasonLabel(0))
+        assertEquals("第 2 季", buildTvSeasonLabel(2))
+        assertEquals("刚刚扫描", formatTvLibraryScanTime(1000L, 1020L))
+        assertEquals("尚未扫描", formatTvLibraryScanTime(0L, 1020L))
+
+        val show = MediaLibraryItemDto(
+            id = "ser-1",
+            kind = "series",
+            title = "庆余年",
+            driveId = "d1",
+            posterPath = "/show/poster.jpg",
+            seasons = listOf(
+                MediaLibrarySeasonDto(
+                    season = 1,
+                    label = "第 1 季",
+                    episodes = listOf(
+                        MediaLibraryEpisodeDto(driveId = "d1", path = "/s1/e1.mkv", fileName = "e1.mkv", season = 1, episode = 1, completed = true, updatedAt = 100L),
+                        MediaLibraryEpisodeDto(driveId = "d1", path = "/s1/e2.mkv", fileName = "e2.mkv", season = 1, episode = 2, completed = false, updatedAt = 0L)
+                    )
+                ),
+                MediaLibrarySeasonDto(
+                    season = 2,
+                    label = "第 2 季",
+                    episodes = listOf(
+                        MediaLibraryEpisodeDto(driveId = "d2", path = "/s2/e1.mkv", fileName = "e1.mkv", season = 2, episode = 1, completed = false)
+                    )
+                )
+            )
+        )
+        val act1 = resolveTvSeriesPrimaryAction(show)
+        assertNotNull(act1)
+        assertEquals("播放下一集 S01E02", act1?.label)
+        assertEquals(0, act1?.seasonIndex)
+        assertEquals(1, act1?.episodeIndex)
+
+        val bundle = collectTvSeasonPlaybackPayload(show, 0, 1)
+        assertNotNull(bundle)
+        assertEquals("d1", bundle?.driveId)
+        assertEquals(2, bundle?.videos?.size)
+        assertEquals(1, bundle?.initialIndex)
+        assertEquals("/show/poster.jpg", bundle?.posterByPath?.get("/s1/e2.mkv"))
     }
 }

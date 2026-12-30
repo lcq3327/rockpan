@@ -20,6 +20,7 @@ import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -63,6 +64,7 @@ import io.rockpan.tv.ui.components.TvPinPadOverlay
 import io.rockpan.tv.ui.screens.TvAddDriveScreen
 import io.rockpan.tv.ui.screens.TvDrivesScreen
 import io.rockpan.tv.ui.screens.TvHomeScreen
+import io.rockpan.tv.ui.screens.TvMediaLibraryScreen
 import io.rockpan.tv.ui.screens.TvSearchScreen
 import io.rockpan.tv.ui.screens.TvSettingsScreen
 import io.rockpan.tv.ui.screens.TvVideoPlayerScreen
@@ -78,6 +80,7 @@ sealed interface TvBootState {
 
 enum class TvNavTab(val label: String, val icon: ImageVector) {
     HOME("首页", Icons.Outlined.Home),
+    LIBRARY("影视库", Icons.Outlined.VideoLibrary),
     DRIVES("网盘", Icons.Outlined.Cloud),
     SEARCH("搜索", Icons.Outlined.Search),
     SETTINGS("设置", Icons.Outlined.Settings)
@@ -232,6 +235,7 @@ private fun TvReadyShell(
     var drivesRefreshTick by remember { mutableIntStateOf(0) }
     var targetDriveId by remember { mutableStateOf<String?>(null) }
     var targetDrivePath by remember { mutableStateOf("/") }
+    var pendingLibraryItemId by remember { mutableStateOf<String?>(null) }
     var highlightVideoPath by remember { mutableStateOf<String?>(null) }
     var autoResumedBanner by remember { mutableStateOf(false) }
     var didAutoResumeLaunch by remember { mutableStateOf(false) }
@@ -457,7 +461,32 @@ private fun TvReadyShell(
                             autoResumedBanner = false
                             activeTab = TvNavTab.DRIVES
                         },
+                        onOpenLibrary = { activeTab = TvNavTab.LIBRARY },
+                        onOpenLibraryItem = { itemId ->
+                            pendingLibraryItemId = itemId
+                            activeTab = TvNavTab.LIBRARY
+                        },
                         onAddDrive = { requestOpenAddDrive() },
+                        onPlayVideo = { driveId, videos, index, posterByPath ->
+                            playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
+                        }
+                    )
+                }
+
+                TvNavTab.LIBRARY -> {
+                    TvMediaLibraryScreen(
+                        apiClient = apiClient,
+                        thumbnailCacheManager = thumbnailCacheManager,
+                        refreshTick = drivesRefreshTick,
+                        initialItemId = pendingLibraryItemId,
+                        onConsumeInitialItemId = { pendingLibraryItemId = null },
+                        onOpenDrive = { driveId, path ->
+                            targetDriveId = driveId
+                            targetDrivePath = path
+                            highlightVideoPath = null
+                            autoResumedBanner = false
+                            activeTab = TvNavTab.DRIVES
+                        },
                         onPlayVideo = { driveId, videos, index, posterByPath ->
                             playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
                         }
@@ -479,7 +508,8 @@ private fun TvReadyShell(
                         onPlayVideo = { driveId, videos, index, posterByPath ->
                             playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
                         },
-                        onFavoriteChanged = { drivesRefreshTick += 1 }
+                        onFavoriteChanged = { drivesRefreshTick += 1 },
+                        onLibraryChanged = { drivesRefreshTick += 1 }
                     )
                 }
 

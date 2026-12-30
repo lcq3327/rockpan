@@ -119,6 +119,8 @@ type Server struct {
 	autoMountInProgress atomic.Bool
 	quickAccessMu       sync.Mutex
 	mediaProgressMu     sync.Mutex
+	mediaLibMu          sync.Mutex
+	mediaLibScanMu      sync.Mutex
 	thumbCacheMu        sync.Mutex
 	thumbCache          *thumbLRUCache
 	dedupeMu            sync.Mutex
@@ -729,6 +731,17 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleGetRecentMediaProgress(w, r)
 	case path == "/api/media/meta" && r.Method == http.MethodGet:
 		s.handleGetMediaMeta(w, r)
+	case path == "/api/media/library" && r.Method == http.MethodGet:
+		s.handleGetMediaLibrary(w, r)
+	case path == "/api/media/library/sources" && r.Method == http.MethodGet:
+		s.handleListMediaLibrarySources(w, r)
+	case path == "/api/media/library/sources" && r.Method == http.MethodPost:
+		s.handleAddMediaLibrarySource(w, r)
+	case strings.HasPrefix(path, "/api/media/library/sources/") && r.Method == http.MethodDelete:
+		id := strings.TrimPrefix(path, "/api/media/library/sources/")
+		s.handleDeleteMediaLibrarySource(w, r, id)
+	case path == "/api/media/library/scan" && r.Method == http.MethodPost:
+		s.handleScanMediaLibrary(w, r)
 	case path == "/api/tools/qr-png" && r.Method == http.MethodGet:
 		s.handleToolsQRPNG(w, r)
 	case path == "/api/dedupe/scans" && r.Method == http.MethodPost:

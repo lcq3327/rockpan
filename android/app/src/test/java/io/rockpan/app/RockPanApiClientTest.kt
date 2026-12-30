@@ -20,6 +20,7 @@ import io.rockpan.app.data.model.EmptyDirScanRequest
 import io.rockpan.app.data.model.FolderDiffRequest
 import io.rockpan.app.data.model.GlobalProxyUpdateRequest
 import io.rockpan.app.data.model.ImportPairQrRequest
+import io.rockpan.app.data.model.MediaLibrarySourceCreateRequest
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.OAuthAppSaveRequest
 import io.rockpan.app.data.model.PatchDriveSettingsRequest
@@ -1421,6 +1422,77 @@ class RockPanApiClientTest {
             assertTrue(captured.any { it.second == "/api/sync-mount/sessions" && it.third.contains("\"include_crypt\":false") })
             assertTrue(captured.any { it.second == "/api/sync-mount/receive-sessions" && it.third.contains("\"allow_crypt\":false") })
             assertTrue(captured.any { it.second == "/api/sync-mount/push" && it.third.contains("\"include_crypt\":false") })
+        } finally {
+            running.set(false)
+            runCatching { srv.close() }
+            exec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `calls media library sources scan and query endpoints cleanly`() = runBlocking {
+        val paths = mutableListOf<String>()
+        val srv = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val exec = Executors.newSingleThreadExecutor()
+        val running = AtomicBoolean(true)
+        exec.submit {
+            while (running.get() && !srv.isClosed) {
+                val sock = runCatching { srv.accept() }.getOrNull() ?: break
+                sock.use { s ->
+                    val input = s.getInputStream()
+                    val headerBuf = ByteArrayOutputStream()
+                    while (true) {
+                        val b = input.read()
+                        if (b == -1) break
+                        headerBuf.write(b)
+                        val arr = headerBuf.toByteArray()
+                        val n = arr.size
+                        if (n >= 4 && arr[n - 4] == 13.toByte() && arr[n - 3] == 10.toByte() && arr[n - 2] == 13.toByte() && arr[n - 1] == 10.toByte()) {
+                            break
+                        }
+                    }
+                    val lines = headerBuf.toString("UTF-8").split("\r\n")
+                    val parts = lines.firstOrNull().orEmpty().split(" ")
+                    val method = parts.getOrNull(0).orEmpty()
+                    val path = parts.getOrNull(1).orEmpty()
+                    val contentLen = lines.firstOrNull { it.lowercase().startsWith("content-length:") }
+                        ?.substringAfter(":")?.trim()?.toIntOrNull() ?: 0
+                    val buf = ByteArray(contentLen)
+                    var read = 0
+                    while (read < contentLen) {
+                        val r = input.read(buf, read, contentLen - read)
+                        if (r <= 0) break
+                        read += r
+                    }
+                    paths.add("$method $path")
+                    val respJson = when {
+                        method == "GET" && path == "/api/media/library/sources" ->
+                            """{"ok":true,"sources":[{"id":"lib-1","drive_id":"d1","drive_label":"NAS","path":"/Movies","name":"Movies","kind":"movie"}]}"""
+                        method == "POST" && path == "/api/media/library/sources" ->
+                            """{"ok":true,"source":{"id":"lib-1","drive_id":"d1","drive_label":"NAS","path":"/Movies","name":"Movies","kind":"movie"}}"""
+                        method == "POST" && path == "/api/media/library/scan" ->
+                            """{"ok":true,"scanned_at":1700000000,"total_movies":1,"total_series":0,"total_episodes":0,"sources":[],"continue_watching":[],"movies":[],"series":[]}"""
+                        method == "GET" && path.startsWith("/api/media/library") ->
+                            """{"ok":true,"scanned_at":1700000000,"total_movies":1,"total_series":1,"total_episodes":2,"sources":[],"continue_watching":[],"movies":[],"series":[]}"""
+                        else -> """{"ok":true}"""
+                    }
+                    val bytes = respJson.toByteArray(Charsets.UTF_8)
+                    val out = s.getOutputStream()
+                    out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                    out.write(bytes)
+                    out.flush()
+                }
+            }
+        }
+        try {
+            val cli = RockPanApiClient("http://127.0.0.1:${srv.localPort}", "")
+            assertEquals(1, cli.listMediaLibrarySources().sources.size)
+            assertEquals("lib-1", cli.addMediaLibrarySource(MediaLibrarySourceCreateRequest("d1", "/Movies", "Movies", "movie")).id)
+            assertEquals(1, cli.scanMediaLibrary().totalMovies)
+            assertEquals(2, cli.getMediaLibrary(kind = "series", driveId = "d1", query = "dune").totalEpisodes)
+            cli.deleteMediaLibrarySource("lib-1")
+            assertTrue(paths.contains("DELETE /api/media/library/sources/lib-1"))
+            assertTrue(paths.any { it.startsWith("GET /api/media/library?") && it.contains("kind=series") })
         } finally {
             running.set(false)
             runCatching { srv.close() }
