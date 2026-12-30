@@ -227,3 +227,8 @@
 - 已完成：排查 `TestPauseResumeRapidLoopNeverSticksPaused` 发现实属 `core/xfer/engine.go` 生产竞态（`Pause`/`Resume` 释放 `e.mu` 后交叉写库导致 `manualPaused` 残留但 DB=`queued` 永不调度，或反向覆写 `paused`/`done` 及陈旧 `ListXferTasks` 重复领取）；引入严格单向锁 `statusMu -> mu -> (throttle.mu | SQLite)` 串行化 `Pause`/`Resume`/`DeleteTask`/网络挂起恢复与 `pickAndExecuteOne` 领取及收尾状态转移（绝不在等待 `<-doneCh` 或流式 I/O 时持锁），并强化 `assertPauseStateConsistent` 与 30 轮屏障并发压测 `TestConcurrentPauseResumeNeverZombiesQueued`
 - 未完成：无（待本轮压测与 CI 5/5 核验）
 - 坑：`TestPauseResumeRapidLoopNeverSticksPaused` 奇数轮原先 `time.Sleep(2ms)` 后直接等 `done`，高负载下若 `Pause` 合法线性化在 `Resume` 之后本就会停在 `paused`；新测试同时断言内存集合与 DB 严格一致，若合法 `paused` 则补发 `Resume` 驱动完成
+
+## api-exif-test-race 修复相册 EXIF Range 测试计数时序竞态 ✅ 2026-12-30
+- 已完成：排查 CI `#59` 偶发失败（`TestAlbumTimelineAndEXIFCryptIsolation` `got=0 max=65536`），定位 `core/api/p5_media_album_test.go` 在 `w.Write(...)` 之后才调用 `servedBytes.Add(int64(n))`，导致客户端读完回环响应后先执行 `Load()`；改为在 `WriteHeader`/`Write` 前先累计 `len(...)`（全仓其他 `core/{api,vfs,gw,xfer}` 测试已核验无同类写法）
+- 未完成：无
+- 坑：测试用 `httptest.NewServer` 统计响应字节或命中次数时，必须先更新原子计数器再调用 `w.Write`，借助 TCP 发送→接收建立严格 happens-before 顺序

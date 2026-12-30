@@ -515,9 +515,10 @@ func TestAlbumTimelineAndEXIFCryptIsolation(t *testing.T) {
 	rangeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rng := r.Header.Get("Range")
 		if !strings.HasPrefix(rng, "bytes=") {
+			// 必须在 Write 之前累计字节数，建立严格的 happens-before，防止客户端读完响应后立即断言读到 got=0。
+			servedBytes.Add(int64(len(bigJPEG)))
 			w.WriteHeader(http.StatusOK)
-			n, _ := w.Write(bigJPEG)
-			servedBytes.Add(int64(n))
+			_, _ = w.Write(bigJPEG)
 			return
 		}
 		parts := strings.Split(strings.TrimPrefix(rng, "bytes="), "-")
@@ -533,11 +534,12 @@ func TestAlbumTimelineAndEXIFCryptIsolation(t *testing.T) {
 			return
 		}
 		slice := bigJPEG[start : end+1]
+		// 必须在 Write 之前累计字节数，避免回环响应先行抵达客户端导致 servedBytes.Load() 读到 0。
+		servedBytes.Add(int64(len(slice)))
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(bigJPEG)))
 		w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
 		w.WriteHeader(http.StatusPartialContent)
-		n, _ := w.Write(slice)
-		servedBytes.Add(int64(n))
+		_, _ = w.Write(slice)
 	}))
 	defer rangeSrv.Close()
 
