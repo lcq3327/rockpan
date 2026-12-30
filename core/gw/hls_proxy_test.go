@@ -338,3 +338,61 @@ func TestHLSSegmentCacheLookaheadAndMediaActivity(t *testing.T) {
 		t.Fatalf("expected ClearHLSCache to free bytes, freed=%d stats=%+v", freed, srv.HLSCacheStats())
 	}
 }
+
+func TestHLSSegmentTransientDropRetriesAndInvalidatePooledLinks(t *testing.T) {
+	var segHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/drop.ts" {
+			if segHits.Add(1) == 1 {
+				hj, ok := w.(http.Hijacker)
+				if ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+			}
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write([]byte("RECOVERED-TS"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+
+	v := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	srv, err := NewServer(Config{
+		ListenAddr:            "127.0.0.1:0",
+		VFS:                   v,
+		AllowTestRedirectHTTP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(context.Background())
+
+	srv.hlsState.putPlaylist("/baidu/demo.mp4|auto", "#EXTM3U\n")
+	srv.InvalidatePooledLinks()
+	if _, ok := srv.hlsState.getPlaylist("/baidu/demo.mp4|auto"); ok {
+		t.Fatalf("expected InvalidatePooledLinks to clear cached playlists")
+	}
+
+	tok := srv.hlsState.registerSegment(upstream.URL+"/drop.ts", nil)
+	cli := &http.Client{Timeout: 5 * time.Second}
+	resp, err := cli.Get(srv.BaseURL() + "/s-hls-seg/" + tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "RECOVERED-TS" || segHits.Load() != 2 {
+		t.Fatalf("expected HLS segment retry recovery, status=%d body=%q hits=%d", resp.StatusCode, string(body), segHits.Load())
+	}
+	if st := srv.HLSCacheStats(); st.Retries < 1 {
+		t.Fatalf("expected HLSCacheStats.Retries >= 1, got %+v", st)
+	}
+}

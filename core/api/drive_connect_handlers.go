@@ -826,9 +826,10 @@ func applyRootDirToAddition(driverName, rootDir string, addition map[string]any)
 
 // DriveConnectMethodOption 描述可切换的备选认证方式。
 type DriveConnectMethodOption struct {
-	Method string `json:"method"`
-	Label  string `json:"label"`
-	Hint   string `json:"hint"`
+	Method        string `json:"method"`
+	Label         string `json:"label"`
+	Hint          string `json:"hint"`
+	StabilityNote string `json:"stability_note,omitempty"`
 }
 
 // DriveConnectProviderDTO 为面向消费级添加向导的网盘能力清单（绝不包含任何凭据或 AList 运维术语）。
@@ -838,6 +839,8 @@ type DriveConnectProviderDTO struct {
 	Tier                 string                     `json:"tier"` // primary | extended
 	Tagline              string                     `json:"tagline"`
 	Experimental         bool                       `json:"experimental,omitempty"`
+	StabilityTier        string                     `json:"stability_tier,omitempty"` // stable | watch | volatile
+	CredentialTip        string                     `json:"credential_tip,omitempty"`
 	PrimaryMethod        string                     `json:"primary_method"`
 	PrimaryLabel         string                     `json:"primary_label"`
 	PrimaryHint          string                     `json:"primary_hint"`
@@ -1099,6 +1102,8 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 			Name:                "百度网盘",
 			Tier:                "primary",
 			Tagline:             "高速直链下载与官方分片上传",
+			StabilityTier:       "watch",
+			CredentialTip:       "网页扫码会话建议每 30 天续期；配置开放平台应用后可长期自动刷新",
 			PrimaryMethod:       baiduPrimaryMethod,
 			PrimaryLabel:        baiduPrimaryLabel,
 			PrimaryHint:         baiduPrimaryHint,
@@ -1112,6 +1117,8 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 			Name:                 "天翼云盘",
 			Tier:                 "primary",
 			Tagline:              "高速家庭个人云，支持双线路自动容灾",
+			StabilityTier:        "stable",
+			CredentialTip:        "支持主备双线路自动容灾，新设备首次登录可能需短信校验",
 			PrimaryMethod:        c189Primary,
 			PrimaryLabel:         c189PrimaryLabel,
 			PrimaryHint:          c189PrimaryHint,
@@ -1124,6 +1131,8 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 			Name:            "移动云盘",
 			Tier:            "primary",
 			Tagline:         "原生支持本地流媒体直连播与快速挂载",
+			StabilityTier:   "watch",
+			CredentialTip:   "优先使用扫码或网页免密通道，避免高频重登触发 139 邮箱风控",
 			PrimaryMethod:   y139Primary,
 			PrimaryLabel:    y139PrimaryLabel,
 			PrimaryHint:     y139PrimaryHint,
@@ -1135,6 +1144,8 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 			Name:            "联通云盘",
 			Tier:            "primary",
 			Tagline:         "稳定低延迟大文件读写，支持短信直登",
+			StabilityTier:   "volatile",
+			CredentialTip:   "网页端重新登录会踢掉旧会话令牌，建议优先扫码并避免多端网页频繁重登",
 			PrimaryMethod:   woPrimary,
 			PrimaryLabel:    woPrimaryLabel,
 			PrimaryHint:     woPrimaryHint,
@@ -1146,6 +1157,8 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 			Name:                "谷歌云盘",
 			Tier:                "primary",
 			Tagline:             "官方浏览器一键授权，支持独立代理开关",
+			StabilityTier:       "stable",
+			CredentialTip:       "官方 OAuth 长期刷新令牌，建议保持代理连通以防续期超时",
 			PrimaryMethod:       "oauth_browser",
 			PrimaryLabel:        "浏览器网页授权",
 			PrimaryHint:         googlePrimaryHint,
@@ -1162,6 +1175,8 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 			Name:            "夸克网盘",
 			Tier:            "extended",
 			Tagline:         "高清音视频流畅中继，支持免转存分享挂载",
+			StabilityTier:   "watch",
+			CredentialTip:   "网页 Cookie 会话约 30 天需续期，系统将在到期前主动预警提醒",
 			PrimaryMethod:   quarkPrimary,
 			PrimaryLabel:    quarkPrimaryLabel,
 			PrimaryHint:     quarkPrimaryHint,
@@ -1173,6 +1188,8 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 			Name:            "UC 网盘",
 			Tier:            "extended",
 			Tagline:         "原画直连中继，支持会话自动刷新",
+			StabilityTier:   "watch",
+			CredentialTip:   "网页 Cookie 会话约 30 天需续期，系统将在到期前主动预警提醒",
 			PrimaryMethod:   ucPrimary,
 			PrimaryLabel:    ucPrimaryLabel,
 			PrimaryHint:     ucPrimaryHint,
@@ -1185,6 +1202,8 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 			Tier:                "extended",
 			Tagline:             "开放平台官方接入，支持浏览器/扫码授权",
 			Experimental:        true,
+			StabilityTier:       "watch",
+			CredentialTip:       "开放平台令牌到期前 7 天自动预警，扫码即可无感续期",
 			PrimaryMethod:       aliPrimary,
 			PrimaryLabel:        aliPrimaryLabel,
 			PrimaryHint:         aliPrimaryHint,
@@ -1197,6 +1216,8 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 			Name:            "迅雷云盘",
 			Tier:            "extended",
 			Tagline:         "应用内扫码或账密直登，自动提取设备信任态",
+			StabilityTier:   "watch",
+			CredentialTip:   "优先扫码绑定设备指纹，减少账号密码触发安全风控概率",
 			PrimaryMethod:   thunderPrimary,
 			PrimaryLabel:    thunderPrimaryLabel,
 			PrimaryHint:     thunderPrimaryHint,
@@ -1208,6 +1229,8 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 			Name:                "OneDrive",
 			Tier:                "extended",
 			Tagline:             "支持 Microsoft OneDrive 国际版、世纪互联与 SharePoint",
+			StabilityTier:       "stable",
+			CredentialTip:       "官方 OAuth 长期刷新令牌，建议保持代理连通以防续期超时",
 			PrimaryMethod:       "oauth_browser",
 			PrimaryLabel:        "浏览器网页授权",
 			PrimaryHint:         odPrimaryHint,
@@ -1221,6 +1244,8 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 			Name:                "PikPak 云盘",
 			Tier:                "extended",
 			Tagline:             "海外高速云存储，支持独立代理通道",
+			StabilityTier:       "stable",
+			CredentialTip:       "支持账号密码直登与独立代理路由，建议开启稳定代理通道",
 			PrimaryMethod:       "password",
 			PrimaryLabel:        "账号密码登录",
 			PrimaryHint:         "输入 PikPak 邮箱/手机号与登录密码挂载（可按需开启代理）",
@@ -1234,6 +1259,8 @@ func (s *Server) buildDriveConnectCatalog(ctx context.Context, clientPlatform st
 			Name:                "S3 对象存储",
 			Tier:                "extended",
 			Tagline:             "兼容 Cloudflare R2 / MinIO / 阿里云 OSS / AWS S3",
+			StabilityTier:       "stable",
+			CredentialTip:       "静态 AccessKey 长期有效，如在服务端轮换密钥请同步更新配置",
 			PrimaryMethod:       "s3_config",
 			PrimaryLabel:        "密钥配置接入",
 			PrimaryHint:         "填写 Endpoint、存储桶 Bucket 与 AccessKey 安全接入本机中继",

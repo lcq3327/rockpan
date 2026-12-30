@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
@@ -40,16 +41,19 @@ type ChunkCacheConfig struct {
 	IdleTimeout   time.Duration
 }
 
-// ChunkCacheStats 报告分块 LRU 缓存占用与命中/淘汰/预读计数。
+// ChunkCacheStats 报告分块 LRU 缓存占用、命中/淘汰/预读与断线自愈计数。
 type ChunkCacheStats struct {
-	ChunkSize     int64  `json:"chunk_size"`
-	MaxBytes      int64  `json:"max_bytes"`
-	UsedBytes     int64  `json:"used_bytes"`
-	PrefetchAhead int    `json:"prefetch_ahead"`
-	Hits          uint64 `json:"hits"`
-	Misses        uint64 `json:"misses"`
-	Evictions     uint64 `json:"evictions"`
-	Prefetches    uint64 `json:"prefetches"`
+	ChunkSize      int64  `json:"chunk_size"`
+	MaxBytes       int64  `json:"max_bytes"`
+	UsedBytes      int64  `json:"used_bytes"`
+	PrefetchAhead  int    `json:"prefetch_ahead"`
+	Hits           uint64 `json:"hits"`
+	Misses         uint64 `json:"misses"`
+	Evictions      uint64 `json:"evictions"`
+	Prefetches     uint64 `json:"prefetches"`
+	LinkRefreshes  uint64 `json:"link_refreshes"`
+	ChunkRetries   uint64 `json:"chunk_retries"`
+	PartialResumes uint64 `json:"partial_resumes"`
 }
 
 type readChunkKey struct {
@@ -77,10 +81,14 @@ type readChunkFlight struct {
 type ChunkReadCache struct {
 	cfg ChunkCacheConfig
 
-	flightMu      sync.Mutex
-	flights       map[readChunkKey]*readChunkFlight
-	prefetchSem   chan struct{}
-	prefetchAhead atomic.Int32
+	flightMu       sync.Mutex
+	flights        map[readChunkKey]*readChunkFlight
+	prefetchSem    chan struct{}
+	prefetchAhead  atomic.Int32
+	linkEpoch      atomic.Uint64
+	linkRefreshes  atomic.Uint64
+	chunkRetries   atomic.Uint64
+	partialResumes atomic.Uint64
 
 	mu         sync.Mutex
 	lruList    *list.List
@@ -175,6 +183,14 @@ func (c *ChunkReadCache) Clear() int64 {
 	return freed
 }
 
+// InvalidateAllLinks 递增直链纪元，使全部已打开读句柄在下一次读取时重新签发新鲜直链（适配 Wi-Fi/蜂窝切换与一键自愈）。
+func (c *ChunkReadCache) InvalidateAllLinks() {
+	if c == nil {
+		return
+	}
+	c.linkEpoch.Add(1)
+}
+
 // Stats 返回当前分块读缓存的容量及运行统计快照。
 func (c *ChunkReadCache) Stats() ChunkCacheStats {
 	if c == nil {
@@ -183,14 +199,17 @@ func (c *ChunkReadCache) Stats() ChunkCacheStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return ChunkCacheStats{
-		ChunkSize:     c.cfg.ChunkSize,
-		MaxBytes:      c.cfg.MaxBytes,
-		UsedBytes:     c.usedBytes,
-		PrefetchAhead: int(c.prefetchAhead.Load()),
-		Hits:          c.hits,
-		Misses:        c.misses,
-		Evictions:     c.evictions,
-		Prefetches:    c.prefetches,
+		ChunkSize:      c.cfg.ChunkSize,
+		MaxBytes:       c.cfg.MaxBytes,
+		UsedBytes:      c.usedBytes,
+		PrefetchAhead:  int(c.prefetchAhead.Load()),
+		Hits:           c.hits,
+		Misses:         c.misses,
+		Evictions:      c.evictions,
+		Prefetches:     c.prefetches,
+		LinkRefreshes:  c.linkRefreshes.Load(),
+		ChunkRetries:   c.chunkRetries.Load(),
+		PartialResumes: c.partialResumes.Load(),
 	}
 }
 
@@ -302,6 +321,7 @@ type CachedFileReader struct {
 
 	linkMu      sync.Mutex
 	link        *driver.ResolvedLink
+	linkEpoch   uint64
 	linkExpires time.Time
 
 	seqMu        sync.Mutex
@@ -367,13 +387,16 @@ func (r *CachedFileReader) chunkKey(chunkIdx int64) readChunkKey {
 
 func (r *CachedFileReader) getOrResolveLink(ctx context.Context, forceRefresh bool) (*driver.ResolvedLink, bool, error) {
 	now := time.Now()
+	curEpoch := r.cache.linkEpoch.Load()
 	r.linkMu.Lock()
 	defer r.linkMu.Unlock()
 
-	if !forceRefresh && r.link != nil && now.Before(r.linkExpires) {
+	hadLink := r.link != nil
+	epochChanged := hadLink && r.linkEpoch != curEpoch
+	if !forceRefresh && hadLink && !epochChanged && now.Before(r.linkExpires) {
 		return r.link, true, nil
 	}
-	if forceRefresh {
+	if forceRefresh || epochChanged {
 		r.link = nil
 		r.linkExpires = time.Time{}
 	}
@@ -388,7 +411,11 @@ func (r *CachedFileReader) getOrResolveLink(ctx context.Context, forceRefresh bo
 		r.size.Store(lk.ContentLength)
 	}
 	r.link = lk
+	r.linkEpoch = curEpoch
 	r.linkExpires = time.Now().Add(r.cache.cfg.LinkTTL)
+	if forceRefresh || epochChanged {
+		r.cache.linkRefreshes.Add(1)
+	}
 	return lk, false, nil
 }
 
@@ -567,16 +594,31 @@ func (r *CachedFileReader) fetchChunkUpstream(ctx context.Context, chunkIdx int6
 	if readErr == nil {
 		return data, complete, nil
 	}
-	if !fromCache || ctx.Err() != nil || !shouldRefreshReadLink(readErr) {
+	if ctx.Err() != nil {
 		return nil, false, readErr
 	}
-
-	// 缓存直链失效或返回 401/403/404/提前 EOF 时强制重新解析直链重试一次。
-	freshLk, _, refreshErr := r.getOrResolveLink(ctx, true)
-	if refreshErr != nil {
-		return nil, false, readErr
+	if fromCache && shouldRefreshReadLink(readErr) {
+		// 缓存直链失效或返回 401/403/404/提前 EOF 时强制重新解析直链重试一次。
+		freshLk, _, refreshErr := r.getOrResolveLink(ctx, true)
+		if refreshErr != nil {
+			return nil, false, readErr
+		}
+		r.cache.chunkRetries.Add(1)
+		return r.readChunkWithLink(ctx, freshLk, chunkStart, expectedLen)
 	}
-	return r.readChunkWithLink(ctx, freshLk, chunkStart, expectedLen)
+	if !fromCache && shouldRetryFreshLinkError(readErr) {
+		// 新签直链遭遇瞬时 CDN 抖动/403/5xx 时退避 120ms 并重新签发一次直链。
+		if !sleepWithCtx(ctx, 120*time.Millisecond) {
+			return nil, false, readErr
+		}
+		freshLk, _, refreshErr := r.getOrResolveLink(ctx, true)
+		if refreshErr != nil {
+			return nil, false, readErr
+		}
+		r.cache.chunkRetries.Add(1)
+		return r.readChunkWithLink(ctx, freshLk, chunkStart, expectedLen)
+	}
+	return nil, false, readErr
 }
 
 func (r *CachedFileReader) readDirectRange(ctx context.Context, start, length int64) ([]byte, error) {
@@ -591,25 +633,34 @@ func (r *CachedFileReader) readDirectRange(ctx context.Context, start, length in
 	if readErr == nil {
 		return data, nil
 	}
-	if !fromCache || ctx.Err() != nil || !shouldRefreshReadLink(readErr) {
+	if ctx.Err() != nil {
 		return nil, readErr
 	}
-	freshLk, _, refreshErr := r.getOrResolveLink(ctx, true)
-	if refreshErr != nil {
-		return nil, readErr
+	if fromCache && shouldRefreshReadLink(readErr) {
+		freshLk, _, refreshErr := r.getOrResolveLink(ctx, true)
+		if refreshErr != nil {
+			return nil, readErr
+		}
+		r.cache.chunkRetries.Add(1)
+		data, _, retryErr := r.readChunkWithLink(ctx, freshLk, start, length)
+		return data, retryErr
 	}
-	data, _, retryErr := r.readChunkWithLink(ctx, freshLk, start, length)
-	return data, retryErr
+	if !fromCache && shouldRetryFreshLinkError(readErr) {
+		if !sleepWithCtx(ctx, 120*time.Millisecond) {
+			return nil, readErr
+		}
+		freshLk, _, refreshErr := r.getOrResolveLink(ctx, true)
+		if refreshErr != nil {
+			return nil, readErr
+		}
+		r.cache.chunkRetries.Add(1)
+		data, _, retryErr := r.readChunkWithLink(ctx, freshLk, start, length)
+		return data, retryErr
+	}
+	return nil, readErr
 }
 
-func (r *CachedFileReader) readChunkWithLink(ctx context.Context, lk *driver.ResolvedLink, start, expectedLen int64) ([]byte, bool, error) {
-	if lk == nil || lk.OpenRange == nil {
-		return nil, false, errs.WrapWithDetail(errs.ErrNotSupported, "vfs_chunk_cache", "read_chunk", "nil_open_range", "驱动未提供 Range 读取能力", nil)
-	}
-	if expectedLen <= 0 {
-		return []byte{}, true, nil
-	}
-
+func (r *CachedFileReader) readChunkOnce(ctx context.Context, lk *driver.ResolvedLink, dst []byte, start int64) (int, error) {
 	streamCtx, streamCancel := context.WithCancel(ctx)
 	defer streamCancel()
 
@@ -621,24 +672,53 @@ func (r *CachedFileReader) readChunkWithLink(ctx context.Context, lk *driver.Res
 		setupMu.Unlock()
 		streamCancel()
 	})
-	rc, err := lk.OpenRange(streamCtx, start, expectedLen)
+	rc, err := lk.OpenRange(streamCtx, start, int64(len(dst)))
 	setupTimer.Stop()
 	if err != nil {
 		setupMu.Lock()
 		timedOut := setupTimedOut
 		setupMu.Unlock()
 		if timedOut {
-			return nil, false, errs.WrapWithDetail(errs.ErrNetwork, "vfs_chunk_cache", "open_range", "idle_timeout", "分块连接建立空闲超时", context.DeadlineExceeded)
+			return 0, errs.WrapWithDetail(errs.ErrNetwork, "vfs_chunk_cache", "open_range", "idle_timeout", "分块连接建立空闲超时", context.DeadlineExceeded)
 		}
-		return nil, false, err
+		return 0, err
 	}
 
 	idleRC := guard.NewIdleTimeoutReadCloser(rc, streamCancel, "vfs_chunk_cache", r.cache.cfg.IdleTimeout)
 	defer idleRC.Close()
 
+	return io.ReadFull(io.LimitReader(idleRC, int64(len(dst))), dst)
+}
+
+func (r *CachedFileReader) readChunkWithLink(ctx context.Context, lk *driver.ResolvedLink, start, expectedLen int64) ([]byte, bool, error) {
+	if lk == nil || lk.OpenRange == nil {
+		return nil, false, errs.WrapWithDetail(errs.ErrNotSupported, "vfs_chunk_cache", "read_chunk", "nil_open_range", "驱动未提供 Range 读取能力", nil)
+	}
+	if expectedLen <= 0 {
+		return []byte{}, true, nil
+	}
+
 	buf := make([]byte, expectedLen)
-	n, readErr := io.ReadFull(io.LimitReader(idleRC, expectedLen), buf)
+	n, readErr := r.readChunkOnce(ctx, lk, buf, start)
 	if readErr != nil {
+		fileSize := r.size.Load()
+		if n > 0 && int64(n) < expectedLen && ctx.Err() == nil && isMidStreamDisconnectErr(readErr, fileSize, start+int64(n)) {
+			remStart := start + int64(n)
+			resumeLk := lk
+			if freshLk, _, fErr := r.getOrResolveLink(ctx, true); fErr == nil && freshLk != nil && freshLk.OpenRange != nil {
+				resumeLk = freshLk
+			}
+			r.cache.partialResumes.Add(1)
+			n2, contErr := r.readChunkOnce(ctx, resumeLk, buf[n:], remStart)
+			total := n + n2
+			if contErr == nil && int64(total) == expectedLen {
+				return buf, true, nil
+			}
+			if total > 0 {
+				return buf[:total], false, nil
+			}
+			return nil, false, contErr
+		}
 		if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
 			if n > 0 {
 				// 兼容部分短返回模拟或上游单次响应上限，不写入 LRU 缓存以避免覆盖不完整块。
@@ -664,6 +744,45 @@ func shouldRefreshReadLink(err error) bool {
 		errors.Is(err, errs.ErrNotFound) ||
 		errors.Is(err, errs.ErrNetwork) ||
 		errors.Is(err, io.EOF)
+}
+
+func shouldRetryFreshLinkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errs.ErrNetwork) ||
+		errors.Is(err, errs.ErrTokenExpired) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func isMidStreamDisconnectErr(err error, fileSize, readEnd int64) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return fileSize > 0 && readEnd < fileSize
+	}
+	if errors.Is(err, errs.ErrNetwork) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "wsarecv") ||
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "forcibly closed")
+}
+
+func sleepWithCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 func (r *CachedFileReader) maybePrefetch(chunkIdx int64) {

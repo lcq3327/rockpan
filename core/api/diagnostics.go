@@ -373,6 +373,7 @@ func (s *Server) collectDiagnosticsSnapshot(ctx context.Context) diagnosticsSnap
 		}
 	}
 	perfResp := s.buildPerfTuningResponse(s.loadPerfTuningConfig(ctx))
+	healStats := s.collectStreamHealStats()
 
 	globalProxyEnabled := false
 	globalProxyScheme := ""
@@ -406,6 +407,7 @@ func (s *Server) collectDiagnosticsSnapshot(ctx context.Context) diagnosticsSnap
 			"uptime_sec":       uptimeSec,
 		},
 		"perf_tuning": perfResp,
+		"stream_heal": healStats,
 		"network": map[string]any{
 			"global_proxy_enabled": globalProxyEnabled,
 			"global_proxy_scheme":  globalProxyScheme,
@@ -466,6 +468,8 @@ func (s *Server) collectDiagnosticsSnapshot(ctx context.Context) diagnosticsSnap
 		perfResp.ReadCacheStats.HitRate*100, perfResp.ReadCacheStats.UsedBytes, perfResp.ReadCacheStats.MaxBytes,
 		perfResp.HLSCacheStats.HitRate*100, perfResp.HLSCacheStats.UsedBytes, perfResp.HLSCacheStats.MaxBytes,
 		perfResp.MediaStreamActive, perfResp.MediaBufferProfile)
+	fmt.Fprintf(&sb, "断线自愈: 传输重试=%d | 连接重置=%d | 直链刷新=%d | 分块续传=%d | HLS重试=%d\n",
+		healStats.TransportRetries, healStats.IdleConnResets, healStats.LinkRefreshes, healStats.PartialResumes, healStats.HLSRetries)
 	fmt.Fprintf(&sb, "网络与组件: 全局代理=%v (%s) | FFmpeg已探测=%v | 自更新支持=%v | 日志条数=%d\n",
 		globalProxyEnabled, globalProxyScheme, strings.TrimSpace(s.currentFFmpegPath()) != "", s.cfg.SelfUpdateSupported, len(logLines))
 	if len(recentErrors) > 0 {

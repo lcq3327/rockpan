@@ -153,17 +153,23 @@ class HomeViewModel(
         viewModelScope.launch {
             _state.update { it.copy(isProbing = true) }
             try {
-                val nextSummary = apiClient.runProbes()
+                val nextSummary = apiClient.healAllDrives()
+                val soonCount = nextSummary.expiringSoonCount
+                val msg = when {
+                    nextSummary.alertCount == 0 && soonCount == 0 ->
+                        "自愈巡检完成，连接池与直链已刷新，全部网盘正常"
+                    nextSummary.alertCount == 0 ->
+                        "连接正常，另有 $soonCount 个网盘凭据即将到期，建议提前续期"
+                    else ->
+                        "巡检完成：${nextSummary.alertCount} 项连接异常${if (soonCount > 0) "，$soonCount 项即将到期" else ""}"
+                }
                 _state.update {
                     it.copy(
                         probeSummary = nextSummary,
-                        feedbackMessage = if (nextSummary.alertCount == 0) {
-                            "巡检完成，全部网盘连接正常"
-                        } else {
-                            "巡检完成，发现 ${nextSummary.alertCount} 项连接预警"
-                        }
+                        feedbackMessage = msg
                     )
                 }
+                loadDashboard(isRefresh = true)
             } catch (err: RockPanApiException) {
                 if (err.isVaultLocked) {
                     onVaultLocked()
@@ -171,7 +177,7 @@ class HomeViewModel(
                 }
                 _state.update { it.copy(feedbackMessage = err.message) }
             } catch (err: Exception) {
-                _state.update { it.copy(feedbackMessage = err.message ?: "巡检失败，请稍后重试") }
+                _state.update { it.copy(feedbackMessage = err.message ?: "自愈巡检失败，请稍后重试") }
             } finally {
                 _state.update { it.copy(isProbing = false) }
             }

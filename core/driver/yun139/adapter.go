@@ -97,7 +97,11 @@ func toRockErr(op string, err error) error {
 	case strings.Contains(msg, "authorization is invalid") ||
 		strings.Contains(msg, "authorization decode failed") ||
 		strings.Contains(msg, "authorization expiration is invalid") ||
-		strings.Contains(msg, "failed to extract sid"):
+		strings.Contains(msg, "failed to extract sid") ||
+		strings.Contains(msg, "token invalid") ||
+		strings.Contains(msg, "401") ||
+		strings.Contains(raw, "会话已失效") ||
+		strings.Contains(raw, "登录已失效"):
 		return errs.WrapWithDetail(
 			errs.ErrNeedRelogin,
 			DriverName,

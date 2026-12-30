@@ -289,3 +289,79 @@ func TestProbeSchedulerSkipsLockedVaultAndStopsCleanly(t *testing.T) {
 	}
 	sched.Stop()
 }
+
+func TestProbeSchedulerInstantAuthAlertAndProactiveExpiry(t *testing.T) {
+	st, v := setupProbeTestStoreAndVault(t)
+	ctx := context.Background()
+
+	// Seed auth-fail account & aged Baidu web_cookie account
+	seedProbeAccount(t, st, v, store.Account{
+		ID:            "acc-auth-fast",
+		Driver:        "Quark",
+		Label:         "快速重登预警",
+		PrimaryDriver: "Quark",
+		Status:        "ok",
+	})
+	seedProbeAccount(t, st, v, store.Account{
+		ID:            "acc-net-wait",
+		Driver:        "GoogleDrive",
+		Label:         "网络抖动防误报",
+		PrimaryDriver: "GoogleDrive",
+		Status:        "ok",
+	})
+	bdCipher, bdNonce, err := v.SealCredential("acc-bd-aged", []byte(`{"auth_mode":"web_cookie","bduss":"sample_bd_value_99"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-bd-aged",
+		Driver:        "BaiduNetdisk",
+		Label:         "老化百度盘",
+		PrimaryDriver: "BaiduNetdisk",
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: "acc-bd-aged",
+		Cipher:    bdCipher,
+		Nonce:     bdNonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	futureNow := time.Now().Add(25 * 24 * time.Hour)
+	sched := driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
+		Store:             st,
+		Vault:             v,
+		DisableStagger:    true,
+		FailThreshold:     3,
+		AuthFailThreshold: 1,
+		NowFn:             func() time.Time { return futureNow },
+		ProbeFunc: func(_ context.Context, acc store.Account) (bool, error) {
+			switch acc.ID {
+			case "acc-auth-fast":
+				return false, errs.Wrap(errs.ErrNeedRelogin, "Quark", "list", nil)
+			case "acc-net-wait":
+				return false, errs.Wrap(errs.ErrNetwork, "GoogleDrive", "list", nil)
+			default:
+				return false, nil
+			}
+		},
+	})
+
+	snaps, err := sched.RunNow(ctx)
+	if err != nil {
+		t.Fatalf("RunNow 失败: %v", err)
+	}
+	byID := make(map[string]driver.ProbeAccountSnapshot, len(snaps))
+	for _, s := range snaps {
+		byID[s.AccountID] = s
+	}
+	if !byID["acc-auth-fast"].AlertActive || byID["acc-auth-fast"].AccountStatus != "need_relogin" || byID["acc-auth-fast"].CredentialHealth != driver.CredentialHealthExpired {
+		t.Fatalf("AuthFailThreshold=1 应在首次 auth 失败即刻告警: %+v", byID["acc-auth-fast"])
+	}
+	if byID["acc-net-wait"].AlertActive || byID["acc-net-wait"].AccountStatus != "ok" {
+		t.Fatalf("网络抖动仍应等待 FailThreshold=3: %+v", byID["acc-net-wait"])
+	}
+	if byID["acc-bd-aged"].AlertActive || byID["acc-bd-aged"].CredentialHealth != driver.CredentialHealthExpiringSoon || byID["acc-bd-aged"].Advice.Action != "relogin" {
+		t.Fatalf("25 天百度网页会话应产出 proactive expiring_soon 建议且不误报 AlertActive: %+v", byID["acc-bd-aged"])
+	}
+}

@@ -1024,14 +1024,16 @@ func (d *webSessionDriver) openRangeCandidates(ctx context.Context, candidates [
 		switch code {
 		case http.StatusNotFound:
 			lastErr = errs.Wrap(errs.ErrNotFound, DriverName, "range_read", errors.New("upstream 404"))
-		case http.StatusUnauthorized, http.StatusForbidden:
+		case http.StatusUnauthorized:
 			lastErr = errs.Wrap(errs.ErrNeedRelogin, DriverName, "range_read", errors.New("upstream auth failed"))
+		case http.StatusForbidden, http.StatusGone:
+			lastErr = errs.WrapWithDetail(errs.ErrTokenExpired, DriverName, "range_read", "link_expired", "百度网盘临时下载直链已失效，正在重新签发", fmt.Errorf("upstream HTTP %d", code))
 		case http.StatusTooManyRequests:
 			lastErr = errs.Wrap(errs.ErrRateLimited, DriverName, "range_read", errors.New("upstream 429"))
 		default:
 			lastErr = errs.Wrap(errs.ErrNetwork, DriverName, "range_read", fmt.Errorf("upstream HTTP %d", code))
 		}
-		retryable := code == http.StatusForbidden || code == http.StatusNotFound || code == http.StatusTooManyRequests || code >= 500
+		retryable := code == http.StatusForbidden || code == http.StatusGone || code == http.StatusNotFound || code == http.StatusTooManyRequests || code >= 500
 		if !retryable || idx == len(candidates)-1 {
 			return nil, lastErr
 		}

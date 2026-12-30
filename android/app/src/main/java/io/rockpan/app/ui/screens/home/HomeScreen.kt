@@ -141,20 +141,29 @@ fun HomeScreen(
                 )
             }
 
-            val alertCount = state.probeSummary?.alertCount ?: 0
-            if (alertCount > 0) {
+            val probeSummary = state.probeSummary
+            val alertCount = probeSummary?.alertCount ?: 0
+            val expiringSoonCount = probeSummary?.expiringSoonCount ?: 0
+            val warnings = probeSummary?.warnings?.takeIf { it.isNotEmpty() } ?: probeSummary?.alerts.orEmpty()
+            if (alertCount > 0 || expiringSoonCount > 0 || warnings.isNotEmpty()) {
                 item(key = "health_alert") {
-                    val topAdvice = state.probeSummary?.alerts
-                        ?.firstOrNull()
-                        ?.advice
-                        ?.title
-                        ?.takeIf { it.isNotBlank() }
-                        ?: "部分网盘连接异常，建议立即巡检"
+                    val topWarning = warnings.firstOrNull()
+                    val topAdvice = topWarning?.advice?.title?.takeIf { it.isNotBlank() }
+                        ?: topWarning?.credentialWarning?.takeIf { it.isNotBlank() }
+                        ?: if (alertCount > 0) "部分网盘连接异常，建议立即自愈" else "部分网盘凭据即将到期，建议提前续期"
+                    val showRenewAction = warnings.any {
+                        it.advice?.action == "relogin" ||
+                            it.credentialHealth == "expiring_soon" ||
+                            it.credentialHealth == "expired"
+                    }
                     HealthAlertBanner(
                         alertCount = alertCount,
+                        expiringSoonCount = expiringSoonCount,
                         adviceTitle = topAdvice,
                         isProbing = state.isProbing,
-                        onRunProbe = onRunProbe
+                        showRenewAction = showRenewAction,
+                        onRunProbe = onRunProbe,
+                        onRenew = onOpenAddDrive
                     )
                 }
             }
@@ -566,13 +575,32 @@ private fun QuickActionTile(
 @Composable
 private fun HealthAlertBanner(
     alertCount: Int,
+    expiringSoonCount: Int,
     adviceTitle: String,
     isProbing: Boolean,
-    onRunProbe: () -> Unit
+    showRenewAction: Boolean,
+    onRunProbe: () -> Unit,
+    onRenew: () -> Unit
 ) {
+    val isExpiryOnly = alertCount == 0 && expiringSoonCount > 0
+    val containerColor = if (isExpiryOnly) {
+        MaterialTheme.colorScheme.secondaryContainer
+    } else {
+        MaterialTheme.colorScheme.errorContainer
+    }
+    val contentColor = if (isExpiryOnly) {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    } else {
+        MaterialTheme.colorScheme.onErrorContainer
+    }
+    val titleText = when {
+        alertCount > 0 && expiringSoonCount > 0 -> "$alertCount 个连接异常 · $expiringSoonCount 个即将到期"
+        alertCount > 0 -> "$alertCount 个网盘连接预警"
+        else -> "$expiringSoonCount 个网盘凭据即将到期"
+    }
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.errorContainer,
+        color = containerColor,
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -581,24 +609,32 @@ private fun HealthAlertBanner(
         ) {
             Icon(
                 imageVector = Icons.Outlined.WarningAmber,
-                contentDescription = "连接预警",
-                tint = MaterialTheme.colorScheme.onErrorContainer,
+                contentDescription = "连接与凭据提醒",
+                tint = contentColor,
                 modifier = Modifier.size(22.dp)
             )
             Spacer(modifier = Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "$alertCount 个网盘连接预警",
+                    text = titleText,
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onErrorContainer
+                    color = contentColor
                 )
                 Text(
                     text = adviceTitle,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f),
+                    color = contentColor.copy(alpha = 0.85f),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (showRenewAction) {
+                    TextButton(
+                        onClick = onRenew,
+                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)
+                    ) {
+                        Text("去续期", color = contentColor)
+                    }
+                }
             }
             Spacer(modifier = Modifier.width(8.dp))
             FilledTonalButton(
@@ -612,7 +648,7 @@ private fun HealthAlertBanner(
                         strokeWidth = 2.dp
                     )
                 } else {
-                    Text("立即巡检")
+                    Text("一键自愈")
                 }
             }
         }

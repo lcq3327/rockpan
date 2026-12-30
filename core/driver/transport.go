@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -270,6 +271,12 @@ func routeFromContext(ctx context.Context) (AccountRoute, bool) {
 	return r, ok
 }
 
+// TransportHealStats 汇总底层传输层幂等重连与死连接池重置统计。
+type TransportHealStats struct {
+	Retries    uint64 `json:"transport_retries"`
+	IdleResets uint64 `json:"idle_conn_resets"`
+}
+
 // PolicyTransport 实现 D-010 第三方令牌服务拦截、云元数据 SSRF 拦截，以及 D-012/D-021 账号级动态 HTTP/SOCKS5 代理路由。
 type PolicyTransport struct {
 	mu              sync.RWMutex
@@ -278,6 +285,19 @@ type PolicyTransport struct {
 	domainFallbacks map[string]string // 域名后缀（如 "googleapis.com"）-> 兜底 proxyURL（解决无 ctx 后台刷新请求）
 	proxyResolver   ProxyResolver
 	retryBaseDelay  time.Duration
+	retries         atomic.Uint64
+	idleResets      atomic.Uint64
+}
+
+// Stats 返回底层传输层断线重试与空闲连接池重置计数。
+func (pt *PolicyTransport) Stats() TransportHealStats {
+	if pt == nil {
+		return TransportHealStats{}
+	}
+	return TransportHealStats{
+		Retries:    pt.retries.Load(),
+		IdleResets: pt.idleResets.Load(),
+	}
 }
 
 // NewPolicyTransport 创建包装默认直连传输器的策略路由器。
@@ -470,6 +490,10 @@ func isRetryableTransportErr(err error) bool {
 		errors.Is(err, syscall.ECONNABORTED) {
 		return true
 	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
 	lower := strings.ToLower(err.Error())
 	for _, kw := range []string{
 		"forcibly closed by the remote host",
@@ -479,6 +503,13 @@ func isRetryableTransportErr(err error) bool {
 		"unexpected eof",
 		"http2: client connection lost",
 		"http2: server sent goaway",
+		"http2: stream error",
+		"http2: response body closed",
+		"tls handshake timeout",
+		"server closed idle connection",
+		"i/o timeout",
+		"wsarecv",
+		"temporary failure in name resolution",
 	} {
 		if strings.Contains(lower, kw) {
 			return true
@@ -499,6 +530,13 @@ func (pt *PolicyTransport) roundTripWithRetry(rt http.RoundTripper, req *http.Re
 	}
 	const maxRetries = 2
 	for attempt := 1; attempt <= maxRetries; attempt++ {
+		if attempt == 1 {
+			if ic, ok := rt.(interface{ CloseIdleConnections() }); ok {
+				ic.CloseIdleConnections()
+				pt.idleResets.Add(1)
+			}
+		}
+		pt.retries.Add(1)
 		wait := baseDelay * time.Duration(1<<uint(attempt-1))
 		timer := time.NewTimer(wait)
 		select {

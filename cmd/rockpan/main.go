@@ -361,12 +361,13 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths 
 		return err
 	}
 	probeSched = driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
-		Store:          st,
-		Vault:          v,
-		Manager:        drvMgr,
-		Logger:         logger,
-		ProbeFunc:      apiSrv.ProbeAccount,
-		OnAccountEvent: apiSrv.HandleProbeEvent,
+		Store:             st,
+		Vault:             v,
+		Manager:           drvMgr,
+		Logger:            logger,
+		AuthFailThreshold: 1,
+		ProbeFunc:         apiSrv.ProbeAccount,
+		OnAccountEvent:    apiSrv.HandleProbeEvent,
 	})
 	apiSrv.SetProbeScheduler(probeSched)
 

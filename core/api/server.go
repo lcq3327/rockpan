@@ -521,6 +521,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleProbesSummary(w, r)
 	case path == "/api/probes/run" && r.Method == http.MethodPost:
 		s.handleProbesRun(w, r)
+	case path == "/api/probes/heal" && r.Method == http.MethodPost:
+		s.handleProbesHeal(w, r)
 	case path == "/api/preflight" && r.Method == http.MethodGet:
 		s.handlePreflight(w, r)
 	case path == "/api/accounts" && r.Method == http.MethodGet:

@@ -1,6 +1,6 @@
 // 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
 
-export const APP_RELEASE_VERSION = 'v2.23.0'
+export const APP_RELEASE_VERSION = 'v2.24.0'
 
 export interface PreflightItem {
   key: string
@@ -533,6 +533,25 @@ export interface ProbeAdviceItem {
   action: 'relogin' | 'retry' | 'check_proxy' | 'backup_active' | 'none'
 }
 
+export interface StreamHealStatsDTO {
+  transport_retries: number
+  idle_conn_resets: number
+  link_refreshes: number
+  chunk_retries: number
+  partial_resumes: number
+  hls_retries: number
+}
+
+export interface DriveHealResultDTO {
+  ok: boolean
+  drive_id: string
+  need_relogin: boolean
+  message: string
+  actions_taken: string[]
+  probe: ProbeAccountSnapshot
+  stream_heal: StreamHealStatsDTO
+}
+
 export interface ProbeAccountSnapshot {
   account_id: string
   driver: string
@@ -547,6 +566,12 @@ export interface ProbeAccountSnapshot {
   last_ok: boolean
   last_latency_ms: number
   last_err_code: string
+  credential_health?: 'healthy' | 'expiring_soon' | 'expired' | 'unknown'
+  credential_mode?: string
+  credential_updated_at?: number
+  credential_expires_at?: number
+  credential_age_days?: number
+  credential_warning?: string
   advice: ProbeAdviceItem
 }
 
@@ -555,8 +580,11 @@ export interface ProbesSummaryResponse {
   alert_count: number
   degraded_count: number
   need_relogin_count: number
+  expiring_soon_count?: number
   items: ProbeAccountSnapshot[]
   alerts: ProbeAccountSnapshot[]
+  warnings?: ProbeAccountSnapshot[]
+  stream_heal?: StreamHealStatsDTO
 }
 
 export class APIError extends Error {
@@ -789,6 +817,18 @@ export const api = {
     return requestJSON<ProbesSummaryResponse>('/api/probes/run', {
       method: 'POST',
       body: JSON.stringify(accountId ? { account_id: accountId } : {})
+    })
+  },
+  healAllDrives(accountId?: string): Promise<ProbesSummaryResponse> {
+    return requestJSON<ProbesSummaryResponse>('/api/probes/heal', {
+      method: 'POST',
+      body: JSON.stringify(accountId ? { account_id: accountId } : {})
+    })
+  },
+  healDrive(driveId: string): Promise<DriveHealResultDTO> {
+    return requestJSON<DriveHealResultDTO>(`/api/drives/${encodeURIComponent(driveId)}/heal`, {
+      method: 'POST',
+      body: JSON.stringify({})
     })
   },
   getPreflight(): Promise<PreflightResponse> {
@@ -2339,6 +2379,7 @@ export interface DriveConnectMethodOption {
   method: DriveConnectMethodKey
   label: string
   hint: string
+  stability_note?: string
 }
 
 export interface DriveConnectProviderDTO {
@@ -2347,6 +2388,8 @@ export interface DriveConnectProviderDTO {
   tier: 'primary' | 'extended'
   tagline: string
   experimental?: boolean
+  stability_tier?: 'stable' | 'watch' | 'volatile'
+  credential_tip?: string
   primary_method: DriveConnectMethodKey
   primary_label: string
   primary_hint: string
@@ -2451,6 +2494,12 @@ export interface DriveProbeDTO {
   last_err_code: string
   alert_active: boolean
   backup_active: boolean
+  credential_health?: 'healthy' | 'expiring_soon' | 'expired' | 'unknown'
+  credential_mode?: string
+  credential_updated_at?: number
+  credential_expires_at?: number
+  credential_age_days?: number
+  credential_warning?: string
   advice: ProbeAdviceItem
 }
 

@@ -53,6 +53,7 @@ const proxyModeOptions: SegmentedOption[] = [
 ]
 
 const busy = ref(false)
+const healingDrive = ref(false)
 const mountingDrive = ref(false)
 const renamingVolume = ref(false)
 const detectingProxy = ref(false)
@@ -402,6 +403,20 @@ async function confirmDeleteDrive() {
   }
 }
 
+async function handleHealDrive() {
+  if (!props.drive || healingDrive.value) return
+  healingDrive.value = true
+  try {
+    const res = await api.healDrive(props.drive.id)
+    emit('saved', props.drive)
+    emit('notify', res.ok && !res.need_relogin ? 'success' : 'warn', res.message || '自愈检测完成')
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '执行自愈重连失败')
+  } finally {
+    healingDrive.value = false
+  }
+}
+
 function handleRelogin() {
   if (!props.drive) return
   const target = props.drive
@@ -417,13 +432,42 @@ function handleRelogin() {
     @close="emit('close')"
   >
     <template v-if="drive">
-      <div v-if="drive.probe?.alert_active && drive.probe?.advice?.title" class="rp-ds__alert">
+      <div
+        v-if="
+          drive.probe?.alert_active ||
+          drive.probe?.credential_health === 'expiring_soon' ||
+          drive.probe?.credential_health === 'expired'
+        "
+        class="rp-ds__alert"
+      >
         <ShieldAlert :size="16" :stroke-width="1.6" class="rp-ds__alert-icon" />
         <div class="rp-ds__alert-text">
-          <strong>{{ drive.probe.advice.title }}</strong>
-          <p v-if="drive.probe.advice.reasons?.length" class="rp-ds__alert-desc">
-            {{ drive.probe.advice.reasons[0] }}
+          <strong>{{ drive.probe?.advice?.title || drive.probe?.credential_warning || '连接与凭据健康提醒' }}</strong>
+          <p v-if="drive.probe?.credential_warning || drive.probe?.advice?.reasons?.length" class="rp-ds__alert-desc">
+            {{ drive.probe?.credential_warning || drive.probe?.advice?.reasons?.[0] }}
           </p>
+          <p v-if="drive.probe?.credential_age_days" class="rp-ds__alert-desc rp-tabular">
+            当前凭据已使用 {{ drive.probe.credential_age_days }} 天
+          </p>
+          <div class="rp-ds__alert-actions">
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary rp-btn--sm"
+              :disabled="healingDrive || busy"
+              @click="handleHealDrive"
+            >
+              <RefreshCw :size="14" :stroke-width="1.6" />
+              <span>{{ healingDrive ? '自愈重连中…' : '一键自愈重连' }}</span>
+            </button>
+            <button
+              type="button"
+              class="rp-btn rp-btn--primary rp-btn--sm"
+              :disabled="busy"
+              @click="handleRelogin"
+            >
+              <span>立即续期重登</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -887,6 +931,13 @@ function handleRelogin() {
 .rp-ds__alert-desc {
   margin: var(--space-1) 0 0;
   color: var(--color-label-secondary);
+}
+
+.rp-ds__alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
 }
 
 .rp-ds__err {

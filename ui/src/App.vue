@@ -165,7 +165,11 @@ const unlockErrMsg = ref('')
 
 const probeSummary = ref<ProbesSummaryResponse | null>(null)
 const probeRunning = ref(false)
+const healingDriveId = ref('')
 const probeAlerts = computed<ProbeAccountSnapshot[]>(() => probeSummary.value?.alerts ?? [])
+const probeWarnings = computed<ProbeAccountSnapshot[]>(() =>
+  probeSummary.value?.warnings?.length ? probeSummary.value.warnings : probeAlerts.value
+)
 let probePollTimer: number | null = null
 let autoMountPollTimer: number | null = null
 let autoMountPollTicks = 0
@@ -1101,25 +1105,50 @@ async function loadProbesSummary() {
 async function handleRunProbesFromBanner() {
   probeRunning.value = true
   try {
-    const res = await api.runProbes()
+    const res = await api.healAllDrives()
     probeSummary.value = res
     await loadAll()
-    if (res.alert_count === 0) {
-      showBanner('success', '全账号巡检通过，异常告警已解除')
+    const soon = res.expiring_soon_count ?? 0
+    if (res.alert_count === 0 && soon === 0) {
+      showBanner('success', '已完成连接池重置与全盘巡检，全部网盘运行正常')
+    } else if (res.alert_count === 0) {
+      showBanner('warn', `连接正常，另有 ${soon} 个网盘凭据即将到期，建议提前续期`)
     } else {
-      showBanner('warn', `巡检完成：仍有 ${res.alert_count} 个账号存在异常`)
+      showBanner('warn', `巡检完成：仍有 ${res.alert_count} 个账号异常${soon > 0 ? `，${soon} 个即将到期` : ''}`)
     }
   } catch (err) {
     if (!syncLockedOn423(err)) {
-      showBanner('error', err instanceof Error ? err.message : '执行健康巡检失败')
+      showBanner('error', err instanceof Error ? err.message : '执行断线自愈巡检失败')
     }
   } finally {
     probeRunning.value = false
   }
 }
 
+async function handleHealDrive(accountId: string) {
+  if (!accountId || healingDriveId.value) return
+  healingDriveId.value = accountId
+  try {
+    const res = await api.healDrive(accountId)
+    await Promise.all([loadProbesSummary(), loadAll()])
+    if (res.ok && !res.need_relogin) {
+      showBanner('success', res.message || '自愈重连成功')
+    } else if (res.need_relogin) {
+      showBanner('warn', res.message || '凭据已过期，请重新登录')
+    } else {
+      showBanner('warn', res.message || '上游网络仍不稳定，请稍后重试')
+    }
+  } catch (err) {
+    if (!syncLockedOn423(err)) {
+      showBanner('error', err instanceof Error ? err.message : '执行单盘自愈失败')
+    }
+  } finally {
+    healingDriveId.value = ''
+  }
+}
+
 function handleFixAlertedDrive() {
-  const first = probeAlerts.value[0]
+  const first = probeWarnings.value[0]
   if (first?.account_id) {
     openDriveSettings(first.account_id)
   }
@@ -1646,7 +1675,7 @@ onUnmounted(() => {
             />
 
             <section
-              v-if="probeAlerts.length > 0"
+              v-if="probeWarnings.length > 0"
               class="rp-probe-alert"
               role="alert"
               aria-live="polite"
@@ -1655,7 +1684,11 @@ onUnmounted(() => {
                 <div class="rp-probe-alert__title-wrap">
                   <ShieldAlert :size="18" :stroke-width="1.6" class="rp-probe-alert__icon" />
                   <span class="rp-probe-alert__title">
-                    账号健康预警（{{ probeAlerts.length }} 个网盘连接异常）
+                    {{
+                      probeAlerts.length > 0
+                        ? `账号健康预警（${probeAlerts.length} 个连接异常${(probeSummary?.expiring_soon_count ?? 0) > 0 ? ` · ${probeSummary?.expiring_soon_count} 个即将到期` : ''}）`
+                        : `凭据到期提醒（${probeWarnings.length} 个网盘建议提前续期）`
+                    }}
                   </span>
                 </div>
                 <div class="rp-probe-alert__actions">
@@ -1666,7 +1699,7 @@ onUnmounted(() => {
                     @click="handleRunProbesFromBanner"
                   >
                     <RefreshCw :size="14" :stroke-width="1.6" />
-                    <span>{{ probeRunning ? '巡检中…' : '一键重试巡检' }}</span>
+                    <span>{{ probeRunning ? '自愈巡检中…' : '全盘自愈巡检' }}</span>
                   </button>
                   <button
                     type="button"
@@ -1680,16 +1713,44 @@ onUnmounted(() => {
               </div>
               <div class="rp-probe-alert__list">
                 <div
-                  v-for="item in probeAlerts"
+                  v-for="item in probeWarnings"
                   :key="item.account_id"
                   class="rp-probe-alert__item"
                 >
                   <div class="rp-probe-alert__item-top">
                     <span class="rp-probe-alert__acc">{{ item.label || item.driver }}</span>
-                    <span class="rp-badge rp-badge--warn">
-                      {{ item.advice?.title }}
-                    </span>
+                    <div class="rp-probe-alert__item-ops">
+                      <span class="rp-badge rp-badge--warn">
+                        {{ item.advice?.title || item.credential_warning }}
+                      </span>
+                      <button
+                        type="button"
+                        class="rp-btn rp-btn--secondary rp-btn--sm"
+                        :disabled="healingDriveId === item.account_id || probeRunning"
+                        @click="handleHealDrive(item.account_id)"
+                      >
+                        <span>{{ healingDriveId === item.account_id ? '自愈中…' : '一键自愈' }}</span>
+                      </button>
+                      <button
+                        v-if="
+                          item.advice?.action === 'relogin' ||
+                          item.credential_health === 'expiring_soon' ||
+                          item.credential_health === 'expired'
+                        "
+                        type="button"
+                        class="rp-btn rp-btn--primary rp-btn--sm"
+                        @click="openAddDrive(item.driver)"
+                      >
+                        <span>去续期 / 重登</span>
+                      </button>
+                    </div>
                   </div>
+                  <p
+                    v-if="item.credential_warning && item.credential_warning !== item.advice?.title"
+                    class="rp-probe-alert__cred-tip"
+                  >
+                    {{ item.credential_warning }}
+                  </p>
                   <ul v-if="item.advice?.reasons?.length" class="rp-probe-alert__reasons">
                     <li v-for="(reason, rIdx) in item.advice.reasons" :key="rIdx">
                       {{ reason }}
@@ -3313,6 +3374,19 @@ onUnmounted(() => {
   font-size: var(--text-footnote);
   color: var(--color-label-secondary);
   cursor: pointer;
+}
+
+.rp-probe-alert__item-ops {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rp-probe-alert__cred-tip {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-footnote);
+  color: var(--color-orange-text);
 }
 
 .rp-probe-alert__reasons {

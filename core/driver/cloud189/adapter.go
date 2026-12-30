@@ -153,6 +153,11 @@ func toRockErr(drvName, op string, err error) error {
 		return errs.WrapWithDetail(errs.ErrNeedRelogin, drvName, op, "missing_family_id", "家庭云模式请显式填写 family_id", err)
 	case strings.Contains(msg, "refresh token failed"):
 		return errs.WrapWithDetail(errs.ErrTokenExpired, drvName, op, "refresh_failed", "天翼云盘会话刷新失败，请重试或重新登录", err)
+	case strings.Contains(msg, "invalidsessionkey") ||
+		strings.Contains(msg, "userinvalidopentoken") ||
+		strings.Contains(msg, "sessionexpired") ||
+		strings.Contains(msg, "401"):
+		return errs.WrapWithDetail(errs.ErrNeedRelogin, drvName, op, "session_expired", "天翼云盘登录会话已失效，请重新扫码或授权", err)
 	case strings.Contains(msg, "login failed") || strings.Contains(msg, "please fill in the username"):
 		return errs.WrapWithDetail(errs.ErrNeedRelogin, drvName, op, "login_failed", "天翼云盘账号密码或登录状态失效，请重新登录", err)
 	}

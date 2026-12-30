@@ -65,6 +65,7 @@ const localProbeSummary = ref<ProbesSummaryResponse | null>(null)
 const effectiveProbeSummary = computed(() => props.probeSummary ?? localProbeSummary.value)
 const diagExportBusy = ref(false)
 const localProbeBusy = ref(false)
+const localHealBusy = ref(false)
 const winfspWizardOpen = ref(false)
 const diagSummaryOpen = ref(false)
 const diagSummaryLoading = ref(false)
@@ -213,6 +214,25 @@ async function handleTriggerProbeRun() {
   }
 }
 
+async function handleTriggerHealAll() {
+  localHealBusy.value = true
+  try {
+    const res = await api.healAllDrives()
+    localProbeSummary.value = res
+    emit('refreshPreflight')
+    const soon = res.expiring_soon_count ?? 0
+    if (res.alert_count === 0 && soon === 0) {
+      emit('notify', 'success', '全盘连接池与直链缓存已刷新，全部账号连通正常')
+    } else {
+      emit('notify', 'warn', `已完成断线自愈：${res.alert_count} 个异常，${soon} 个即将到期`)
+    }
+  } catch (err) {
+    emit('notify', 'error', err instanceof Error ? err.message : '全盘断线自愈失败')
+  } finally {
+    localHealBusy.value = false
+  }
+}
+
 async function handleExportDiagnostics() {
   diagExportBusy.value = true
   try {
@@ -302,11 +322,20 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="rp-btn rp-btn--secondary"
-        :disabled="probeRunning || localProbeBusy"
+        :disabled="probeRunning || localProbeBusy || localHealBusy"
         @click="handleTriggerProbeRun"
       >
         <Activity :size="15" :stroke-width="1.5" />
         <span>{{ probeRunning || localProbeBusy ? '巡检中…' : '一键巡检探针' }}</span>
+      </button>
+      <button
+        type="button"
+        class="rp-btn rp-btn--secondary"
+        :disabled="probeRunning || localProbeBusy || localHealBusy"
+        @click="handleTriggerHealAll"
+      >
+        <RefreshCw :size="15" :stroke-width="1.5" />
+        <span>{{ localHealBusy ? '自愈中…' : '全盘断线自愈' }}</span>
       </button>
       <button
         v-if="effectivePreflight?.os === 'windows'"
@@ -412,11 +441,21 @@ onBeforeUnmount(() => {
       <RpRow
         title="后台健康探针摘要"
         :subtitle="
-          effectiveProbeSummary.alert_count > 0
-            ? `共监测 ${effectiveProbeSummary.items.length} 个网盘，发现 ${effectiveProbeSummary.alert_count} 个异常预警`
+          effectiveProbeSummary.alert_count > 0 || (effectiveProbeSummary.expiring_soon_count ?? 0) > 0
+            ? `共监测 ${effectiveProbeSummary.items.length} 个网盘，${effectiveProbeSummary.alert_count} 个连接异常，${effectiveProbeSummary.expiring_soon_count ?? 0} 个凭据即将到期`
             : `共监测 ${effectiveProbeSummary.items.length} 个网盘，全部授权与网络连通正常`
         "
-        :status-dot="effectiveProbeSummary.alert_count > 0 ? 'degraded' : 'ok'"
+        :status-dot="
+          effectiveProbeSummary.alert_count > 0 || (effectiveProbeSummary.expiring_soon_count ?? 0) > 0
+            ? 'degraded'
+            : 'ok'
+        "
+      />
+      <RpRow
+        v-if="effectiveProbeSummary.stream_heal"
+        title="直链与断线自愈统计"
+        :subtitle="`传输重试 ${effectiveProbeSummary.stream_heal.transport_retries} 次 · 连接池重置 ${effectiveProbeSummary.stream_heal.idle_conn_resets} 次 · 直链重签 ${effectiveProbeSummary.stream_heal.link_refreshes} 次 · 分块续传 ${effectiveProbeSummary.stream_heal.partial_resumes} 次 · HLS 重试 ${effectiveProbeSummary.stream_heal.hls_retries} 次`"
+        status-dot="ok"
       />
     </template>
   </RpInsetList>

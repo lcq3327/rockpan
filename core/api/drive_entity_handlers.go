@@ -50,15 +50,21 @@ type DriveCryptDTO struct {
 	HasPassphrase bool   `json:"has_passphrase"`
 }
 
-// DriveProbeDTO 描述单盘最近一次后台探针健康摘要。
+// DriveProbeDTO 描述单盘最近一次后台探针健康摘要与凭据到期预警。
 type DriveProbeDTO struct {
-	LastProbeTS   int64              `json:"last_probe_ts"`
-	LastOK        bool               `json:"last_ok"`
-	LastLatencyMs int64              `json:"last_latency_ms"`
-	LastErrCode   string             `json:"last_err_code"`
-	AlertActive   bool               `json:"alert_active"`
-	BackupActive  bool               `json:"backup_active"`
-	Advice        driver.ProbeAdvice `json:"advice"`
+	LastProbeTS         int64              `json:"last_probe_ts"`
+	LastOK              bool               `json:"last_ok"`
+	LastLatencyMs       int64              `json:"last_latency_ms"`
+	LastErrCode         string             `json:"last_err_code"`
+	AlertActive         bool               `json:"alert_active"`
+	BackupActive        bool               `json:"backup_active"`
+	CredentialHealth    string             `json:"credential_health,omitempty"`
+	CredentialMode      string             `json:"credential_mode,omitempty"`
+	CredentialUpdatedAt int64              `json:"credential_updated_at,omitempty"`
+	CredentialExpiresAt int64              `json:"credential_expires_at,omitempty"`
+	CredentialAgeDays   int                `json:"credential_age_days,omitempty"`
+	CredentialWarning   string             `json:"credential_warning,omitempty"`
+	Advice              driver.ProbeAdvice `json:"advice"`
 }
 
 // MountIssueHintDTO 仅在本机缺 WinFsp 且 WebClient 注册表异常时返回一步式引导，平时为 nil 保持静默。
@@ -247,6 +253,11 @@ func (s *Server) routeDrivesAPI(w http.ResponseWriter, r *http.Request) {
 	case "rename-volume":
 		if r.Method == http.MethodPost {
 			s.handleRenameDriveVolume(w, r, driveID)
+			return
+		}
+	case "heal":
+		if r.Method == http.MethodPost {
+			s.handleHealDrive(w, r, driveID)
 			return
 		}
 	default:
@@ -545,10 +556,11 @@ func (s *Server) buildDriveProbeMap(ctx context.Context) map[string]DriveProbeDT
 	sched := s.probeSched
 	if sched == nil && s.cfg.Store != nil {
 		sched = driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
-			Store:          s.cfg.Store,
-			Vault:          s.cfg.Vault,
-			Manager:        s.cfg.DriverMgr,
-			DisableStagger: true,
+			Store:             s.cfg.Store,
+			Vault:             s.cfg.Vault,
+			Manager:           s.cfg.DriverMgr,
+			DisableStagger:    true,
+			AuthFailThreshold: 1,
 		})
 	}
 	if sched == nil {
@@ -559,17 +571,24 @@ func (s *Server) buildDriveProbeMap(ctx context.Context) map[string]DriveProbeDT
 		return out
 	}
 	for _, sn := range snaps {
-		if sn.LastProbeTS == 0 && !sn.AlertActive && sn.LastErrCode == "" {
+		hasCredAlert := sn.CredentialHealth == driver.CredentialHealthExpiringSoon || sn.CredentialHealth == driver.CredentialHealthExpired
+		if sn.LastProbeTS == 0 && !sn.AlertActive && sn.LastErrCode == "" && !hasCredAlert {
 			continue
 		}
 		out[sn.AccountID] = DriveProbeDTO{
-			LastProbeTS:   sn.LastProbeTS,
-			LastOK:        sn.LastOK,
-			LastLatencyMs: sn.LastLatencyMs,
-			LastErrCode:   sn.LastErrCode,
-			AlertActive:   sn.AlertActive,
-			BackupActive:  sn.BackupActive,
-			Advice:        sn.Advice,
+			LastProbeTS:         sn.LastProbeTS,
+			LastOK:              sn.LastOK,
+			LastLatencyMs:       sn.LastLatencyMs,
+			LastErrCode:         sn.LastErrCode,
+			AlertActive:         sn.AlertActive,
+			BackupActive:        sn.BackupActive,
+			CredentialHealth:    sn.CredentialHealth,
+			CredentialMode:      sn.CredentialMode,
+			CredentialUpdatedAt: sn.CredentialUpdatedAt,
+			CredentialExpiresAt: sn.CredentialExpiresAt,
+			CredentialAgeDays:   sn.CredentialAgeDays,
+			CredentialWarning:   sn.CredentialWarning,
+			Advice:              sn.Advice,
 		}
 	}
 	return out

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -28,14 +29,38 @@ type VaultStatusDTO struct {
 	BuildTime         string `json:"build_time,omitempty"`
 }
 
-// ProbesSummaryDTO 汇总全账号健康探针快照与当前激活告警列表。
+// StreamHealStatsDTO 汇总传输层、分块直链与 HLS 流媒体的断线自愈统计指标。
+type StreamHealStatsDTO struct {
+	TransportRetries uint64 `json:"transport_retries"`
+	IdleConnResets   uint64 `json:"idle_conn_resets"`
+	LinkRefreshes    uint64 `json:"link_refreshes"`
+	ChunkRetries     uint64 `json:"chunk_retries"`
+	PartialResumes   uint64 `json:"partial_resumes"`
+	HLSRetries       uint64 `json:"hls_retries"`
+}
+
+// DriveHealResultDTO 描述单盘一键自愈与诊断重连结果（零凭据透出）。
+type DriveHealResultDTO struct {
+	OK           bool                        `json:"ok"`
+	DriveID      string                      `json:"drive_id"`
+	NeedRelogin  bool                        `json:"need_relogin"`
+	Message      string                      `json:"message"`
+	ActionsTaken []string                    `json:"actions_taken"`
+	Probe        driver.ProbeAccountSnapshot `json:"probe"`
+	StreamHeal   StreamHealStatsDTO          `json:"stream_heal"`
+}
+
+// ProbesSummaryDTO 汇总全账号健康探针快照、当前激活告警列表与凭据提前续期预警。
 type ProbesSummaryDTO struct {
-	TotalAccounts    int                           `json:"total_accounts"`
-	AlertCount       int                           `json:"alert_count"`
-	DegradedCount    int                           `json:"degraded_count"`
-	NeedReloginCount int                           `json:"need_relogin_count"`
-	Items            []driver.ProbeAccountSnapshot `json:"items"`
-	Alerts           []driver.ProbeAccountSnapshot `json:"alerts"`
+	TotalAccounts     int                           `json:"total_accounts"`
+	AlertCount        int                           `json:"alert_count"`
+	DegradedCount     int                           `json:"degraded_count"`
+	NeedReloginCount  int                           `json:"need_relogin_count"`
+	ExpiringSoonCount int                           `json:"expiring_soon_count"`
+	Items             []driver.ProbeAccountSnapshot `json:"items"`
+	Alerts            []driver.ProbeAccountSnapshot `json:"alerts"`
+	Warnings          []driver.ProbeAccountSnapshot `json:"warnings"`
+	StreamHeal        StreamHealStatsDTO            `json:"stream_heal"`
 }
 
 func (s *Server) isVaultLocked() bool {
@@ -347,13 +372,34 @@ func (s *Server) activeProbeScheduler() *driver.ProbeScheduler {
 		return s.probeSched
 	}
 	return driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
-		Store:          s.cfg.Store,
-		Vault:          s.cfg.Vault,
-		Manager:        s.cfg.DriverMgr,
-		DisableStagger: true,
-		ProbeFunc:      s.ProbeAccount,
-		OnAccountEvent: s.HandleProbeEvent,
+		Store:             s.cfg.Store,
+		Vault:             s.cfg.Vault,
+		Manager:           s.cfg.DriverMgr,
+		DisableStagger:    true,
+		AuthFailThreshold: 1,
+		ProbeFunc:         s.ProbeAccount,
+		OnAccountEvent:    s.HandleProbeEvent,
 	})
+}
+
+func (s *Server) collectStreamHealStats() StreamHealStatsDTO {
+	var out StreamHealStatsDTO
+	if s.cfg.DriverMgr != nil {
+		ts := s.cfg.DriverMgr.TransportStats()
+		out.TransportRetries = ts.Retries
+		out.IdleConnResets = ts.IdleResets
+	}
+	if s.cfg.VFS != nil && s.cfg.VFS.ReadCache() != nil {
+		rs := s.cfg.VFS.ReadCache().Stats()
+		out.LinkRefreshes = rs.LinkRefreshes
+		out.ChunkRetries = rs.ChunkRetries
+		out.PartialResumes = rs.PartialResumes
+	}
+	if s.cfg.Gateway != nil {
+		hs := s.cfg.Gateway.HLSCacheStats()
+		out.HLSRetries = hs.Retries
+	}
+	return out
 }
 
 func (s *Server) buildProbesSummary(ctx context.Context, sched *driver.ProbeScheduler) (ProbesSummaryDTO, error) {
@@ -365,25 +411,38 @@ func (s *Server) buildProbesSummary(ctx context.Context, sched *driver.ProbeSche
 		items = []driver.ProbeAccountSnapshot{}
 	}
 	alerts := make([]driver.ProbeAccountSnapshot, 0)
+	warnings := make([]driver.ProbeAccountSnapshot, 0)
 	degradedCount := 0
 	needReloginCount := 0
+	expiringSoonCount := 0
 	for _, it := range items {
 		if it.AccountStatus == "degraded" {
 			degradedCount++
 		} else if it.AccountStatus == "need_relogin" {
 			needReloginCount++
 		}
+		if it.CredentialHealth == driver.CredentialHealthExpiringSoon {
+			expiringSoonCount++
+		}
 		if it.AlertActive {
 			alerts = append(alerts, it)
 		}
+		if it.AlertActive ||
+			it.CredentialHealth == driver.CredentialHealthExpiringSoon ||
+			it.CredentialHealth == driver.CredentialHealthExpired {
+			warnings = append(warnings, it)
+		}
 	}
 	return ProbesSummaryDTO{
-		TotalAccounts:    len(items),
-		AlertCount:       len(alerts),
-		DegradedCount:    degradedCount,
-		NeedReloginCount: needReloginCount,
-		Items:            items,
-		Alerts:           alerts,
+		TotalAccounts:     len(items),
+		AlertCount:        len(alerts),
+		DegradedCount:     degradedCount,
+		NeedReloginCount:  needReloginCount,
+		ExpiringSoonCount: expiringSoonCount,
+		Items:             items,
+		Alerts:            alerts,
+		Warnings:          warnings,
+		StreamHeal:        s.collectStreamHealStats(),
 	}, nil
 }
 
@@ -431,4 +490,149 @@ func (s *Server) handleProbesRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handleProbesHeal(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+
+	var req struct {
+		AccountID string `json:"account_id"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	}
+
+	if s.cfg.DriverMgr != nil {
+		s.cfg.DriverMgr.ResetNetworkState()
+	}
+	if s.cfg.VFS != nil {
+		s.cfg.VFS.InvalidateAllLinks()
+	}
+	if s.cfg.Gateway != nil {
+		s.cfg.Gateway.InvalidatePooledLinks()
+	}
+
+	sched := s.activeProbeScheduler()
+	accID := strings.TrimSpace(req.AccountID)
+	if accID != "" {
+		if s.cfg.DriverMgr != nil {
+			_ = s.cfg.DriverMgr.CloseAccount(ctx, accID)
+		}
+		if _, err := sched.RunAccount(ctx, accID); err != nil {
+			writeJSONError(w, errs.HTTPStatus(err), err.Error())
+			return
+		}
+	} else {
+		if s.cfg.DriverMgr != nil && s.cfg.Store != nil {
+			if accs, err := s.cfg.Store.ListAccounts(ctx); err == nil {
+				for _, acc := range accs {
+					if acc.Status != "ok" && acc.Status != "disabled" {
+						_ = s.cfg.DriverMgr.CloseAccount(ctx, acc.ID)
+					}
+				}
+			}
+		}
+		if _, err := sched.RunNow(ctx); err != nil {
+			writeJSONError(w, errs.HTTPStatus(err), err.Error())
+			return
+		}
+	}
+
+	s.RecordAuditEvent(accID, "probe", "probes_heal", "/", 0, nil, "reset_idle_and_links")
+	summary, err := s.buildProbesSummary(ctx, sched)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handleHealDrive(w http.ResponseWriter, r *http.Request, driveID string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 55*time.Second)
+	defer cancel()
+
+	acc, tempMeta, err := s.resolveDriveTarget(ctx, driveID)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+
+	actions := make([]string, 0, 5)
+	if s.cfg.DriverMgr != nil {
+		s.cfg.DriverMgr.ResetNetworkState()
+		actions = append(actions, "已重置底层空闲网络连接池")
+	}
+	if s.cfg.VFS != nil {
+		s.cfg.VFS.InvalidateAllLinks()
+	}
+	if s.cfg.Gateway != nil {
+		s.cfg.Gateway.InvalidatePooledLinks()
+	}
+	actions = append(actions, "已刷新全盘直链与流媒体缓存")
+
+	if tempMeta != nil {
+		writeJSON(w, http.StatusOK, DriveHealResultDTO{
+			OK:           true,
+			DriveID:      driveID,
+			NeedRelogin:  false,
+			Message:      "已刷新临时分享挂载直链缓存，请重试访问",
+			ActionsTaken: actions,
+			StreamHeal:   s.collectStreamHealStats(),
+		})
+		return
+	}
+
+	if s.cfg.DriverMgr != nil {
+		_ = s.cfg.DriverMgr.CloseAccount(ctx, acc.ID)
+		actions = append(actions, "已重建该网盘驱动会话实例")
+	}
+
+	sched := s.activeProbeScheduler()
+	snap, runErr := sched.RunAccount(ctx, acc.ID)
+	if runErr != nil {
+		writeJSONError(w, errs.HTTPStatus(runErr), vault.Redact(runErr.Error()))
+		return
+	}
+
+	if snap.LastOK && s.cfg.Store != nil {
+		if mnts, lErr := s.cfg.Store.ListMounts(ctx); lErr == nil {
+			for _, m := range mnts {
+				if m.AccountID == acc.ID {
+					_ = s.reloadMountBindingIfActive(ctx, m)
+				}
+			}
+		}
+		actions = append(actions, "已同步恢复虚拟盘挂载通道")
+	}
+
+	needRelogin := snap.AccountStatus == "need_relogin" ||
+		snap.LastErrCode == "need_relogin" ||
+		snap.LastErrCode == "token_expired" ||
+		snap.CredentialHealth == driver.CredentialHealthExpired
+
+	var msg string
+	switch {
+	case snap.LastOK && snap.CredentialHealth == driver.CredentialHealthExpiringSoon:
+		msg = "连接已恢复，但凭据即将到期，建议近期扫码续期"
+	case snap.LastOK && snap.BackupActive:
+		msg = "主驱动暂不可用，已保持备用通道连通"
+	case snap.LastOK:
+		msg = "自愈重连成功，网盘读写与直链已恢复正常"
+	case needRelogin:
+		msg = "登录凭据已失效或过期，无法自动恢复，请重新扫码或授权登录"
+	default:
+		msg = "已完成连接池重置与直链刷新，但上游网络仍不稳定，请稍后重试"
+	}
+
+	s.RecordAuditEvent(acc.ID, acc.Driver, "drive_self_heal", "/", time.Duration(snap.LastLatencyMs)*time.Millisecond, nil, fmt.Sprintf("ok=%t relogin=%t", snap.LastOK, needRelogin))
+	writeJSON(w, http.StatusOK, DriveHealResultDTO{
+		OK:           snap.LastOK,
+		DriveID:      driveID,
+		NeedRelogin:  needRelogin,
+		Message:      msg,
+		ActionsTaken: actions,
+		Probe:        snap,
+		StreamHeal:   s.collectStreamHealStats(),
+	})
 }

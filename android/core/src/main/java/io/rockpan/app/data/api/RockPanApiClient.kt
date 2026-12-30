@@ -46,6 +46,7 @@ import io.rockpan.app.data.model.DriveConnectVerifyRequest
 import io.rockpan.app.data.model.DriveCreateFileRequest
 import io.rockpan.app.data.model.DriveEntryStatDto
 import io.rockpan.app.data.model.DriveFilesResponseDto
+import io.rockpan.app.data.model.DriveHealResultDto
 import io.rockpan.app.data.model.DriveMkdirRequest
 import io.rockpan.app.data.model.DriveMountRequest
 import io.rockpan.app.data.model.DriveMountResponseDto
@@ -498,6 +499,29 @@ class RockPanApiClient(
             .callTimeout(95, TimeUnit.SECONDS)
             .build()
         val body = executeJson("POST", "/api/probes/run", "{}", probeClient)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun healAllDrives(accountId: String? = null): ProbesSummaryResponseDto {
+        val healClient = metadataHttpClient.newBuilder()
+            .readTimeout(95, TimeUnit.SECONDS)
+            .callTimeout(95, TimeUnit.SECONDS)
+            .build()
+        val payload = if (accountId.isNullOrBlank()) {
+            "{}"
+        } else {
+            json.encodeToString(mapOf("account_id" to accountId))
+        }
+        val body = executeJson("POST", "/api/probes/heal", payload, healClient)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun healDrive(driveId: String): DriveHealResultDto {
+        val healClient = metadataHttpClient.newBuilder()
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .build()
+        val body = executeJson("POST", "/api/drives/${encodePathSegment(driveId)}/heal", "{}", healClient)
         return json.decodeFromString(body)
     }
 

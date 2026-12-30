@@ -9,14 +9,17 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
@@ -35,13 +38,14 @@ const (
 	hlsMaxCacheMaxBytes      = 256 * 1024 * 1024
 )
 
-// HLSCacheStats 报告本地 HLS 分片 LRU 缓存与下一片预取统计。
+// HLSCacheStats 报告本地 HLS 分片 LRU 缓存、下一片预取与断线重试统计。
 type HLSCacheStats struct {
 	MaxBytes   int64  `json:"max_bytes"`
 	UsedBytes  int64  `json:"used_bytes"`
 	Hits       uint64 `json:"hits"`
 	Misses     uint64 `json:"misses"`
 	Prefetches uint64 `json:"prefetches"`
+	Retries    uint64 `json:"retries"`
 }
 
 var reM3U8AttrURI = regexp.MustCompile(`URI="([^"]+)"`)
@@ -86,6 +90,7 @@ type hlsProxyState struct {
 	hits          uint64
 	misses        uint64
 	prefetches    uint64
+	retries       uint64
 	httpCli       *http.Client
 	allowLoopback bool
 }
@@ -206,6 +211,18 @@ func (h *hlsProxyState) recordMiss() {
 	h.mu.Unlock()
 }
 
+func (h *hlsProxyState) recordRetry() {
+	h.mu.Lock()
+	h.retries++
+	h.mu.Unlock()
+}
+
+func (h *hlsProxyState) clearPlaylists() {
+	h.mu.Lock()
+	clear(h.playlists)
+	h.mu.Unlock()
+}
+
 func (h *hlsProxyState) stats() HLSCacheStats {
 	if h == nil {
 		return HLSCacheStats{}
@@ -218,7 +235,72 @@ func (h *hlsProxyState) stats() HLSCacheStats {
 		Hits:       h.hits,
 		Misses:     h.misses,
 		Prefetches: h.prefetches,
+		Retries:    h.retries,
 	}
+}
+
+func isRetryableHLSErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"forcibly closed",
+		"connection reset",
+		"broken pipe",
+		"unexpected eof",
+		"tls handshake timeout",
+		"http2: stream error",
+		"http2: client connection lost",
+		"http2: server sent goaway",
+		"server closed idle connection",
+		"wsarecv",
+		"i/o timeout",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *hlsProxyState) doRequestWithRetry(ctx context.Context, cli *http.Client, req *http.Request, maxRetries int) (*http.Response, error) {
+	resp, err := cli.Do(req)
+	if err == nil || maxRetries <= 0 || !isRetryableHLSErr(err) || ctx.Err() != nil {
+		return resp, err
+	}
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		if attempt == 1 && h.httpCli != nil {
+			h.httpCli.CloseIdleConnections()
+		}
+		h.recordRetry()
+		wait := 150 * time.Millisecond * time.Duration(1<<uint(attempt-1))
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, err
+		case <-timer.C:
+		}
+		clone := req.Clone(ctx)
+		clone.Close = true
+		resp, err = cli.Do(clone)
+		if err == nil || !isRetryableHLSErr(err) || ctx.Err() != nil {
+			return resp, err
+		}
+	}
+	return nil, err
 }
 
 func (h *hlsProxyState) setMaxBytes(maxBytes int64) {
@@ -567,7 +649,7 @@ func (s *Server) resolveVariantPlaylist(r *http.Request, v driver.VideoStreamVar
 		req.Header.Set("Accept-Encoding", "identity")
 	}
 	cli := driver.NewRedirectHeaderPreservingClient(s.hlsState.httpCli, ".baidu.com", ".baidupcs.com")
-	resp, err := cli.Do(req)
+	resp, err := s.hlsState.doRequestWithRetry(r.Context(), cli, req, 2)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -659,7 +741,7 @@ func (s *Server) spawnHLSSegmentPrefetch(token string) {
 				req.Header.Set("Accept-Encoding", "identity")
 			}
 			cli := driver.NewRedirectHeaderPreservingClient(s.hlsState.httpCli, ".baidu.com", ".baidupcs.com")
-			resp, dErr := cli.Do(req)
+			resp, dErr := s.hlsState.doRequestWithRetry(ctx, cli, req, 2)
 			if dErr != nil {
 				fErr = dErr
 			} else {
@@ -774,7 +856,7 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cli := driver.NewRedirectHeaderPreservingClient(s.hlsState.httpCli, ".baidu.com", ".baidupcs.com")
-	resp, err := cli.Do(req)
+	resp, err := s.hlsState.doRequestWithRetry(r.Context(), cli, req, 2)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return

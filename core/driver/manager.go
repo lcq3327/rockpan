@@ -474,6 +474,22 @@ func (m *Manager) RegisterCustomDriver(accountID string, d FSDriver) {
 	m.mu.Unlock()
 }
 
+// ResetNetworkState 关闭底层直连及代理连接池中的全部空闲连接，供网络切换或一键自愈时立即清除陈旧 TCP 会话。
+func (m *Manager) ResetNetworkState() {
+	if m == nil || m.transport == nil {
+		return
+	}
+	m.transport.CloseIdleConnections()
+}
+
+// TransportStats 返回底层策略传输器的断线重试与空闲连接池重置统计。
+func (m *Manager) TransportStats() TransportHealStats {
+	if m == nil || m.transport == nil {
+		return TransportHealStats{}
+	}
+	return m.transport.Stats()
+}
+
 func (m *Manager) closeAccountOnly(ctx context.Context, accountID string) error {
 	m.mu.Lock()
 	d, ok := m.instances[accountID]

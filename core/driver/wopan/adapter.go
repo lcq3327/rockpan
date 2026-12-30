@@ -81,6 +81,15 @@ func toRockErr(op string, err error) error {
 			"联通云盘令牌已失效（可能因网页端登录导致单点互踢），请重新获取令牌",
 			err,
 		)
+	case (op == "range_read" || op == "link") && strings.Contains(msg, "403"):
+		return errs.WrapWithDetail(
+			errs.ErrTokenExpired,
+			DriverName,
+			op,
+			"link_expired",
+			"联通云盘下载直链已失效，正在重新签发",
+			err,
+		)
 	case strings.Contains(msg, "403 forbidden") || strings.Contains(msg, "429") || strings.Contains(msg, "rate"):
 		return errs.WrapWithDetail(
 			errs.ErrRateLimited,

@@ -1499,4 +1499,72 @@ class RockPanApiClientTest {
             exec.shutdownNow()
         }
     }
+
+    @Test
+    fun `decodes proactive credential warnings and calls heal endpoints`() = runBlocking {
+        val srv = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val requests = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val exec = java.util.concurrent.Executors.newCachedThreadPool()
+        exec.execute {
+            while (running.get()) {
+                val s = runCatching { srv.accept() }.getOrNull() ?: break
+                s.use {
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(s.getInputStream()))
+                    val reqLine = reader.readLine() ?: return@use
+                    val parts = reqLine.split(" ")
+                    val method = parts.getOrNull(0).orEmpty()
+                    val path = parts.getOrNull(1).orEmpty()
+                    requests.add("$method $path")
+                    var cl = 0
+                    while (true) {
+                        val h = reader.readLine() ?: break
+                        if (h.isEmpty()) break
+                        if (h.lowercase().startsWith("content-length:")) {
+                            cl = h.substringAfter(":").trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    if (cl > 0) {
+                        val buf = CharArray(cl)
+                        var off = 0
+                        while (off < cl) {
+                            val r = reader.read(buf, off, cl - off)
+                            if (r <= 0) break
+                            off += r
+                        }
+                    }
+                    val respJson = when {
+                        method == "POST" && path == "/api/drives/d1/heal" ->
+                            """{"ok":true,"drive_id":"d1","need_relogin":false,"message":"自愈成功","actions_taken":["reset"],"stream_heal":{"transport_retries":2,"link_refreshes":1,"partial_resumes":1,"hls_retries":3}}"""
+                        method == "POST" && path == "/api/probes/heal" ->
+                            """{"total_accounts":2,"alert_count":0,"degraded_count":0,"need_relogin_count":0,"expiring_soon_count":1,"items":[],"alerts":[],"warnings":[{"account_id":"d2","driver":"AliyundriveOpen","label":"阿里云盘","credential_health":"expiring_soon","credential_age_days":24,"credential_warning":"即将过期"}],"stream_heal":{"transport_retries":2,"idle_conn_resets":1,"link_refreshes":1,"chunk_retries":1,"partial_resumes":1,"hls_retries":3}}"""
+                        else -> """{"ok":true}"""
+                    }
+                    val bytes = respJson.toByteArray(Charsets.UTF_8)
+                    val out = s.getOutputStream()
+                    out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                    out.write(bytes)
+                    out.flush()
+                }
+            }
+        }
+        try {
+            val cli = RockPanApiClient("http://127.0.0.1:${srv.localPort}", "")
+            val healed = cli.healDrive("d1")
+            assertTrue(healed.ok)
+            assertEquals(2L, healed.streamHeal?.transportRetries)
+            assertEquals(3L, healed.streamHeal?.hlsRetries)
+
+            val sum = cli.healAllDrives()
+            assertEquals(1, sum.expiringSoonCount)
+            assertEquals("expiring_soon", sum.warnings.first().credentialHealth)
+            assertEquals(1L, sum.streamHeal?.partialResumes)
+            assertTrue(requests.contains("POST /api/drives/d1/heal"))
+            assertTrue(requests.contains("POST /api/probes/heal"))
+        } finally {
+            running.set(false)
+            runCatching { srv.close() }
+            exec.shutdownNow()
+        }
+    }
 }

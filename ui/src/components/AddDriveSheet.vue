@@ -1135,6 +1135,10 @@ onUnmounted(() => {
         {{ statusError }}
       </div>
 
+      <p v-if="selectedProvider.credential_tip" class="add-drive__cred-tip">
+        {{ selectedProvider.credential_tip }}
+      </p>
+
       <!-- 主方式 A：应用内闭环扫码面板（含纯 Go 原生二维码与 HeadlessQR 后台官方页提取） -->
       <div v-if="isInAppQRMethod" class="add-drive__panel">
         <div class="add-drive__qr-box">
@@ -2084,6 +2088,17 @@ onUnmounted(() => {
   background-color: var(--color-red-tint);
   color: var(--color-red-text);
   font-size: var(--text-subheadline);
+}
+
+.add-drive__cred-tip {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-label-secondary);
+  font-size: var(--text-footnote);
+  line-height: 1.45;
 }
 
 .add-drive__panel {

@@ -173,14 +173,41 @@ data class ProbeAdviceDto(
 )
 
 @Serializable
+data class StreamHealStatsDto(
+    @SerialName("transport_retries") val transportRetries: Long = 0L,
+    @SerialName("idle_conn_resets") val idleConnResets: Long = 0L,
+    @SerialName("link_refreshes") val linkRefreshes: Long = 0L,
+    @SerialName("chunk_retries") val chunkRetries: Long = 0L,
+    @SerialName("partial_resumes") val partialResumes: Long = 0L,
+    @SerialName("hls_retries") val hlsRetries: Long = 0L
+)
+
+@Serializable
 data class ProbeAccountSnapshotDto(
     @SerialName("account_id") val accountId: String = "",
     val driver: String = "",
     val label: String = "",
+    @SerialName("account_status") val accountStatus: String = "",
     @SerialName("alert_active") val alertActive: Boolean = false,
     @SerialName("last_ok") val lastOk: Boolean = true,
     @SerialName("last_err_code") val lastErrCode: String = "",
+    @SerialName("credential_health") val credentialHealth: String = "",
+    @SerialName("credential_mode") val credentialMode: String = "",
+    @SerialName("credential_age_days") val credentialAgeDays: Int = 0,
+    @SerialName("credential_expires_at") val credentialExpiresAt: Long = 0L,
+    @SerialName("credential_warning") val credentialWarning: String = "",
     val advice: ProbeAdviceDto? = null
+)
+
+@Serializable
+data class DriveHealResultDto(
+    val ok: Boolean = false,
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("need_relogin") val needRelogin: Boolean = false,
+    val message: String = "",
+    @SerialName("actions_taken") val actionsTaken: List<String> = emptyList(),
+    val probe: ProbeAccountSnapshotDto? = null,
+    @SerialName("stream_heal") val streamHeal: StreamHealStatsDto? = null
 )
 
 @Serializable
@@ -189,7 +216,11 @@ data class ProbesSummaryResponseDto(
     @SerialName("alert_count") val alertCount: Int = 0,
     @SerialName("degraded_count") val degradedCount: Int = 0,
     @SerialName("need_relogin_count") val needReloginCount: Int = 0,
-    val alerts: List<ProbeAccountSnapshotDto> = emptyList()
+    @SerialName("expiring_soon_count") val expiringSoonCount: Int = 0,
+    val items: List<ProbeAccountSnapshotDto> = emptyList(),
+    val alerts: List<ProbeAccountSnapshotDto> = emptyList(),
+    val warnings: List<ProbeAccountSnapshotDto> = emptyList(),
+    @SerialName("stream_heal") val streamHeal: StreamHealStatsDto? = null
 )
 
 @Serializable
@@ -477,7 +508,8 @@ data class SaveDriveTextResponseDto(
 data class DriveConnectMethodOptionDto(
     val method: String = "",
     val label: String = "",
-    val hint: String = ""
+    val hint: String = "",
+    @SerialName("stability_note") val stabilityNote: String = ""
 )
 
 @Serializable
@@ -487,6 +519,8 @@ data class DriveConnectProviderDto(
     val tier: String = "extended",
     val tagline: String = "",
     val experimental: Boolean = false,
+    @SerialName("stability_tier") val stabilityTier: String = "",
+    @SerialName("credential_tip") val credentialTip: String = "",
     @SerialName("primary_method") val primaryMethod: String = "",
     @SerialName("primary_label") val primaryLabel: String = "",
     @SerialName("primary_hint") val primaryHint: String = "",

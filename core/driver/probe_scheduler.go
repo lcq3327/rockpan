@@ -41,39 +41,46 @@ type ProbeAdvice struct {
 	Action  string   `json:"action"` // relogin | retry | check_proxy | backup_active | none
 }
 
-// ProbeAccountSnapshot 表示单个网盘账号最近一次探活与连续异常状态快照。
+// ProbeAccountSnapshot 表示单个网盘账号最近一次探活、凭据健康与连续异常状态快照。
 type ProbeAccountSnapshot struct {
-	AccountID      string      `json:"account_id"`
-	Driver         string      `json:"driver"`
-	Label          string      `json:"label"`
-	PrimaryDriver  string      `json:"primary_driver"`
-	BackupDriver   string      `json:"backup_driver"`
-	AccountStatus  string      `json:"account_status"`
-	ConsecutiveErr int         `json:"consecutive_failures"`
-	AlertActive    bool        `json:"alert_active"`
-	BackupActive   bool        `json:"backup_active"`
-	LastProbeTS    int64       `json:"last_probe_ts"`
-	LastOK         bool        `json:"last_ok"`
-	LastLatencyMs  int64       `json:"last_latency_ms"`
-	LastErrCode    string      `json:"last_err_code"`
-	Advice         ProbeAdvice `json:"advice"`
+	AccountID           string      `json:"account_id"`
+	Driver              string      `json:"driver"`
+	Label               string      `json:"label"`
+	PrimaryDriver       string      `json:"primary_driver"`
+	BackupDriver        string      `json:"backup_driver"`
+	AccountStatus       string      `json:"account_status"`
+	ConsecutiveErr      int         `json:"consecutive_failures"`
+	AlertActive         bool        `json:"alert_active"`
+	BackupActive        bool        `json:"backup_active"`
+	LastProbeTS         int64       `json:"last_probe_ts"`
+	LastOK              bool        `json:"last_ok"`
+	LastLatencyMs       int64       `json:"last_latency_ms"`
+	LastErrCode         string      `json:"last_err_code"`
+	CredentialHealth    string      `json:"credential_health,omitempty"`
+	CredentialMode      string      `json:"credential_mode,omitempty"`
+	CredentialUpdatedAt int64       `json:"credential_updated_at,omitempty"`
+	CredentialExpiresAt int64       `json:"credential_expires_at,omitempty"`
+	CredentialAgeDays   int         `json:"credential_age_days,omitempty"`
+	CredentialWarning   string      `json:"credential_warning,omitempty"`
+	Advice              ProbeAdvice `json:"advice"`
 }
 
 // ProbeSchedulerConfig 配置后台温和错峰探针调度器。
 type ProbeSchedulerConfig struct {
-	Store          *store.Store
-	Vault          *vault.Vault
-	Manager        *Manager
-	Logger         *slog.Logger
-	InitialDelay   time.Duration
-	Interval       time.Duration
-	Stagger        time.Duration
-	DisableStagger bool
-	Timeout        time.Duration
-	FailThreshold  int
-	NowFn          func() time.Time
-	ProbeFunc      func(ctx context.Context, acc store.Account) (backupActive bool, err error)
-	OnAccountEvent func(snap ProbeAccountSnapshot)
+	Store             *store.Store
+	Vault             *vault.Vault
+	Manager           *Manager
+	Logger            *slog.Logger
+	InitialDelay      time.Duration
+	Interval          time.Duration
+	Stagger           time.Duration
+	DisableStagger    bool
+	Timeout           time.Duration
+	FailThreshold     int
+	AuthFailThreshold int
+	NowFn             func() time.Time
+	ProbeFunc         func(ctx context.Context, acc store.Account) (backupActive bool, err error)
+	OnAccountEvent    func(snap ProbeAccountSnapshot)
 }
 
 // ProbeScheduler 负责后台温和巡检各活跃账号连通性，写入 probe_log 并在连续异常时触发预警。
@@ -112,6 +119,9 @@ func NewProbeScheduler(cfg ProbeSchedulerConfig) *ProbeScheduler {
 	}
 	if cfg.FailThreshold <= 0 {
 		cfg.FailThreshold = DefaultProbeFailThreshold
+	}
+	if cfg.AuthFailThreshold <= 0 {
+		cfg.AuthFailThreshold = cfg.FailThreshold
 	}
 	nowFn := cfg.NowFn
 	if nowFn == nil {
@@ -324,9 +334,14 @@ func (s *ProbeScheduler) probeOne(ctx context.Context, acc store.Account) (Probe
 	} else {
 		errCode = errs.Class(probeErr)
 		consecutive++
-		if consecutive >= s.cfg.FailThreshold {
+		isAuthErr := errors.Is(probeErr, errs.ErrNeedRelogin) || errors.Is(probeErr, errs.ErrTokenExpired)
+		threshold := s.cfg.FailThreshold
+		if isAuthErr {
+			threshold = s.cfg.AuthFailThreshold
+		}
+		if consecutive >= threshold {
 			alertActive = true
-			if errors.Is(probeErr, errs.ErrNeedRelogin) || errors.Is(probeErr, errs.ErrTokenExpired) {
+			if isAuthErr {
 				nextStatus = "need_relogin"
 			} else {
 				nextStatus = "degraded"
@@ -375,6 +390,7 @@ func (s *ProbeScheduler) probeOne(ctx context.Context, acc store.Account) (Probe
 		LastErrCode:    errCode,
 		Advice:         advice,
 	}
+	s.enrichCredentialHealth(logCtx, acc, &snap)
 
 	s.stateMu.Lock()
 	s.states[acc.ID] = snap
@@ -456,6 +472,7 @@ func (s *ProbeScheduler) Snapshot(ctx context.Context) ([]ProbeAccountSnapshot, 
 			cached.PrimaryDriver = primary
 			cached.BackupDriver = acc.BackupDriver
 			cached.AccountStatus = acc.Status
+			s.enrichCredentialHealth(ctx, acc, &cached)
 			out = append(out, cached)
 			continue
 		}
@@ -480,11 +497,16 @@ func (s *ProbeScheduler) Snapshot(ctx context.Context) ([]ProbeAccountSnapshot, 
 					consec = 0
 				}
 				backupActive := latest.OK && latest.ErrCode == ProbeErrBackupDegraded
-				alertActive := (consec >= s.cfg.FailThreshold) || backupActive
 				errCode := latest.ErrCode
 				if consec == 0 && !backupActive {
 					errCode = ""
 				}
+				isAuthCode := errCode == "need_relogin" || errCode == "token_expired"
+				threshold := s.cfg.FailThreshold
+				if isAuthCode {
+					threshold = s.cfg.AuthFailThreshold
+				}
+				alertActive := (consec >= threshold) || backupActive
 				snap.ConsecutiveErr = consec
 				snap.AlertActive = alertActive
 				snap.BackupActive = backupActive
@@ -495,9 +517,44 @@ func (s *ProbeScheduler) Snapshot(ctx context.Context) ([]ProbeAccountSnapshot, 
 				snap.Advice = BuildProbeAdvice(errCode, acc.Driver, acc.BackupDriver, backupActive, consec)
 			}
 		}
+		s.enrichCredentialHealth(ctx, acc, &snap)
 		out = append(out, snap)
 	}
 	return out, nil
+}
+
+func (s *ProbeScheduler) enrichCredentialHealth(ctx context.Context, acc store.Account, snap *ProbeAccountSnapshot) {
+	if snap == nil {
+		return
+	}
+	var rep CredentialHealthReport
+	if s.cfg.Store != nil && s.cfg.Vault != nil && s.isVaultUnlocked() {
+		if cred, err := s.cfg.Store.GetCredential(ctx, acc.ID); err == nil {
+			if plain, oErr := s.cfg.Vault.OpenCredential(acc.ID, cred.Cipher, cred.Nonce); oErr == nil {
+				rep = InspectCredentialHealth(acc.Driver, plain, cred.UpdatedAt, s.nowFn())
+				vault.WipeBytes(plain)
+				snap.CredentialHealth = rep.Health
+				snap.CredentialMode = rep.Mode
+				snap.CredentialUpdatedAt = rep.UpdatedAt
+				snap.CredentialExpiresAt = rep.ExpiresAt
+				snap.CredentialAgeDays = rep.AgeDays
+				snap.CredentialWarning = rep.Warning
+			}
+		}
+	}
+	if snap.AccountStatus == "need_relogin" || snap.LastErrCode == "need_relogin" || snap.LastErrCode == "token_expired" {
+		snap.CredentialHealth = CredentialHealthExpired
+		if snap.CredentialWarning == "" {
+			snap.CredentialWarning = "当前网盘登录凭据已失效，请重新登录"
+		}
+		rep.Health = CredentialHealthExpired
+		rep.Warning = snap.CredentialWarning
+	}
+	if !snap.AlertActive &&
+		(snap.CredentialHealth == CredentialHealthExpiringSoon || snap.CredentialHealth == CredentialHealthExpired) &&
+		snap.Advice.Action == "none" {
+		snap.Advice = BuildCredentialExpiryAdvice(acc.Driver, rep)
+	}
 }
 
 // ResetAccount 在账号重新登录或移除后清零内存中的探针告警状态。

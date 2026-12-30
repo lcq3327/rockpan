@@ -526,3 +526,30 @@ func TestPolicyTransportRetriesIdempotentConnectionReset(t *testing.T) {
 		t.Fatalf("canceled GET must not retry, attempts=%d", cancelAttempts.Load())
 	}
 }
+
+func TestPolicyTransportRetriesTLSStreamErrorsAndTracksStats(t *testing.T) {
+	cases := []string{
+		"net/http: TLS handshake timeout",
+		"http2: stream error: stream ID 7; INTERNAL_ERROR",
+		"read tcp 10.0.0.2:1234->1.2.3.4:443: wsarecv: forcibly closed",
+	}
+	for _, msg := range cases {
+		var attempts atomic.Int32
+		pt := driver.NewPolicyTransport(roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				return nil, errors.New(msg)
+			}
+			return okDirectResponse(), nil
+		}))
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://example.test/api/stat", nil)
+		resp, err := pt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("case %q expected retry success, got err=%v", msg, err)
+		}
+		_ = resp.Body.Close()
+		st := pt.Stats()
+		if attempts.Load() != 2 || st.Retries != 1 {
+			t.Fatalf("case %q unexpected stats: attempts=%d stats=%+v", msg, attempts.Load(), st)
+		}
+	}
+}

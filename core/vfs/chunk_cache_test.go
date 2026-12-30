@@ -322,3 +322,109 @@ func TestCachedFileReaderEnsureSizeResolvesZeroStat(t *testing.T) {
 		t.Fatalf("expected EnsureSize=%d, got %d", len(data), sz)
 	}
 }
+
+type healingChunkDriver struct {
+	*fakedriver.FakeDriver
+	data         []byte
+	resolveCalls atomic.Int32
+	failFreshNet atomic.Bool
+	splitOnce    atomic.Bool
+}
+
+func (d *healingChunkDriver) Stat(ctx context.Context, relPath string) (driver.Entry, error) {
+	if relPath == "/vid.mp4" {
+		return driver.Entry{ID: "vid-1", Path: "/vid.mp4", Name: "vid.mp4", Size: int64(len(d.data)), ModTime: time.Unix(1735000000, 0), Hash: "h-vid"}, nil
+	}
+	return d.FakeDriver.Stat(ctx, relPath)
+}
+
+type unexpectedEOFReader struct {
+	part []byte
+	done bool
+}
+
+func (r *unexpectedEOFReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.ErrUnexpectedEOF
+	}
+	n := copy(p, r.part)
+	r.part = r.part[n:]
+	if len(r.part) == 0 {
+		r.done = true
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, nil
+}
+
+func (r *unexpectedEOFReader) Close() error { return nil }
+
+func (d *healingChunkDriver) ResolveLink(_ context.Context, _ string, _ http.Header) (*driver.ResolvedLink, error) {
+	call := d.resolveCalls.Add(1)
+	return &driver.ResolvedLink{
+		Policy:        driver.LinkMustProxy,
+		ContentLength: int64(len(d.data)),
+		OpenRange: func(_ context.Context, start, length int64) (io.ReadCloser, error) {
+			if d.failFreshNet.Load() && call == 1 {
+				return nil, errs.Wrap(errs.ErrNetwork, "healing", "open_range", nil)
+			}
+			end := int64(len(d.data))
+			if length > 0 && start+length < end {
+				end = start + length
+			}
+			if d.splitOnce.CompareAndSwap(true, false) && end-start > 300 {
+				return &unexpectedEOFReader{part: append([]byte(nil), d.data[start:start+300]...)}, nil
+			}
+			return io.NopCloser(bytes.NewReader(d.data[start:end])), nil
+		},
+	}, nil
+}
+
+func TestChunkReadCacheInvalidateAllLinksFreshRetryAndPartialResume(t *testing.T) {
+	ctx := context.Background()
+	const chunkSize = 1024
+	data := makePatternBytes(chunkSize * 2)
+	drv := &healingChunkDriver{
+		FakeDriver: fakedriver.New("acc-heal", "Fake", nil),
+		data:       data,
+	}
+	drv.failFreshNet.Store(true)
+
+	cfg := ChunkCacheConfig{
+		ChunkSize:     chunkSize,
+		MaxBytes:      chunkSize * 4,
+		PrefetchAhead: 0,
+		LinkTTL:       time.Minute,
+		IdleTimeout:   5 * time.Second,
+	}
+	v := New(Config{StagingDir: t.TempDir(), ReadCache: &cfg})
+	if err := v.Mount(store.Mount{ID: "m-h", AccountID: "acc-heal", VFSPath: "/h", Profile: ProfileStream}, drv); err != nil {
+		t.Fatal(err)
+	}
+	ent, err := v.Stat(ctx, "/h/vid.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := v.NewCachedFileReader("/h/vid.mp4", ent)
+	defer r.Close()
+
+	// 1. Fresh-link transient ErrNetwork retries once with a newly resolved link.
+	buf := make([]byte, chunkSize)
+	if n, err := r.ReadAt(ctx, buf, 0); err != nil || n != chunkSize || !bytes.Equal(buf, data[:chunkSize]) {
+		t.Fatalf("fresh-link retry failed: n=%d err=%v", n, err)
+	}
+	if drv.resolveCalls.Load() != 2 {
+		t.Fatalf("expected 2 ResolveLink calls after fresh-link retry, got %d", drv.resolveCalls.Load())
+	}
+
+	// 2. InvalidateAllLinks forces next read to re-resolve link.
+	drv.failFreshNet.Store(false)
+	v.InvalidateAllLinks()
+	drv.splitOnce.Store(true)
+	if n, err := r.ReadAt(ctx, buf, chunkSize); err != nil || n != chunkSize || !bytes.Equal(buf, data[chunkSize:chunkSize*2]) {
+		t.Fatalf("mid-chunk resume failed: n=%d err=%v", n, err)
+	}
+	st := v.ReadCache().Stats()
+	if st.LinkRefreshes < 2 || st.ChunkRetries < 1 || st.PartialResumes < 1 || st.UsedBytes != chunkSize*2 {
+		t.Fatalf("expected self-heal stats and complete cached chunk, got %+v", st)
+	}
+}

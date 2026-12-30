@@ -316,6 +316,25 @@ func (s *Server) Close(ctx context.Context) error {
 	return s.httpSrv.Shutdown(ctx)
 }
 
+// InvalidatePooledLinks 清空网关缓存的 302 直链与 HLS M3U8 列表缓存，并释放空闲上游连接池，确保网络恢复或自愈后立即刷新。
+func (s *Server) InvalidatePooledLinks() {
+	if s == nil {
+		return
+	}
+	s.readerMu.Lock()
+	for _, pr := range s.readers {
+		pr.linkURL = ""
+		pr.linkExp = time.Time{}
+	}
+	s.readerMu.Unlock()
+	if s.hlsState != nil {
+		s.hlsState.clearPlaylists()
+		if s.hlsState.httpCli != nil {
+			s.hlsState.httpCli.CloseIdleConnections()
+		}
+	}
+}
+
 // EnableLAN 动态启停或热更新独立局域网 WebDAV 监听（仅允许选定私网/Tailscale IP 且必须提供 ≥12 位强凭据，根目录自动暴露只读 SOURCE-CODE.txt）。
 func (s *Server) EnableLAN(ctx context.Context, listenAddr, basicUser, basicKey string) (LANStatus, error) {
 	normAddr, _, err := ValidateLANListenAddr(listenAddr)

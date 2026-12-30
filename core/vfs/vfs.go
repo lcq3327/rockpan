@@ -83,6 +83,14 @@ func (v *VFS) ReadCache() *ChunkReadCache {
 	return v.readCache
 }
 
+// InvalidateAllLinks 使全部已打开文件句柄的缓存直链在下一次读取时刷新（网络切换或一键自愈）。
+func (v *VFS) InvalidateAllLinks() {
+	if v == nil || v.readCache == nil {
+		return
+	}
+	v.readCache.InvalidateAllLinks()
+}
+
 // Quota 查询指定挂载点或全局聚合根的真实存储空间配额（字节）。
 func (v *VFS) Quota(ctx context.Context, vfsPath string) (driver.QuotaInfo, error) {
 	if v == nil {
