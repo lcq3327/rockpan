@@ -118,6 +118,7 @@ docs: 补充 M2 卡片清单
 - **Windows 发布包纯 GUI**：`RockPan-<ver>-windows-amd64.zip` 仅打包桌面端 `RockPan.exe` 与 7 项 AGPL-3.0 合规文档，严禁包含无头或命令行组件（`rockpan-cli.exe` / `rockpan-core.exe`）；Linux 无头包保留 `rockpan-core` + `rockpan-cli`。
 - **GitHub Release 发布说明极简原则**：GitHub Release 正文仅输出面向用户的更新内容（新增 / 修复 / 优化要点），严禁拼接 `patches/SUMMARY.md`、关联提交哈希、逐文件影响范围或冗长回退模板；`CHANGELOG.md` 新增版本条目亦以精简用户视角要点为主，具体文件/函数/排障细节统一归档到 `PROGRESS.md` 与 commit message。
 - **本地版本更新自动触发 GitHub 发版**：每次在 `main` 升级 `APP_RELEASE_VERSION` 与 Android `versionName`/`versionCode` 并提交后，必须通过 `.githooks/post-commit`（`git config --local core.hooksPath .githooks`）或执行 `go run ./tools/release --publish-github --version vX.Y.Z` 原子推送 `main` 与 `vX.Y.Z` 标签至 `origin`，由 `.github/workflows/ci-release.yml` 自动构建三端产物并发布 GitHub Release（严禁仅停留在本地标签）。
+- **推送后免等远端 GitHub 构建**：本地验证通过并推送至远端 GitHub 触发编译/发版流水线后即完成交付回显，不再等待或定时轮询远端 GitHub Actions 构建结果；仅在用户主动要求排查或复查远端流水线时再查询。
 
 ## 6. 每次开工的固定动作
 
