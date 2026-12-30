@@ -16,7 +16,11 @@ enum class ProfileSubPage {
     OP_LOGS,
     FOLDER_DIFF,
     TWO_WAY_SYNC,
-    ONE_WAY_BACKUP
+    ONE_WAY_BACKUP,
+    DEDUPE_CLEANUP,
+    AUTO_RULES,
+    UNION_POOLS,
+    MIGRATION_BACKUP
 }
 
 data class PairUriPreview(

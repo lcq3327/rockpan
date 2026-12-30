@@ -95,10 +95,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -127,6 +129,8 @@ import io.rockpan.app.ui.components.RockPanLoadingView
 import io.rockpan.app.ui.screens.archive.isSupportedCloudArchive
 import io.rockpan.app.ui.screens.dlna.isDlnaCastableMedia
 import io.rockpan.app.ui.screens.preview.isPreviewableFile
+import io.rockpan.app.ui.screens.tools.BatchRenameSheet
+import kotlinx.coroutines.launch
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.ui.theme.resolveCategoryIcon
 import io.rockpan.app.ui.theme.resolveDriveBrand
@@ -158,6 +162,7 @@ fun FilesScreen(
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
 
     var showCreateSheet by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
@@ -167,8 +172,19 @@ fun FilesScreen(
         mutableStateOf(filesState.pendingRenameEntry?.name.orEmpty())
     }
     var showSortMenu by remember { mutableStateOf(false) }
+    var showBatchRenameSheet by remember { mutableStateOf(false) }
+    var lastRenameBatch by remember { mutableStateOf<Triple<String, String, Int>?>(null) }
+    var isRollingBackRename by remember { mutableStateOf(false) }
     var openSwipePath by remember(filesState.currentDriveId, filesState.currentPath) {
         mutableStateOf<String?>(null)
+    }
+    val currentDrive = remember(drives, filesState.currentDriveId) {
+        drives.firstOrNull { it.id == filesState.currentDriveId }
+    }
+    LaunchedEffect(filesState.currentDriveId) {
+        if (lastRenameBatch?.first != filesState.currentDriveId) {
+            lastRenameBatch = null
+        }
     }
 
     val uploadLauncher = rememberLauncherForActivityResult(
@@ -480,6 +496,58 @@ fun FilesScreen(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+                    val rollbackBanner = lastRenameBatch
+                    if (rollbackBanner != null && rollbackBanner.first == filesState.currentDriveId) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    "已完成 ${rollbackBanner.third} 项批量重命名",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    enabled = !isRollingBackRename,
+                                    onClick = {
+                                        scope.launch {
+                                            isRollingBackRename = true
+                                            runCatching {
+                                                apiClient.rollbackBatchRename(rollbackBanner.first, rollbackBanner.second)
+                                            }.onSuccess { resp ->
+                                                lastRenameBatch = null
+                                                viewModel.refresh()
+                                                viewModel.postFeedback("已回滚恢复 ${resp.restoredCount} 项文件名")
+                                            }.onFailure { err ->
+                                                viewModel.postFeedback(err.message ?: "回滚失败")
+                                            }
+                                            isRollingBackRename = false
+                                        }
+                                    }
+                                ) {
+                                    Text(if (isRollingBackRename) "回滚中..." else "撤销回滚")
+                                }
+                                IconButton(
+                                    onClick = { lastRenameBatch = null },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Outlined.Close, contentDescription = "关闭提示", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+
                     PullToRefreshBox(
                         isRefreshing = filesState.isRefreshing,
                         onRefresh = { viewModel.refresh() },
@@ -613,6 +681,12 @@ fun FilesScreen(
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        BatchActionItem(
+                            icon = Icons.Outlined.DriveFileRenameOutline,
+                            label = "重命名",
+                            enabled = !filesState.readOnly && selectedItems.isNotEmpty() && currentDrive?.isUnionPool != true,
+                            onClick = { showBatchRenameSheet = true }
+                        )
                         BatchActionItem(
                             icon = Icons.AutoMirrored.Outlined.DriveFileMove,
                             label = "移动",
@@ -893,6 +967,32 @@ fun FilesScreen(
             isLoading = filesState.statLoading,
             stat = filesState.statResult,
             onDismiss = { viewModel.dismissStatSheet() }
+        )
+    }
+
+    // 批量重命名 Sheet (A3-05)
+    val renameDriveId = filesState.currentDriveId
+    if (showBatchRenameSheet && renameDriveId != null) {
+        val selectedForRename = filesState.entries.filter { it.path in filesState.selectedPaths }
+        val driveDisplayName = currentDrive?.name?.ifBlank { currentDrive.driverTitle } ?: "当前网盘"
+        BatchRenameSheet(
+            driveId = renameDriveId,
+            driveName = driveDisplayName,
+            selectedEntries = selectedForRename,
+            apiClient = apiClient,
+            onDismiss = { showBatchRenameSheet = false },
+            onVaultLocked = {
+                showBatchRenameSheet = false
+                viewModel.postFeedback("保险箱已锁定，请先解锁")
+            },
+            onRenamed = { batchId, renamedCount ->
+                showBatchRenameSheet = false
+                viewModel.clearSelection()
+                lastRenameBatch = Triple(renameDriveId, batchId, renamedCount)
+                viewModel.refresh()
+                viewModel.postFeedback("已完成 $renamedCount 项批量重命名，可随时撤销回滚")
+            },
+            onFeedback = { viewModel.postFeedback(it) }
         )
     }
 }

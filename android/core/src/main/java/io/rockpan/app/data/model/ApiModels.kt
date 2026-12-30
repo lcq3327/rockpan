@@ -891,11 +891,25 @@ data class RomGuidesResponseDto(
 )
 
 @Serializable
+data class MigrationExportRequest(
+    val passphrase: String
+)
+
+@Serializable
 data class MigrationImportSummaryDto(
     @SerialName("conflict_policy") val conflictPolicy: String = "skip",
     @SerialName("accounts_restored") val accountsRestored: Int = 0,
     @SerialName("accounts_skipped") val accountsSkipped: Int = 0,
-    @SerialName("mounts_restored") val mountsRestored: Int = 0
+    @SerialName("mounts_restored") val mountsRestored: Int = 0,
+    @SerialName("backups_restored") val backupsRestored: Int = 0,
+    @SerialName("union_pools_restored") val unionPoolsRestored: Int = 0,
+    @SerialName("auto_rules_restored") val autoRulesRestored: Int = 0,
+    @SerialName("trash_items_restored") val trashItemsRestored: Int = 0,
+    @SerialName("sync_pairs_restored") val syncPairsRestored: Int = 0,
+    @SerialName("mobile_photo_backup_restored") val mobilePhotoBackupRestored: Boolean = false,
+    @SerialName("console_shares_restored") val consoleSharesRestored: Int = 0,
+    @SerialName("prefs_restored") val prefsRestored: Int = 0,
+    @SerialName("vault_domains_sealed") val vaultDomainsSealed: List<String> = emptyList()
 )
 
 @Serializable
@@ -1568,4 +1582,386 @@ data class BackupIgnorePreviewDto(
     @SerialName("included_count") val includedCount: Int = 0,
     @SerialName("ignored_count") val ignoredCount: Int = 0,
     @SerialName("ignored_sample") val ignoredSample: List<String> = emptyList()
+)
+
+// ---- A3-04 跨盘查重与实盘空目录清理 ----
+
+@Serializable
+data class DedupeScanRequest(
+    @SerialName("drive_ids") val driveIds: List<String> = emptyList(),
+    @SerialName("min_size_bytes") val minSizeBytes: Long = 1024L * 1024L,
+    @SerialName("include_empty") val includeEmpty: Boolean = false,
+    @SerialName("match_mode") val matchMode: String = "smart",
+    @SerialName("include_encrypted") val includeEncrypted: Boolean = false,
+    @SerialName("max_depth") val maxDepth: Int = 32,
+    @SerialName("max_files") val maxFiles: Int = 50000
+)
+
+@Serializable
+data class DedupeDriveStatusDto(
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("drive_name") val driveName: String = "",
+    @SerialName("drive_title") val driveTitle: String = "",
+    val status: String = "",
+    @SerialName("scanned_dirs") val scannedDirs: Int = 0,
+    @SerialName("scanned_files") val scannedFiles: Int = 0,
+    @SerialName("scanned_bytes") val scannedBytes: Long = 0L,
+    val reason: String = ""
+)
+
+@Serializable
+data class DedupeFileDto(
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("drive_name") val driveName: String = "",
+    @SerialName("drive_title") val driveTitle: String = "",
+    @SerialName("drive_letter") val driveLetter: String = "",
+    val mounted: Boolean = false,
+    val path: String = "",
+    val name: String = "",
+    val size: Long = 0L,
+    @SerialName("mod_time") val modTime: Long = 0L,
+    val category: String = "",
+    val hash: String = "",
+    @SerialName("in_crypt_scope") val inCryptScope: Boolean = false,
+    @SerialName("can_delete") val canDelete: Boolean = false,
+    @SerialName("delete_disabled_reason") val deleteDisabledReason: String = ""
+)
+
+@Serializable
+data class DedupeGroupDto(
+    val id: String = "",
+    @SerialName("match_type") val matchType: String = "",
+    val confidence: String = "",
+    val signature: String = "",
+    val name: String = "",
+    val category: String = "",
+    val size: Long = 0L,
+    @SerialName("reclaimable_bytes") val reclaimableBytes: Long = 0L,
+    @SerialName("cross_drive") val crossDrive: Boolean = false,
+    @SerialName("deletable_count") val deletableCount: Int = 0,
+    val files: List<DedupeFileDto> = emptyList()
+)
+
+@Serializable
+data class DedupeScanDto(
+    val id: String = "",
+    val status: String = "idle",
+    @SerialName("match_mode") val matchMode: String = "smart",
+    @SerialName("min_size_bytes") val minSizeBytes: Long = 1024L * 1024L,
+    @SerialName("include_encrypted") val includeEncrypted: Boolean = false,
+    @SerialName("started_at") val startedAt: Long = 0L,
+    @SerialName("finished_at") val finishedAt: Long = 0L,
+    @SerialName("total_drives") val totalDrives: Int = 0,
+    @SerialName("scanned_drives") val scannedDrives: Int = 0,
+    @SerialName("scanned_dirs") val scannedDirs: Int = 0,
+    @SerialName("scanned_files") val scannedFiles: Int = 0,
+    @SerialName("scanned_bytes") val scannedBytes: Long = 0L,
+    @SerialName("current_drive") val currentDrive: String = "",
+    @SerialName("current_path") val currentPath: String = "",
+    val truncated: Boolean = false,
+    @SerialName("group_count") val groupCount: Int = 0,
+    @SerialName("exact_group_count") val exactGroupCount: Int = 0,
+    @SerialName("likely_group_count") val likelyGroupCount: Int = 0,
+    @SerialName("duplicate_file_count") val duplicateFileCount: Int = 0,
+    @SerialName("reclaimable_bytes") val reclaimableBytes: Long = 0L,
+    val error: String = "",
+    @SerialName("drive_statuses") val driveStatuses: List<DedupeDriveStatusDto> = emptyList(),
+    val groups: List<DedupeGroupDto> = emptyList()
+)
+
+@Serializable
+data class DedupeCleanTargetDto(
+    @SerialName("drive_id") val driveId: String,
+    val path: String
+)
+
+@Serializable
+data class DedupeCleanRequest(
+    @SerialName("scan_id") val scanId: String,
+    val items: List<DedupeCleanTargetDto>,
+    @SerialName("confirm_count") val confirmCount: Int,
+    @SerialName("confirm_text") val confirmText: String,
+    @SerialName("allow_delete_all_in_group") val allowDeleteAllInGroup: Boolean = false
+)
+
+@Serializable
+data class DedupeCleanItemResultDto(
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("drive_name") val driveName: String = "",
+    val path: String = "",
+    val size: Long = 0L,
+    val ok: Boolean = false,
+    val error: String = "",
+    val code: String = ""
+)
+
+@Serializable
+data class DedupeCleanResponseDto(
+    val ok: Boolean = false,
+    @SerialName("batch_id") val batchId: String = "",
+    @SerialName("deleted_count") val deletedCount: Int = 0,
+    @SerialName("failed_count") val failedCount: Int = 0,
+    @SerialName("freed_bytes") val freedBytes: Long = 0L,
+    val deleted: List<DedupeCleanItemResultDto> = emptyList(),
+    val failed: List<DedupeCleanItemResultDto> = emptyList(),
+    val scan: DedupeScanDto? = null
+)
+
+@Serializable
+data class EmptyDirScanRequest(
+    @SerialName("drive_ids") val driveIds: List<String> = emptyList(),
+    @SerialName("max_depth") val maxDepth: Int = 16,
+    @SerialName("max_dirs") val maxDirs: Int = 2000
+)
+
+@Serializable
+data class EmptyDirDriveStatusDto(
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("drive_name") val driveName: String = "",
+    @SerialName("drive_title") val driveTitle: String = "",
+    val status: String = "",
+    @SerialName("scanned_dirs") val scannedDirs: Int = 0,
+    @SerialName("skipped_dirs") val skippedDirs: Int = 0,
+    @SerialName("empty_count") val emptyCount: Int = 0,
+    val reason: String = ""
+)
+
+@Serializable
+data class EmptyDirItemDto(
+    @SerialName("account_id") val accountId: String = "",
+    @SerialName("drive_id") val driveId: String = "",
+    @SerialName("drive_name") val driveName: String = "",
+    @SerialName("drive_title") val driveTitle: String = "",
+    @SerialName("drive_letter") val driveLetter: String = "",
+    val mounted: Boolean = false,
+    @SerialName("vfs_path") val vfsPath: String = "",
+    val path: String = "",
+    val name: String = "",
+    val depth: Int = 0,
+    val kind: String = "leaf_empty",
+    @SerialName("empty_subdir_count") val emptySubdirCount: Int = 0,
+    @SerialName("can_delete") val canDelete: Boolean = false,
+    @SerialName("delete_disabled_reason") val deleteDisabledReason: String = "",
+    @SerialName("verified_at") val verifiedAt: Long = 0L
+)
+
+@Serializable
+data class EmptyDirScanDto(
+    val id: String = "",
+    val status: String = "idle",
+    @SerialName("started_at") val startedAt: Long = 0L,
+    @SerialName("finished_at") val finishedAt: Long = 0L,
+    @SerialName("total_drives") val totalDrives: Int = 0,
+    @SerialName("scanned_drives") val scannedDrives: Int = 0,
+    @SerialName("scanned_dirs") val scannedDirs: Int = 0,
+    @SerialName("skipped_dirs") val skippedDirs: Int = 0,
+    @SerialName("empty_count") val emptyCount: Int = 0,
+    @SerialName("leaf_empty_count") val leafEmptyCount: Int = 0,
+    @SerialName("nested_empty_count") val nestedEmptyCount: Int = 0,
+    @SerialName("current_drive") val currentDrive: String = "",
+    @SerialName("current_path") val currentPath: String = "",
+    val truncated: Boolean = false,
+    @SerialName("drive_statuses") val driveStatuses: List<EmptyDirDriveStatusDto> = emptyList(),
+    val items: List<EmptyDirItemDto> = emptyList()
+)
+
+@Serializable
+data class CleanEmptyDirsRequest(
+    @SerialName("vfs_paths") val vfsPaths: List<String>
+)
+
+@Serializable
+data class CleanEmptyDirsResponseDto(
+    val ok: Boolean = false,
+    @SerialName("batch_id") val batchId: String = "",
+    val deleted: Int = 0,
+    val skipped: Int = 0,
+    val errors: List<String> = emptyList()
+)
+
+// ---- A3-05 批量重命名 ----
+
+@Serializable
+data class BatchRenameRuleDto(
+    val type: String,
+    val find: String = "",
+    val replace: String = "",
+    @SerialName("use_regex") val useRegex: Boolean = false,
+    @SerialName("ignore_case") val ignoreCase: Boolean = false,
+    val prefix: String = "",
+    val suffix: String = "",
+    val start: Int = 1,
+    val step: Int = 1,
+    @SerialName("pad_width") val padWidth: Int = 2,
+    @SerialName("case_mode") val caseMode: String = ""
+)
+
+@Serializable
+data class BatchRenameRequest(
+    val paths: List<String>,
+    val rules: List<BatchRenameRuleDto>
+)
+
+@Serializable
+data class BatchRenamePreviewItemDto(
+    @SerialName("src_path") val srcPath: String = "",
+    @SerialName("dst_path") val dstPath: String = "",
+    @SerialName("src_name") val srcName: String = "",
+    @SerialName("dst_name") val dstName: String = "",
+    val status: String = "",
+    val reason: String = ""
+)
+
+@Serializable
+data class BatchRenamePreviewResponseDto(
+    val items: List<BatchRenamePreviewItemDto> = emptyList(),
+    @SerialName("has_conflict") val hasConflict: Boolean = false
+)
+
+@Serializable
+data class BatchRenameExecuteResponseDto(
+    val ok: Boolean = false,
+    @SerialName("batch_id") val batchId: String = "",
+    @SerialName("renamed_count") val renamedCount: Int = 0
+)
+
+@Serializable
+data class BatchRenameRollbackRequest(
+    @SerialName("batch_id") val batchId: String
+)
+
+@Serializable
+data class BatchRenameRollbackResponseDto(
+    val ok: Boolean = false,
+    @SerialName("restored_count") val restoredCount: Int = 0
+)
+
+// ---- A3-06 自动化整理规则 ----
+
+@Serializable
+data class AutoRuleDto(
+    val id: String = "",
+    val name: String = "",
+    @SerialName("source_kind") val sourceKind: String = "local",
+    @SerialName("source_account_id") val sourceAccountId: String = "",
+    @SerialName("source_dir") val sourceDir: String = "",
+    @SerialName("target_account_id") val targetAccountId: String = "",
+    @SerialName("target_dir") val targetDir: String = "",
+    val action: String = "copy_to",
+    @SerialName("match_exts") val matchExts: List<String> = emptyList(),
+    @SerialName("match_regex") val matchRegex: String = "",
+    @SerialName("min_bytes") val minBytes: Long = 0L,
+    @SerialName("max_bytes") val maxBytes: Long = 0L,
+    @SerialName("min_age_sec") val minAgeSec: Long = 60L,
+    @SerialName("schedule_cron") val scheduleCron: String = "*/30 * * * *",
+    @SerialName("wifi_only") val wifiOnly: Boolean = false,
+    val enabled: Boolean = true,
+    @SerialName("last_run_at") val lastRunAt: Long = 0L,
+    @SerialName("created_at") val createdAt: Long = 0L,
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class AutoRulesListResponseDto(
+    val rules: List<AutoRuleDto> = emptyList()
+)
+
+@Serializable
+data class AutoRuleUpsertRequest(
+    val name: String,
+    @SerialName("source_kind") val sourceKind: String,
+    @SerialName("source_account_id") val sourceAccountId: String = "",
+    @SerialName("source_dir") val sourceDir: String,
+    @SerialName("target_account_id") val targetAccountId: String,
+    @SerialName("target_dir") val targetDir: String,
+    val action: String,
+    @SerialName("match_exts") val matchExts: List<String> = emptyList(),
+    @SerialName("match_regex") val matchRegex: String = "",
+    @SerialName("min_bytes") val minBytes: Long = 0L,
+    @SerialName("max_bytes") val maxBytes: Long = 0L,
+    @SerialName("min_age_sec") val minAgeSec: Long = 60L,
+    @SerialName("schedule_cron") val scheduleCron: String = "*/30 * * * *",
+    @SerialName("wifi_only") val wifiOnly: Boolean = false,
+    val enabled: Boolean = true
+)
+
+@Serializable
+data class AutoRuleToggleRequest(
+    val enabled: Boolean
+)
+
+@Serializable
+data class AutoRuleMutationResponseDto(
+    val ok: Boolean = false,
+    val rule: AutoRuleDto = AutoRuleDto()
+)
+
+@Serializable
+data class AutoRuleMatchItemDto(
+    val name: String = "",
+    @SerialName("source_path") val sourcePath: String = "",
+    @SerialName("target_path") val targetPath: String = "",
+    val size: Long = 0L,
+    @SerialName("mod_time") val modTime: Long = 0L,
+    @SerialName("age_sec") val ageSec: Long = 0L,
+    val matched: Boolean = false,
+    val queued: Boolean = false,
+    val skipped: Boolean = false,
+    @SerialName("skip_reason") val skipReason: String = "",
+    @SerialName("task_id") val taskId: String = ""
+)
+
+@Serializable
+data class AutoRuleRunResultDto(
+    @SerialName("rule_id") val ruleId: String = "",
+    @SerialName("run_id") val runId: String = "",
+    @SerialName("dry_run") val dryRun: Boolean = false,
+    val status: String = "",
+    @SerialName("matched_count") val matchedCount: Int = 0,
+    @SerialName("queued_count") val queuedCount: Int = 0,
+    @SerialName("skipped_count") val skippedCount: Int = 0,
+    @SerialName("batch_id") val batchId: String = "",
+    @SerialName("summary_msg") val summaryMsg: String = "",
+    val items: List<AutoRuleMatchItemDto> = emptyList()
+)
+
+// ---- A3-07 多盘合并池编排 ----
+
+@Serializable
+data class UnionMemberDto(
+    @SerialName("account_id") val accountId: String = "",
+    @SerialName("root_path") val rootPath: String = "/",
+    val priority: Int = 0,
+    @SerialName("read_only") val readOnly: Boolean = false
+)
+
+@Serializable
+data class UnionPoolDto(
+    val id: String = "",
+    val name: String = "",
+    val members: List<UnionMemberDto> = emptyList(),
+    @SerialName("write_policy") val writePolicy: String = "most_free",
+    @SerialName("read_policy") val readPolicy: String = "all_merge",
+    val enabled: Boolean = true,
+    @SerialName("created_at") val createdAt: Long = 0L,
+    @SerialName("updated_at") val updatedAt: Long = 0L
+)
+
+@Serializable
+data class UnionPoolsListResponseDto(
+    val pools: List<UnionPoolDto> = emptyList()
+)
+
+@Serializable
+data class UnionPoolUpsertRequest(
+    val name: String,
+    val members: List<UnionMemberDto>,
+    @SerialName("write_policy") val writePolicy: String = "most_free",
+    @SerialName("read_policy") val readPolicy: String = "all_merge",
+    val enabled: Boolean = true
+)
+
+@Serializable
+data class UnionPoolToggleRequest(
+    val enabled: Boolean
 )

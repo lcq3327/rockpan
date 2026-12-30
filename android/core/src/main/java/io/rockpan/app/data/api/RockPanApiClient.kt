@@ -5,17 +5,34 @@ import io.rockpan.app.data.model.ApiErrorBody
 import io.rockpan.app.data.model.ArchiveExtractRequest
 import io.rockpan.app.data.model.ArchiveExtractResponseDto
 import io.rockpan.app.data.model.ArchiveListResponseDto
+import io.rockpan.app.data.model.AutoRuleMutationResponseDto
+import io.rockpan.app.data.model.AutoRuleRunResultDto
+import io.rockpan.app.data.model.AutoRuleToggleRequest
+import io.rockpan.app.data.model.AutoRuleUpsertRequest
+import io.rockpan.app.data.model.AutoRulesListResponseDto
 import io.rockpan.app.data.model.BackupFailuresResponseDto
 import io.rockpan.app.data.model.BackupIgnorePreviewDto
 import io.rockpan.app.data.model.BackupIgnorePreviewRequest
 import io.rockpan.app.data.model.BackupJobStateResponseDto
 import io.rockpan.app.data.model.BackupJobsListResponseDto
 import io.rockpan.app.data.model.BackupRunReportDto
+import io.rockpan.app.data.model.BatchRenameExecuteResponseDto
+import io.rockpan.app.data.model.BatchRenamePreviewResponseDto
+import io.rockpan.app.data.model.BatchRenameRequest
+import io.rockpan.app.data.model.BatchRenameRollbackRequest
+import io.rockpan.app.data.model.BatchRenameRollbackResponseDto
+import io.rockpan.app.data.model.BatchRenameRuleDto
+import io.rockpan.app.data.model.CleanEmptyDirsRequest
+import io.rockpan.app.data.model.CleanEmptyDirsResponseDto
 import io.rockpan.app.data.model.CreateAccountRequest
 import io.rockpan.app.data.model.CreateAccountResponseDto
 import io.rockpan.app.data.model.CreatePairQrRequest
 import io.rockpan.app.data.model.CreatePairQrResponseDto
 import io.rockpan.app.data.model.CreateTempShareMountRequest
+import io.rockpan.app.data.model.DedupeCleanRequest
+import io.rockpan.app.data.model.DedupeCleanResponseDto
+import io.rockpan.app.data.model.DedupeScanDto
+import io.rockpan.app.data.model.DedupeScanRequest
 import io.rockpan.app.data.model.DeleteOfflineCacheResponseDto
 import io.rockpan.app.data.model.DlnaCastRequest
 import io.rockpan.app.data.model.DlnaCastResponseDto
@@ -35,6 +52,8 @@ import io.rockpan.app.data.model.DriveMountResponseDto
 import io.rockpan.app.data.model.DriveStreamUrlResponseDto
 import io.rockpan.app.data.model.DriveSubtitlesResponseDto
 import io.rockpan.app.data.model.DriveWriteTargetResponseDto
+import io.rockpan.app.data.model.EmptyDirScanDto
+import io.rockpan.app.data.model.EmptyDirScanRequest
 import io.rockpan.app.data.model.FolderDiffRequest
 import io.rockpan.app.data.model.FolderDiffResponseDto
 import io.rockpan.app.data.model.GlobalProxySettingsDto
@@ -47,6 +66,7 @@ import io.rockpan.app.data.model.ListMountsResponseDto
 import io.rockpan.app.data.model.MediaMetaResponseDto
 import io.rockpan.app.data.model.MediaPrefsDto
 import io.rockpan.app.data.model.MediaProgressDto
+import io.rockpan.app.data.model.MigrationExportRequest
 import io.rockpan.app.data.model.MigrationImportSummaryDto
 import io.rockpan.app.data.model.OpLogListResponseDto
 import io.rockpan.app.data.model.OpLogRetryResponseDto
@@ -69,6 +89,10 @@ import io.rockpan.app.data.model.TrashPurgeRequest
 import io.rockpan.app.data.model.TrashPurgeResponseDto
 import io.rockpan.app.data.model.TrashRestoreRequest
 import io.rockpan.app.data.model.TrashRestoreResponseDto
+import io.rockpan.app.data.model.UnionPoolDto
+import io.rockpan.app.data.model.UnionPoolToggleRequest
+import io.rockpan.app.data.model.UnionPoolUpsertRequest
+import io.rockpan.app.data.model.UnionPoolsListResponseDto
 import io.rockpan.app.data.model.VfsSettingsDto
 import io.rockpan.app.data.model.QuickAccessOrderKeyDto
 import io.rockpan.app.data.model.QuickAccessReorderRequestDto
@@ -1336,6 +1360,341 @@ class RockPanApiClient(
         return json.decodeFromString(body)
     }
 
+    // ---- A3-04 跨盘查重与空目录清理 ----
+
+    suspend fun startDedupeScan(req: DedupeScanRequest = DedupeScanRequest()): DedupeScanDto {
+        val payload = buildJsonObject {
+            put("drive_ids", buildJsonArray { req.driveIds.forEach { add(JsonPrimitive(it)) } })
+            put("min_size_bytes", req.minSizeBytes)
+            put("include_empty", req.includeEmpty)
+            put("match_mode", req.matchMode)
+            put("include_encrypted", req.includeEncrypted)
+            put("max_depth", req.maxDepth)
+            put("max_files", req.maxFiles)
+        }.toString()
+        val body = postJson("/api/dedupe/scans", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getLatestDedupeScan(): DedupeScanDto {
+        val body = getJson("/api/dedupe/scans/latest")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getDedupeScan(scanId: String): DedupeScanDto {
+        val body = getJson("/api/dedupe/scans/${encodePathSegment(scanId)}")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun cancelDedupeScan(scanId: String): DedupeScanDto {
+        val body = postJson("/api/dedupe/scans/${encodePathSegment(scanId)}/cancel", "{}")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun cleanDedupe(req: DedupeCleanRequest): DedupeCleanResponseDto {
+        val client = metadataHttpClient.newBuilder()
+            .readTimeout(90, TimeUnit.SECONDS)
+            .callTimeout(90, TimeUnit.SECONDS)
+            .build()
+        val payload = buildJsonObject {
+            put("scan_id", req.scanId)
+            put(
+                "items",
+                buildJsonArray {
+                    req.items.forEach { tgt ->
+                        add(
+                            buildJsonObject {
+                                put("drive_id", tgt.driveId)
+                                put("path", tgt.path)
+                            }
+                        )
+                    }
+                }
+            )
+            put("confirm_count", req.confirmCount)
+            put("confirm_text", req.confirmText)
+            put("allow_delete_all_in_group", req.allowDeleteAllInGroup)
+        }.toString()
+        val body = executeJson("POST", "/api/dedupe/clean", payload, client)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun startEmptyDirScan(req: EmptyDirScanRequest = EmptyDirScanRequest()): EmptyDirScanDto {
+        val payload = buildJsonObject {
+            put("drive_ids", buildJsonArray { req.driveIds.forEach { add(JsonPrimitive(it)) } })
+            put("max_depth", req.maxDepth)
+            put("max_dirs", req.maxDirs)
+        }.toString()
+        val body = postJson("/api/storage/empty-dirs/scans", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getLatestEmptyDirScan(): EmptyDirScanDto {
+        val body = getJson("/api/storage/empty-dirs/scans/latest")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getEmptyDirScan(scanId: String): EmptyDirScanDto {
+        val body = getJson("/api/storage/empty-dirs/scans/${encodePathSegment(scanId)}")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun cancelEmptyDirScan(scanId: String): EmptyDirScanDto {
+        val body = postJson("/api/storage/empty-dirs/scans/${encodePathSegment(scanId)}/cancel", "{}")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun cleanEmptyDirs(vfsPaths: List<String>): CleanEmptyDirsResponseDto {
+        val client = metadataHttpClient.newBuilder()
+            .readTimeout(90, TimeUnit.SECONDS)
+            .callTimeout(90, TimeUnit.SECONDS)
+            .build()
+        val payload = json.encodeToString(CleanEmptyDirsRequest(vfsPaths = vfsPaths))
+        val body = executeJson("POST", "/api/storage/clean-empty-dirs", payload, client)
+        return json.decodeFromString(body)
+    }
+
+    // ---- A3-05 批量重命名 ----
+
+    private fun buildBatchRenamePayload(paths: List<String>, rules: List<BatchRenameRuleDto>): String =
+        buildJsonObject {
+            put("paths", buildJsonArray { paths.forEach { add(JsonPrimitive(it)) } })
+            put(
+                "rules",
+                buildJsonArray {
+                    rules.forEach { r ->
+                        add(
+                            buildJsonObject {
+                                put("type", r.type)
+                                if (r.find.isNotEmpty()) put("find", r.find)
+                                if (r.replace.isNotEmpty()) put("replace", r.replace)
+                                if (r.useRegex) put("use_regex", true)
+                                if (r.ignoreCase) put("ignore_case", true)
+                                if (r.prefix.isNotEmpty()) put("prefix", r.prefix)
+                                if (r.suffix.isNotEmpty()) put("suffix", r.suffix)
+                                if (r.type == "sequence") {
+                                    put("start", r.start)
+                                    put("step", r.step)
+                                    put("pad_width", r.padWidth)
+                                }
+                                if (r.caseMode.isNotEmpty()) put("case_mode", r.caseMode)
+                            }
+                        )
+                    }
+                }
+            )
+        }.toString()
+
+    suspend fun previewBatchRename(
+        driveId: String,
+        paths: List<String>,
+        rules: List<BatchRenameRuleDto>
+    ): BatchRenamePreviewResponseDto {
+        val payload = buildBatchRenamePayload(paths, rules)
+        val body = postJson("/api/drives/${encodePathSegment(driveId)}/batch-rename/preview", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun executeBatchRename(
+        driveId: String,
+        paths: List<String>,
+        rules: List<BatchRenameRuleDto>
+    ): BatchRenameExecuteResponseDto {
+        val client = metadataHttpClient.newBuilder()
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .build()
+        val payload = buildBatchRenamePayload(paths, rules)
+        val body = executeJson(
+            "POST",
+            "/api/drives/${encodePathSegment(driveId)}/batch-rename/execute",
+            payload,
+            client
+        )
+        return json.decodeFromString(body)
+    }
+
+    suspend fun rollbackBatchRename(driveId: String, batchId: String): BatchRenameRollbackResponseDto {
+        val client = metadataHttpClient.newBuilder()
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .build()
+        val payload = json.encodeToString(BatchRenameRollbackRequest(batchId = batchId))
+        val body = executeJson(
+            "POST",
+            "/api/drives/${encodePathSegment(driveId)}/batch-rename/rollback",
+            payload,
+            client
+        )
+        return json.decodeFromString(body)
+    }
+
+    // ---- A3-06 自动化整理规则 ----
+
+    private fun buildAutoRulePayload(req: AutoRuleUpsertRequest): String =
+        buildJsonObject {
+            put("name", req.name)
+            put("source_kind", req.sourceKind)
+            put("source_account_id", req.sourceAccountId)
+            put("source_dir", req.sourceDir)
+            put("target_account_id", req.targetAccountId)
+            put("target_dir", req.targetDir)
+            put("action", req.action)
+            put("match_exts", buildJsonArray { req.matchExts.forEach { add(JsonPrimitive(it)) } })
+            put("match_regex", req.matchRegex)
+            put("min_bytes", req.minBytes)
+            put("max_bytes", req.maxBytes)
+            put("min_age_sec", req.minAgeSec)
+            put("schedule_cron", req.scheduleCron)
+            put("wifi_only", req.wifiOnly)
+            put("enabled", req.enabled)
+        }.toString()
+
+    suspend fun listAutoRules(): AutoRulesListResponseDto {
+        val body = getJson("/api/auto-rules")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun createAutoRule(req: AutoRuleUpsertRequest): AutoRuleMutationResponseDto {
+        val body = postJson("/api/auto-rules", buildAutoRulePayload(req))
+        return json.decodeFromString(body)
+    }
+
+    suspend fun patchAutoRule(ruleId: String, req: AutoRuleUpsertRequest): AutoRuleMutationResponseDto {
+        val body = patchJson("/api/auto-rules/${encodePathSegment(ruleId)}", buildAutoRulePayload(req))
+        return json.decodeFromString(body)
+    }
+
+    suspend fun toggleAutoRule(ruleId: String, enabled: Boolean): AutoRuleMutationResponseDto {
+        val payload = buildJsonObject { put("enabled", enabled) }.toString()
+        val body = patchJson("/api/auto-rules/${encodePathSegment(ruleId)}", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun deleteAutoRule(ruleId: String) {
+        deleteJson("/api/auto-rules/${encodePathSegment(ruleId)}")
+    }
+
+    suspend fun dryRunAutoRule(ruleId: String): AutoRuleRunResultDto {
+        val client = metadataHttpClient.newBuilder()
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .build()
+        val body = executeJson(
+            "POST",
+            "/api/auto-rules/${encodePathSegment(ruleId)}/dry-run",
+            "{}",
+            client
+        )
+        return json.decodeFromString(body)
+    }
+
+    suspend fun runAutoRule(ruleId: String): AutoRuleRunResultDto {
+        val client = metadataHttpClient.newBuilder()
+            .readTimeout(90, TimeUnit.SECONDS)
+            .callTimeout(90, TimeUnit.SECONDS)
+            .build()
+        val body = executeJson(
+            "POST",
+            "/api/auto-rules/${encodePathSegment(ruleId)}/run",
+            "{}",
+            client
+        )
+        return json.decodeFromString(body)
+    }
+
+    // ---- A3-07 多盘合并池编排 ----
+
+    private fun buildUnionPoolPayload(req: UnionPoolUpsertRequest): String =
+        buildJsonObject {
+            put("name", req.name)
+            put(
+                "members",
+                buildJsonArray {
+                    req.members.forEach { m ->
+                        add(
+                            buildJsonObject {
+                                put("account_id", m.accountId)
+                                put("root_path", m.rootPath)
+                                put("priority", m.priority)
+                                put("read_only", m.readOnly)
+                            }
+                        )
+                    }
+                }
+            )
+            put("write_policy", req.writePolicy)
+            put("read_policy", req.readPolicy)
+            put("enabled", req.enabled)
+        }.toString()
+
+    suspend fun listUnionPools(): UnionPoolsListResponseDto {
+        val body = getJson("/api/unions")
+        return json.decodeFromString(body)
+    }
+
+    suspend fun createUnionPool(req: UnionPoolUpsertRequest): UnionPoolDto {
+        val body = postJson("/api/unions", buildUnionPoolPayload(req))
+        return json.decodeFromString(body)
+    }
+
+    suspend fun patchUnionPool(poolId: String, req: UnionPoolUpsertRequest): UnionPoolDto {
+        val body = patchJson("/api/unions/${encodePathSegment(poolId)}", buildUnionPoolPayload(req))
+        return json.decodeFromString(body)
+    }
+
+    suspend fun toggleUnionPool(poolId: String, enabled: Boolean): UnionPoolDto {
+        val payload = buildJsonObject { put("enabled", enabled) }.toString()
+        val body = patchJson("/api/unions/${encodePathSegment(poolId)}", payload)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun deleteUnionPool(poolId: String) {
+        deleteJson("/api/unions/${encodePathSegment(poolId)}")
+    }
+
+    // ---- A3-08 .rpbak 加密迁移包导出与导入 ----
+
+    suspend fun exportMigrationBundle(passphrase: String): ByteArray = withContext(Dispatchers.IO) {
+        val url = resolveUrl("/api/migration/export")
+        val exportClient = metadataHttpClient.newBuilder()
+            .readTimeout(45, TimeUnit.SECONDS)
+            .callTimeout(45, TimeUnit.SECONDS)
+            .build()
+        val payload = json.encodeToString(MigrationExportRequest(passphrase = passphrase))
+        val req = Request.Builder()
+            .url(url)
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        exportClient.newCall(req).execute().use { resp ->
+            val stream = resp.body?.byteStream()
+            if (!resp.isSuccessful) {
+                val raw = stream?.readBytes()?.toString(Charsets.UTF_8).orEmpty()
+                throw parseApiFailure(resp.code, raw)
+            }
+            if (stream == null) throw IOException("导出的迁移包内容为空")
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > MAX_MIGRATION_BUNDLE_BYTES) {
+                    throw RockPanApiException(
+                        statusCode = 413,
+                        errorCode = "migration_bundle_too_large",
+                        message = "迁移包超出 32 MiB 上限"
+                    )
+                }
+                out.write(buf, 0, n)
+            }
+            val bytes = out.toByteArray()
+            if (bytes.isEmpty()) throw IOException("导出的迁移包内容为空")
+            bytes
+        }
+    }
+
     suspend fun importMigrationBundle(
         bundleBytes: ByteArray,
         passphrase: String,
@@ -1462,6 +1821,7 @@ class RockPanApiClient(
         const val CLIENT_HEADER_VALUE = "android-native"
         const val DEFAULT_PREVIEW_TEXT_MAX_BYTES = 2 * 1024 * 1024
         const val DEFAULT_TEMP_PREVIEW_MAX_BYTES = 64L * 1024L * 1024L
+        const val MAX_MIGRATION_BUNDLE_BYTES = 32L * 1024L * 1024L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         val defaultJson: Json = Json {

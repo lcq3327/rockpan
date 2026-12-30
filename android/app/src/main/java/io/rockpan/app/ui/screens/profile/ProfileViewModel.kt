@@ -107,7 +107,10 @@ data class ProfileUiState(
     // 目录差异对比、双向同步与单向备份 (A3-01~A3-03)
     val syncPairsCount: Int = 0,
     val backupJobsCount: Int = 0,
-    val initialDiffCloudTarget: Pair<String, String>? = null
+    val initialDiffCloudTarget: Pair<String, String>? = null,
+    // 高级整理与迁移工具 (A3-04~A3-08)
+    val autoRulesCount: Int = 0,
+    val unionPoolsCount: Int = 0
 )
 
 class ProfileViewModel(
@@ -146,10 +149,12 @@ class ProfileViewModel(
                 val pxDef = async { runCatching { apiClient.getGlobalProxySettings() }.getOrNull() }
                 ProfileQuad(pDef.await(), vDef.await(), uDef.await(), pxDef.await())
             }
-            val (syncPairs, backupJobs) = coroutineScope {
+            val (syncPairs, backupJobs, autoRules, unionPools) = coroutineScope {
                 val spDef = async { runCatching { apiClient.listSyncPairs() }.getOrNull() }
                 val bkDef = async { runCatching { apiClient.listBackupJobs() }.getOrNull() }
-                spDef.await() to bkDef.await()
+                val arDef = async { runCatching { apiClient.listAutoRules() }.getOrNull() }
+                val upDef = async { runCatching { apiClient.listUnionPools() }.getOrNull() }
+                ProfileQuad(spDef.await(), bkDef.await(), arDef.await(), upDef.await())
             }
             _state.update { st ->
                 st.copy(
@@ -166,7 +171,9 @@ class ProfileViewModel(
                     updateSettings = updSet ?: st.updateSettings,
                     globalProxy = proxySet ?: st.globalProxy,
                     syncPairsCount = syncPairs?.pairs?.size ?: st.syncPairsCount,
-                    backupJobsCount = backupJobs?.jobs?.size ?: st.backupJobsCount
+                    backupJobsCount = backupJobs?.jobs?.size ?: st.backupJobsCount,
+                    autoRulesCount = autoRules?.rules?.size ?: st.autoRulesCount,
+                    unionPoolsCount = unionPools?.pools?.size ?: st.unionPoolsCount
                 )
             }
         }
@@ -185,6 +192,10 @@ class ProfileViewModel(
             ProfileSubPage.FOLDER_DIFF,
             ProfileSubPage.TWO_WAY_SYNC,
             ProfileSubPage.ONE_WAY_BACKUP,
+            ProfileSubPage.DEDUPE_CLEANUP,
+            ProfileSubPage.AUTO_RULES,
+            ProfileSubPage.UNION_POOLS,
+            ProfileSubPage.MIGRATION_BACKUP,
             ProfileSubPage.NONE -> Unit
         }
     }

@@ -3,14 +3,20 @@ package io.rockpan.app
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.api.RockPanApiException
 import io.rockpan.app.data.model.ArchiveExtractRequest
+import io.rockpan.app.data.model.AutoRuleUpsertRequest
 import io.rockpan.app.data.model.BackupIgnorePreviewRequest
+import io.rockpan.app.data.model.BatchRenameRuleDto
 import io.rockpan.app.data.model.CreateAccountRequest
 import io.rockpan.app.data.model.CreatePairQrRequest
 import io.rockpan.app.data.model.CreateTempShareMountRequest
+import io.rockpan.app.data.model.DedupeCleanRequest
+import io.rockpan.app.data.model.DedupeCleanTargetDto
+import io.rockpan.app.data.model.DedupeScanRequest
 import io.rockpan.app.data.model.DlnaCastRequest
 import io.rockpan.app.data.model.DlnaControlRequest
 import io.rockpan.app.data.model.DriveConnectStartRequest
 import io.rockpan.app.data.model.DriveConnectVerifyRequest
+import io.rockpan.app.data.model.EmptyDirScanRequest
 import io.rockpan.app.data.model.FolderDiffRequest
 import io.rockpan.app.data.model.GlobalProxyUpdateRequest
 import io.rockpan.app.data.model.ImportPairQrRequest
@@ -29,6 +35,8 @@ import io.rockpan.app.data.model.ShareSaveRequest
 import io.rockpan.app.data.model.SyncPairUpsertRequest
 import io.rockpan.app.data.model.TrashPurgeRequest
 import io.rockpan.app.data.model.TrashRestoreRequest
+import io.rockpan.app.data.model.UnionMemberDto
+import io.rockpan.app.data.model.UnionPoolUpsertRequest
 import io.rockpan.app.data.model.VaultMasterPasswordRequest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -133,7 +141,7 @@ class RockPanApiClientTest {
                         Triple(
                             200,
                             "OK",
-                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.18.0"}"""
+                            """{"initialized":true,"has_master_password":false,"unlocked":true,"locked":false,"app_version":"v2.19.0"}"""
                         )
                     } else {
                         Triple(401, "Unauthorized", """{"error":"unauthorized"}""")
@@ -373,7 +381,7 @@ class RockPanApiClientTest {
                 "/api/vault/master-password" -> Triple(
                     200,
                     "OK",
-                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.18.0"}"""
+                    """{"initialized":true,"has_master_password":true,"unlocked":true,"locked":false,"app_version":"v2.19.0"}"""
                 )
 
                 "/api/share/settings" -> if (method == "GET") {
@@ -428,22 +436,28 @@ class RockPanApiClientTest {
                     """{"matched":{"vendor_key":"xiaomi","display_name":"小米 / Redmi","summary":"无限制","steps":["step 1"]},"guides":[{"vendor_key":"xiaomi","display_name":"小米 / Redmi","summary":"无限制","steps":["step 1"]}]}"""
                 )
 
+                "/api/migration/export" -> Triple(
+                    200,
+                    "OK",
+                    "RPBAK001_BINARY_STUB"
+                )
+
                 "/api/migration/import" -> Triple(
                     200,
                     "OK",
-                    """{"conflict_policy":"skip","accounts_restored":3,"accounts_skipped":1,"mounts_restored":2}"""
+                    """{"conflict_policy":"skip","accounts_restored":3,"accounts_skipped":1,"mounts_restored":2,"backups_restored":1,"union_pools_restored":2,"auto_rules_restored":3,"trash_items_restored":4,"sync_pairs_restored":5,"mobile_photo_backup_restored":true,"prefs_restored":6,"vault_domains_sealed":["account","crypt"]}"""
                 )
 
                 "/api/settings/update" -> Triple(
                     200,
                     "OK",
-                    """{"current_version":"v2.18.0","effective_url":"https://api.github.com/repos/lcq3327/rockpan/releases/latest","last_status":"update_available","last_latest_version":"v2.19.0"}"""
+                    """{"current_version":"v2.19.0","effective_url":"https://api.github.com/repos/lcq3327/rockpan/releases/latest","last_status":"update_available","last_latest_version":"v2.20.0"}"""
                 )
 
                 "/api/settings/update/check" -> Triple(
                     200,
                     "OK",
-                    """{"status":"update_available","current_version":"v2.18.0","latest_version":"v2.19.0","has_update":true,"release_url":"https://github.com/lcq3327/rockpan/releases/tag/v2.19.0","android_tv_arm64_url":"https://dl.example.com/tv-arm64.apk","android_tv_armeabi_url":"https://dl.example.com/tv-armeabi.apk"}"""
+                    """{"status":"update_available","current_version":"v2.19.0","latest_version":"v2.20.0","has_update":true,"release_url":"https://github.com/lcq3327/rockpan/releases/tag/v2.20.0","android_tv_arm64_url":"https://dl.example.com/tv-arm64.apk","android_tv_armeabi_url":"https://dl.example.com/tv-armeabi.apk"}"""
                 )
 
                 "/api/drives/d1/album-timeline" -> Triple(
@@ -667,6 +681,122 @@ class RockPanApiClientTest {
                     """{"included_count":5,"ignored_count":2,"ignored_sample":[".git/config","temp.tmp"]}"""
                 )
 
+                "/api/dedupe/scans" -> {
+                    val reqJson = String(reqBodyBytes, Charsets.UTF_8)
+                    if (!reqJson.contains("\"min_size_bytes\":0") || reqJson.contains("null")) {
+                        Triple(400, "Bad Request", """{"error":"bad dedupe scan req"}""")
+                    } else {
+                        Triple(200, "OK", """{"id":"dd-1","status":"running","total_drives":1,"scanned_drives":0,"groups":[]}""")
+                    }
+                }
+
+                "/api/dedupe/scans/latest",
+                "/api/dedupe/scans/dd-1" -> Triple(
+                    200,
+                    "OK",
+                    """{"id":"dd-1","status":"completed","match_mode":"smart","total_drives":1,"scanned_drives":1,"group_count":1,"exact_group_count":1,"duplicate_file_count":1,"reclaimable_bytes":1024,"groups":[{"id":"g1","match_type":"hash","confidence":"exact","name":"dup.bin","size":1024,"reclaimable_bytes":1024,"files":[{"drive_id":"d1","path":"/a.bin","name":"a.bin","size":1024,"mod_time":200,"can_delete":true},{"drive_id":"d1","path":"/b.bin","name":"b.bin","size":1024,"mod_time":100,"can_delete":true}]}]}"""
+                )
+
+                "/api/dedupe/scans/dd-1/cancel" -> Triple(
+                    200,
+                    "OK",
+                    """{"id":"dd-1","status":"cancelled","groups":[]}"""
+                )
+
+                "/api/dedupe/clean" -> {
+                    val reqJson = String(reqBodyBytes, Charsets.UTF_8)
+                    if (!reqJson.contains("\"confirm_count\":1") || !reqJson.contains("\"confirm_text\":\"DELETE\"") || reqJson.contains("null")) {
+                        Triple(400, "Bad Request", """{"error":"bad dedupe clean req"}""")
+                    } else {
+                        Triple(200, "OK", """{"ok":true,"batch_id":"dedupe-1","deleted_count":1,"failed_count":0,"freed_bytes":1024,"deleted":[{"drive_id":"d1","path":"/b.bin","size":1024,"ok":true}],"failed":[],"scan":{"id":"dd-1","status":"completed","groups":[]}}""")
+                    }
+                }
+
+                "/api/storage/empty-dirs/scans" -> Triple(
+                    200,
+                    "OK",
+                    """{"id":"ed-1","status":"running","items":[]}"""
+                )
+
+                "/api/storage/empty-dirs/scans/latest",
+                "/api/storage/empty-dirs/scans/ed-1" -> Triple(
+                    200,
+                    "OK",
+                    """{"id":"ed-1","status":"completed","empty_count":1,"leaf_empty_count":1,"items":[{"account_id":"d1","drive_id":"d1","drive_name":"Drive 1","vfs_path":"/d1/empty","path":"/empty","name":"empty","depth":1,"kind":"leaf_empty","can_delete":true}]}"""
+                )
+
+                "/api/storage/empty-dirs/scans/ed-1/cancel" -> Triple(
+                    200,
+                    "OK",
+                    """{"id":"ed-1","status":"cancelled","items":[]}"""
+                )
+
+                "/api/storage/clean-empty-dirs" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"batch_id":"empty-1","deleted":1,"skipped":0}"""
+                )
+
+                "/api/drives/d1/batch-rename/preview" -> Triple(
+                    200,
+                    "OK",
+                    """{"items":[{"src_path":"/a.txt","dst_path":"/pre_a.txt","src_name":"a.txt","dst_name":"pre_a.txt","status":"ok"}],"has_conflict":false}"""
+                )
+
+                "/api/drives/d1/batch-rename/execute" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"batch_id":"bren-1","renamed_count":1}"""
+                )
+
+                "/api/drives/d1/batch-rename/rollback" -> Triple(
+                    200,
+                    "OK",
+                    """{"ok":true,"restored_count":1}"""
+                )
+
+                "/api/auto-rules" -> if (method == "POST") {
+                    Triple(201, "Created", """{"ok":true,"rule":{"id":"ar-1","name":"Rule 1","source_kind":"local","source_dir":"/sdcard/DL","target_account_id":"d1","target_dir":"/d1/Inbox","action":"copy_to","match_exts":[".pdf"],"enabled":true}}""")
+                } else {
+                    Triple(200, "OK", """{"rules":[{"id":"ar-1","name":"Rule 1","source_kind":"local","source_dir":"/sdcard/DL","target_account_id":"d1","target_dir":"/d1/Inbox","action":"copy_to","match_exts":[".pdf"],"enabled":true}]}""")
+                }
+
+                "/api/auto-rules/ar-1" -> when (method) {
+                    "DELETE" -> Triple(200, "OK", """{"ok":true,"id":"ar-1"}""")
+                    else -> {
+                        val reqJson = String(reqBodyBytes, Charsets.UTF_8)
+                        val enabled = !reqJson.contains("\"enabled\":false")
+                        Triple(200, "OK", """{"ok":true,"rule":{"id":"ar-1","name":"Rule 1","source_kind":"local","source_dir":"/sdcard/DL","target_account_id":"d1","target_dir":"/d1/Inbox","action":"copy_to","enabled":$enabled}}""")
+                    }
+                }
+
+                "/api/auto-rules/ar-1/dry-run" -> Triple(
+                    200,
+                    "OK",
+                    """{"rule_id":"ar-1","dry_run":true,"status":"ok","matched_count":2,"queued_count":0,"skipped_count":0,"summary_msg":"dry run ok","items":[]}"""
+                )
+
+                "/api/auto-rules/ar-1/run" -> Triple(
+                    200,
+                    "OK",
+                    """{"rule_id":"ar-1","dry_run":false,"status":"ok","matched_count":2,"queued_count":2,"skipped_count":0,"summary_msg":"run ok","items":[]}"""
+                )
+
+                "/api/unions" -> if (method == "POST") {
+                    Triple(200, "OK", """{"id":"un-1","name":"Pool 1","members":[{"account_id":"d1","root_path":"/","priority":0,"read_only":false}],"write_policy":"most_free","read_policy":"all_merge","enabled":true}""")
+                } else {
+                    Triple(200, "OK", """{"pools":[{"id":"un-1","name":"Pool 1","members":[{"account_id":"d1","root_path":"/","priority":0,"read_only":false}],"write_policy":"most_free","read_policy":"all_merge","enabled":true}]}""")
+                }
+
+                "/api/unions/un-1" -> when (method) {
+                    "DELETE" -> Triple(200, "OK", """{"ok":true,"id":"un-1"}""")
+                    else -> {
+                        val reqJson = String(reqBodyBytes, Charsets.UTF_8)
+                        val enabled = !reqJson.contains("\"enabled\":false")
+                        Triple(200, "OK", """{"id":"un-1","name":"Pool 1","members":[{"account_id":"d1","root_path":"/","priority":0,"read_only":false}],"write_policy":"round_robin","read_policy":"all_merge","enabled":$enabled}""")
+                    }
+                }
+
                 "/api/locked" -> Triple(
                     423,
                     "Locked",
@@ -693,7 +823,7 @@ class RockPanApiClientTest {
         val cli = RockPanApiClient(baseUrl = baseUrl, apiToken = testToken)
         val status = cli.getVaultStatus()
         assertTrue(status.unlocked)
-        assertEquals("v2.18.0", status.appVersion)
+        assertEquals("v2.19.0", status.appVersion)
     }
 
     @Test
@@ -1004,6 +1134,9 @@ class RockPanApiClientTest {
         assertEquals("xiaomi", guides.matched.vendorKey)
         assertEquals(1, guides.guides.size)
 
+        val exported = cli.exportMigrationBundle("strong-password-123")
+        assertTrue(String(exported, Charsets.UTF_8).startsWith("RPBAK001"))
+
         val imported = cli.importMigrationBundle(
             bundleBytes = "RPBAK_TEST".toByteArray(),
             passphrase = "strong-password-123",
@@ -1012,18 +1145,26 @@ class RockPanApiClientTest {
         assertEquals(3, imported.accountsRestored)
         assertEquals(1, imported.accountsSkipped)
         assertEquals(2, imported.mountsRestored)
+        assertEquals(1, imported.backupsRestored)
+        assertEquals(2, imported.unionPoolsRestored)
+        assertEquals(3, imported.autoRulesRestored)
+        assertEquals(4, imported.trashItemsRestored)
+        assertEquals(5, imported.syncPairsRestored)
+        assertTrue(imported.mobilePhotoBackupRestored)
+        assertEquals(6, imported.prefsRestored)
+        assertEquals(listOf("account", "crypt"), imported.vaultDomainsSealed)
 
         assertTrue(cli.buildSubtitleUrl("d1", "/a.srt", 1500).contains("offset_ms=1500"))
         assertTrue(cli.buildSubtitleUrl("d1", "/a.srt", 999999).contains("offset_ms=60000"))
         assertFalse(cli.buildSubtitleUrl("d1", "/a.srt", 0).contains("offset_ms"))
 
         val updSt = cli.getUpdateSettings()
-        assertEquals("v2.18.0", updSt.currentVersion)
+        assertEquals("v2.19.0", updSt.currentVersion)
         assertEquals("update_available", updSt.lastStatus)
 
         val updRes = cli.checkForUpdates()
         assertTrue(updRes.hasUpdate)
-        assertEquals("v2.19.0", updRes.latestVersion)
+        assertEquals("v2.20.0", updRes.latestVersion)
         assertEquals("https://dl.example.com/tv-arm64.apk", updRes.androidTvArm64Url)
         assertEquals("https://dl.example.com/tv-armeabi.apk", updRes.androidTvArmeabiUrl)
 
@@ -1132,5 +1273,66 @@ class RockPanApiClientTest {
         assertEquals("bad.bin", cli.listBackupJobFailures("bk-1").failures.first().relPath)
         assertEquals(2, cli.previewBackupIgnore(BackupIgnorePreviewRequest(localDir = "/storage/emulated/0/Docs", ignoreRules = "*.tmp")).ignoredCount)
         cli.deleteBackupJob("bk-1")
+
+        // A3-04 Dedupe & Empty Dirs
+        assertEquals("dd-1", cli.startDedupeScan(DedupeScanRequest(minSizeBytes = 0L, includeEmpty = true)).id)
+        assertEquals(1, cli.getLatestDedupeScan().groupCount)
+        assertEquals("completed", cli.getDedupeScan("dd-1").status)
+        assertEquals("cancelled", cli.cancelDedupeScan("dd-1").status)
+        val cleaned = cli.cleanDedupe(
+            DedupeCleanRequest(
+                scanId = "dd-1",
+                items = listOf(DedupeCleanTargetDto("d1", "/b.bin")),
+                confirmCount = 1,
+                confirmText = "DELETE"
+            )
+        )
+        assertEquals(1, cleaned.deletedCount)
+        assertEquals(1024L, cleaned.freedBytes)
+
+        assertEquals("ed-1", cli.startEmptyDirScan(EmptyDirScanRequest()).id)
+        assertEquals(1, cli.getLatestEmptyDirScan().emptyCount)
+        assertEquals("completed", cli.getEmptyDirScan("ed-1").status)
+        assertEquals("cancelled", cli.cancelEmptyDirScan("ed-1").status)
+        assertEquals(1, cli.cleanEmptyDirs(listOf("/d1/empty")).deleted)
+
+        // A3-05 Batch Rename
+        val brRules = listOf(BatchRenameRuleDto(type = "affix", prefix = "pre_"))
+        val brPrev = cli.previewBatchRename("d1", listOf("/a.txt"), brRules)
+        assertFalse(brPrev.hasConflict)
+        assertEquals("pre_a.txt", brPrev.items.first().dstName)
+        val brExec = cli.executeBatchRename("d1", listOf("/a.txt"), brRules)
+        assertEquals("bren-1", brExec.batchId)
+        assertEquals(1, brExec.renamedCount)
+        assertEquals(1, cli.rollbackBatchRename("d1", "bren-1").restoredCount)
+
+        // A3-06 Auto Rules
+        val arReq = AutoRuleUpsertRequest(
+            name = "Rule 1",
+            sourceKind = "local",
+            sourceDir = "/sdcard/DL",
+            targetAccountId = "d1",
+            targetDir = "/d1/Inbox",
+            action = "copy_to",
+            matchExts = listOf(".pdf")
+        )
+        assertEquals(1, cli.listAutoRules().rules.size)
+        assertEquals("ar-1", cli.createAutoRule(arReq).rule.id)
+        assertTrue(cli.patchAutoRule("ar-1", arReq).ok)
+        assertFalse(cli.toggleAutoRule("ar-1", false).rule.enabled)
+        assertTrue(cli.dryRunAutoRule("ar-1").dryRun)
+        assertEquals(2, cli.runAutoRule("ar-1").queuedCount)
+        cli.deleteAutoRule("ar-1")
+
+        // A3-07 Union Pools
+        val upReq = UnionPoolUpsertRequest(
+            name = "Pool 1",
+            members = listOf(UnionMemberDto("d1", "/", 0, false))
+        )
+        assertEquals(1, cli.listUnionPools().pools.size)
+        assertEquals("un-1", cli.createUnionPool(upReq).id)
+        assertEquals("round_robin", cli.patchUnionPool("un-1", upReq.copy(writePolicy = "round_robin")).writePolicy)
+        assertFalse(cli.toggleUnionPool("un-1", false).enabled)
+        cli.deleteUnionPool("un-1")
     }
 }

@@ -25,6 +25,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.CompareArrows
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.CheckCircle
@@ -38,6 +40,7 @@ import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.NotificationsActive
@@ -110,6 +113,10 @@ import io.rockpan.app.ui.components.RockPanEmptyView
 import io.rockpan.app.ui.screens.sync.FolderDiffScreen
 import io.rockpan.app.ui.screens.sync.OneWayBackupScreen
 import io.rockpan.app.ui.screens.sync.TwoWaySyncScreen
+import io.rockpan.app.ui.screens.tools.AutoRulesScreen
+import io.rockpan.app.ui.screens.tools.DedupeCleanupScreen
+import io.rockpan.app.ui.screens.tools.MigrationBackupScreen
+import io.rockpan.app.ui.screens.tools.UnionPoolsScreen
 import io.rockpan.app.ui.screens.trash.TrashCenterScreen
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.utils.formatByteSize
@@ -292,6 +299,59 @@ fun ProfileScreen(
                     modifier = Modifier.weight(1f)
                 )
 
+                ProfileSubPage.DEDUPE_CLEANUP -> DedupeCleanupScreen(
+                    drives = drives,
+                    apiClient = apiClient,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onOpenDeleteSettings = { viewModel.openSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
+                    onVaultLocked = onCoreVaultLocked,
+                    onDataMutated = onDrivesMutated,
+                    onFeedback = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
+                ProfileSubPage.AUTO_RULES -> AutoRulesScreen(
+                    drives = drives,
+                    apiClient = apiClient,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onVaultLocked = onCoreVaultLocked,
+                    onDataMutated = {
+                        viewModel.refreshOverview()
+                        onDrivesMutated()
+                    },
+                    onFeedback = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
+                ProfileSubPage.UNION_POOLS -> UnionPoolsScreen(
+                    drives = drives,
+                    apiClient = apiClient,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onVaultLocked = onCoreVaultLocked,
+                    onDataMutated = {
+                        viewModel.refreshOverview()
+                        onDrivesMutated()
+                    },
+                    onFeedback = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
+                ProfileSubPage.MIGRATION_BACKUP -> MigrationBackupScreen(
+                    apiClient = apiClient,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onVaultLocked = onCoreVaultLocked,
+                    onDrivesMutated = {
+                        viewModel.refreshOverview()
+                        onDrivesMutated()
+                    },
+                    onFeedback = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
                 ProfileSubPage.NONE, ProfileSubPage.SHARE_PARSER -> ShareParserSubScreen(
                     state = state,
                     drives = drives,
@@ -418,6 +478,55 @@ fun ProfileScreen(
                 onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
                 onVaultLocked = onCoreVaultLocked,
                 onDataMutated = {
+                    viewModel.refreshOverview()
+                    onDrivesMutated()
+                },
+                onFeedback = onShowHint,
+                modifier = modifier
+            )
+
+            ProfileSubPage.DEDUPE_CLEANUP -> DedupeCleanupScreen(
+                drives = drives,
+                apiClient = apiClient,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onOpenDeleteSettings = { viewModel.openSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
+                onVaultLocked = onCoreVaultLocked,
+                onDataMutated = onDrivesMutated,
+                onFeedback = onShowHint,
+                modifier = modifier
+            )
+
+            ProfileSubPage.AUTO_RULES -> AutoRulesScreen(
+                drives = drives,
+                apiClient = apiClient,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onVaultLocked = onCoreVaultLocked,
+                onDataMutated = {
+                    viewModel.refreshOverview()
+                    onDrivesMutated()
+                },
+                onFeedback = onShowHint,
+                modifier = modifier
+            )
+
+            ProfileSubPage.UNION_POOLS -> UnionPoolsScreen(
+                drives = drives,
+                apiClient = apiClient,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onVaultLocked = onCoreVaultLocked,
+                onDataMutated = {
+                    viewModel.refreshOverview()
+                    onDrivesMutated()
+                },
+                onFeedback = onShowHint,
+                modifier = modifier
+            )
+
+            ProfileSubPage.MIGRATION_BACKUP -> MigrationBackupScreen(
+                apiClient = apiClient,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onVaultLocked = onCoreVaultLocked,
+                onDrivesMutated = {
                     viewModel.refreshOverview()
                     onDrivesMutated()
                 },
@@ -716,6 +825,58 @@ private fun ProfileMainContent(
                         leadingContent = { Icon(Icons.Outlined.Backup, contentDescription = null) },
                         trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
                         modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.ONE_WAY_BACKUP) }
+                    )
+                }
+            }
+        }
+
+        // 高级整理与迁移工具 (A3-04~A3-08)
+        item {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column {
+                    ListItem(
+                        headlineContent = { Text("去重与空目录清理") },
+                        supportingContent = { Text("跨盘零下载重复文件查重与穿透缓存实盘空目录清理") },
+                        leadingContent = { Icon(Icons.Outlined.CleaningServices, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.DEDUPE_CLEANUP) }
+                    )
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text("自动化整理规则") },
+                        supportingContent = {
+                            Text(
+                                if (state.autoRulesCount > 0) "已配置 ${state.autoRulesCount} 条规则 · 支持预演与立即执行"
+                                else "按扩展名、正则、体积与文件年龄自动归档"
+                            )
+                        },
+                        leadingContent = { Icon(Icons.Outlined.AutoFixHigh, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.AUTO_RULES) }
+                    )
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text("多盘合并池编排") },
+                        supportingContent = {
+                            Text(
+                                if (state.unionPoolsCount > 0) "已创建 ${state.unionPoolsCount} 个合并池 · 支持多盘聚合读写"
+                                else "聚合多个非加密网盘容量并配置读写分配策略"
+                            )
+                        },
+                        leadingContent = { Icon(Icons.Outlined.Layers, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.UNION_POOLS) }
+                    )
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text("加密配置迁移 (.rpbak)") },
+                        supportingContent = { Text("Argon2id 强加密导出与导入全部账号、规则及凭据") },
+                        leadingContent = { Icon(Icons.Outlined.Archive, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.MIGRATION_BACKUP) }
                     )
                 }
             }

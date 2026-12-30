@@ -86,7 +86,7 @@ internal fun openLocalAllFilesSettings(context: Context) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun LocalFolderPickerSheet(
+fun LocalFolderPickerSheet(
     title: String,
     initialPath: String = "",
     onConfirm: (String) -> Unit,

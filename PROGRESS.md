@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：安卓手机/平板 Phase 3 同步/对比/备份（`A3-01`～`A3-03`）/ `v2.18.0`
-- 已完成卡片与里程碑：69 张卡片 + `v2.6.2`～`v2.18.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07`、`A2-01`～`A2-04`、`A3-01`～`A3-03` + 桌面端优化 `D-01`～`D-06` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-04`（基线 `v2.18.0`）
+- 阶段：安卓手机/平板 Phase 3 高级整理与迁移工具（`A3-04`～`A3-08`）/ `v2.19.0`
+- 已完成卡片与里程碑：74 张卡片 + `v2.6.2`～`v2.19.0` + 安卓纯原生重构 `A0-00`、`A1-01`～`A1-07`、`A2-01`～`A2-04`、`A3-01`～`A3-08` + 桌面端优化 `D-01`～`D-06` + 播放器升级 `P-01`～`P-02` + 电视端 `TV-01`～`TV-04`（基线 `v2.19.0`）
 - 待开发卡片：按需进入安卓手机端 Phase 2（`A2-01`～`A2-04`）
 - 进行中：无
 - 阻塞：无
@@ -217,3 +217,8 @@
 - 已完成：复用既有 Go `/api/vfs/diff`、`/api/sync-pairs*`、`/api/backups*` 契约（零 Go 改动、零新依赖、零新权限），`:core` 补齐三组 DTO 与客户端方法（部分更新经 `buildJsonObject` 省略空字段）；`:app` 增强 `FolderPickerSheet(includeReadOnly)` 并新增 `LocalFolderPickerSheet`（含 Android 11+ 全文件权限引导）、`FolderDiffScreen`（云↔云 / 本机↔云 / 本机↔本机递归对比与正向补齐）、`TwoWaySyncScreen`（规则 CRUD、试运行、执行报告、逐条冲突裁决）与 `OneWayBackupScreen`（本机/云盘双源、`.gitignore` 预览、Cron、摘要校验、镜像删除二次确认与失败明细）；文件页新增对比入口、传输页新增高级同步/备份入口、「我的」与平板双栏完整接线；全端升版 `v2.18.0`（`versionCode = 2180`）
 - 未完成：待本轮校验、推送并确认远端 CI 6/6 与 `v2.18.0` Release 上线
 - 坑：`/api/vfs/diff` 依赖内存 VFS 已绑定目标挂载，发起前先经 `listMounts()` 解析，未命中时触发一次 `listDriveFiles(driveId, "/")` 自动绑定后再重读挂载表
+
+## A3-04～A3-08 安卓跨盘去重/空目录清理、批量重命名、自动规则、合并池编排与 .rpbak 迁移 ✅ 2026-12-30
+- 已完成：零 Go 改动、零新依赖、零新权限复用全部既有 Go `/api/*` 契约；`:core` 扩充 `MigrationImportSummaryDto` 与 `exportMigrationBundle` 并补齐去重/空目录/批量重命名/自动规则/合并池 DTO 与客户端方法（`buildJsonObject` 显式编码 `min_size_bytes=0`、`enabled=false` 等关键零值）；`:app` 新增 `ToolsHelpers.kt`、`DedupeCleanupScreen`、`BatchRenameSheet`（挂载文件页多选栏并带撤销回滚横幅）、`AutoRulesScreen`、`UnionPoolsScreen` 与 `MigrationBackupScreen`（SAF 导出/导入 + 内存字节清零），「我的」与平板双栏完整接线；全端升版 `v2.19.0`（`versionCode = 2190`）
+- 未完成：待本轮校验、推送并确认远端 CI 6/6 与 `v2.19.0` Release 上线
+- 坑：① `kotlinx.serialization` 默认 `encodeDefaults=false` 会省略 `minSizeBytes=0L` 或 `enabled=false`（Go 端 `*int64` 缺省会回退 1 MiB），关键请求须用 `buildJsonObject` 显式输出；② `LocalFolderPickerSheet` 需移除 `internal` 以便兄弟包 `tools` 直接复用；③ `.rpbak` 导出/导入内存字节数组须在写入完成、取消或页面销毁时执行 `fill(0)` 清零
