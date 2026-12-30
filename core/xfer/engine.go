@@ -107,6 +107,9 @@ type Engine struct {
 	stopCh chan struct{}
 	wg     sync.WaitGroup
 
+	// 锁层级（严格单向无环）：statusMu -> mu -> (throttle.mu | SQLite)。
+	// statusMu 仅包裹状态内存集合与 DB 状态读写，严禁在等待 <-doneCh、网络/VFS I/O 或 close(doneCh)/notifyWake 时持有。
+	statusMu       sync.Mutex
 	mu             sync.Mutex
 	running        map[string]*runningEntry
 	netPausedTasks map[string]struct{}
@@ -417,7 +420,15 @@ func (e *Engine) EnqueueWithOptions(ctx context.Context, opts EnqueueOptions) (s
 
 // Pause 暂停正在排队或传输中的任务（保留下载 `.part` 断点文件供后续 Resume）。
 func (e *Engine) Pause(ctx context.Context, taskID string) error {
+	e.statusMu.Lock()
 	e.mu.Lock()
+	if e.deletingTasks != nil {
+		if _, del := e.deletingTasks[taskID]; del {
+			e.mu.Unlock()
+			e.statusMu.Unlock()
+			return nil
+		}
+	}
 	if e.netPausedTasks != nil {
 		delete(e.netPausedTasks, taskID)
 	}
@@ -435,12 +446,16 @@ func (e *Engine) Pause(ctx context.Context, taskID string) error {
 	e.mu.Unlock()
 
 	if waitDone != nil {
+		e.statusMu.Unlock()
 		select {
 		case <-waitDone:
 		case <-time.After(5 * time.Second):
 		case <-ctx.Done():
 		}
+		e.statusMu.Lock()
 	}
+	defer e.statusMu.Unlock()
+
 	e.mu.Lock()
 	_, stillManual := e.manualPaused[taskID]
 	var del bool
@@ -451,15 +466,29 @@ func (e *Engine) Pause(ctx context.Context, taskID string) error {
 	if !stillManual || del {
 		return nil
 	}
+	t, err := e.st.GetXferTask(ctx, taskID)
+	if errors.Is(err, errs.ErrNotFound) || (err == nil && t.Status == "done") {
+		e.mu.Lock()
+		if e.manualPaused != nil {
+			delete(e.manualPaused, taskID)
+		}
+		e.mu.Unlock()
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	return e.st.UpdateXferStatus(ctx, taskID, "paused", "")
 }
 
 // Resume 恢复已暂停或失败的任务继续从断点传输。
 func (e *Engine) Resume(ctx context.Context, taskID string) error {
+	e.statusMu.Lock()
 	e.mu.Lock()
 	if e.deletingTasks != nil {
 		if _, del := e.deletingTasks[taskID]; del {
 			e.mu.Unlock()
+			e.statusMu.Unlock()
 			return errs.Wrap(errs.ErrNotFound, "xfer", "resume", nil)
 		}
 	}
@@ -476,32 +505,46 @@ func (e *Engine) Resume(ctx context.Context, taskID string) error {
 	e.mu.Unlock()
 
 	if waitDone != nil {
+		e.statusMu.Unlock()
 		select {
 		case <-waitDone:
 		case <-time.After(5 * time.Second):
 		case <-ctx.Done():
 		}
+		e.statusMu.Lock()
 	}
 
 	e.mu.Lock()
+	var del bool
 	if e.deletingTasks != nil {
-		if _, del := e.deletingTasks[taskID]; del {
-			e.mu.Unlock()
-			return errs.Wrap(errs.ErrNotFound, "xfer", "resume", nil)
-		}
+		_, del = e.deletingTasks[taskID]
 	}
+	_, rePaused := e.manualPaused[taskID]
+	_, netPaused := e.netPausedTasks[taskID]
 	e.mu.Unlock()
+	if del {
+		e.statusMu.Unlock()
+		return errs.Wrap(errs.ErrNotFound, "xfer", "resume", nil)
+	}
+	if rePaused || netPaused {
+		e.statusMu.Unlock()
+		return nil
+	}
 
 	t, err := e.st.GetXferTask(ctx, taskID)
 	if err != nil {
+		e.statusMu.Unlock()
 		return err
 	}
 	if t.Status == "done" || t.Status == "running" {
+		e.statusMu.Unlock()
 		return nil
 	}
 	if err := e.st.UpdateXferStatus(ctx, taskID, "queued", ""); err != nil {
+		e.statusMu.Unlock()
 		return err
 	}
+	e.statusMu.Unlock()
 	e.notifyWake()
 	return nil
 }
@@ -517,6 +560,7 @@ func (e *Engine) DeleteTask(ctx context.Context, taskID string, deleteTemp bool)
 	if err != nil && !errors.Is(err, errs.ErrNotFound) {
 		return err
 	}
+	e.statusMu.Lock()
 	e.mu.Lock()
 	if e.deletingTasks == nil {
 		e.deletingTasks = make(map[string]struct{})
@@ -537,14 +581,7 @@ func (e *Engine) DeleteTask(ctx context.Context, taskID string, deleteTemp bool)
 		waitDone = r.doneCh
 	}
 	e.mu.Unlock()
-
-	defer func() {
-		e.mu.Lock()
-		if e.deletingTasks != nil {
-			delete(e.deletingTasks, taskID)
-		}
-		e.mu.Unlock()
-	}()
+	e.statusMu.Unlock()
 
 	// 先等待工作协程关闭本地 `.part` 句柄再执行文件删除，防止 Windows 文件句柄占用或并发协程重建 `.part`。
 	if waitDone != nil {
@@ -566,7 +603,15 @@ func (e *Engine) DeleteTask(ctx context.Context, taskID string, deleteTemp bool)
 	if e.throttle != nil {
 		e.throttle.DeleteTaskLimit(taskID)
 	}
-	return e.st.DeleteXferTask(ctx, taskID)
+	e.statusMu.Lock()
+	delErr := e.st.DeleteXferTask(ctx, taskID)
+	e.mu.Lock()
+	if e.deletingTasks != nil {
+		delete(e.deletingTasks, taskID)
+	}
+	e.mu.Unlock()
+	e.statusMu.Unlock()
+	return delErr
 }
 
 // IsTaskPausedByNetwork 判断指定任务当前是否处于「仅 Wi-Fi 守卫」自动挂起状态。
@@ -679,6 +724,7 @@ func (e *Engine) suspendForNetwork() {
 		if !e.IsWifiOnlyBlocked() {
 			break
 		}
+		e.statusMu.Lock()
 		e.mu.Lock()
 		_, stillNet := e.netPausedTasks[id]
 		_, mp := e.manualPaused[id]
@@ -688,9 +734,21 @@ func (e *Engine) suspendForNetwork() {
 		}
 		e.mu.Unlock()
 		if !stillNet || mp || del {
+			e.statusMu.Unlock()
 			continue
 		}
-		_ = e.st.UpdateXferStatus(updCtx, id, "paused", "")
+		cur, gErr := e.st.GetXferTask(updCtx, id)
+		if errors.Is(gErr, errs.ErrNotFound) || (gErr == nil && cur.Status == "done") {
+			e.mu.Lock()
+			delete(e.netPausedTasks, id)
+			e.mu.Unlock()
+			e.statusMu.Unlock()
+			continue
+		}
+		if gErr == nil {
+			_ = e.st.UpdateXferStatus(updCtx, id, "paused", "")
+		}
+		e.statusMu.Unlock()
 	}
 }
 
@@ -732,6 +790,7 @@ func (e *Engine) resumeFromNetwork() {
 			if e.IsWifiOnlyBlocked() {
 				break
 			}
+			e.statusMu.Lock()
 			e.mu.Lock()
 			_, mp := e.manualPaused[id]
 			var del bool
@@ -740,15 +799,14 @@ func (e *Engine) resumeFromNetwork() {
 			}
 			e.mu.Unlock()
 			if mp || del {
+				e.statusMu.Unlock()
 				continue
 			}
 			t, err := e.st.GetXferTask(ctx, id)
-			if err != nil {
-				continue
-			}
-			if t.Status == "paused" {
+			if err == nil && t.Status == "paused" {
 				_ = e.st.UpdateXferStatus(ctx, id, "queued", "")
 			}
+			e.statusMu.Unlock()
 		}
 		cancel()
 	}
@@ -858,9 +916,18 @@ func (e *Engine) pickAndExecuteOne() bool {
 	e.running[picked.ID] = entry
 	e.mu.Unlock()
 
-	// 在将任务状态置为 running 前二次检查暂停/删除状态，避免与极速 Pause/Delete 交叉覆写。
+	// 在将任务状态置为 running 前加 statusMu 二次核验内存暂停/删除集合与数据库真实状态，
+	// 防止陈旧 ListXferTasks 快照重复领取已完成任务或与极速 Pause/Resume/Delete 交叉覆写。
+	updCtx, updCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	e.statusMu.Lock()
 	e.mu.Lock()
 	prePaused := entry.paused
+	if !prePaused {
+		_, prePaused = e.manualPaused[picked.ID]
+	}
+	if !prePaused && e.netPausedTasks != nil {
+		_, prePaused = e.netPausedTasks[picked.ID]
+	}
 	preDeleted := entry.deleted
 	if !preDeleted && e.deletingTasks != nil {
 		_, preDeleted = e.deletingTasks[picked.ID]
@@ -868,13 +935,24 @@ func (e *Engine) pickAndExecuteOne() bool {
 	e.mu.Unlock()
 
 	var runErr error
-	if preDeleted {
-		runErr = errTaskPaused
-	} else if prePaused {
+	if preDeleted || prePaused {
+		e.statusMu.Unlock()
+		updCancel()
 		runErr = errTaskPaused
 	} else {
-		updCtx, updCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		curTask, gErr := e.st.GetXferTask(updCtx, picked.ID)
+		if gErr != nil || curTask.Status != "queued" {
+			e.mu.Lock()
+			delete(e.running, picked.ID)
+			e.mu.Unlock()
+			e.statusMu.Unlock()
+			updCancel()
+			close(entry.doneCh)
+			taskCancel()
+			return true
+		}
 		_ = e.st.UpdateXferStatus(updCtx, picked.ID, "running", "")
+		e.statusMu.Unlock()
 		updCancel()
 
 		if pickedMaxRetries < 1 {
@@ -911,9 +989,12 @@ func (e *Engine) pickAndExecuteOne() bool {
 		}
 	}
 
-	// 保持 entry 在 e.running 中且 doneCh 未关闭，直至最终数据库状态落盘完成，
+	// 保持 entry 在 e.running 中且 doneCh 未关闭，并在 statusMu 下完成最终数据库状态落盘，
 	// 确保 Pause/Resume/DeleteTask 返回时旧协程绝不可能再迟到覆写任务状态。
 	shouldWake := false
+	wifiBlocked := e.IsWifiOnlyBlocked()
+	finCtx, finCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	e.statusMu.Lock()
 	e.mu.Lock()
 	wasPaused := entry.paused
 	wasDeleted := entry.deleted
@@ -923,11 +1004,8 @@ func (e *Engine) pickAndExecuteOne() bool {
 	e.mu.Unlock()
 
 	if !wasDeleted {
-		finCtx, finCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		// 若任务已被外部 Delete 删除，则忽略状态回写。
-		if _, getErr := e.st.GetXferTask(finCtx, picked.ID); !errors.Is(getErr, errs.ErrNotFound) {
+		if curTask, getErr := e.st.GetXferTask(finCtx, picked.ID); getErr == nil && curTask.Status != "done" {
 			if wasPaused || errors.Is(runErr, errTaskPaused) {
-				wifiBlocked := e.IsWifiOnlyBlocked()
 				e.mu.Lock()
 				stillDeleted := entry.deleted
 				if !stillDeleted && e.deletingTasks != nil {
@@ -962,13 +1040,20 @@ func (e *Engine) pickAndExecuteOne() bool {
 					}
 				}
 			}
+		} else if getErr == nil && curTask.Status == "done" {
+			e.mu.Lock()
+			if e.manualPaused != nil {
+				delete(e.manualPaused, picked.ID)
+			}
+			e.mu.Unlock()
 		}
-		finCancel()
 	}
 
 	e.mu.Lock()
 	delete(e.running, picked.ID)
 	e.mu.Unlock()
+	e.statusMu.Unlock()
+	finCancel()
 	close(entry.doneCh)
 	taskCancel()
 

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -241,6 +243,35 @@ func TestCloudTransferLargeFileStagedPauseResumeAndCleanup(t *testing.T) {
 	}
 }
 
+// assertPauseStateConsistent 在 statusMu->mu 下原子核验内存暂停集合与 SQLite 状态严格一致。
+func assertPauseStateConsistent(t *testing.T, eng *Engine, st *store.Store, taskID string) store.XferTask {
+	t.Helper()
+	ctx := context.Background()
+	eng.statusMu.Lock()
+	eng.mu.Lock()
+	_, inManual := eng.manualPaused[taskID]
+	_, inNet := eng.netPausedTasks[taskID]
+	_, inRunning := eng.running[taskID]
+	eng.mu.Unlock()
+	tk, err := st.GetXferTask(ctx, taskID)
+	eng.statusMu.Unlock()
+	if err != nil {
+		t.Fatalf("读取任务状态失败(%s): %v", taskID, err)
+	}
+	if !inRunning {
+		if inManual && tk.Status == "queued" {
+			t.Fatalf("检测到僵尸 queued 状态：任务 %s 仍滞留 manualPaused 但 DB=queued", taskID)
+		}
+		if !inManual && !inNet && tk.Status == "paused" {
+			t.Fatalf("检测到卡死 paused 状态：任务 %s 未在暂停集合中但 DB=paused", taskID)
+		}
+		if inManual && tk.Status == "done" {
+			t.Fatalf("检测到暂停标记泄漏：任务 %s 已 done 但仍滞留 manualPaused", taskID)
+		}
+	}
+	return tk
+}
+
 func TestPauseResumeRapidLoopNeverSticksPaused(t *testing.T) {
 	ctx := context.Background()
 	srcBase := fakedriver.New("acc-src", "BaiduNetdisk", nil)
@@ -272,7 +303,7 @@ func TestPauseResumeRapidLoopNeverSticksPaused(t *testing.T) {
 		}
 		taskID := res.Tasks[0].ID
 
-		// 交替测试：偶数轮等待 Pause 返回后立即 Resume；奇数轮零间隔并发 Pause 与 Resume。
+		// 交替测试：偶数轮等待 Pause 返回后立即 Resume；奇数轮并发 Pause 与 Resume。
 		if i%2 == 0 {
 			time.Sleep(time.Duration(i%5) * 5 * time.Millisecond)
 			if err := eng.Pause(ctx, taskID); err != nil {
@@ -295,15 +326,109 @@ func TestPauseResumeRapidLoopNeverSticksPaused(t *testing.T) {
 			if pErr := <-donePause; pErr != nil {
 				t.Fatalf("round %d 并发 Pause 失败: %v", i, pErr)
 			}
+			// 奇数轮下若调度器恰好让 Pause 合法线性化在 Resume 之后，核验状态一致后补发 Resume 驱动完成。
+			tk := assertPauseStateConsistent(t, eng, st, taskID)
+			if tk.Status == "paused" {
+				if err := eng.Resume(ctx, taskID); err != nil {
+					t.Fatalf("round %d 补发 Resume 失败: %v", i, err)
+				}
+			}
 		}
 
-		waitForStatus(t, st, taskID, "done", 8*time.Second)
+		assertPauseStateConsistent(t, eng, st, taskID)
+		waitForStatus(t, st, taskID, "done", 15*time.Second)
 		if got := readVFSAll(t, v, "/dst/"+srcName); !bytes.Equal(got, payload) {
 			t.Fatalf("round %d 目标文件内容不一致: len=%d", i, len(got))
 		}
 	}
 	if ents, err := os.ReadDir(cloudStageDir); err == nil && len(ents) > 0 {
 		t.Fatalf("全部压测完成后暂存目录不应有残留: %+v", ents)
+	}
+}
+
+func TestConcurrentPauseResumeNeverZombiesQueued(t *testing.T) {
+	ctx := context.Background()
+	srcBase := fakedriver.New("acc-src", "BaiduNetdisk", nil)
+	slowSrc := &slowDownloadDriver{FakeDriver: srcBase}
+	dstDrv := fakedriver.New("acc-dst", "Quark", nil)
+	st, v, eng, cloudStageDir := setupCloudTestEnv(t, slowSrc, dstDrv, 100*1024)
+
+	const rounds = 30
+	payload := make([]byte, 256*1024)
+	for i := range payload {
+		payload[i] = byte((i*17 + 11) % 251)
+	}
+
+	var lastDoneID string
+	for i := 0; i < rounds; i++ {
+		srcName := fmt.Sprintf("barrier_%02d.bin", i)
+		if err := srcBase.Put(ctx, "/", srcName, bytes.NewReader(payload), int64(len(payload)), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		slowSrc.delayNanos.Store(int64(30 * time.Millisecond))
+
+		res, err := eng.EnqueueCloudBatch(ctx, CloudBatchOptions{
+			SrcPaths:       []string{"/src/" + srcName},
+			DstDir:         "/dst",
+			Move:           false,
+			ConflictPolicy: "rename",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		taskID := res.Tasks[0].ID
+
+		// 一半轮次立即触发零间隔并发争抢，另一半稍等 worker 切入 running 后再触发并发争抢。
+		if i%2 == 1 {
+			time.Sleep(time.Duration((i%4)+1) * 5 * time.Millisecond)
+		}
+
+		gate := make(chan struct{})
+		var pErr, rErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-gate
+			pErr = eng.Pause(ctx, taskID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-gate
+			rErr = eng.Resume(ctx, taskID)
+		}()
+		close(gate)
+		wg.Wait()
+
+		if pErr != nil || rErr != nil {
+			t.Fatalf("round %d 并发 Pause/Resume 报错: pause=%v resume=%v", i, pErr, rErr)
+		}
+
+		slowSrc.delayNanos.Store(0)
+		tk := assertPauseStateConsistent(t, eng, st, taskID)
+		if tk.Status == "paused" {
+			if err := eng.Resume(ctx, taskID); err != nil {
+				t.Fatalf("round %d 恢复已暂停任务失败: %v", i, err)
+			}
+		}
+		assertPauseStateConsistent(t, eng, st, taskID)
+		waitForStatus(t, st, taskID, "done", 15*time.Second)
+		if got := readVFSAll(t, v, "/dst/"+srcName); !bytes.Equal(got, payload) {
+			t.Fatalf("round %d 目标文件内容不一致: len=%d", i, len(got))
+		}
+		lastDoneID = taskID
+	}
+
+	// 对已完成任务调用 Pause，绝不可将 done 覆写回 paused 或泄漏 manualPaused。
+	if err := eng.Pause(ctx, lastDoneID); err != nil {
+		t.Fatalf("对已完成任务调用 Pause 失败: %v", err)
+	}
+	tk := assertPauseStateConsistent(t, eng, st, lastDoneID)
+	if tk.Status != "done" {
+		t.Fatalf("已完成任务被 Pause 误改写: status=%s", tk.Status)
+	}
+	if ents, err := os.ReadDir(cloudStageDir); err == nil && len(ents) > 0 {
+		t.Fatalf("压测完成后暂存目录不应有残留: %+v", ents)
 	}
 }
 

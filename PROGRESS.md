@@ -222,3 +222,8 @@
 - 已完成：零 Go 改动、零新依赖、零新权限复用全部既有 Go `/api/*` 契约；`:core` 扩充 `MigrationImportSummaryDto` 与 `exportMigrationBundle` 并补齐去重/空目录/批量重命名/自动规则/合并池 DTO 与客户端方法（`buildJsonObject` 显式编码 `min_size_bytes=0`、`enabled=false` 等关键零值）；`:app` 新增 `ToolsHelpers.kt`、`DedupeCleanupScreen`、`BatchRenameSheet`（挂载文件页多选栏并带撤销回滚横幅）、`AutoRulesScreen`、`UnionPoolsScreen` 与 `MigrationBackupScreen`（SAF 导出/导入 + 内存字节清零），「我的」与平板双栏完整接线；全端升版 `v2.19.0`（`versionCode = 2190`）
 - 未完成：待本轮校验、推送并确认远端 CI 6/6 与 `v2.19.0` Release 上线
 - 坑：① `kotlinx.serialization` 默认 `encodeDefaults=false` 会省略 `minSizeBytes=0L` 或 `enabled=false`（Go 端 `*int64` 缺省会回退 1 MiB），关键请求须用 `buildJsonObject` 显式输出；② `LocalFolderPickerSheet` 需移除 `internal` 以便兄弟包 `tools` 直接复用；③ `.rpbak` 导出/导入内存字节数组须在写入完成、取消或页面销毁时执行 `fill(0)` 清零
+
+## xfer-race 根治暂停/恢复并发状态机竞态（僵尸 queued / 误覆写 done） ✅ 2026-12-30
+- 已完成：排查 `TestPauseResumeRapidLoopNeverSticksPaused` 发现实属 `core/xfer/engine.go` 生产竞态（`Pause`/`Resume` 释放 `e.mu` 后交叉写库导致 `manualPaused` 残留但 DB=`queued` 永不调度，或反向覆写 `paused`/`done` 及陈旧 `ListXferTasks` 重复领取）；引入严格单向锁 `statusMu -> mu -> (throttle.mu | SQLite)` 串行化 `Pause`/`Resume`/`DeleteTask`/网络挂起恢复与 `pickAndExecuteOne` 领取及收尾状态转移（绝不在等待 `<-doneCh` 或流式 I/O 时持锁），并强化 `assertPauseStateConsistent` 与 30 轮屏障并发压测 `TestConcurrentPauseResumeNeverZombiesQueued`
+- 未完成：无（待本轮压测与 CI 5/5 核验）
+- 坑：`TestPauseResumeRapidLoopNeverSticksPaused` 奇数轮原先 `time.Sleep(2ms)` 后直接等 `done`，高负载下若 `Pause` 合法线性化在 `Resume` 之后本就会停在 `paused`；新测试同时断言内存集合与 DB 严格一致，若合法 `paused` 则补发 `Resume` 驱动完成
