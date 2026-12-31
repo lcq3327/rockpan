@@ -438,6 +438,159 @@ func TestPushTicketAndReceiveSessionBothModesAndAutoRevoke(t *testing.T) {
 	}
 }
 
+func TestFountainCodesSystematicDroppedFramesAndBounds(t *testing.T) {
+	// 1. Cross-language deterministic golden indices check (mirrored in SyncMountHelpersTest.kt).
+	if got := FountainBlockIndices(6, 0); len(got) != 1 || got[0] != 0 {
+		t.Fatalf("systematic seed=0 mismatch: %v", got)
+	}
+	if got := FountainBlockIndices(6, 5); len(got) != 1 || got[0] != 5 {
+		t.Fatalf("systematic seed=5 mismatch: %v", got)
+	}
+	for seed := uint32(6); seed < 12; seed++ {
+		idx := FountainBlockIndices(6, seed)
+		if len(idx) < 2 || len(idx) > 6 {
+			t.Fatalf("parity seed=%d invalid degree: %v", seed, idx)
+		}
+		for i := 1; i < len(idx); i++ {
+			if idx[i] <= idx[i-1] || idx[i] >= 6 {
+				t.Fatalf("parity seed=%d non-increasing or out-of-range indices: %v", seed, idx)
+			}
+		}
+	}
+
+	// 2. Encode payload into RPSF2 fountain frames (k >= 5)
+	payload := make([]byte, 1650)
+	for i := range payload {
+		payload[i] = byte((i*31 + 17) & 0xFF)
+	}
+	frames, k, err := EncodeFountainFrames(payload, "jti-fountain-test-01")
+	if err != nil {
+		t.Fatalf("EncodeFountainFrames failed: %v", err)
+	}
+	if k < 5 || len(frames) != k+FountainRedundancyCount(k) {
+		t.Fatalf("unexpected k=%d len(frames)=%d", k, len(frames))
+	}
+	if !strings.HasPrefix(frames[0], FountainMagic+":") {
+		t.Fatalf("expected RPSF2 prefix, got %s", frames[0])
+	}
+
+	// 2a. Systematic-only (exact first K frames) decodes immediately
+	rebuiltSys, err := ReassembleFrames(frames[:k])
+	if err != nil {
+		t.Fatalf("systematic reassemble failed: %v", err)
+	}
+	if !bytes.Equal(payload, rebuiltSys) {
+		t.Fatal("systematic reassembled payload mismatch")
+	}
+
+	// 2b. Dropped frame recovery: drop frame 0 (and duplicate frame 2), feed remaining systematic + parity droplets
+	dropped := make([]string, 0, len(frames))
+	dropped = append(dropped, frames[2]) // duplicate
+	for i := 1; i < len(frames); i++ {
+		dropped = append(dropped, frames[i])
+	}
+	rebuiltDrop, err := ReassembleFrames(dropped)
+	if err != nil {
+		t.Fatalf("dropped-frame fountain recovery failed: %v", err)
+	}
+	if !bytes.Equal(payload, rebuiltDrop) {
+		t.Fatal("dropped-frame recovered payload mismatch")
+	}
+
+	// 3. Enforce MaxFountainBlocks on BOTH encoder and decoder
+	tooBig := make([]byte, (MaxFountainBlocks+2)*FountainBlockSize)
+	if _, _, err := EncodeFountainFrames(tooBig, "jti-too-big"); err == nil {
+		t.Fatal("expected encoder payload_too_large error above MaxFountainBlocks")
+	}
+	badFrame := "RPSF2:AABBCCDD:" + intToStr(MaxFountainBlocks+1) + ":0:" + EncodeBase45([]byte{1, 2, 3, 4})
+	if _, err := ParseFountainFrame(badFrame); err == nil {
+		t.Fatal("expected decoder rejection above MaxFountainBlocks")
+	}
+}
+
+func TestOfflineV2CompactEnvelopeAndLegacyRPSM1Compatibility(t *testing.T) {
+	now := time.Now()
+	lightKDF := KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+	pin := "482917"
+
+	// 1. Raw UTF-8 CredentialPlain compresses significantly better than Base64
+	cookieJSON := `{"cookie":"` + strings.Repeat("BDUSS=abcdef1234567890;STOKEN=xyz987654321;", 12) + `"}`
+	bundleUTF8 := SyncMountBundle{
+		SourceDevice: "Win-Desktop",
+		Drives: []DriveSyncItem{{
+			AccountID:       "acc-utf8",
+			Driver:          "BaiduNetdisk",
+			Label:           "Baidu",
+			VFSPath:         "/baidu",
+			CredentialPlain: cookieJSON,
+		}},
+	}
+	rawV2, hdrV2, err := SealOfflineEnvelope(bundleUTF8, pin, now.Unix()+180, lightKDF, testArgon)
+	if err != nil {
+		t.Fatalf("SealOfflineEnvelope V2: %v", err)
+	}
+	if !bytes.HasPrefix(rawV2, []byte(MagicV2)) {
+		t.Fatalf("expected RPSM2 magic prefix, got %q", string(rawV2[:5]))
+	}
+	opened, parsedHdr, err := OpenOfflineEnvelope(rawV2, pin, now, testArgon)
+	if err != nil || parsedHdr.JTI != hdrV2.JTI {
+		t.Fatalf("OpenOfflineEnvelope V2 failed: err=%v hdr=%+v", err, parsedHdr)
+	}
+	credBytes, err := opened.Drives[0].OpenCredentialBytes()
+	if err != nil || string(credBytes) != cookieJSON {
+		t.Fatalf("OpenCredentialBytes mismatch: %q err=%v", string(credBytes), err)
+	}
+
+	// 2. Legacy RPSM1 linear chunks + JSON header still decode cleanly
+	salt, _ := randBytes(saltBytes)
+	nonce, _ := randBytes(gcmNonceBytes)
+	legacyBundle := SyncMountBundle{
+		SchemaVersion: FormatVersion,
+		SessionID:     "legacy-jti-0001",
+		SourceDevice:  "OldDesktop",
+		Drives: []DriveSyncItem{{
+			AccountID:          "acc-old",
+			Driver:             "WebDAV",
+			Label:              "OldNAS",
+			VFSPath:            "/old",
+			CredentialPlainB64: base64.StdEncoding.EncodeToString([]byte(`{"user":"legacy"}`)),
+		}},
+	}
+	plainJSON, _ := json.Marshal(legacyBundle)
+	comp, _ := compressFlate(plainJSON)
+	hdrOld := OfflineEnvelopeHeader{
+		V: FormatVersion, Mode: "off", JTI: legacyBundle.SessionID,
+		Exp: now.Unix() + 180, KDF: "argon2id", KDFParams: lightKDF,
+		SaltB64:  base64.RawURLEncoding.EncodeToString(salt),
+		NonceB64: base64.RawURLEncoding.EncodeToString(nonce),
+		Cnt:      1,
+	}
+	hdrBytes, _ := json.Marshal(hdrOld)
+	key := testArgon([]byte(pin), salt, lightKDF)
+	gcm, _ := newGCM(key)
+	ct := gcm.Seal(nil, nonce, comp, hdrBytes)
+	rawLegacy, _ := packEnvelope(hdrBytes, ct)
+
+	jti8 := ShortJTI(hdrOld.JTI)
+	half := len(rawLegacy) / 2
+	legacyFrames := []string{
+		"RPSM1:2/2:" + jti8 + ":" + EncodeBase45(rawLegacy[half:]),
+		"RPSM1:1/2:" + jti8 + ":" + EncodeBase45(rawLegacy[:half]),
+	}
+	rebuiltLegacy, err := ReassembleFrames(legacyFrames)
+	if err != nil {
+		t.Fatalf("legacy RPSM1 reassemble failed: %v", err)
+	}
+	openedLegacy, _, err := OpenOfflineEnvelope(rebuiltLegacy, pin, now, testArgon)
+	if err != nil || openedLegacy.Drives[0].AccountID != "acc-old" {
+		t.Fatalf("OpenOfflineEnvelope legacy RPSM1 failed: err=%v", err)
+	}
+	oldCred, err := openedLegacy.Drives[0].OpenCredentialBytes()
+	if err != nil || string(oldCred) != `{"user":"legacy"}` {
+		t.Fatalf("legacy OpenCredentialBytes mismatch: %q err=%v", string(oldCred), err)
+	}
+}
+
 func formatInt(v int64) string {
 	return time.Unix(v, 0).UTC().Format("") + intToStr(v)
 }

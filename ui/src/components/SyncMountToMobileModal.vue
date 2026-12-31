@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import {
+  AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Copy,
   Pause,
   Play,
   QrCode,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
   Tv,
   Upload,
@@ -19,6 +23,9 @@ import {
   api,
   type DriveEntityDTO,
   type SyncMountApplyResponseDTO,
+  type SyncMountExtrasAvailabilityDTO,
+  type SyncMountExtrasSelectionDTO,
+  type SyncMountLANInterfaceDTO,
   type SyncMountPreviewResponseDTO,
   type SyncMountPushProbeResponseDTO,
   type SyncMountPushResponseDTO,
@@ -36,6 +43,14 @@ const SPEED_OPTIONS: Array<{ label: string; ms: CycleSpeedMs }> = [
   { label: '慢 (700ms)', ms: 700 }
 ]
 
+const EXTRA_LABEL_MAP: Record<string, string> = {
+  global_proxy: '全局代理配置',
+  oauth_apps: '自建 OAuth 凭据',
+  union_pools: '多盘合并池',
+  favorites: '收藏夹目录',
+  media_prefs: '媒体播放偏好'
+}
+
 const props = defineProps<{
   open: boolean
   drives: DriveEntityDTO[]
@@ -49,9 +64,9 @@ const emit = defineEmits<{
 
 const activeTab = ref<SyncModalTab>('send_mobile')
 
-// ---- Tab 1：同步到手机（发送二维码） ----
+// ---- Tab 1：同步到手机（默认 LAN 单码秒传，无私网自动回退离线码） ----
 const selectedIds = ref<string[]>([])
-const mode = ref<'offline' | 'lan'>('offline')
+const mode = ref<'lan' | 'offline'>('lan')
 const ttlSeconds = ref(180)
 const busy = ref(false)
 const session = ref<SyncMountSessionCreateDTO | null>(null)
@@ -60,6 +75,29 @@ const nowUnix = ref(Math.floor(Date.now() / 1000))
 const activeFrameIdx = ref(0)
 const autoCycle = ref(true)
 const frameIntervalMs = ref<CycleSpeedMs>(450)
+const showConfigDrawer = ref(false)
+
+const lanInterfaces = ref<SyncMountLANInterfaceDTO[]>([])
+const selectedBindIPs = ref<string[]>([])
+const firewallHint = ref(
+  '若手机无法连接局域网，请确认处于同一 Wi-Fi、在 Windows 防火墙放行 RockPan 专用网络访问，或一键切换离线二维码。'
+)
+const extrasSummary = ref<SyncMountExtrasAvailabilityDTO>({
+  has_global_proxy: false,
+  global_proxy_active: false,
+  oauth_app_drivers: [],
+  union_pool_count: 0,
+  favorite_count: 0,
+  has_media_prefs: false
+})
+const extrasSelection = ref<SyncMountExtrasSelectionDTO>({
+  global_proxy: false,
+  oauth_apps: false,
+  union_pools: false,
+  favorites: false,
+  media_prefs: false
+})
+const userTouchedOAuthExtra = ref(false)
 
 // ---- Tab 2：推送到电视（TV 一键接收） ----
 const tvTargetInput = ref('')
@@ -75,6 +113,13 @@ const importPin = ref('')
 const importStep = ref<'input' | 'pin' | 'preview' | 'result'>('input')
 const importPreview = ref<SyncMountPreviewResponseDTO | null>(null)
 const importSelectedIds = ref<string[]>([])
+const importSelectedExtras = ref<SyncMountExtrasSelectionDTO>({
+  global_proxy: false,
+  oauth_apps: false,
+  union_pools: false,
+  favorites: false,
+  media_prefs: false
+})
 const importConflictPolicy = ref<'skip' | 'overwrite' | 'keep_new'>('skip')
 const importAutoMount = ref(true)
 const importResult = ref<SyncMountApplyResponseDTO | null>(null)
@@ -94,6 +139,29 @@ const selectedHasCrypt = computed(() =>
   props.drives.some((d) => selectedIds.value.includes(d.id) && Boolean(d.crypt?.enabled))
 )
 
+const hasAnyAvailableExtra = computed(() => {
+  const s = extrasSummary.value
+  return (
+    s.has_global_proxy ||
+    s.oauth_app_drivers.length > 0 ||
+    s.union_pool_count > 0 ||
+    s.favorite_count > 0 ||
+    s.has_media_prefs
+  )
+})
+
+const hasImportExtras = computed(() => {
+  const ex = importPreview.value?.extras
+  if (!ex) return false
+  return Boolean(
+    ex.has_global_proxy ||
+      (ex.oauth_app_drivers && ex.oauth_app_drivers.length > 0) ||
+      (ex.union_pool_count && ex.union_pool_count > 0) ||
+      (ex.favorite_count && ex.favorite_count > 0) ||
+      ex.has_media_prefs
+  )
+})
+
 const remainingSec = computed(() => {
   if (!session.value) return 0
   return Math.max(0, session.value.expires_at - nowUnix.value)
@@ -103,6 +171,14 @@ const currentFrame = computed(() => {
   const s = session.value
   if (!s || !s.frames || s.frames.length === 0) return null
   return s.frames[activeFrameIdx.value % s.frames.length]
+})
+
+const formattedPin = computed(() => {
+  const raw = (session.value?.pin || '').replace(/\D/g, '')
+  if (raw.length === 6) {
+    return `${raw.slice(0, 3)} ${raw.slice(3, 6)}`
+  }
+  return session.value?.pin || ''
 })
 
 const statusLabel = computed(() => {
@@ -117,9 +193,9 @@ const statusLabel = computed(() => {
     case 'revoked':
       return '同步会话已销毁'
     default:
-      return mode.value === 'offline'
+      return session.value?.mode === 'offline'
         ? '请使用手机 RockPan 扫描二维码并输入下方 6 位数字口令'
-        : '等待手机扫码连接局域网临时端口…'
+        : '同 Wi-Fi 单码直连已就绪，手机扫码后即可一键预览并挂载'
   }
 })
 
@@ -135,6 +211,22 @@ const tvTargetPayload = computed(() => {
 const hasPendingImportMounts = computed(() =>
   Boolean(importResult.value?.results.some((r) => r.status === 'synced_pending'))
 )
+
+function formatExtraNames(keys?: string[]): string {
+  if (!keys || keys.length === 0) return ''
+  return keys.map((k) => EXTRA_LABEL_MAP[k] || k).join(' · ')
+}
+
+function formatIfaceKind(kind: SyncMountLANInterfaceDTO['kind']): string {
+  switch (kind) {
+    case 'lan':
+      return '物理局域网'
+    case 'cgnat':
+      return 'Tailscale'
+    default:
+      return '虚拟网卡'
+  }
+}
 
 function stopCycleTimer() {
   if (cycleTimer !== null) {
@@ -203,6 +295,28 @@ function startSessionTimers() {
   }
 }
 
+function computeOAuthSmartDefault(): boolean {
+  const oauthDrivers = extrasSummary.value.oauth_app_drivers
+  if (!oauthDrivers || oauthDrivers.length === 0) return false
+  const selectedDriverSet = new Set(
+    props.drives
+      .filter((d) => selectedIds.value.includes(d.id))
+      .map((d) => d.driver.toLowerCase())
+  )
+  return oauthDrivers.some((drv) => selectedDriverSet.has(drv.toLowerCase()))
+}
+
+function applySmartExtrasDefaults() {
+  userTouchedOAuthExtra.value = false
+  extrasSelection.value = {
+    global_proxy: Boolean(extrasSummary.value.global_proxy_active),
+    oauth_apps: computeOAuthSmartDefault(),
+    union_pools: false,
+    favorites: false,
+    media_prefs: false
+  }
+}
+
 function initSelection() {
   // 默认勾选全部非 Crypt 网盘，Crypt 网盘在手机模式默认不勾选但允许手动勾选，在 TV 模式严格禁止。
   const nonCrypt = syncableDrives.value.filter((d) => !d.crypt?.enabled).map((d) => d.id)
@@ -216,6 +330,20 @@ function toggleDrive(id: string) {
     selectedIds.value.splice(idx, 1)
   } else {
     selectedIds.value.push(id)
+  }
+  if (!userTouchedOAuthExtra.value) {
+    extrasSelection.value.oauth_apps = computeOAuthSmartDefault()
+  }
+}
+
+function toggleBindIP(ip: string) {
+  const idx = selectedBindIPs.value.indexOf(ip)
+  if (idx >= 0) {
+    selectedBindIPs.value.splice(idx, 1)
+  } else if (selectedBindIPs.value.length < 3) {
+    selectedBindIPs.value.push(ip)
+  } else {
+    emit('notify', 'warn', '最多同时监听 3 个局域网网卡地址')
   }
 }
 
@@ -264,11 +392,13 @@ function switchTab(next: SyncModalTab) {
   activeTab.value = next
 }
 
-async function handleGenerate() {
+async function handleGenerate(overrideMode?: 'lan' | 'offline') {
   if (selectedIds.value.length === 0) {
     emit('notify', 'warn', '请至少选择一个需要同步的网盘')
     return
   }
+  const targetMode = overrideMode || mode.value
+  mode.value = targetMode
   busy.value = true
   try {
     if (session.value) {
@@ -276,11 +406,14 @@ async function handleGenerate() {
     }
     const res = await api.createSyncMountSession({
       drive_ids: selectedIds.value,
-      mode: mode.value,
+      mode: targetMode,
       ttl_seconds: ttlSeconds.value,
-      include_crypt: selectedHasCrypt.value
+      include_crypt: selectedHasCrypt.value,
+      bind_ips: targetMode === 'lan' && selectedBindIPs.value.length > 0 ? selectedBindIPs.value : undefined,
+      extras: { ...extrasSelection.value }
     })
     session.value = res
+    mode.value = res.mode
     lanSnapshot.value = null
     activeFrameIdx.value = 0
     autoCycle.value = true
@@ -289,6 +422,39 @@ async function handleGenerate() {
     emit('notify', 'error', err instanceof Error ? err.message : '生成同步二维码失败')
   } finally {
     busy.value = false
+  }
+}
+
+async function bootstrapOnOpen() {
+  initSelection()
+  resetTvPush()
+  resetImport()
+  showConfigDrawer.value = false
+  mode.value = 'lan'
+
+  try {
+    const info = await api.getSyncMountLANIPs()
+    lanInterfaces.value = info.interfaces || []
+    selectedBindIPs.value = [...(info.recommended_ips || [])]
+    if (info.firewall_hint) {
+      firewallHint.value = info.firewall_hint
+    }
+    if (info.extras_summary) {
+      extrasSummary.value = info.extras_summary
+    }
+    applySmartExtrasDefaults()
+    if (selectedBindIPs.value.length === 0) {
+      mode.value = 'offline'
+    }
+  } catch {
+    lanInterfaces.value = []
+    selectedBindIPs.value = []
+    applySmartExtrasDefaults()
+  }
+
+  // 打开弹窗后立即自动生成局域网单码（或无私网时自动回退离线码），零多余点击。
+  if (props.open && activeTab.value === 'send_mobile' && selectedIds.value.length > 0) {
+    await handleGenerate(mode.value)
   }
 }
 
@@ -354,6 +520,13 @@ function resetImport() {
   importPreview.value = null
   importResult.value = null
   importSelectedIds.value = []
+  importSelectedExtras.value = {
+    global_proxy: false,
+    oauth_apps: false,
+    union_pools: false,
+    favorites: false,
+    media_prefs: false
+  }
   importPin.value = ''
 }
 
@@ -374,6 +547,14 @@ async function handleImportPreview(withPin?: string) {
       importStep.value = 'pin'
     } else {
       importSelectedIds.value = res.drives.map((d) => d.account_id)
+      const ex = res.extras
+      importSelectedExtras.value = {
+        global_proxy: Boolean(ex?.has_global_proxy),
+        oauth_apps: Boolean(ex?.oauth_app_drivers && ex.oauth_app_drivers.length > 0),
+        union_pools: Boolean(ex?.union_pool_count && ex.union_pool_count > 0),
+        favorites: Boolean(ex?.favorite_count && ex.favorite_count > 0),
+        media_prefs: Boolean(ex?.has_media_prefs)
+      }
       importStep.value = 'preview'
     }
   } catch (err) {
@@ -408,7 +589,8 @@ async function handleImportApply() {
       staging_id: stagingId,
       selected_account_ids: importSelectedIds.value,
       conflict_policy: importConflictPolicy.value,
-      auto_mount: importAutoMount.value
+      auto_mount: importAutoMount.value,
+      selected_extras: hasImportExtras.value ? { ...importSelectedExtras.value } : undefined
     })
     importResult.value = res
     importStep.value = 'result'
@@ -495,9 +677,7 @@ watch(
   (isOpen) => {
     if (isOpen) {
       activeTab.value = 'send_mobile'
-      initSelection()
-      resetTvPush()
-      resetImport()
+      void bootstrapOnOpen()
     } else {
       void revokeCurrentSession(true)
     }
@@ -511,7 +691,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <RpSheet :open="open" title="多端网盘同步（手机 / 电视）" @close="handleClose">
+  <RpSheet :open="open" title="扫码同步（手机 / 电视）" @close="handleClose">
     <div class="rp-sm-wrap">
       <div class="rp-sm-tabs" role="tablist" aria-label="多端同步方向">
         <button
@@ -549,101 +729,79 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <!-- Tab 1：同步到手机（发送二维码） -->
+      <!-- Tab 1：同步到手机（默认 LAN 单码秒传，打开即出码） -->
       <template v-if="activeTab === 'send_mobile'">
-        <template v-if="!session">
-          <p class="rp-sm-desc">
-            将当前桌面端已挂载的网盘配置与访问凭证安全加密后生成二维码；手机扫码后脱离电脑独立直连并自动挂载。
-          </p>
-
-          <div class="rp-sm-mode-row" role="radiogroup" aria-label="同步传输模式">
-            <button
-              type="button"
-              class="rp-sm-mode-card"
-              :class="{ 'rp-sm-mode-card--active': mode === 'offline' }"
-              @click="mode = 'offline'"
-            >
-              <QrCode :size="18" :stroke-width="1.7" />
-              <div class="rp-sm-mode-text">
-                <strong>离线二维码直传（推荐）</strong>
-                <span>免局域网，大载荷自动分片轮播 + 6 位数字 PIN</span>
-              </div>
-            </button>
-            <button
-              type="button"
-              class="rp-sm-mode-card"
-              :class="{ 'rp-sm-mode-card--active': mode === 'lan' }"
-              @click="mode = 'lan'"
-            >
-              <Wifi :size="18" :stroke-width="1.7" />
-              <div class="rp-sm-mode-text">
-                <strong>局域网一次性同步（备选）</strong>
-                <span>同 Wi-Fi 单码直拉，服务端阅后即焚并回显进度</span>
-              </div>
-            </button>
-          </div>
-
-          <div class="rp-sm-section">
-            <div class="rp-sm-section-head">
-              <span>选择要同步的网盘（已选 {{ selectedIds.length }}）</span>
-              <select v-model.number="ttlSeconds" class="rp-select rp-sm-ttl" aria-label="二维码有效期">
-                <option :value="60">有效 1 分钟</option>
-                <option :value="180">有效 3 分钟（推荐）</option>
-                <option :value="300">有效 5 分钟</option>
-              </select>
-            </div>
-            <div class="rp-sm-drive-list">
-              <label v-for="d in syncableDrives" :key="d.id" class="rp-sm-drive-item">
-                <input
-                  type="checkbox"
-                  :checked="selectedIds.includes(d.id)"
-                  @change="toggleDrive(d.id)"
-                />
-                <span class="rp-sm-drive-main">
-                  <span class="rp-sm-drive-name">{{ d.name }}</span>
-                  <span class="rp-sm-drive-meta">{{ d.driver_title || d.driver }}</span>
-                </span>
-                <span v-if="d.crypt?.enabled" class="rp-sm-crypt-badge">
-                  <ShieldCheck :size="12" :stroke-width="2" />
-                  <span>透明加密 · 默认不选</span>
-                </span>
-              </label>
-              <p v-if="syncableDrives.length === 0" class="rp-sm-empty">
-                暂无可同步的已挂载网盘，请先添加网盘后再试。
-              </p>
-            </div>
-          </div>
-
-          <div class="rp-sm-footer">
-            <button type="button" class="rp-btn rp-btn--ghost" @click="handleClose">取消</button>
-            <button
-              type="button"
-              class="rp-btn rp-btn--primary"
-              :disabled="busy || selectedIds.length === 0"
-              @click="handleGenerate"
-            >
-              <Smartphone :size="15" :stroke-width="1.7" />
-              <span>{{ busy ? '正在加密生成…' : '生成同步二维码' }}</span>
-            </button>
-          </div>
-        </template>
+        <div v-if="syncableDrives.length === 0" class="rp-sm-empty">
+          暂无可同步的已挂载网盘，请先添加网盘后再试。
+        </div>
 
         <template v-else>
-          <div class="rp-sm-status-bar" :class="{ 'rp-sm-status-bar--ok': lanSnapshot?.status === 'consumed' }">
+          <div v-if="session?.fallback_reason" class="rp-sm-notice rp-sm-notice--warn">
+            <AlertTriangle :size="15" :stroke-width="1.8" />
+            <span>{{ session.fallback_reason }}</span>
+          </div>
+
+          <div
+            v-if="session"
+            class="rp-sm-status-bar"
+            :class="{ 'rp-sm-status-bar--ok': lanSnapshot?.status === 'consumed' }"
+          >
             <CheckCircle2 v-if="lanSnapshot?.status === 'consumed'" :size="16" :stroke-width="2" />
-            <span>{{ statusLabel }}</span>
-            <span v-if="lanSnapshot?.status !== 'consumed' && remainingSec > 0" class="rp-sm-countdown rp-tabular">
+            <Wifi v-else-if="session.mode === 'lan'" :size="16" :stroke-width="1.8" />
+            <QrCode v-else :size="16" :stroke-width="1.8" />
+            <span class="rp-sm-status-text">{{ statusLabel }}</span>
+            <span
+              v-if="lanSnapshot?.status !== 'consumed' && remainingSec > 0"
+              class="rp-sm-countdown rp-tabular"
+            >
               {{ Math.floor(remainingSec / 60) }}:{{ String(remainingSec % 60).padStart(2, '0') }}
             </span>
           </div>
 
-          <div v-if="lanSnapshot?.status !== 'consumed' && remainingSec > 0" class="rp-sm-qr-stage">
-            <img
-              v-if="currentFrame"
-              :src="currentFrame.qr_data_url"
-              alt="RockPan 网盘同步二维码"
-              class="rp-sm-qr-img"
-            />
+          <div v-if="busy && !session" class="rp-sm-loading">
+            正在自动生成{{ mode === 'lan' ? '局域网单码' : '离线同步二维码' }}…
+          </div>
+
+          <div
+            v-if="session && lanSnapshot?.status !== 'consumed' && remainingSec > 0"
+            class="rp-sm-qr-stage"
+          >
+            <!-- 独立纯白高对比光学静区容器：深浅色主题均保持纯白底与 16px 静区，二维码 img 严禁圆角裁切 -->
+            <div class="rp-sm-qr-frame">
+              <img
+                v-if="currentFrame"
+                :src="currentFrame.qr_data_url"
+                alt="RockPan 网盘同步二维码"
+                class="rp-sm-qr-img"
+              />
+            </div>
+
+            <div class="rp-sm-mode-switch-bar">
+              <button
+                type="button"
+                class="rp-btn rp-btn--secondary rp-btn--sm"
+                :disabled="busy"
+                @click="handleGenerate(session.mode === 'lan' ? 'offline' : 'lan')"
+              >
+                <QrCode v-if="session.mode === 'lan'" :size="14" />
+                <Wifi v-else :size="14" />
+                <span>{{ session.mode === 'lan' ? '切换离线二维码' : '切回局域网单码' }}</span>
+              </button>
+              <button
+                type="button"
+                class="rp-btn rp-btn--ghost rp-btn--sm"
+                @click="showConfigDrawer = !showConfigDrawer"
+              >
+                <SlidersHorizontal :size="14" />
+                <span>调整网盘 / 网卡 / 附加配置（{{ selectedIds.length }} 盘）</span>
+                <ChevronUp v-if="showConfigDrawer" :size="14" />
+                <ChevronDown v-else :size="14" />
+              </button>
+            </div>
+
+            <div v-if="session.extras_included?.length" class="rp-sm-extras-badge-row">
+              <span>已包含附加配置：{{ formatExtraNames(session.extras_included) }}</span>
+            </div>
 
             <div v-if="session.frame_count > 1" class="rp-sm-frame-block">
               <div class="rp-sm-frame-ctrl">
@@ -651,7 +809,10 @@ onUnmounted(() => {
                   <ChevronLeft :size="14" />
                 </button>
                 <span class="rp-sm-frame-label rp-tabular">
-                  动态分片 {{ activeFrameIdx + 1 }} / {{ session.frame_count }}
+                  喷泉码帧 {{ activeFrameIdx + 1 }} / {{ session.frame_count }}
+                  <template v-if="session.source_blocks">
+                    （{{ session.source_blocks }} 源块 + {{ session.redundant_frames || 0 }} 冗余帧）
+                  </template>
                 </span>
                 <button type="button" class="rp-btn rp-btn--secondary rp-btn--sm" @click="stepFrame(1)">
                   <ChevronRight :size="14" />
@@ -682,9 +843,9 @@ onUnmounted(() => {
             </div>
 
             <div v-if="session.mode === 'offline' && session.pin" class="rp-sm-pin-box">
-              <div class="rp-sm-pin-hint">6 位临时同步口令（PIN 不会写入二维码，请在手机端输入）</div>
+              <div class="rp-sm-pin-hint">6 位临时同步口令（PIN 不写入二维码，请在手机端输入）</div>
               <div class="rp-sm-pin-row">
-                <strong class="rp-sm-pin-val rp-tabular">{{ session.pin }}</strong>
+                <strong class="rp-sm-pin-val rp-tabular">{{ formattedPin }}</strong>
                 <button
                   type="button"
                   class="rp-btn rp-btn--secondary rp-btn--sm"
@@ -696,14 +857,162 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div v-if="session.mode === 'lan' && session.endpoints?.length" class="rp-sm-lan-info">
-              监听地址：{{ session.endpoints.join(' · ') }}（临时端到端加密端口，完成即关）
+            <div v-if="session.mode === 'lan'" class="rp-sm-lan-box">
+              <div v-if="session.endpoints?.length" class="rp-sm-lan-info rp-tabular">
+                监听地址：{{ session.endpoints.join(' · ') }}
+              </div>
+              <div class="rp-sm-lan-hint">{{ firewallHint }}</div>
+            </div>
+          </div>
+
+          <!-- 可展开配置区：网盘、网卡选择、附加配置扩展、有效期 -->
+          <div v-if="showConfigDrawer || !session" class="rp-sm-config-panel">
+            <div class="rp-sm-mode-row" role="radiogroup" aria-label="同步传输模式">
+              <button
+                type="button"
+                class="rp-sm-mode-card"
+                :class="{ 'rp-sm-mode-card--active': mode === 'lan' }"
+                @click="mode = 'lan'"
+              >
+                <Wifi :size="18" :stroke-width="1.7" />
+                <div class="rp-sm-mode-text">
+                  <strong>局域网单码秒传（推荐）</strong>
+                  <span>同 Wi-Fi 单张低密二维码直拉，阅后即焚</span>
+                </div>
+              </button>
+              <button
+                type="button"
+                class="rp-sm-mode-card"
+                :class="{ 'rp-sm-mode-card--active': mode === 'offline' }"
+                @click="mode = 'offline'"
+              >
+                <QrCode :size="18" :stroke-width="1.7" />
+                <div class="rp-sm-mode-text">
+                  <strong>离线二维码直传（免局域网）</strong>
+                  <span>跨网可用，RPSF2 喷泉码抗漏帧 + 6 位数字 PIN</span>
+                </div>
+              </button>
+            </div>
+
+            <div v-if="mode === 'lan' && lanInterfaces.length > 0" class="rp-sm-section">
+              <div class="rp-sm-section-head">
+                <span>选择局域网监听网卡（最多 3 个，已选 {{ selectedBindIPs.length }}）</span>
+              </div>
+              <div class="rp-sm-nic-list">
+                <label
+                  v-for="ifc in lanInterfaces"
+                  :key="ifc.ip"
+                  class="rp-sm-nic-item"
+                  :class="{ 'rp-sm-nic-item--virtual': ifc.kind === 'virtual' }"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="selectedBindIPs.includes(ifc.ip)"
+                    @change="toggleBindIP(ifc.ip)"
+                  />
+                  <span class="rp-sm-nic-ip rp-tabular">{{ ifc.ip }}</span>
+                  <span class="rp-sm-nic-name">{{ ifc.name || ifc.label }}</span>
+                  <span class="rp-sm-nic-tag">{{ formatIfaceKind(ifc.kind) }}</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="rp-sm-section">
+              <div class="rp-sm-section-head">
+                <span>选择要同步的网盘（已选 {{ selectedIds.length }}）</span>
+                <select v-model.number="ttlSeconds" class="rp-select rp-sm-ttl" aria-label="二维码有效期">
+                  <option :value="60">有效 1 分钟</option>
+                  <option :value="180">有效 3 分钟（推荐）</option>
+                  <option :value="300">有效 5 分钟</option>
+                </select>
+              </div>
+              <div class="rp-sm-drive-list">
+                <label v-for="d in syncableDrives" :key="d.id" class="rp-sm-drive-item">
+                  <input
+                    type="checkbox"
+                    :checked="selectedIds.includes(d.id)"
+                    @change="toggleDrive(d.id)"
+                  />
+                  <span class="rp-sm-drive-main">
+                    <span class="rp-sm-drive-name">{{ d.name }}</span>
+                    <span class="rp-sm-drive-meta">{{ d.driver_title || d.driver }}</span>
+                  </span>
+                  <span v-if="d.crypt?.enabled" class="rp-sm-crypt-badge">
+                    <ShieldCheck :size="12" :stroke-width="2" />
+                    <span>透明加密 · 默认不选</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div v-if="hasAnyAvailableExtra" class="rp-sm-section">
+              <div class="rp-sm-section-head">
+                <span>同步附加配置（端到端加密传输，对端自动重封入 Vault）</span>
+              </div>
+              <div class="rp-sm-extras-list">
+                <label v-if="extrasSummary.has_global_proxy" class="rp-sm-extra-item">
+                  <input v-model="extrasSelection.global_proxy" type="checkbox" />
+                  <span class="rp-sm-drive-main">
+                    <span class="rp-sm-drive-name">全局代理配置</span>
+                    <span class="rp-sm-drive-meta">
+                      {{ extrasSummary.global_proxy_label || '代理路由与认证配置' }}
+                      {{ extrasSummary.global_proxy_active ? '（已启用 · 智能勾选）' : '（当前未启用）' }}
+                    </span>
+                  </span>
+                </label>
+                <label v-if="extrasSummary.oauth_app_drivers.length > 0" class="rp-sm-extra-item">
+                  <input
+                    v-model="extrasSelection.oauth_apps"
+                    type="checkbox"
+                    @change="userTouchedOAuthExtra = true"
+                  />
+                  <span class="rp-sm-drive-main">
+                    <span class="rp-sm-drive-name">自建 OAuth 开放平台凭据</span>
+                    <span class="rp-sm-drive-meta">
+                      已配置：{{ extrasSummary.oauth_app_drivers.join('、') }}
+                    </span>
+                  </span>
+                </label>
+                <label v-if="extrasSummary.union_pool_count > 0" class="rp-sm-extra-item">
+                  <input v-model="extrasSelection.union_pools" type="checkbox" />
+                  <span class="rp-sm-drive-main">
+                    <span class="rp-sm-drive-name">多盘合并池配置</span>
+                    <span class="rp-sm-drive-meta">共 {{ extrasSummary.union_pool_count }} 个合并池</span>
+                  </span>
+                </label>
+                <label v-if="extrasSummary.favorite_count > 0" class="rp-sm-extra-item">
+                  <input v-model="extrasSelection.favorites" type="checkbox" />
+                  <span class="rp-sm-drive-main">
+                    <span class="rp-sm-drive-name">收藏 / 常看目录</span>
+                    <span class="rp-sm-drive-meta">共 {{ extrasSummary.favorite_count }} 条收藏路径</span>
+                  </span>
+                </label>
+                <label v-if="extrasSummary.has_media_prefs" class="rp-sm-extra-item">
+                  <input v-model="extrasSelection.media_prefs" type="checkbox" />
+                  <span class="rp-sm-drive-main">
+                    <span class="rp-sm-drive-name">媒体播放偏好</span>
+                    <span class="rp-sm-drive-meta">倍速、字幕语言与自动连播设置</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div class="rp-sm-config-actions">
+              <button
+                type="button"
+                class="rp-btn rp-btn--primary"
+                :disabled="busy || selectedIds.length === 0"
+                @click="handleGenerate()"
+              >
+                <RefreshCw :size="14" />
+                <span>{{ busy ? '正在重新生成…' : '应用配置并刷新二维码' }}</span>
+              </button>
             </div>
           </div>
 
           <div class="rp-sm-footer">
             <button
-              v-if="session.mode === 'offline' && session.qr_uri"
+              v-if="session?.mode === 'offline' && session?.qr_uri"
               type="button"
               class="rp-btn rp-btn--ghost"
               @click="handleCopyText(session.qr_uri || '', '已复制离线同步链接')"
@@ -711,7 +1020,12 @@ onUnmounted(() => {
               <Copy :size="14" />
               <span>复制链接</span>
             </button>
-            <button type="button" class="rp-btn rp-btn--secondary" :disabled="busy" @click="handleGenerate">
+            <button
+              type="button"
+              class="rp-btn rp-btn--secondary"
+              :disabled="busy || selectedIds.length === 0"
+              @click="handleGenerate()"
+            >
               <RefreshCw :size="14" />
               <span>刷新二维码</span>
             </button>
@@ -843,7 +1157,7 @@ onUnmounted(() => {
 
         <template v-if="importStep === 'input'">
           <p class="rp-sm-desc">
-            支持上传手机端「分享本机网盘」生成的二维码截图，或粘贴其离线 / 局域网同步链接，快速将手机网盘同步到本机桌面端。
+            支持上传手机端「分享本机网盘」生成的二维码截图，或粘贴其局域网 / 离线同步链接，快速将手机网盘与配置同步到本机桌面端。
           </p>
           <div class="rp-sm-field">
             <label class="rp-sm-label" for="rp-import-uri">同步链接</label>
@@ -926,6 +1240,50 @@ onUnmounted(() => {
               </span>
             </label>
           </div>
+
+          <div v-if="hasImportExtras && importPreview.extras" class="rp-sm-section">
+            <div class="rp-sm-section-head">
+              <span>携带的附加配置（可按需勾选导入）</span>
+            </div>
+            <div class="rp-sm-extras-list">
+              <label v-if="importPreview.extras.has_global_proxy" class="rp-sm-extra-item">
+                <input v-model="importSelectedExtras.global_proxy" type="checkbox" />
+                <span class="rp-sm-drive-main">
+                  <span class="rp-sm-drive-name">全局代理配置</span>
+                  <span class="rp-sm-drive-meta">{{ importPreview.extras.global_proxy_label || '自动重封入本机 Vault' }}</span>
+                </span>
+              </label>
+              <label v-if="importPreview.extras.oauth_app_drivers?.length" class="rp-sm-extra-item">
+                <input v-model="importSelectedExtras.oauth_apps" type="checkbox" />
+                <span class="rp-sm-drive-main">
+                  <span class="rp-sm-drive-name">自建 OAuth 凭据</span>
+                  <span class="rp-sm-drive-meta">{{ importPreview.extras.oauth_app_drivers.join('、') }}</span>
+                </span>
+              </label>
+              <label v-if="importPreview.extras.union_pool_count" class="rp-sm-extra-item">
+                <input v-model="importSelectedExtras.union_pools" type="checkbox" />
+                <span class="rp-sm-drive-main">
+                  <span class="rp-sm-drive-name">多盘合并池</span>
+                  <span class="rp-sm-drive-meta">共 {{ importPreview.extras.union_pool_count }} 个</span>
+                </span>
+              </label>
+              <label v-if="importPreview.extras.favorite_count" class="rp-sm-extra-item">
+                <input v-model="importSelectedExtras.favorites" type="checkbox" />
+                <span class="rp-sm-drive-main">
+                  <span class="rp-sm-drive-name">收藏夹目录</span>
+                  <span class="rp-sm-drive-meta">共 {{ importPreview.extras.favorite_count }} 条</span>
+                </span>
+              </label>
+              <label v-if="importPreview.extras.has_media_prefs" class="rp-sm-extra-item">
+                <input v-model="importSelectedExtras.media_prefs" type="checkbox" />
+                <span class="rp-sm-drive-main">
+                  <span class="rp-sm-drive-name">媒体播放偏好</span>
+                  <span class="rp-sm-drive-meta">倍速、字幕语言与连播设置</span>
+                </span>
+              </label>
+            </div>
+          </div>
+
           <div class="rp-sm-inline-row rp-sm-inline-row--between">
             <select v-model="importConflictPolicy" class="rp-select" aria-label="同名冲突策略">
               <option value="skip">冲突策略：跳过已有</option>
@@ -955,6 +1313,9 @@ onUnmounted(() => {
             <CheckCircle2 :size="16" :stroke-width="2" />
             <span>
               已同步 {{ importResult.synced_count }} · 已挂载 {{ importResult.mounted_count }} · 跳过 {{ importResult.skipped_count }} · 待重试 {{ importResult.failed_mount_count }}
+              <template v-if="importResult.extras_applied?.length">
+                · 附加配置：{{ formatExtraNames(importResult.extras_applied) }}
+              </template>
             </span>
             <button
               v-if="hasPendingImportMounts"
@@ -1004,7 +1365,7 @@ onUnmounted(() => {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-1);
-  padding: 0.25rem;
+  padding: var(--space-1);
   border-radius: var(--radius-sm);
   background-color: var(--color-bg-secondary);
   border: 1px solid var(--color-separator);
@@ -1014,7 +1375,7 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.375rem;
+  gap: var(--space-1);
   padding: var(--space-2);
   border: 0;
   border-radius: var(--radius-sm);
@@ -1033,6 +1394,27 @@ onUnmounted(() => {
 .rp-sm-desc {
   margin: 0;
   font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-sm-notice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+}
+
+.rp-sm-notice--warn {
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
+}
+
+.rp-sm-loading {
+  padding: var(--space-8) var(--space-4);
+  text-align: center;
+  font-size: var(--text-subheadline);
   color: var(--color-label-secondary);
 }
 
@@ -1064,8 +1446,23 @@ onUnmounted(() => {
 .rp-sm-mode-text {
   display: flex;
   flex-direction: column;
-  gap: 0.125rem;
+  gap: var(--space-1);
   font-size: var(--text-caption);
+}
+
+.rp-sm-config-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-secondary);
+}
+
+.rp-sm-config-actions {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .rp-sm-section,
@@ -1119,27 +1516,33 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-2);
   font-size: var(--text-subheadline);
   font-weight: 600;
+  color: var(--color-label-primary);
 }
 
 .rp-sm-ttl {
   min-width: 9rem;
 }
 
-.rp-sm-drive-list {
+.rp-sm-drive-list,
+.rp-sm-extras-list,
+.rp-sm-nic-list {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
-  max-height: 14rem;
+  max-height: 13rem;
   overflow-y: auto;
   padding: var(--space-2);
   border-radius: var(--radius-sm);
   border: 1px solid var(--color-separator);
-  background-color: var(--color-bg-secondary);
+  background-color: var(--color-bg-base);
 }
 
 .rp-sm-drive-item,
+.rp-sm-extra-item,
+.rp-sm-nic-item,
 .rp-sm-result-row {
   display: flex;
   align-items: center;
@@ -1149,8 +1552,38 @@ onUnmounted(() => {
   font-size: var(--text-subheadline);
 }
 
-.rp-sm-drive-item {
+.rp-sm-drive-item,
+.rp-sm-extra-item,
+.rp-sm-nic-item {
   cursor: pointer;
+}
+
+.rp-sm-nic-item--virtual {
+  opacity: 0.75;
+}
+
+.rp-sm-nic-ip {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--color-label-primary);
+}
+
+.rp-sm-nic-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-caption);
+  color: var(--color-label-secondary);
+}
+
+.rp-sm-nic-tag {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-xs);
+  background-color: var(--color-bg-subtle);
+  color: var(--color-label-secondary);
+  font-size: var(--text-caption);
 }
 
 .rp-sm-drive-item--disabled {
@@ -1178,8 +1611,8 @@ onUnmounted(() => {
 .rp-sm-crypt-badge {
   display: inline-flex;
   align-items: center;
-  gap: 0.25rem;
-  padding: 0.125rem var(--space-2);
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-sm);
   background-color: var(--color-orange-tint);
   color: var(--color-orange-text);
@@ -1188,7 +1621,7 @@ onUnmounted(() => {
 
 .rp-sm-empty {
   margin: 0;
-  padding: var(--space-3);
+  padding: var(--space-4);
   text-align: center;
   font-size: var(--text-caption);
   color: var(--color-label-secondary);
@@ -1207,6 +1640,11 @@ onUnmounted(() => {
   font-size: var(--text-caption);
 }
 
+.rp-sm-status-text {
+  flex: 1;
+  min-width: 0;
+}
+
 .rp-sm-status-bar--ok {
   background-color: var(--color-green-tint, var(--color-accent-tint));
   color: var(--color-green-text, var(--color-accent-text));
@@ -1223,12 +1661,44 @@ onUnmounted(() => {
   gap: var(--space-3);
 }
 
-.rp-sm-qr-img {
-  width: 17.5rem;
-  height: 17.5rem;
+/* 独立纯白光学静区：无论深浅色主题，始终保持纯白底色与 16px 静区 */
+.rp-sm-qr-frame {
+  padding: 1rem;
+  background-color: var(--color-accent-contrast);
   border-radius: var(--radius-md);
-  border: 1px solid var(--color-separator);
-  background-color: var(--color-bg-tertiary);
+  border: 1px solid var(--color-separator-strong);
+  box-shadow: var(--shadow-card);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 二维码图像本体严禁 border-radius 裁切，保持 >= 360px 且像素锐利 */
+.rp-sm-qr-img {
+  display: block;
+  width: 22.5rem;
+  height: 22.5rem;
+  max-width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 0;
+  image-rendering: pixelated;
+}
+
+.rp-sm-mode-switch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.rp-sm-extras-badge-row {
+  font-size: var(--text-caption);
+  color: var(--color-accent-text);
+  background-color: var(--color-accent-tint);
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-pill);
+  text-align: center;
 }
 
 .rp-sm-frame-block {
@@ -1278,12 +1748,33 @@ onUnmounted(() => {
 }
 
 .rp-sm-pin-val {
-  font-size: var(--text-title-1);
-  letter-spacing: 0.25rem;
+  font-family: var(--font-mono);
+  font-size: var(--text-large-title);
+  font-weight: 700;
+  letter-spacing: 0.2em;
   color: var(--color-label-primary);
 }
 
+.rp-sm-lan-box {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-separator);
+}
+
 .rp-sm-lan-info {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--color-label-primary);
+  text-align: center;
+}
+
+.rp-sm-lan-hint {
   font-size: var(--text-caption);
   color: var(--color-label-secondary);
   text-align: center;
@@ -1304,6 +1795,10 @@ onUnmounted(() => {
   .rp-sm-mode-row,
   .rp-sm-tabs {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .rp-sm-qr-img {
+    width: 18rem;
+    height: 18rem;
   }
 }
 </style>

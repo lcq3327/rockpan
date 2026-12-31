@@ -95,12 +95,16 @@ dependencies {
     // 保留给 LoginWebViewActivity 受控官方网页登录容器
     implementation("androidx.webkit:webkit:1.11.0")
 
-    // 原生相机实时二维码扫码与动态分片识别（Apache-2.0，零 Google Play Services）
+    // 原生相机实时二维码扫码与喷泉码识别（zxing-cpp Apache-2.0，仅打入 :app，零 GMS、零泄漏进 :tv）
+    // 注：zxing-cpp:android:3.2.2 上游 AAR 声明 minCompileSdk=37 + Kotlin 2.4.20 + CameraX 1.6.2，与 compileSdk=34 / AGP 8.5.2 / Kotlin 2.0.20 冲突，
+    // 故固定采用兼容 compileSdk=34 且自带 arm64-v8a/armeabi-v7a/x86_64 全 ABI 原生库的 2.3.0，并排除传递 camera-core 保持 CameraX 1.3.4 版本一致。
     implementation("androidx.camera:camera-core:1.3.4")
     implementation("androidx.camera:camera-camera2:1.3.4")
     implementation("androidx.camera:camera-lifecycle:1.3.4")
     implementation("androidx.camera:camera-view:1.3.4")
-    implementation("com.google.zxing:core:3.5.3")
+    implementation("io.github.zxing-cpp:android:2.3.0") {
+        exclude(group = "androidx.camera", module = "camera-core")
+    }
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 

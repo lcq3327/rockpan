@@ -978,13 +978,214 @@ func validateTrustedLANURL(rawURL string) (string, error) {
 	return u.String(), nil
 }
 
-func discoverPrivateLANIPs() []string {
+// LANInterfaceInfoDTO 描述本机可用于局域网同步与共享的私网网卡结构化信息。
+type LANInterfaceInfoDTO struct {
+	IP        string `json:"ip"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"` // "lan" | "cgnat" | "virtual"
+	Label     string `json:"label"`
+	Preferred bool   `json:"preferred"`
+}
+
+type rawLANInterface struct {
+	Name string
+	IP   netip.Addr
+}
+
+var virtualInterfaceNameHints = []string{
+	"docker",
+	"veth",
+	"br-",
+	"virbr",
+	"wsl",
+	"hyper-v",
+	"vethernet",
+	"vmware",
+	"vmnet",
+	"vbox",
+	"virtualbox",
+	"default switch",
+	"podman",
+	"cni",
+	"flannel",
+	"kube",
+	"lxc",
+	"lxd",
+	"loopback",
+	"teredo",
+	"isatap",
+	"hamachi",
+}
+
+var physicalLANNameHints = []string{
+	"wi-fi",
+	"wifi",
+	"wlan",
+	"以太网",
+	"ethernet",
+	"en0",
+	"en1",
+	"eth",
+	"eno",
+	"enp",
+	"wlp",
+}
+
+var cgnatInterfaceNameHints = []string{
+	"tailscale",
+	"ts0",
+	"utun",
+	"wireguard",
+	"wg",
+	"zerotier",
+	"zt",
+}
+
+func isVirtualInterfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, hint := range virtualInterfaceNameHints {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCGNATInterfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, hint := range cgnatInterfaceNameHints {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPreferredPhysicalName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, hint := range physicalLANNameHints {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func privateIPv4SubnetRank(na netip.Addr) int {
+	b := na.As4()
+	switch {
+	case b[0] == 192 && b[1] == 168:
+		return 0
+	case b[0] == 10:
+		return 1
+	case b[0] == 172 && b[1] >= 16 && b[1] <= 31:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func classifyLANInterface(name string, na netip.Addr) (kind string, tier int, label string) {
+	if isVirtualInterfaceName(name) {
+		return "virtual", 2, "虚拟网卡"
+	}
+	if apiCGNATPrefix.Contains(na) || isCGNATInterfaceName(name) {
+		return "cgnat", 1, "Tailscale / 组网"
+	}
+	if isPreferredPhysicalName(name) {
+		return "lan", 0, "局域网（推荐）"
+	}
+	return "lan", 0, "局域网"
+}
+
+func rankPrivateLANInterfaces(raw []rawLANInterface) []LANInterfaceInfoDTO {
+	type ranked struct {
+		dto      LANInterfaceInfoDTO
+		tier     int
+		subRank  int
+		nameHint int
+	}
+
+	seen := make(map[string]int, len(raw))
+	items := make([]ranked, 0, len(raw))
+	for _, r := range raw {
+		na := r.IP.Unmap()
+		if !na.Is4() || na.IsLoopback() || na.IsLinkLocalUnicast() || na.IsMulticast() {
+			continue
+		}
+		if !na.IsPrivate() && !apiCGNATPrefix.Contains(na) {
+			continue
+		}
+		ipStr := na.String()
+		kind, tier, kindLabel := classifyLANInterface(r.Name, na)
+		subRank := privateIPv4SubnetRank(na)
+		nameHint := 1
+		if isPreferredPhysicalName(r.Name) {
+			nameHint = 0
+		}
+		displayLabel := kindLabel
+		if cleanName := strings.TrimSpace(r.Name); cleanName != "" {
+			displayLabel = fmt.Sprintf("%s · %s", cleanName, kindLabel)
+		}
+		cand := ranked{
+			dto: LANInterfaceInfoDTO{
+				IP:        ipStr,
+				Name:      strings.TrimSpace(r.Name),
+				Kind:      kind,
+				Label:     displayLabel,
+				Preferred: tier == 0,
+			},
+			tier:     tier,
+			subRank:  subRank,
+			nameHint: nameHint,
+		}
+		if prevIdx, dup := seen[ipStr]; dup {
+			prev := items[prevIdx]
+			if cand.tier < prev.tier || (cand.tier == prev.tier && cand.nameHint < prev.nameHint) {
+				items[prevIdx] = cand
+			}
+			continue
+		}
+		seen[ipStr] = len(items)
+		items = append(items, cand)
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].tier != items[j].tier {
+			return items[i].tier < items[j].tier
+		}
+		if items[i].subRank != items[j].subRank {
+			return items[i].subRank < items[j].subRank
+		}
+		if items[i].nameHint != items[j].nameHint {
+			return items[i].nameHint < items[j].nameHint
+		}
+		return items[i].dto.IP < items[j].dto.IP
+	})
+
+	out := make([]LANInterfaceInfoDTO, len(items))
+	for i, it := range items {
+		out[i] = it.dto
+	}
+	return out
+}
+
+// discoverPrivateLANInterfaces 发现并按「真实物理局域网 > Tailscale/CGNAT > 虚拟网卡」排序本机私网 IPv4 网卡。
+func discoverPrivateLANInterfaces() []LANInterfaceInfoDTO {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil
 	}
-	seen := make(map[string]bool)
-	var ips []string
+	var raw []rawLANInterface
 	for _, ifc := range ifaces {
 		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
 			continue
@@ -1012,21 +1213,49 @@ func discoverPrivateLANIPs() []string {
 			if !ok {
 				continue
 			}
-			if na.IsPrivate() || apiCGNATPrefix.Contains(na) {
-				s := na.String()
-				if !seen[s] {
-					seen[s] = true
-					ips = append(ips, s)
-				}
-			}
+			raw = append(raw, rawLANInterface{Name: ifc.Name, IP: na})
 		}
 	}
-	sort.Strings(ips)
-	return ips
+	return rankPrivateLANInterfaces(raw)
+}
+
+// discoverPreferredPrivateLANIPs 返回过滤掉虚拟网卡后的优先局域网私网 IP 列表（物理 LAN 在前、Tailscale/CGNAT 在后）。
+func discoverPreferredPrivateLANIPs() []string {
+	ifaces := discoverPrivateLANInterfaces()
+	preferred := make([]string, 0, len(ifaces))
+	for _, ifc := range ifaces {
+		if ifc.Kind == "lan" || ifc.Kind == "cgnat" {
+			preferred = append(preferred, ifc.IP)
+		}
+	}
+	return preferred
+}
+
+func discoverPrivateLANIPs() []string {
+	ifaces := discoverPrivateLANInterfaces()
+	if len(ifaces) == 0 {
+		return nil
+	}
+	nonVirtual := make([]string, 0, len(ifaces))
+	virtual := make([]string, 0, len(ifaces))
+	for _, ifc := range ifaces {
+		if ifc.Kind == "virtual" {
+			virtual = append(virtual, ifc.IP)
+		} else {
+			nonVirtual = append(nonVirtual, ifc.IP)
+		}
+	}
+	if len(nonVirtual) > 0 {
+		return append(nonVirtual, virtual...)
+	}
+	return virtual
 }
 
 func discoverPrivateLANURLs(port string) []string {
-	ips := discoverPrivateLANIPs()
+	ips := discoverPreferredPrivateLANIPs()
+	if len(ips) == 0 {
+		ips = discoverPrivateLANIPs()
+	}
 	urls := make([]string, 0, len(ips))
 	for _, ip := range ips {
 		urls = append(urls, fmt.Sprintf("http://%s:%s/", ip, port))

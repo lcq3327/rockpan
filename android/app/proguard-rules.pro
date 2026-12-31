@@ -10,3 +10,6 @@
 -keepclassmembers class io.rockpan.app.LoginWebViewActivity$CaptureJsBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# 保留 zxing-cpp JNI 原生扫码桥接类（Apache-2.0）
+-keep class zxingcpp.** { *; }

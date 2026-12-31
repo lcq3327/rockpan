@@ -96,6 +96,7 @@ import io.rockpan.app.data.model.SaveBackupJobResponseDto
 import io.rockpan.app.data.model.SyncConflictResolveResponseDto
 import io.rockpan.app.data.model.SyncConflictsListResponseDto
 import io.rockpan.app.data.model.SyncMountCreateSessionRequest
+import io.rockpan.app.data.model.SyncMountLanIpsResponseDto
 import io.rockpan.app.data.model.SyncMountPushProbeRequest
 import io.rockpan.app.data.model.SyncMountPushProbeResponseDto
 import io.rockpan.app.data.model.SyncMountPushRequest
@@ -1785,6 +1786,12 @@ class RockPanApiClient(
         postJson("/api/quick-access/recents", json.encodeToString(req))
     }
 
+    suspend fun getSyncMountLanIps(): SyncMountLanIpsResponseDto =
+        withContext(Dispatchers.IO) {
+            val raw = getJson("/api/sync-mount/lan-ips")
+            json.decodeFromString(raw)
+        }
+
     suspend fun previewSyncMount(req: SyncMountPreviewRequest): SyncMountPreviewResponseDto =
         withContext(Dispatchers.IO) {
             val raw = postJson("/api/sync-mount/preview", json.encodeToString(req))
@@ -1800,8 +1807,22 @@ class RockPanApiClient(
                 })
                 put("conflict_policy", kotlinx.serialization.json.JsonPrimitive(req.conflictPolicy))
                 put("auto_mount", kotlinx.serialization.json.JsonPrimitive(req.autoMount))
+                req.selectedExtras?.let { ex ->
+                    put("selected_extras", kotlinx.serialization.json.buildJsonObject {
+                        put("global_proxy", kotlinx.serialization.json.JsonPrimitive(ex.globalProxy))
+                        put("oauth_apps", kotlinx.serialization.json.JsonPrimitive(ex.oauthApps))
+                        put("union_pools", kotlinx.serialization.json.JsonPrimitive(ex.unionPools))
+                        put("favorites", kotlinx.serialization.json.JsonPrimitive(ex.favorites))
+                        put("media_prefs", kotlinx.serialization.json.JsonPrimitive(ex.mediaPrefs))
+                    })
+                }
             }.toString()
-            val raw = postJson("/api/sync-mount/apply", payload)
+            // 派生独立长超时 OkHttp 客户端（readTimeout=75s），避免多盘慢网并发挂载时早于服务端 65s 上限提前超时。
+            val applyClient = metadataHttpClient.newBuilder()
+                .readTimeout(75, TimeUnit.SECONDS)
+                .callTimeout(80, TimeUnit.SECONDS)
+                .build()
+            val raw = executeJson("POST", "/api/sync-mount/apply", payload, applyClient)
             json.decodeFromString(raw)
         }
 
@@ -1841,6 +1862,15 @@ class RockPanApiClient(
                 if (req.bindIps.isNotEmpty()) {
                     put("bind_ips", kotlinx.serialization.json.buildJsonArray {
                         req.bindIps.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                    })
+                }
+                req.extras?.let { ex ->
+                    put("extras", kotlinx.serialization.json.buildJsonObject {
+                        put("global_proxy", kotlinx.serialization.json.JsonPrimitive(ex.globalProxy))
+                        put("oauth_apps", kotlinx.serialization.json.JsonPrimitive(ex.oauthApps))
+                        put("union_pools", kotlinx.serialization.json.JsonPrimitive(ex.unionPools))
+                        put("favorites", kotlinx.serialization.json.JsonPrimitive(ex.favorites))
+                        put("media_prefs", kotlinx.serialization.json.JsonPrimitive(ex.mediaPrefs))
                     })
                 }
             }.toString()
@@ -1919,8 +1949,8 @@ class RockPanApiClient(
                 put("include_crypt", kotlinx.serialization.json.JsonPrimitive(req.includeCrypt))
             }.toString()
             val pushClient = metadataHttpClient.newBuilder()
-                .readTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
-                .callTimeout(50, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(75, java.util.concurrent.TimeUnit.SECONDS)
+                .callTimeout(80, java.util.concurrent.TimeUnit.SECONDS)
                 .build()
             val raw = executeJson("POST", "/api/sync-mount/push", payload, pushClient)
             json.decodeFromString(raw)

@@ -92,6 +92,8 @@ import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.SyncMountApplyRequest
 import io.rockpan.app.data.model.SyncMountApplyResponseDto
 import io.rockpan.app.data.model.SyncMountCreateSessionRequest
+import io.rockpan.app.data.model.SyncMountExtrasAvailabilityDto
+import io.rockpan.app.data.model.SyncMountExtrasSelection
 import io.rockpan.app.data.model.SyncMountPreviewRequest
 import io.rockpan.app.data.model.SyncMountPreviewResponseDto
 import io.rockpan.app.data.model.SyncMountPushProbeRequest
@@ -138,9 +140,12 @@ fun SyncMountScreen(
     var activeTab by remember { mutableStateOf(SyncMountHubTab.SCAN_OR_PUSH) }
 
     // ---- Tab 1: 扫码同步 / 推 TV ----
+    val fountainCollector = remember { SyncMountFountainCollector() }
     val chunkCollector = remember { SyncMountChunkCollector() }
     var chunkCollected by remember { mutableIntStateOf(0) }
     var chunkTotal by remember { mutableIntStateOf(0) }
+    var fountainReceivedFrames by remember { mutableIntStateOf(0) }
+    var hapticPulseKey by remember { mutableIntStateOf(0) }
 
     var hasCameraPerm by remember {
         mutableStateOf(
@@ -151,6 +156,9 @@ fun SyncMountScreen(
     var step by remember { mutableStateOf(SyncMountStep.SCAN) }
     var busy by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var lastErrorCode by remember { mutableStateOf<String?>(null) }
+    var pausedFailedQrText by remember { mutableStateOf<String?>(null) }
+    var lastAttemptedQrText by remember { mutableStateOf<String?>(null) }
 
     var pendingUri by remember { mutableStateOf<String?>(null) }
     var pendingFrames by remember { mutableStateOf<List<String>?>(null) }
@@ -159,6 +167,7 @@ fun SyncMountScreen(
 
     var previewData by remember { mutableStateOf<SyncMountPreviewResponseDto?>(null) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedExtras by remember { mutableStateOf(SyncMountExtrasSelection()) }
     var conflictPolicy by remember { mutableStateOf("skip") }
     var autoMount by remember { mutableStateOf(true) }
     var applyResult by remember { mutableStateOf<SyncMountApplyResponseDto?>(null) }
@@ -174,11 +183,15 @@ fun SyncMountScreen(
     var tvSelectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var tvPushResult by remember { mutableStateOf<SyncMountPushResponseDto?>(null) }
 
-    // ---- Tab 2: 分享本机网盘（手机 -> 手机/桌面） ----
+    // ---- Tab 2: 分享本机网盘（手机 -> 手机/桌面，默认 LAN 优先，无私网自动回退离线） ----
     var shareDrives by remember { mutableStateOf<List<DriveEntityDto>>(emptyList()) }
     var shareDrivesLoaded by remember { mutableStateOf(false) }
     var shareSelectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var shareMode by remember { mutableStateOf("offline") }
+    var shareMode by remember {
+        mutableStateOf(if (discoverPrivateLanIpv4s().isNotEmpty()) "lan" else "offline")
+    }
+    var shareExtrasSummary by remember { mutableStateOf(SyncMountExtrasAvailabilityDto()) }
+    var shareExtrasSelection by remember { mutableStateOf(SyncMountExtrasSelection()) }
     var shareTtlSec by remember { mutableIntStateOf(180) }
     var shareBusy by remember { mutableStateOf(false) }
     var shareSession by remember { mutableStateOf<SyncMountSessionCreateDto?>(null) }
@@ -188,8 +201,12 @@ fun SyncMountScreen(
     var shareAutoCycle by remember { mutableStateOf(true) }
     var shareCycleSpeed by remember { mutableStateOf(SyncMountCycleSpeed.MEDIUM) }
 
-    fun handleApiFailure(err: Throwable) {
+    fun handleApiFailure(err: Throwable, failedRawQr: String? = null) {
+        if (!failedRawQr.isNullOrBlank()) {
+            pausedFailedQrText = failedRawQr
+        }
         if (err is RockPanApiException) {
+            lastErrorCode = err.errorCode
             if (err.statusCode == 423 || err.errorCode == "vault_locked") {
                 errorMessage = formatSyncMountErrorMessage("vault_locked", err.message)
                 onVaultLocked()
@@ -197,6 +214,7 @@ fun SyncMountScreen(
             }
             errorMessage = formatSyncMountErrorMessage(err.errorCode, err.message)
         } else {
+            lastErrorCode = null
             errorMessage = err.message ?: "操作失败，请重试"
         }
     }
@@ -220,17 +238,33 @@ fun SyncMountScreen(
 
     fun loadLocalDrivesForShare() {
         scope.launch {
-            runCatching { apiClient.listDrives().drives }
-                .onSuccess { list ->
-                    val filtered = list.filter { !it.isTempShare && !it.isUnionPool }
-                    shareDrives = filtered
-                    if (!shareDrivesLoaded) {
-                        // Crypt 网盘默认不勾选，允许用户手动勾选。
-                        shareSelectedIds = filtered.filter { !it.crypt.enabled }.map { it.id }.toSet()
-                        shareDrivesLoaded = true
-                    }
+            runCatching {
+                val drives = apiClient.listDrives().drives
+                val lanInfo = runCatching { apiClient.getSyncMountLanIps() }.getOrNull()
+                drives to lanInfo
+            }.onSuccess { (list, lanInfo) ->
+                val filtered = list.filter { !it.isTempShare && !it.isUnionPool }
+                shareDrives = filtered
+                if (lanInfo != null) {
+                    shareExtrasSummary = lanInfo.extrasSummary
                 }
-                .onFailure { handleApiFailure(it) }
+                if (!shareDrivesLoaded) {
+                    // Crypt 网盘默认不勾选，允许用户手动勾选。
+                    val nonCryptIds = filtered.filter { !it.crypt.enabled }.map { it.id }.toSet()
+                    shareSelectedIds = nonCryptIds
+                    val summary = lanInfo?.extrasSummary ?: SyncMountExtrasAvailabilityDto()
+                    val selectedDriverSet = filtered.filter { it.id in nonCryptIds }.map { it.driver.lowercase() }.toSet()
+                    val autoOAuth = summary.oauthAppDrivers.any { it.lowercase() in selectedDriverSet }
+                    shareExtrasSelection = SyncMountExtrasSelection(
+                        globalProxy = summary.globalProxyActive,
+                        oauthApps = autoOAuth,
+                        unionPools = false,
+                        favorites = false,
+                        mediaPrefs = false
+                    )
+                    shareDrivesLoaded = true
+                }
+            }.onFailure { handleApiFailure(it) }
         }
     }
 
@@ -238,6 +272,9 @@ fun SyncMountScreen(
         if (busy) return
         busy = true
         errorMessage = null
+        lastErrorCode = null
+        val rawAttempt = qrUri ?: endpoint
+        lastAttemptedQrText = rawAttempt
         scope.launch {
             runCatching {
                 val probe = apiClient.probeSyncMountPushTarget(
@@ -246,6 +283,7 @@ fun SyncMountScreen(
                 val drives = apiClient.listDrives().drives.filter { !it.isTempShare && !it.isUnionPool }
                 probe to drives
             }.onSuccess { (probe, drives) ->
+                pausedFailedQrText = null
                 tvProbe = probe
                 tvTargetUri = qrUri
                 tvTargetEndpoint = endpoint ?: probe.endpoint
@@ -255,7 +293,7 @@ fun SyncMountScreen(
                 tvPushResult = null
                 step = SyncMountStep.TV_PUSH
             }.onFailure { err ->
-                handleApiFailure(err)
+                handleApiFailure(err, failedRawQr = rawAttempt)
             }
             busy = false
         }
@@ -265,6 +303,11 @@ fun SyncMountScreen(
         if (busy) return
         busy = true
         errorMessage = null
+        lastErrorCode = null
+        val rawAttempt = uri ?: frames?.firstOrNull()
+        if (!uri.isNullOrBlank()) {
+            lastAttemptedQrText = uri
+        }
         scope.launch {
             runCatching {
                 apiClient.previewSyncMount(
@@ -275,6 +318,7 @@ fun SyncMountScreen(
                     )
                 )
             }.onSuccess { res ->
+                pausedFailedQrText = null
                 pendingUri = uri
                 pendingFrames = frames
                 previewData = res
@@ -282,57 +326,103 @@ fun SyncMountScreen(
                     step = SyncMountStep.PIN
                 } else {
                     selectedIds = res.drives.map { it.accountId }.toSet()
+                    val ex = res.extras
+                    selectedExtras = SyncMountExtrasSelection(
+                        globalProxy = ex?.hasGlobalProxy == true,
+                        oauthApps = !ex?.oauthAppDrivers.isNullOrEmpty(),
+                        unionPools = (ex?.unionPoolCount ?: 0) > 0,
+                        favorites = (ex?.favoriteCount ?: 0) > 0,
+                        mediaPrefs = ex?.hasMediaPrefs == true
+                    )
                     step = SyncMountStep.PREVIEW
                 }
             }.onFailure { err ->
-                handleApiFailure(err)
+                handleApiFailure(err, failedRawQr = rawAttempt)
             }
             busy = false
         }
     }
 
     fun handleScannedText(raw: String) {
-        val trimmed = raw.trim()
+        val lineTrimmed = raw.trim('\r', '\n')
+        val trimmed = lineTrimmed.trim()
         if (trimmed.isEmpty() || busy || step != SyncMountStep.SCAN) return
+        // 扫描到不同的二维码时自动解除前一次失败码的暂停态。
+        if (pausedFailedQrText != null && lineTrimmed != pausedFailedQrText && trimmed != pausedFailedQrText) {
+            pausedFailedQrText = null
+            errorMessage = null
+            lastErrorCode = null
+        }
         if (isPrivateLanEndpointFormat(trimmed)) {
             startTvPushProbe(qrUri = null, endpoint = trimmed)
             return
         }
-        when (val parsed = parseSyncMountFrame(trimmed)) {
+        when (val parsed = parseSyncMountFrame(lineTrimmed)) {
             is ParsedSyncFrame.PushTarget -> {
+                fountainCollector.reset()
                 chunkCollector.reset()
                 chunkCollected = 0
                 chunkTotal = 0
+                fountainReceivedFrames = 0
                 startTvPushProbe(qrUri = parsed.uri, endpoint = null)
             }
             is ParsedSyncFrame.SingleUri -> {
+                fountainCollector.reset()
                 chunkCollector.reset()
                 chunkCollected = 0
                 chunkTotal = 0
+                fountainReceivedFrames = 0
                 submitPreview(uri = parsed.uri, frames = null, pin = null)
             }
+            is ParsedSyncFrame.Fountain -> {
+                chunkCollector.reset()
+                val outcome = fountainCollector.addFrame(parsed)
+                chunkCollected = outcome.solvedBlocks
+                chunkTotal = outcome.totalBlocks
+                fountainReceivedFrames = outcome.receivedFrames
+                if (outcome.acceptedNewFrame) {
+                    hapticPulseKey += 1
+                }
+                if (outcome.completedFrames != null) {
+                    submitPreview(uri = null, frames = outcome.completedFrames, pin = null)
+                }
+            }
             is ParsedSyncFrame.Chunk -> {
-                val complete = chunkCollector.addChunk(parsed)
+                fountainCollector.reset()
+                fountainReceivedFrames = 0
+                val (isNew, complete) = chunkCollector.addChunkWithStatus(parsed)
                 chunkCollected = chunkCollector.collectedCount
                 chunkTotal = chunkCollector.expectedTotal
+                if (isNew) {
+                    hapticPulseKey += 1
+                }
                 if (complete != null) {
                     submitPreview(uri = null, frames = complete, pin = null)
                 }
             }
             ParsedSyncFrame.Unrecognized -> {
+                pausedFailedQrText = lineTrimmed
+                lastAttemptedQrText = lineTrimmed
+                lastErrorCode = "invalid_qr_format"
                 errorMessage = formatSyncMountErrorMessage("invalid_qr_format", null)
             }
         }
     }
 
     fun resetToScan() {
+        fountainCollector.reset()
         chunkCollector.reset()
         chunkCollected = 0
         chunkTotal = 0
+        fountainReceivedFrames = 0
+        pausedFailedQrText = null
+        lastAttemptedQrText = null
+        lastErrorCode = null
         pendingUri = null
         pendingFrames = null
         pinInput = ""
         previewData = null
+        selectedExtras = SyncMountExtrasSelection()
         applyResult = null
         tvProbe = null
         tvTargetUri = null
@@ -560,17 +650,57 @@ fun SyncMountScreen(
                     color = MaterialTheme.colorScheme.errorContainer,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer)
-                        Text(
-                            text = errorMessage.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer)
+                            Text(
+                                text = errorMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                        if (step == SyncMountStep.SCAN && activeTab == SyncMountHubTab.SCAN_OR_PUSH) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (!lastAttemptedQrText.isNullOrBlank()) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val retryTarget = lastAttemptedQrText
+                                            pausedFailedQrText = null
+                                            errorMessage = null
+                                            lastErrorCode = null
+                                            if (!retryTarget.isNullOrBlank()) {
+                                                handleScannedText(retryTarget)
+                                            }
+                                        },
+                                        enabled = !busy
+                                    ) {
+                                        Text("重试")
+                                    }
+                                }
+                                if (lastErrorCode == "lan_unreachable") {
+                                    Button(
+                                        onClick = {
+                                            pausedFailedQrText = null
+                                            errorMessage = null
+                                            lastErrorCode = null
+                                            onFeedback("请在电脑端点击「切换离线二维码」，然后直接对准新二维码扫描")
+                                        },
+                                        enabled = !busy
+                                    ) {
+                                        Text("切回离线码扫码")
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -586,11 +716,19 @@ fun SyncMountScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             if (hasCameraPerm) {
-                                val progressTxt = if (chunkTotal > 1) {
-                                    "已收集 $chunkCollected / $chunkTotal 片，请保持对准屏幕"
-                                } else null
+                                val progressTxt = when {
+                                    chunkTotal > 1 && fountainReceivedFrames > 0 ->
+                                        "喷泉码已解出 $chunkCollected / $chunkTotal 块（已捕获 $fountainReceivedFrames 帧）"
+                                    chunkTotal > 1 ->
+                                        "已收集 $chunkCollected / $chunkTotal 片，请保持对准屏幕"
+                                    else -> null
+                                }
                                 QrCameraScannerView(
                                     chunkProgressText = progressTxt,
+                                    solvedBlocks = chunkCollected,
+                                    totalBlocks = chunkTotal,
+                                    pausedFailedQrText = pausedFailedQrText,
+                                    hapticPulseKey = hapticPulseKey,
                                     onQrDetected = { handleScannedText(it) },
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -782,6 +920,88 @@ fun SyncMountScreen(
                         }
                     }
 
+                    val previewExtras = p?.extras
+                    if (previewExtras != null && previewExtras.hasAny()) {
+                        item {
+                            Card(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text("同时同步的附加配置（可按需勾选）", style = MaterialTheme.typography.labelLarge)
+                                    if (previewExtras.hasGlobalProxy) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(
+                                                checked = selectedExtras.globalProxy,
+                                                onCheckedChange = { selectedExtras = selectedExtras.copy(globalProxy = it) }
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("全局代理配置", style = MaterialTheme.typography.bodyMedium)
+                                                Text(
+                                                    text = previewExtras.globalProxyLabel.ifBlank { "代理路由与认证配置（自动入 Vault）" },
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (previewExtras.oauthAppDrivers.isNotEmpty()) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(
+                                                checked = selectedExtras.oauthApps,
+                                                onCheckedChange = { selectedExtras = selectedExtras.copy(oauthApps = it) }
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("自建 OAuth 开放平台凭据", style = MaterialTheme.typography.bodyMedium)
+                                                Text(
+                                                    text = previewExtras.oauthAppDrivers.joinToString("、"),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (previewExtras.unionPoolCount > 0) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(
+                                                checked = selectedExtras.unionPools,
+                                                onCheckedChange = { selectedExtras = selectedExtras.copy(unionPools = it) }
+                                            )
+                                            Text(
+                                                text = "多盘合并池配置（共 ${previewExtras.unionPoolCount} 个）",
+                                                style = MaterialTheme.typography.bodyMedium
+                                            )
+                                        }
+                                    }
+                                    if (previewExtras.favoriteCount > 0) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(
+                                                checked = selectedExtras.favorites,
+                                                onCheckedChange = { selectedExtras = selectedExtras.copy(favorites = it) }
+                                            )
+                                            Text(
+                                                text = "收藏 / 常看目录（共 ${previewExtras.favoriteCount} 条）",
+                                                style = MaterialTheme.typography.bodyMedium
+                                            )
+                                        }
+                                    }
+                                    if (previewExtras.hasMediaPrefs) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(
+                                                checked = selectedExtras.mediaPrefs,
+                                                onCheckedChange = { selectedExtras = selectedExtras.copy(mediaPrefs = it) }
+                                            )
+                                            Text(
+                                                text = "媒体播放偏好（倍速、字幕语言与连播）",
+                                                style = MaterialTheme.typography.bodyMedium
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     item {
                         Text("冲突处理策略", style = MaterialTheme.typography.labelLarge)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -815,7 +1035,8 @@ fun SyncMountScreen(
                                                 stagingId = staging,
                                                 selectedAccountIds = selectedIds.toList(),
                                                 conflictPolicy = conflictPolicy,
-                                                autoMount = autoMount
+                                                autoMount = autoMount,
+                                                selectedExtras = if (p.extras?.hasAny() == true) selectedExtras else null
                                             )
                                         )
                                     }.onSuccess { res ->
@@ -842,7 +1063,7 @@ fun SyncMountScreen(
                                 CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                                 Spacer(Modifier.width(8.dp))
                             }
-                            Text("确认同步并自动挂载（${selectedIds.size}）")
+                            Text("立即同步并挂载（${selectedIds.size}）")
                         }
                     }
                 }
@@ -880,6 +1101,13 @@ fun SyncMountScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (!res?.extrasApplied.isNullOrEmpty()) {
+                                    Text(
+                                        text = "已同步附加配置：${formatSyncExtraLabels(res?.extrasApplied.orEmpty())}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                             }
                         }
                     }
@@ -1085,14 +1313,14 @@ fun SyncMountScreen(
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
-                            selected = shareMode == "offline",
-                            onClick = { shareMode = "offline" },
-                            label = { Text("离线直传（推荐）") }
-                        )
-                        FilterChip(
                             selected = shareMode == "lan",
                             onClick = { shareMode = "lan" },
-                            label = { Text("局域网备选") }
+                            label = { Text("局域网单码（推荐）") }
+                        )
+                        FilterChip(
+                            selected = shareMode == "offline",
+                            onClick = { shareMode = "offline" },
+                            label = { Text("离线直传") }
                         )
                     }
                 }
@@ -1138,6 +1366,68 @@ fun SyncMountScreen(
                         }
                     }
                 }
+                val hasShareExtras = shareExtrasSummary.hasGlobalProxy ||
+                    shareExtrasSummary.oauthAppDrivers.isNotEmpty() ||
+                    shareExtrasSummary.unionPoolCount > 0 ||
+                    shareExtrasSummary.favoriteCount > 0 ||
+                    shareExtrasSummary.hasMediaPrefs
+                if (hasShareExtras) {
+                    item {
+                        Card(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text("同步附加配置（可选）", style = MaterialTheme.typography.labelLarge)
+                                if (shareExtrasSummary.hasGlobalProxy) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(
+                                            checked = shareExtrasSelection.globalProxy,
+                                            onCheckedChange = { shareExtrasSelection = shareExtrasSelection.copy(globalProxy = it) }
+                                        )
+                                        Text("全局代理配置", style = MaterialTheme.typography.bodyMedium)
+                                    }
+                                }
+                                if (shareExtrasSummary.oauthAppDrivers.isNotEmpty()) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(
+                                            checked = shareExtrasSelection.oauthApps,
+                                            onCheckedChange = { shareExtrasSelection = shareExtrasSelection.copy(oauthApps = it) }
+                                        )
+                                        Text("自建 OAuth 凭据（${shareExtrasSummary.oauthAppDrivers.joinToString("、")}）", style = MaterialTheme.typography.bodyMedium)
+                                    }
+                                }
+                                if (shareExtrasSummary.unionPoolCount > 0) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(
+                                            checked = shareExtrasSelection.unionPools,
+                                            onCheckedChange = { shareExtrasSelection = shareExtrasSelection.copy(unionPools = it) }
+                                        )
+                                        Text("多盘合并池（${shareExtrasSummary.unionPoolCount}）", style = MaterialTheme.typography.bodyMedium)
+                                    }
+                                }
+                                if (shareExtrasSummary.favoriteCount > 0) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(
+                                            checked = shareExtrasSelection.favorites,
+                                            onCheckedChange = { shareExtrasSelection = shareExtrasSelection.copy(favorites = it) }
+                                        )
+                                        Text("收藏夹目录（${shareExtrasSummary.favoriteCount}）", style = MaterialTheme.typography.bodyMedium)
+                                    }
+                                }
+                                if (shareExtrasSummary.hasMediaPrefs) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(
+                                            checked = shareExtrasSelection.mediaPrefs,
+                                            onCheckedChange = { shareExtrasSelection = shareExtrasSelection.copy(mediaPrefs = it) }
+                                        )
+                                        Text("媒体播放偏好", style = MaterialTheme.typography.bodyMedium)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 item {
                     Button(
                         onClick = {
@@ -1154,15 +1444,20 @@ fun SyncMountScreen(
                                             mode = shareMode,
                                             ttlSeconds = shareTtlSec,
                                             includeCrypt = includeCrypt,
-                                            bindIps = bindIps
+                                            bindIps = bindIps,
+                                            extras = shareExtrasSelection
                                         )
                                     )
                                 }.onSuccess { res ->
                                     shareSession = res
+                                    shareMode = res.mode
                                     shareLanSnapshot = null
                                     shareFrameIdx = 0
                                     shareAutoCycle = true
                                     shareNowUnix = System.currentTimeMillis() / 1000L
+                                    if (res.fallbackReason.isNotBlank()) {
+                                        onFeedback(res.fallbackReason)
+                                    }
                                 }.onFailure { err ->
                                     handleApiFailure(err)
                                 }

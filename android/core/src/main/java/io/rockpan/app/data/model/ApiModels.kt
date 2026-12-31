@@ -2023,6 +2023,57 @@ data class SyncMountDrivePreviewDto(
 )
 
 @Serializable
+data class SyncMountExtrasSelection(
+    @SerialName("global_proxy") val globalProxy: Boolean = false,
+    @SerialName("oauth_apps") val oauthApps: Boolean = false,
+    @SerialName("union_pools") val unionPools: Boolean = false,
+    val favorites: Boolean = false,
+    @SerialName("media_prefs") val mediaPrefs: Boolean = false
+)
+
+@Serializable
+data class SyncMountExtrasAvailabilityDto(
+    @SerialName("has_global_proxy") val hasGlobalProxy: Boolean = false,
+    @SerialName("global_proxy_active") val globalProxyActive: Boolean = false,
+    @SerialName("global_proxy_label") val globalProxyLabel: String = "",
+    @SerialName("oauth_app_drivers") val oauthAppDrivers: List<String> = emptyList(),
+    @SerialName("union_pool_count") val unionPoolCount: Int = 0,
+    @SerialName("favorite_count") val favoriteCount: Int = 0,
+    @SerialName("has_media_prefs") val hasMediaPrefs: Boolean = false
+)
+
+@Serializable
+data class SyncMountExtrasPreviewDto(
+    @SerialName("has_global_proxy") val hasGlobalProxy: Boolean = false,
+    @SerialName("global_proxy_label") val globalProxyLabel: String = "",
+    @SerialName("oauth_app_drivers") val oauthAppDrivers: List<String> = emptyList(),
+    @SerialName("union_pool_count") val unionPoolCount: Int = 0,
+    @SerialName("favorite_count") val favoriteCount: Int = 0,
+    @SerialName("has_media_prefs") val hasMediaPrefs: Boolean = false
+) {
+    fun hasAny(): Boolean =
+        hasGlobalProxy || oauthAppDrivers.isNotEmpty() || unionPoolCount > 0 || favoriteCount > 0 || hasMediaPrefs
+}
+
+@Serializable
+data class SyncMountLanInterfaceDto(
+    val ip: String = "",
+    val name: String = "",
+    val kind: String = "lan",
+    val label: String = "",
+    val preferred: Boolean = false
+)
+
+@Serializable
+data class SyncMountLanIpsResponseDto(
+    val interfaces: List<SyncMountLanInterfaceDto> = emptyList(),
+    @SerialName("recommended_ips") val recommendedIps: List<String> = emptyList(),
+    @SerialName("has_physical_lan") val hasPhysicalLan: Boolean = false,
+    @SerialName("firewall_hint") val firewallHint: String = "",
+    @SerialName("extras_summary") val extrasSummary: SyncMountExtrasAvailabilityDto = SyncMountExtrasAvailabilityDto()
+)
+
+@Serializable
 data class SyncMountPreviewResponseDto(
     @SerialName("needs_pin") val needsPin: Boolean = false,
     @SerialName("staging_id") val stagingId: String = "",
@@ -2031,7 +2082,8 @@ data class SyncMountPreviewResponseDto(
     @SerialName("source_device") val sourceDevice: String = "",
     @SerialName("expires_at") val expiresAt: Long = 0L,
     @SerialName("drive_count") val driveCount: Int = 0,
-    val drives: List<SyncMountDrivePreviewDto> = emptyList()
+    val drives: List<SyncMountDrivePreviewDto> = emptyList(),
+    val extras: SyncMountExtrasPreviewDto? = null
 )
 
 @Serializable
@@ -2039,7 +2091,8 @@ data class SyncMountApplyRequest(
     @SerialName("staging_id") val stagingId: String,
     @SerialName("selected_account_ids") val selectedAccountIds: List<String> = emptyList(),
     @SerialName("conflict_policy") val conflictPolicy: String = "skip",
-    @SerialName("auto_mount") val autoMount: Boolean = true
+    @SerialName("auto_mount") val autoMount: Boolean = true,
+    @SerialName("selected_extras") val selectedExtras: SyncMountExtrasSelection? = null
 )
 
 @Serializable
@@ -2059,7 +2112,8 @@ data class SyncMountApplyResponseDto(
     @SerialName("mounted_count") val mountedCount: Int = 0,
     @SerialName("skipped_count") val skippedCount: Int = 0,
     @SerialName("failed_mount_count") val failedMountCount: Int = 0,
-    val results: List<SyncMountApplyDriveResultDto> = emptyList()
+    val results: List<SyncMountApplyDriveResultDto> = emptyList(),
+    @SerialName("extras_applied") val extrasApplied: List<String> = emptyList()
 )
 
 @Serializable
@@ -2070,10 +2124,11 @@ data class SyncMountDecodeImageResponseDto(
 @Serializable
 data class SyncMountCreateSessionRequest(
     @SerialName("drive_ids") val driveIds: List<String>,
-    val mode: String = "offline",
+    val mode: String = "lan",
     @SerialName("ttl_seconds") val ttlSeconds: Int = 180,
     @SerialName("include_crypt") val includeCrypt: Boolean = false,
-    @SerialName("bind_ips") val bindIps: List<String> = emptyList()
+    @SerialName("bind_ips") val bindIps: List<String> = emptyList(),
+    val extras: SyncMountExtrasSelection? = null
 )
 
 @Serializable
@@ -2087,17 +2142,22 @@ data class SyncMountQRFrameDto(
 @Serializable
 data class SyncMountSessionCreateDto(
     @SerialName("session_id") val sessionId: String = "",
-    val mode: String = "offline",
+    val mode: String = "lan",
     val status: String = "pending",
     val pin: String = "",
     @SerialName("expires_at") val expiresAt: Long = 0L,
     @SerialName("drive_count") val driveCount: Int = 0,
     @SerialName("frame_count") val frameCount: Int = 1,
+    @SerialName("source_blocks") val sourceBlocks: Int = 0,
+    @SerialName("redundant_frames") val redundantFrames: Int = 0,
     val frames: List<SyncMountQRFrameDto> = emptyList(),
     @SerialName("qr_uri") val qrUri: String = "",
     @SerialName("qr_data_url") val qrDataUrl: String = "",
     val endpoints: List<String> = emptyList(),
-    @SerialName("size_bytes") val sizeBytes: Int = 0
+    @SerialName("size_bytes") val sizeBytes: Int = 0,
+    @SerialName("fallback_from") val fallbackFrom: String = "",
+    @SerialName("fallback_reason") val fallbackReason: String = "",
+    @SerialName("extras_included") val extrasIncluded: List<String> = emptyList()
 )
 
 @Serializable

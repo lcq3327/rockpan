@@ -906,6 +906,11 @@ private fun RockPanReadyShell(
                     showHint(msg)
                 },
                 onVaultLocked = handleVaultLocked,
+                onOpenSyncMount = {
+                    showAddDriveWizard = false
+                    activeTab = AppTab.PROFILE
+                    profileViewModel.openSubPage(ProfileSubPage.SYNC_MOUNT)
+                },
                 onBackupImported = { summary ->
                     showAddDriveWizard = false
                     homeViewModel.loadDashboard(isRefresh = true)

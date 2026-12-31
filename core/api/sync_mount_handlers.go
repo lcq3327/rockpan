@@ -12,14 +12,16 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/gw"
 	"github.com/lcq3327/rockpan/core/share"
@@ -31,12 +33,17 @@ import (
 )
 
 const (
-	prefSyncMountConsumed   = "sync_mount.consumed.v1"
-	syncMountStagingTTL     = 90 * time.Second
-	syncMountMaxStaging     = 8
-	syncMountMaxBodyBytes   = 512 * 1024
-	syncMountPingTimeout    = 2 * time.Second
-	syncMountOverallTimeout = 5 * time.Second
+	prefSyncMountConsumed        = "sync_mount.consumed.v1"
+	syncMountStagingTTL          = 180 * time.Second
+	syncMountMaxStaging          = 8
+	syncMountMaxBodyBytes        = 512 * 1024
+	syncMountPingTimeout         = 2 * time.Second
+	syncMountOverallTimeout      = 5 * time.Second
+	syncMountApplyMaxConcurrency = 4
+	syncMountApplyDriveTimeout   = 15 * time.Second
+	syncMountApplyOverallTimeout = 65 * time.Second
+	syncMountQRModuleScale       = -6
+	syncMountFirewallHint        = "若手机无法连接局域网，请确认手机与电脑处于同一 Wi-Fi，并在 Windows 防火墙放行 RockPan 专用网络入站访问，或点击一键切换「离线二维码」。"
 )
 
 var syncMountTestKDF *syncmount.KDFParams
@@ -68,28 +75,75 @@ func (e *syncMountStagingEntry) wipe() {
 	if e == nil {
 		return
 	}
-	for i := range e.bundle.Drives {
-		e.bundle.Drives[i].CredentialPlainB64 = ""
-		if e.bundle.Drives[i].Crypt != nil {
-			e.bundle.Drives[i].Crypt.PassphrasePlainB64 = ""
-		}
-	}
-	e.bundle.Drives = nil
+	e.bundle.Wipe()
 	vault.WipeBytes(e.lanKAuth)
 	e.lanKAuth = nil
 }
 
+type lanClientNonceEntry struct {
+	nonce     string
+	expiresAt int64
+}
+
 type syncMountStagingStore struct {
-	mu       sync.Mutex
-	entries  map[string]*syncMountStagingEntry
-	pinFails map[string]int
+	mu           sync.Mutex
+	entries      map[string]*syncMountStagingEntry
+	pinFails     map[string]int
+	clientNonces map[string]lanClientNonceEntry
 }
 
 func newSyncMountStagingStore() *syncMountStagingStore {
 	return &syncMountStagingStore{
-		entries:  make(map[string]*syncMountStagingEntry),
-		pinFails: make(map[string]int),
+		entries:      make(map[string]*syncMountStagingEntry),
+		pinFails:     make(map[string]int),
+		clientNonces: make(map[string]lanClientNonceEntry),
 	}
+}
+
+func (st *syncMountStagingStore) getOrCreateClientNonce(ticketID string, expUnix int64) string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	now := time.Now().Unix()
+	for k, v := range st.clientNonces {
+		if v.expiresAt+syncmount.ClockSkewToleranceSec < now {
+			delete(st.clientNonces, k)
+		}
+	}
+	if existing, ok := st.clientNonces[ticketID]; ok && existing.nonce != "" {
+		return existing.nonce
+	}
+	nonce, _ := syncmount.GenerateRandomID()
+	st.clientNonces[ticketID] = lanClientNonceEntry{
+		nonce:     nonce,
+		expiresAt: expUnix,
+	}
+	return nonce
+}
+
+func (st *syncMountStagingStore) clearClientNonce(ticketID string) {
+	st.mu.Lock()
+	delete(st.clientNonces, ticketID)
+	st.mu.Unlock()
+}
+
+// findActiveByTicketID 复用同一票据未过期的暂存预览条目并刷新活跃时间，避免重复向桌面端拉取触发 410。
+func (st *syncMountStagingStore) findActiveByTicketID(ticketID string) (*syncMountStagingEntry, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	now := time.Now()
+	nowUnix := now.Unix()
+	for k, v := range st.entries {
+		if now.Sub(v.createdAt) > syncMountStagingTTL || nowUnix > v.expiresAt+syncmount.ClockSkewToleranceSec {
+			v.wipe()
+			delete(st.entries, k)
+			continue
+		}
+		if v.ticketID == ticketID {
+			v.createdAt = now
+			return v, true
+		}
+	}
+	return nil, false
 }
 
 func (st *syncMountStagingStore) put(e *syncMountStagingEntry) {
@@ -161,6 +215,9 @@ func (st *syncMountStagingStore) closeAll() {
 		v.wipe()
 		delete(st.entries, k)
 	}
+	for k := range st.clientNonces {
+		delete(st.clientNonces, k)
+	}
 }
 
 func (s *Server) ensureSyncMountInfra() {
@@ -187,6 +244,52 @@ func (s *Server) closeSyncMountInfra() {
 	}
 }
 
+// SyncMountExtrasSelection 描述发送端勾选或接收端确认导入的可选配置扩展项。
+type SyncMountExtrasSelection struct {
+	GlobalProxy bool `json:"global_proxy"`
+	OAuthApps   bool `json:"oauth_apps"`
+	UnionPools  bool `json:"union_pools"`
+	Favorites   bool `json:"favorites"`
+	MediaPrefs  bool `json:"media_prefs"`
+}
+
+func (s *SyncMountExtrasSelection) anySelected() bool {
+	if s == nil {
+		return false
+	}
+	return s.GlobalProxy || s.OAuthApps || s.UnionPools || s.Favorites || s.MediaPrefs
+}
+
+// SyncMountExtrasAvailabilityDTO 描述发送端当前可用于勾选同步的配置扩展摘要（零敏感明文）。
+type SyncMountExtrasAvailabilityDTO struct {
+	HasGlobalProxy    bool     `json:"has_global_proxy"`
+	GlobalProxyActive bool     `json:"global_proxy_active"`
+	GlobalProxyLabel  string   `json:"global_proxy_label,omitempty"`
+	OAuthAppDrivers   []string `json:"oauth_app_drivers"`
+	UnionPoolCount    int      `json:"union_pool_count"`
+	FavoriteCount     int      `json:"favorite_count"`
+	HasMediaPrefs     bool     `json:"has_media_prefs"`
+}
+
+// SyncMountExtrasPreviewDTO 描述接收端预览页展示的脱敏扩展配置清单（零敏感明文）。
+type SyncMountExtrasPreviewDTO struct {
+	HasGlobalProxy   bool     `json:"has_global_proxy,omitempty"`
+	GlobalProxyLabel string   `json:"global_proxy_label,omitempty"`
+	OAuthAppDrivers  []string `json:"oauth_app_drivers,omitempty"`
+	UnionPoolCount   int      `json:"union_pool_count,omitempty"`
+	FavoriteCount    int      `json:"favorite_count,omitempty"`
+	HasMediaPrefs    bool     `json:"has_media_prefs,omitempty"`
+}
+
+// SyncMountLANIPsResponseDTO 为 GET /api/sync-mount/lan-ips 响应结构，返回排序网卡与可用配置扩展摘要。
+type SyncMountLANIPsResponseDTO struct {
+	Interfaces     []LANInterfaceInfoDTO          `json:"interfaces"`
+	RecommendedIPs []string                       `json:"recommended_ips"`
+	HasPhysicalLAN bool                           `json:"has_physical_lan"`
+	FirewallHint   string                         `json:"firewall_hint"`
+	ExtrasSummary  SyncMountExtrasAvailabilityDTO `json:"extras_summary"`
+}
+
 // SyncMountQRFrameDTO 描述单码或动态分片二维码帧。
 type SyncMountQRFrameDTO struct {
 	Index     int    `json:"index"`
@@ -197,18 +300,23 @@ type SyncMountQRFrameDTO struct {
 
 // SyncMountSessionCreateDTO 为桌面端生成同步二维码后的响应模型。
 type SyncMountSessionCreateDTO struct {
-	SessionID  string                `json:"session_id"`
-	Mode       string                `json:"mode"`
-	Status     string                `json:"status"`
-	PIN        string                `json:"pin,omitempty"`
-	ExpiresAt  int64                 `json:"expires_at"`
-	DriveCount int                   `json:"drive_count"`
-	FrameCount int                   `json:"frame_count"`
-	Frames     []SyncMountQRFrameDTO `json:"frames"`
-	QRURI      string                `json:"qr_uri,omitempty"`
-	QRDataURL  string                `json:"qr_data_url,omitempty"`
-	Endpoints  []string              `json:"endpoints,omitempty"`
-	SizeBytes  int                   `json:"size_bytes"`
+	SessionID       string                `json:"session_id"`
+	Mode            string                `json:"mode"`
+	Status          string                `json:"status"`
+	PIN             string                `json:"pin,omitempty"`
+	ExpiresAt       int64                 `json:"expires_at"`
+	DriveCount      int                   `json:"drive_count"`
+	FrameCount      int                   `json:"frame_count"`
+	SourceBlocks    int                   `json:"source_blocks,omitempty"`
+	RedundantFrames int                   `json:"redundant_frames,omitempty"`
+	Frames          []SyncMountQRFrameDTO `json:"frames"`
+	QRURI           string                `json:"qr_uri,omitempty"`
+	QRDataURL       string                `json:"qr_data_url,omitempty"`
+	Endpoints       []string              `json:"endpoints,omitempty"`
+	SizeBytes       int                   `json:"size_bytes"`
+	FallbackFrom    string                `json:"fallback_from,omitempty"`
+	FallbackReason  string                `json:"fallback_reason,omitempty"`
+	ExtrasIncluded  []string              `json:"extras_included,omitempty"`
 }
 
 // SyncMountDrivePreviewDTO 为移动端扫码预览页展示的脱敏网盘信息（零凭证）。
@@ -236,6 +344,7 @@ type SyncMountPreviewResponseDTO struct {
 	ExpiresAt    int64                      `json:"expires_at"`
 	DriveCount   int                        `json:"drive_count"`
 	Drives       []SyncMountDrivePreviewDTO `json:"drives"`
+	Extras       *SyncMountExtrasPreviewDTO `json:"extras,omitempty"`
 }
 
 // SyncMountApplyDriveResultDTO 描述单盘导入与自动挂载执行结果。
@@ -248,7 +357,149 @@ type SyncMountApplyDriveResultDTO struct {
 	Message    string `json:"message,omitempty"`
 }
 
-func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, includeCrypt bool, sid string) (syncmount.SyncMountBundle, error) {
+func (s *Server) buildSyncMountExtrasAvailability(ctx context.Context) SyncMountExtrasAvailabilityDTO {
+	out := SyncMountExtrasAvailabilityDTO{
+		OAuthAppDrivers: []string{},
+	}
+	if s.cfg.Store == nil {
+		return out
+	}
+
+	if env, err := s.loadProxyEnvelope(ctx); err == nil {
+		if strings.TrimSpace(env.Host) != "" && env.Port > 0 {
+			out.HasGlobalProxy = true
+			out.GlobalProxyActive = env.Enabled
+			hasPass := env.AuthPassCipherB64 != "" && env.AuthPassNonceB64 != ""
+			out.GlobalProxyLabel = driver.BuildRedactedProxyURL(env.Type, env.Host, env.Port, env.Username, hasPass)
+		}
+	}
+
+	for _, drv := range supportedOAuthAppDrivers {
+		if _, ok := s.loadOAuthAppEnvelope(ctx, drv); ok {
+			out.OAuthAppDrivers = append(out.OAuthAppDrivers, drv)
+		}
+	}
+
+	if pools, err := s.cfg.Store.ListUnionPools(ctx); err == nil {
+		out.UnionPoolCount = len(pools)
+	}
+	if favs, err := s.loadQuickAccessList(ctx, PrefQuickAccessFavorites); err == nil {
+		out.FavoriteCount = len(favs)
+	}
+	if rawMP, err := s.cfg.Store.GetPref(ctx, store.PrefMediaPrefs); err == nil && strings.TrimSpace(rawMP) != "" {
+		out.HasMediaPrefs = true
+	}
+	return out
+}
+
+func buildSyncMountExtrasPreview(ext *syncmount.SyncExtrasBundle) *SyncMountExtrasPreviewDTO {
+	if ext == nil {
+		return nil
+	}
+	dto := &SyncMountExtrasPreviewDTO{}
+	hasAny := false
+	if ext.GlobalProxy != nil && strings.TrimSpace(ext.GlobalProxy.Host) != "" && ext.GlobalProxy.Port > 0 {
+		dto.HasGlobalProxy = true
+		dto.GlobalProxyLabel = driver.BuildRedactedProxyURL(
+			ext.GlobalProxy.Type,
+			ext.GlobalProxy.Host,
+			ext.GlobalProxy.Port,
+			ext.GlobalProxy.Username,
+			strings.TrimSpace(ext.GlobalProxy.AuthPassPlain) != "",
+		)
+		hasAny = true
+	}
+	if len(ext.OAuthApps) > 0 {
+		drivers := make([]string, 0, len(ext.OAuthApps))
+		seen := make(map[string]bool, len(ext.OAuthApps))
+		for _, item := range ext.OAuthApps {
+			drv := strings.TrimSpace(item.Driver)
+			if drv != "" && !seen[drv] {
+				seen[drv] = true
+				drivers = append(drivers, drv)
+			}
+		}
+		if len(drivers) > 0 {
+			dto.OAuthAppDrivers = drivers
+			hasAny = true
+		}
+	}
+	if len(ext.UnionPools) > 0 {
+		var pools []store.UnionPool
+		if json.Unmarshal(ext.UnionPools, &pools) == nil && len(pools) > 0 {
+			dto.UnionPoolCount = len(pools)
+			hasAny = true
+		}
+	}
+	if len(ext.Favorites) > 0 {
+		var favs []QuickAccessItem
+		if json.Unmarshal(ext.Favorites, &favs) == nil && len(favs) > 0 {
+			dto.FavoriteCount = len(favs)
+			hasAny = true
+		}
+	}
+	if len(ext.MediaPrefs) > 0 && strings.TrimSpace(string(ext.MediaPrefs)) != "" && strings.TrimSpace(string(ext.MediaPrefs)) != "null" {
+		dto.HasMediaPrefs = true
+		hasAny = true
+	}
+	if !hasAny {
+		return nil
+	}
+	return dto
+}
+
+func listIncludedExtraKeys(ext *syncmount.SyncExtrasBundle) []string {
+	prev := buildSyncMountExtrasPreview(ext)
+	if prev == nil {
+		return nil
+	}
+	out := make([]string, 0, 5)
+	if prev.HasGlobalProxy {
+		out = append(out, "global_proxy")
+	}
+	if len(prev.OAuthAppDrivers) > 0 {
+		out = append(out, "oauth_apps")
+	}
+	if prev.UnionPoolCount > 0 {
+		out = append(out, "union_pools")
+	}
+	if prev.FavoriteCount > 0 {
+		out = append(out, "favorites")
+	}
+	if prev.HasMediaPrefs {
+		out = append(out, "media_prefs")
+	}
+	return out
+}
+
+func (s *Server) handleListSyncMountLANIPs(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	ifaces := discoverPrivateLANInterfaces()
+	if ifaces == nil {
+		ifaces = []LANInterfaceInfoDTO{}
+	}
+	rec := make([]string, 0, 3)
+	hasPhysical := false
+	for _, ifc := range ifaces {
+		if ifc.Kind == "lan" {
+			hasPhysical = true
+		}
+		if (ifc.Kind == "lan" || ifc.Kind == "cgnat") && len(rec) < 3 {
+			rec = append(rec, ifc.IP)
+		}
+	}
+	writeJSON(w, http.StatusOK, SyncMountLANIPsResponseDTO{
+		Interfaces:     ifaces,
+		RecommendedIPs: rec,
+		HasPhysicalLAN: hasPhysical,
+		FirewallHint:   syncMountFirewallHint,
+		ExtrasSummary:  s.buildSyncMountExtrasAvailability(ctx),
+	})
+}
+
+func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, includeCrypt bool, sid string, extrasSel *SyncMountExtrasSelection) (syncmount.SyncMountBundle, error) {
 	if s.cfg.Store == nil || s.cfg.Vault == nil {
 		return syncmount.SyncMountBundle{}, errors.New("存储或保险箱尚未初始化")
 	}
@@ -286,7 +537,13 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 		if oErr != nil {
 			return syncmount.SyncMountBundle{}, fmt.Errorf("解封账号 %s 凭据失败: %w", acc.Label, oErr)
 		}
-		credB64 := base64.StdEncoding.EncodeToString(plainCred)
+		// 新版优先保留原始 UTF-8 JSON 字符串直接压缩，消除压缩前 Base64 33% 膨胀。
+		var credPlain, credB64 string
+		if utf8.Valid(plainCred) {
+			credPlain = string(plainCred)
+		} else {
+			credB64 = base64.StdEncoding.EncodeToString(plainCred)
+		}
 		vault.WipeBytes(plainCred)
 
 		mnt := mountByAcc[accID]
@@ -310,6 +567,7 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 			Proxy:              acc.Proxy,
 			UseOnlineAPI:       acc.UseOnlineAPI,
 			ExtraJSON:          acc.ExtraJSON,
+			CredentialPlain:    credPlain,
 			CredentialPlainB64: credB64,
 		}
 
@@ -319,7 +577,7 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 				if !includeCrypt {
 					return syncmount.SyncMountBundle{}, fmt.Errorf("网盘「%s」已开启透明加密，如需同步请显式确认勾选加密盘", acc.Label)
 				}
-				var passB64 string
+				var passPlainStr, passB64 string
 				if env.CipherB64 != "" && env.NonceB64 != "" {
 					cBlob, cbErr := decodeMigrationB64(env.CipherB64)
 					nBlob, nbErr := decodeMigrationB64(env.NonceB64)
@@ -328,7 +586,11 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 						if pErr != nil {
 							return syncmount.SyncMountBundle{}, fmt.Errorf("解封加密盘「%s」口令失败: %w", acc.Label, pErr)
 						}
-						passB64 = base64.StdEncoding.EncodeToString(passPlain)
+						if utf8.Valid(passPlain) {
+							passPlainStr = string(passPlain)
+						} else {
+							passB64 = base64.StdEncoding.EncodeToString(passPlain)
+						}
 						vault.WipeBytes(passPlain)
 					}
 				}
@@ -337,6 +599,7 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 					EncryptNames:       env.EncryptNames,
 					ScopePrefix:        env.ScopePrefix,
 					SaltB64:            env.SaltB64,
+					PassphrasePlain:    passPlainStr,
 					PassphrasePlainB64: passB64,
 				}
 			}
@@ -347,6 +610,108 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 	if len(items) == 0 {
 		return syncmount.SyncMountBundle{}, errors.New("未找到可同步的有效网盘")
 	}
+
+	var extras *syncmount.SyncExtrasBundle
+	if extrasSel.anySelected() {
+		ext := &syncmount.SyncExtrasBundle{}
+		hasExtra := false
+
+		if extrasSel.GlobalProxy {
+			if proxyEnv, pErr := s.loadProxyEnvelope(ctx); pErr == nil && strings.TrimSpace(proxyEnv.Host) != "" && proxyEnv.Port > 0 {
+				var passPlain string
+				if proxyEnv.AuthPassCipherB64 != "" && proxyEnv.AuthPassNonceB64 != "" {
+					cBlob, cErr := decodeMigrationB64(proxyEnv.AuthPassCipherB64)
+					nBlob, nErr := decodeMigrationB64(proxyEnv.AuthPassNonceB64)
+					if cErr == nil && nErr == nil {
+						plain, oErr := s.cfg.Vault.OpenCredential(VaultProxyGlobalAAD, cBlob, nBlob)
+						if oErr != nil {
+							return syncmount.SyncMountBundle{}, fmt.Errorf("解封全局代理认证口令失败: %w", oErr)
+						}
+						passPlain = string(plain)
+						vault.WipeBytes(plain)
+					}
+				}
+				modesCopy := make(map[string]string, len(proxyEnv.DriveModes))
+				for k, v := range proxyEnv.DriveModes {
+					modesCopy[k] = v
+				}
+				ext.GlobalProxy = &syncmount.SyncProxyConfig{
+					Enabled:         proxyEnv.Enabled,
+					Type:            proxyEnv.Type,
+					Host:            proxyEnv.Host,
+					Port:            proxyEnv.Port,
+					Username:        proxyEnv.Username,
+					AuthPassPlain:   passPlain,
+					ProxiedDriveIDs: append([]string(nil), proxyEnv.ProxiedDriveIDs...),
+					DriveModes:      modesCopy,
+				}
+				hasExtra = true
+			}
+		}
+
+		if extrasSel.OAuthApps {
+			for _, drvName := range supportedOAuthAppDrivers {
+				appEnv, ok := s.loadOAuthAppEnvelope(ctx, drvName)
+				if !ok || appEnv.CipherB64 == "" || appEnv.NonceB64 == "" {
+					continue
+				}
+				cBlob, cErr := decodeMigrationB64(appEnv.CipherB64)
+				nBlob, nErr := decodeMigrationB64(appEnv.NonceB64)
+				if cErr != nil || nErr != nil {
+					continue
+				}
+				aad := VaultOAuthAppAADPrefix + drvName
+				plain, oErr := s.cfg.Vault.OpenCredential(aad, cBlob, nBlob)
+				if oErr != nil {
+					return syncmount.SyncMountBundle{}, fmt.Errorf("解封自建 OAuth 凭据 (%s) 失败: %w", drvName, oErr)
+				}
+				var sealed oauthAppSealedPayload
+				uErr := json.Unmarshal(plain, &sealed)
+				vault.WipeBytes(plain)
+				if uErr != nil || strings.TrimSpace(sealed.ClientID) == "" || strings.TrimSpace(sealed.ClientSecret) == "" {
+					continue
+				}
+				ext.OAuthApps = append(ext.OAuthApps, syncmount.SyncOAuthAppItem{
+					Driver:       drvName,
+					ClientID:     sealed.ClientID,
+					ClientSecret: sealed.ClientSecret,
+				})
+				hasExtra = true
+			}
+		}
+
+		if extrasSel.UnionPools {
+			if pools, uErr := s.cfg.Store.ListUnionPools(ctx); uErr == nil && len(pools) > 0 {
+				if raw, mErr := json.Marshal(pools); mErr == nil {
+					ext.UnionPools = json.RawMessage(raw)
+					hasExtra = true
+				}
+			}
+		}
+
+		if extrasSel.Favorites {
+			if favs, fErr := s.loadQuickAccessList(ctx, PrefQuickAccessFavorites); fErr == nil && len(favs) > 0 {
+				if raw, mErr := json.Marshal(favs); mErr == nil {
+					ext.Favorites = json.RawMessage(raw)
+					hasExtra = true
+				}
+			}
+		}
+
+		if extrasSel.MediaPrefs {
+			if rawMP, mErr := s.cfg.Store.GetPref(ctx, store.PrefMediaPrefs); mErr == nil && strings.TrimSpace(rawMP) != "" {
+				if json.Valid([]byte(rawMP)) {
+					ext.MediaPrefs = json.RawMessage(strings.TrimSpace(rawMP))
+					hasExtra = true
+				}
+			}
+		}
+
+		if hasExtra {
+			extras = ext
+		}
+	}
+
 	hostName, _ := os.Hostname()
 	if hostName == "" {
 		hostName = "RockPan"
@@ -358,6 +723,7 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 		ExportedAt:    time.Now().Unix(),
 		SourceDevice:  sourceLabel,
 		Drives:        items,
+		Extras:        extras,
 	}, nil
 }
 
@@ -372,11 +738,12 @@ func (s *Server) handleCreateSyncMountSession(w http.ResponseWriter, r *http.Req
 	}
 
 	var req struct {
-		DriveIDs     []string `json:"drive_ids"`
-		Mode         string   `json:"mode"` // offline (default) | lan
-		TTLSeconds   int      `json:"ttl_seconds"`
-		IncludeCrypt bool     `json:"include_crypt"`
-		BindIPs      []string `json:"bind_ips"`
+		DriveIDs     []string                  `json:"drive_ids"`
+		Mode         string                    `json:"mode"` // lan (default) | offline
+		TTLSeconds   int                       `json:"ttl_seconds"`
+		IncludeCrypt bool                      `json:"include_crypt"`
+		BindIPs      []string                  `json:"bind_ips"`
+		Extras       *SyncMountExtrasSelection `json:"extras,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
 		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "生成同步会话参数格式非法")
@@ -389,10 +756,10 @@ func (s *Server) handleCreateSyncMountSession(w http.ResponseWriter, r *http.Req
 
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
-		mode = "offline"
+		mode = "lan"
 	}
 	if mode != "offline" && mode != "lan" {
-		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "mode 仅支持 offline 或 lan")
+		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "mode 仅支持 lan 或 offline")
 		return
 	}
 
@@ -414,7 +781,7 @@ func (s *Server) handleCreateSyncMountSession(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	bundle, err := s.buildSyncMountBundle(ctx, req.DriveIDs, req.IncludeCrypt, sid)
+	bundle, err := s.buildSyncMountBundle(ctx, req.DriveIDs, req.IncludeCrypt, sid, req.Extras)
 	if err != nil {
 		if err.Error() == "vault_locked" {
 			writeJSONErrorWithCode(w, http.StatusLocked, syncmount.CodeVaultLocked, "保险箱已锁定")
@@ -423,182 +790,198 @@ func (s *Server) handleCreateSyncMountSession(w http.ResponseWriter, r *http.Req
 		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, err.Error())
 		return
 	}
-	defer func() {
-		for i := range bundle.Drives {
-			bundle.Drives[i].CredentialPlainB64 = ""
-			if bundle.Drives[i].Crypt != nil {
-				bundle.Drives[i].Crypt.PassphrasePlainB64 = ""
+	defer bundle.Wipe()
+
+	extrasIncluded := listIncludedExtraKeys(bundle.Extras)
+
+	var fallbackFrom, fallbackReason string
+
+	if mode == "lan" {
+		explicitBindIPs := make([]string, 0, 3)
+		for _, rawIP := range req.BindIPs {
+			trimmed := strings.TrimSpace(rawIP)
+			if trimmed != "" {
+				explicitBindIPs = append(explicitBindIPs, trimmed)
 			}
-		}
-	}()
-
-	if mode == "offline" {
-		pin, pErr := syncmount.GeneratePIN6()
-		if pErr != nil {
-			writeJSONError(w, http.StatusInternalServerError, pErr.Error())
-			return
-		}
-		rawEnv, hdr, sErr := syncmount.SealOfflineEnvelope(bundle, pin, expUnix, activeSyncMountKDF(), syncMountArgonDerive)
-		if sErr != nil {
-			writeJSONError(w, http.StatusInternalServerError, sErr.Error())
-			return
-		}
-		rawFrames := syncmount.EncodeOfflineQRFrames(rawEnv, hdr.JTI)
-		ecLevel := qrcode.Medium
-		imgSize := 280
-		if len(rawFrames) > 1 {
-			ecLevel = qrcode.Low
-			imgSize = 320
-		}
-		frames := make([]SyncMountQRFrameDTO, 0, len(rawFrames))
-		for i, txt := range rawFrames {
-			png, qErr := qrcode.Encode(txt, ecLevel, imgSize)
-			if qErr != nil {
-				writeJSONError(w, http.StatusInternalServerError, "生成同步二维码图像失败")
-				return
-			}
-			frames = append(frames, SyncMountQRFrameDTO{
-				Index:     i + 1,
-				Total:     len(rawFrames),
-				RawText:   txt,
-				QRDataURL: "data:image/png;base64," + base64.StdEncoding.EncodeToString(png),
-			})
-		}
-		s.syncMountMgr.CreateOfflineSession(hdr.JTI, len(bundle.Drives), expUnix)
-		s.RecordAuditEvent("", "sync_mount", "create_offline_session", "/", 0, nil, fmt.Sprintf("drives=%d frames=%d", len(bundle.Drives), len(frames)))
-		resp := SyncMountSessionCreateDTO{
-			SessionID:  hdr.JTI,
-			Mode:       "offline",
-			Status:     syncmount.StatusPending,
-			PIN:        pin,
-			ExpiresAt:  expUnix,
-			DriveCount: len(bundle.Drives),
-			FrameCount: len(frames),
-			Frames:     frames,
-			SizeBytes:  len(rawEnv),
-		}
-		if len(frames) == 1 {
-			resp.QRURI = frames[0].RawText
-			resp.QRDataURL = frames[0].QRDataURL
-		}
-		writeJSON(w, http.StatusOK, resp)
-		return
-	}
-
-	// LAN backup mode: ephemeral private-IP HTTP listener(s) with one-time E2EE pull.
-	masterKey := make([]byte, 32)
-	if _, err := rand.Read(masterKey); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer vault.WipeBytes(masterKey)
-
-	dfp := syncmount.DeriveDeviceFingerprint(bundle.SourceDevice)
-	lanEnv, err := syncmount.SealLANPayload(bundle, masterKey, sid, expUnix, dfp)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	ips := make([]string, 0, 3)
-	for _, rawIP := range req.BindIPs {
-		trimmed := strings.TrimSpace(rawIP)
-		if trimmed != "" {
-			ips = append(ips, trimmed)
-		}
-		if len(ips) >= 3 {
-			break
-		}
-	}
-	if len(ips) == 0 {
-		for _, uStr := range discoverPrivateLANURLs("8730") {
-			if u, uErr := url.Parse(uStr); uErr == nil {
-				if host := u.Hostname(); host != "" {
-					ips = append(ips, host)
-				}
-			}
-			if len(ips) >= 3 {
+			if len(explicitBindIPs) >= 3 {
 				break
 			}
 		}
+
+		ips := explicitBindIPs
+		if len(ips) == 0 {
+			for _, ip := range discoverPreferredPrivateLANIPs() {
+				ips = append(ips, ip)
+				if len(ips) >= 3 {
+					break
+				}
+			}
+		}
+
+		if len(ips) == 0 {
+			// 自动发现无可用私网网卡时自动回退离线二维码模式，保证用户始终可扫码同步。
+			mode = "offline"
+			fallbackFrom = "lan"
+			fallbackReason = "未检测到可用的局域网私网网卡，已自动切换为「离线二维码直传」模式"
+		} else {
+			masterKey := make([]byte, 32)
+			if _, rErr := rand.Read(masterKey); rErr != nil {
+				writeJSONError(w, http.StatusInternalServerError, rErr.Error())
+				return
+			}
+			defer vault.WipeBytes(masterKey)
+
+			dfp := syncmount.DeriveDeviceFingerprint(bundle.SourceDevice)
+			lanEnv, sErr := syncmount.SealLANPayload(bundle, masterKey, sid, expUnix, dfp)
+			if sErr != nil {
+				writeJSONError(w, http.StatusInternalServerError, sErr.Error())
+				return
+			}
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("/sync/v1/", func(rw http.ResponseWriter, rq *http.Request) {
+				s.syncMountMgr.ServeLANHTTP(sid, rw, rq)
+			})
+
+			var endpoints []string
+			var servers []*http.Server
+			var listeners []net.Listener
+			for _, ip := range ips {
+				normAddr, _, vErr := gw.ValidateLANListenAddr(net.JoinHostPort(ip, "0"))
+				if vErr != nil {
+					continue
+				}
+				ln, lErr := net.Listen("tcp", normAddr)
+				if lErr != nil {
+					continue
+				}
+				hs := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+				listeners = append(listeners, ln)
+				servers = append(servers, hs)
+				endpoints = append(endpoints, ln.Addr().String())
+				go func(srv *http.Server, l net.Listener) {
+					_ = srv.Serve(l)
+				}(hs, ln)
+			}
+
+			if len(endpoints) == 0 {
+				if len(explicitBindIPs) > 0 {
+					writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeLANUnreachable, "无法在所选局域网网卡创建临时同步端口，请更换网卡或切换「离线二维码直传」模式")
+					return
+				}
+				mode = "offline"
+				fallbackFrom = "lan"
+				fallbackReason = "局域网临时端口监听受限，已自动切换为「离线二维码直传」模式"
+			} else {
+				if _, cErr := s.syncMountMgr.CreateLANSession(sid, len(bundle.Drives), expUnix, masterKey, lanEnv, endpoints, servers, listeners); cErr != nil {
+					for _, ln := range listeners {
+						_ = ln.Close()
+					}
+					writeJSONError(w, http.StatusInternalServerError, cErr.Error())
+					return
+				}
+				uri, uErr := syncmount.EncodeLANTicketURI(syncmount.LANTicket{
+					V:         syncmount.FormatVersion,
+					SID:       sid,
+					Endpoints: endpoints,
+					Key:       masterKey,
+					Exp:       expUnix,
+					Cnt:       len(bundle.Drives),
+					DeviceFP:  dfp,
+				})
+				if uErr != nil {
+					s.syncMountMgr.Revoke(sid)
+					writeJSONError(w, http.StatusInternalServerError, uErr.Error())
+					return
+				}
+				// 负整数缩放确保每个 QR 模块严格为 6×6 整数像素，消除非整数像素锯齿畸变。
+				png, qErr := qrcode.Encode(uri, qrcode.Medium, syncMountQRModuleScale)
+				if qErr != nil {
+					s.syncMountMgr.Revoke(sid)
+					writeJSONError(w, http.StatusInternalServerError, "生成局域网同步二维码失败")
+					return
+				}
+				dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+				s.RecordAuditEvent("", "sync_mount", "create_lan_session", "/", 0, nil, fmt.Sprintf("drives=%d eps=%d extras=%d", len(bundle.Drives), len(endpoints), len(extrasIncluded)))
+				writeJSON(w, http.StatusOK, SyncMountSessionCreateDTO{
+					SessionID:      sid,
+					Mode:           "lan",
+					Status:         syncmount.StatusPending,
+					ExpiresAt:      expUnix,
+					DriveCount:     len(bundle.Drives),
+					FrameCount:     1,
+					SourceBlocks:   1,
+					Frames:         []SyncMountQRFrameDTO{{Index: 1, Total: 1, RawText: uri, QRDataURL: dataURL}},
+					QRURI:          uri,
+					QRDataURL:      dataURL,
+					Endpoints:      endpoints,
+					SizeBytes:      len(lanEnv),
+					ExtrasIncluded: extrasIncluded,
+				})
+				return
+			}
+		}
 	}
-	if len(ips) == 0 {
-		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeLANUnreachable, "未检测到可用局域网私网网卡，请改用「离线二维码直传」模式")
+
+	// Offline mode: compact RPSM2 envelope + RPSF2 systematic-first LT fountain codes (or single URI).
+	pin, pErr := syncmount.GeneratePIN6()
+	if pErr != nil {
+		writeJSONError(w, http.StatusInternalServerError, pErr.Error())
+		return
+	}
+	rawEnv, hdr, sErr := syncmount.SealOfflineEnvelope(bundle, pin, expUnix, activeSyncMountKDF(), syncMountArgonDerive)
+	if sErr != nil {
+		writeSyncMountErr(w, http.StatusInternalServerError, sErr)
+		return
+	}
+	rawFrames, sourceBlocks, fErr := syncmount.EncodeOfflineQRFramesChecked(rawEnv, hdr.JTI)
+	if fErr != nil {
+		writeSyncMountErr(w, http.StatusBadRequest, fErr)
 		return
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/sync/v1/", func(rw http.ResponseWriter, rq *http.Request) {
-		s.syncMountMgr.ServeLANHTTP(sid, rw, rq)
-	})
-
-	var endpoints []string
-	var servers []*http.Server
-	var listeners []net.Listener
-	for _, ip := range ips {
-		normAddr, _, vErr := gw.ValidateLANListenAddr(net.JoinHostPort(ip, "0"))
-		if vErr != nil {
-			continue
+	frames := make([]SyncMountQRFrameDTO, 0, len(rawFrames))
+	for i, txt := range rawFrames {
+		// 统一升级至 qrcode.Medium (15% ECC) + 负整数像素缩放 (-6) 产出锐利整数模块 PNG。
+		png, qErr := qrcode.Encode(txt, qrcode.Medium, syncMountQRModuleScale)
+		if qErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "生成同步二维码图像失败")
+			return
 		}
-		ln, lErr := net.Listen("tcp", normAddr)
-		if lErr != nil {
-			continue
-		}
-		hs := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-		listeners = append(listeners, ln)
-		servers = append(servers, hs)
-		endpoints = append(endpoints, ln.Addr().String())
-		go func(srv *http.Server, l net.Listener) {
-			_ = srv.Serve(l)
-		}(hs, ln)
+		frames = append(frames, SyncMountQRFrameDTO{
+			Index:     i + 1,
+			Total:     len(rawFrames),
+			RawText:   txt,
+			QRDataURL: "data:image/png;base64," + base64.StdEncoding.EncodeToString(png),
+		})
 	}
-	if len(endpoints) == 0 {
-		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeLANUnreachable, "无法在局域网私网网卡创建临时同步端口，请改用「离线二维码直传」模式")
-		return
+	redundantFrames := len(frames) - sourceBlocks
+	if redundantFrames < 0 {
+		redundantFrames = 0
 	}
-
-	if _, err := s.syncMountMgr.CreateLANSession(sid, len(bundle.Drives), expUnix, masterKey, lanEnv, endpoints, servers, listeners); err != nil {
-		for _, ln := range listeners {
-			_ = ln.Close()
-		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+	s.syncMountMgr.CreateOfflineSession(hdr.JTI, len(bundle.Drives), expUnix)
+	s.RecordAuditEvent("", "sync_mount", "create_offline_session", "/", 0, nil, fmt.Sprintf("drives=%d blocks=%d frames=%d extras=%d", len(bundle.Drives), sourceBlocks, len(frames), len(extrasIncluded)))
+	resp := SyncMountSessionCreateDTO{
+		SessionID:       hdr.JTI,
+		Mode:            "offline",
+		Status:          syncmount.StatusPending,
+		PIN:             pin,
+		ExpiresAt:       expUnix,
+		DriveCount:      len(bundle.Drives),
+		FrameCount:      len(frames),
+		SourceBlocks:    sourceBlocks,
+		RedundantFrames: redundantFrames,
+		Frames:          frames,
+		SizeBytes:       len(rawEnv),
+		FallbackFrom:    fallbackFrom,
+		FallbackReason:  fallbackReason,
+		ExtrasIncluded:  extrasIncluded,
 	}
-	uri, err := syncmount.EncodeLANTicketURI(syncmount.LANTicket{
-		V:         syncmount.FormatVersion,
-		SID:       sid,
-		Endpoints: endpoints,
-		Key:       masterKey,
-		Exp:       expUnix,
-		Cnt:       len(bundle.Drives),
-		DeviceFP:  dfp,
-	})
-	if err != nil {
-		s.syncMountMgr.Revoke(sid)
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+	if len(frames) == 1 {
+		resp.QRURI = frames[0].RawText
+		resp.QRDataURL = frames[0].QRDataURL
 	}
-	png, err := qrcode.Encode(uri, qrcode.Medium, 280)
-	if err != nil {
-		s.syncMountMgr.Revoke(sid)
-		writeJSONError(w, http.StatusInternalServerError, "生成局域网同步二维码失败")
-		return
-	}
-	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
-	s.RecordAuditEvent("", "sync_mount", "create_lan_session", "/", 0, nil, fmt.Sprintf("drives=%d eps=%d", len(bundle.Drives), len(endpoints)))
-	writeJSON(w, http.StatusOK, SyncMountSessionCreateDTO{
-		SessionID:  sid,
-		Mode:       "lan",
-		Status:     syncmount.StatusPending,
-		ExpiresAt:  expUnix,
-		DriveCount: len(bundle.Drives),
-		FrameCount: 1,
-		Frames:     []SyncMountQRFrameDTO{{Index: 1, Total: 1, RawText: uri, QRDataURL: dataURL}},
-		QRURI:      uri,
-		QRDataURL:  dataURL,
-		Endpoints:  endpoints,
-		SizeBytes:  len(lanEnv),
-	})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGetSyncMountSession(w http.ResponseWriter, _ *http.Request, id string) {
@@ -790,6 +1173,7 @@ func (s *Server) handlePreviewSyncMount(w http.ResponseWriter, r *http.Request) 
 		ExpiresAt:    hdr.Exp,
 		DriveCount:   len(bundle.Drives),
 		Drives:       s.buildPreviewDrives(ctx, bundle),
+		Extras:       buildSyncMountExtrasPreview(bundle.Extras),
 	})
 }
 
@@ -806,6 +1190,21 @@ func (s *Server) handlePreviewLANSyncMount(w http.ResponseWriter, ctx context.Co
 		return
 	}
 
+	// 若同一 LAN 票据尚有未过期的本地暂存预览，直接复用并续期，避免用户返回重扫触发误报 410。
+	if existing, ok := s.syncMountStage.findActiveByTicketID(ticket.SID); ok && existing.mode == "lan" {
+		writeJSON(w, http.StatusOK, SyncMountPreviewResponseDTO{
+			StagingID:    existing.id,
+			TicketID:     existing.ticketID,
+			Mode:         "lan",
+			SourceDevice: existing.bundle.SourceDevice,
+			ExpiresAt:    existing.expiresAt,
+			DriveCount:   len(existing.bundle.Drives),
+			Drives:       s.buildPreviewDrives(ctx, existing.bundle),
+			Extras:       buildSyncMountExtrasPreview(existing.bundle.Extras),
+		})
+		return
+	}
+
 	keys, err := syncmount.DeriveLANSubkeys(ticket.Key)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -813,7 +1212,8 @@ func (s *Server) handlePreviewLANSyncMount(w http.ResponseWriter, ctx context.Co
 	}
 	defer keys.Wipe()
 
-	clientNonce, _ := syncmount.GenerateRandomID()
+	// 按 sid 复用稳定 clientNonce，确保预览超时后安全重拉仍能命中服务端 ClaimGraceWindow。
+	clientNonce := s.syncMountStage.getOrCreateClientNonce(ticket.SID, ticket.Exp)
 	httpCli := &http.Client{Timeout: syncMountPingTimeout}
 
 	// Happy-eyeballs concurrent ping across candidate endpoints.
@@ -946,6 +1346,7 @@ func (s *Server) handlePreviewLANSyncMount(w http.ResponseWriter, ctx context.Co
 		ExpiresAt:    ticket.Exp,
 		DriveCount:   len(bundle.Drives),
 		Drives:       s.buildPreviewDrives(ctx, bundle),
+		Extras:       buildSyncMountExtrasPreview(bundle.Extras),
 	})
 }
 
@@ -955,6 +1356,212 @@ type syncMountApplySummary struct {
 	SkippedCount     int
 	FailedMountCount int
 	Results          []SyncMountApplyDriveResultDTO
+	ExtrasApplied    []string
+}
+
+func (s *Server) applySyncMountExtras(
+	ctx context.Context,
+	ext *syncmount.SyncExtrasBundle,
+	sel *SyncMountExtrasSelection,
+	policy string,
+	allowCrypt bool,
+) []string {
+	if ext == nil || s.cfg.Store == nil {
+		return nil
+	}
+	// 当 sel == nil 时默认全选包内携带的扩展项（向后兼容旧客户端与推送流程）。
+	wantProxy := sel == nil || sel.GlobalProxy
+	wantOAuth := sel == nil || sel.OAuthApps
+	wantPools := sel == nil || sel.UnionPools
+	wantFavs := sel == nil || sel.Favorites
+	wantMedia := sel == nil || sel.MediaPrefs
+
+	// TV 接收模式（allowCrypt=false）禁止导入敏感代理口令与自建 OAuth 密钥，防止误放行敏感配置。
+	if !allowCrypt {
+		wantProxy = false
+		wantOAuth = false
+	}
+
+	applied := make([]string, 0, 5)
+	proxyChanged := false
+
+	// 1. 全局代理配置（认证口令立即重封入 Vault proxy:global 并擦除明文）
+	if wantProxy && ext.GlobalProxy != nil && strings.TrimSpace(ext.GlobalProxy.Host) != "" && ext.GlobalProxy.Port > 0 {
+		skipProxy := false
+		if policy == "skip" {
+			if existing, err := s.loadProxyEnvelope(ctx); err == nil && existing.Enabled && strings.TrimSpace(existing.Host) != "" {
+				skipProxy = true
+			}
+		}
+		if !skipProxy {
+			normType, ok := driver.NormalizeProxyType(ext.GlobalProxy.Type)
+			if !ok {
+				normType = "http"
+			}
+			env := driver.NetworkProxyEnvelope{
+				Enabled:         ext.GlobalProxy.Enabled,
+				Type:            normType,
+				Host:            strings.TrimSpace(ext.GlobalProxy.Host),
+				Port:            ext.GlobalProxy.Port,
+				Username:        strings.TrimSpace(ext.GlobalProxy.Username),
+				ProxiedDriveIDs: append([]string(nil), ext.GlobalProxy.ProxiedDriveIDs...),
+				DriveModes:      make(map[string]string, len(ext.GlobalProxy.DriveModes)),
+				UpdatedAt:       time.Now().Unix(),
+			}
+			for k, v := range ext.GlobalProxy.DriveModes {
+				env.DriveModes[k] = v
+			}
+			if trimmedPass := strings.TrimSpace(ext.GlobalProxy.AuthPassPlain); trimmedPass != "" && s.cfg.Vault != nil && s.cfg.Vault.IsUnlocked() {
+				passBytes := []byte(trimmedPass)
+				cBlob, nBlob, sErr := s.cfg.Vault.SealCredential(VaultProxyGlobalAAD, passBytes)
+				vault.WipeBytes(passBytes)
+				if sErr == nil {
+					env.AuthPassCipherB64 = base64.RawStdEncoding.EncodeToString(cBlob)
+					env.AuthPassNonceB64 = base64.RawStdEncoding.EncodeToString(nBlob)
+				}
+			}
+			if err := s.saveProxyEnvelope(ctx, env); err == nil {
+				applied = append(applied, "global_proxy")
+				proxyChanged = true
+			}
+		}
+	}
+
+	// 2. 自建开放平台 OAuth 凭据（重封入 Vault oauth_app:<driver> 并立即擦除明文）
+	if wantOAuth && len(ext.OAuthApps) > 0 && s.cfg.Vault != nil && s.cfg.Vault.IsUnlocked() {
+		oauthRestored := 0
+		for _, item := range ext.OAuthApps {
+			drv, ok := normalizeOAuthAppDriver(item.Driver)
+			if !ok {
+				continue
+			}
+			cid := strings.TrimSpace(item.ClientID)
+			csec := strings.TrimSpace(item.ClientSecret)
+			if cid == "" || csec == "" {
+				continue
+			}
+			if policy == "skip" {
+				if _, exists := s.loadOAuthAppEnvelope(ctx, drv); exists {
+					continue
+				}
+			}
+			rawPayload, mErr := json.Marshal(oauthAppSealedPayload{
+				ClientID:     cid,
+				ClientSecret: csec,
+			})
+			if mErr != nil {
+				continue
+			}
+			aad := VaultOAuthAppAADPrefix + drv
+			cBlob, nBlob, sErr := s.cfg.Vault.SealCredential(aad, rawPayload)
+			vault.WipeBytes(rawPayload)
+			if sErr != nil {
+				continue
+			}
+			prefBytes, pErr := json.Marshal(oauthAppPrefEnvelope{
+				Driver:       drv,
+				ClientIDMask: maskOAuthClientID(cid),
+				CipherB64:    base64.RawStdEncoding.EncodeToString(cBlob),
+				NonceB64:     base64.RawStdEncoding.EncodeToString(nBlob),
+				UpdatedAt:    time.Now().Unix(),
+			})
+			if pErr == nil && s.cfg.Store.SetPref(ctx, PrefOAuthAppPrefix+drv, string(prefBytes)) == nil {
+				oauthRestored++
+			}
+		}
+		if oauthRestored > 0 {
+			applied = append(applied, "oauth_apps")
+		}
+	}
+
+	// 3. 多盘合并池配置
+	if wantPools && len(ext.UnionPools) > 0 {
+		var pools []store.UnionPool
+		if json.Unmarshal(ext.UnionPools, &pools) == nil && len(pools) > 0 {
+			restored := 0
+			for _, pool := range pools {
+				_, pErr := s.cfg.Store.GetUnionPool(ctx, pool.ID)
+				exists := pErr == nil
+				if exists && policy == "skip" {
+					continue
+				}
+				if exists {
+					if _, uErr := s.cfg.Store.UpdateUnionPool(ctx, pool); uErr == nil {
+						restored++
+					}
+				} else {
+					if _, cErr := s.cfg.Store.CreateUnionPool(ctx, pool); cErr == nil {
+						restored++
+					}
+				}
+			}
+			if restored > 0 {
+				applied = append(applied, "union_pools")
+			}
+		}
+	}
+
+	// 4. 收藏 / 常看目录
+	if wantFavs && len(ext.Favorites) > 0 {
+		var incoming []QuickAccessItem
+		if json.Unmarshal(ext.Favorites, &incoming) == nil && len(incoming) > 0 {
+			merged := make([]QuickAccessItem, 0, maxQuickAccessFavorites)
+			seenFav := make(map[string]bool, maxQuickAccessFavorites)
+			appendFav := func(item QuickAccessItem) {
+				if len(merged) >= maxQuickAccessFavorites {
+					return
+				}
+				cleanDrive := strings.TrimSpace(item.DriveID)
+				cleanPath := normalizeBrowserVFSPath(item.Path)
+				if cleanDrive == "" {
+					return
+				}
+				key := cleanDrive + "\n" + cleanPath
+				if seenFav[key] {
+					return
+				}
+				seenFav[key] = true
+				item.DriveID = cleanDrive
+				item.Path = cleanPath
+				merged = append(merged, item)
+			}
+			if policy == "skip" {
+				if existing, lErr := s.loadQuickAccessList(ctx, PrefQuickAccessFavorites); lErr == nil {
+					for _, ex := range existing {
+						appendFav(ex)
+					}
+				}
+			}
+			for _, inc := range incoming {
+				appendFav(inc)
+			}
+			if len(merged) > 0 && s.saveQuickAccessList(ctx, PrefQuickAccessFavorites, merged) == nil {
+				applied = append(applied, "favorites")
+			}
+		}
+	}
+
+	// 5. 媒体播放偏好
+	if wantMedia && len(ext.MediaPrefs) > 0 && json.Valid(ext.MediaPrefs) {
+		rawMP := strings.TrimSpace(string(ext.MediaPrefs))
+		if rawMP != "" && rawMP != "null" {
+			skipMedia := false
+			if policy == "skip" {
+				if existing, gErr := s.cfg.Store.GetPref(ctx, store.PrefMediaPrefs); gErr == nil && strings.TrimSpace(existing) != "" {
+					skipMedia = true
+				}
+			}
+			if !skipMedia && s.cfg.Store.SetPref(ctx, store.PrefMediaPrefs, rawMP) == nil {
+				applied = append(applied, "media_prefs")
+			}
+		}
+	}
+
+	if proxyChanged && s.cfg.DriverMgr != nil {
+		_ = s.cfg.DriverMgr.RefreshProxyRouting(ctx)
+	}
+	sort.Strings(applied)
+	return applied
 }
 
 func (s *Server) applySyncMountBundle(
@@ -964,13 +1571,27 @@ func (s *Server) applySyncMountBundle(
 	policy string,
 	autoMount bool,
 	allowCrypt bool,
+	selectedExtras *SyncMountExtrasSelection,
 ) syncMountApplySummary {
+	// 阶段 0：先应用全局代理、自建 OAuth 等扩展配置，确保后续自动挂载依赖代理/OAuth 的网盘可直接就绪。
+	extrasApplied := s.applySyncMountExtras(ctx, bundle.Extras, selectedExtras, policy, allowCrypt)
+
+	type pendingMountTask struct {
+		resultIdx int
+		accountID string
+		label     string
+		vfsPath   string
+		mnt       store.Mount
+	}
+
 	results := make([]SyncMountApplyDriveResultDTO, 0, len(bundle.Drives))
+	pendingMounts := make([]pendingMountTask, 0, len(bundle.Drives))
 	syncedCount := 0
 	mountedCount := 0
 	skippedCount := 0
 	failedMountCount := 0
 
+	// 阶段 1：顺序写入本地 SQLite 与 Vault 重封，避免 SQLite 锁竞争并立即擦除所有明文缓冲。
 	for _, d := range bundle.Drives {
 		if len(selectedSet) > 0 && !selectedSet[d.AccountID] {
 			continue
@@ -1022,7 +1643,7 @@ func (s *Server) applySyncMountBundle(
 			}
 		}
 
-		plainCred, decErr := base64.StdEncoding.DecodeString(d.CredentialPlainB64)
+		plainCred, decErr := d.OpenCredentialBytes()
 		if decErr != nil {
 			failedMountCount++
 			results = append(results, SyncMountApplyDriveResultDTO{
@@ -1112,14 +1733,12 @@ func (s *Server) applySyncMountBundle(
 				SaltB64:      d.Crypt.SaltB64,
 				UpdatedAt:    time.Now().Unix(),
 			}
-			if d.Crypt.PassphrasePlainB64 != "" {
-				if pPlain, pErr := base64.StdEncoding.DecodeString(d.Crypt.PassphrasePlainB64); pErr == nil {
-					if cBlob, nBlob, csErr := s.cfg.Vault.SealCredential("crypt:"+mnt.ID, pPlain); csErr == nil {
-						env.CipherB64 = base64.RawStdEncoding.EncodeToString(cBlob)
-						env.NonceB64 = base64.RawStdEncoding.EncodeToString(nBlob)
-					}
-					vault.WipeBytes(pPlain)
+			if pPlain, pErr := d.Crypt.OpenPassphraseBytes(); pErr == nil && len(pPlain) > 0 {
+				if cBlob, nBlob, csErr := s.cfg.Vault.SealCredential("crypt:"+mnt.ID, pPlain); csErr == nil {
+					env.CipherB64 = base64.RawStdEncoding.EncodeToString(cBlob)
+					env.NonceB64 = base64.RawStdEncoding.EncodeToString(nBlob)
 				}
+				vault.WipeBytes(pPlain)
 			}
 			if rawEnv, mErr := json.Marshal(env); mErr == nil {
 				_ = s.cfg.Store.SetPref(ctx, prefCryptMountPrefix+mnt.ID, string(rawEnv))
@@ -1142,29 +1761,64 @@ func (s *Server) applySyncMountBundle(
 			continue
 		}
 
-		mCtx, mCancel := context.WithTimeout(ctx, 15*time.Second)
-		actErr := s.ActivateMount(mCtx, mnt)
-		mCancel()
-		if actErr != nil {
-			failedMountCount++
-			results = append(results, SyncMountApplyDriveResultDTO{
-				AccountID:  accID,
-				Label:      d.Label,
-				VFSPath:    vfsPath,
-				Status:     "synced_pending",
-				MountError: actErr.Error(),
-				Message:    "凭证已安全同步，但自动挂载暂未完成，请检查网络或代理后重试挂载",
-			})
-			continue
-		}
-		mountedCount++
+		// 预占位并登记至阶段 2 有界并发挂载队列，保持返回结果顺序稳定。
+		resIdx := len(results)
 		results = append(results, SyncMountApplyDriveResultDTO{
 			AccountID: accID,
 			Label:     d.Label,
 			VFSPath:   vfsPath,
-			Status:    "synced_mounted",
-			Message:   "已同步并自动挂载就绪",
+			Status:    "synced_pending",
 		})
+		pendingMounts = append(pendingMounts, pendingMountTask{
+			resultIdx: resIdx,
+			accountID: accID,
+			label:     d.Label,
+			vfsPath:   vfsPath,
+			mnt:       mnt,
+		})
+	}
+
+	// 阶段 2：有界并发挂载（上限 4，单盘超时 15s），避免多盘慢网串行累积导致 30s 超时错配。
+	if len(pendingMounts) > 0 {
+		sem := make(chan struct{}, syncMountApplyMaxConcurrency)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for _, task := range pendingMounts {
+			wg.Add(1)
+			go func(t pendingMountTask) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				mCtx, mCancel := context.WithTimeout(ctx, syncMountApplyDriveTimeout)
+				actErr := s.ActivateMount(mCtx, t.mnt)
+				mCancel()
+
+				mu.Lock()
+				if actErr != nil {
+					failedMountCount++
+					results[t.resultIdx] = SyncMountApplyDriveResultDTO{
+						AccountID:  t.accountID,
+						Label:      t.label,
+						VFSPath:    t.vfsPath,
+						Status:     "synced_pending",
+						MountError: actErr.Error(),
+						Message:    "凭证已安全同步，但自动挂载暂未完成，请检查网络或代理后重试挂载",
+					}
+				} else {
+					mountedCount++
+					results[t.resultIdx] = SyncMountApplyDriveResultDTO{
+						AccountID: t.accountID,
+						Label:     t.label,
+						VFSPath:   t.vfsPath,
+						Status:    "synced_mounted",
+						Message:   "已同步并自动挂载就绪",
+					}
+				}
+				mu.Unlock()
+			}(task)
+		}
+		wg.Wait()
 	}
 
 	return syncMountApplySummary{
@@ -1173,12 +1827,13 @@ func (s *Server) applySyncMountBundle(
 		SkippedCount:     skippedCount,
 		FailedMountCount: failedMountCount,
 		Results:          results,
+		ExtrasApplied:    extrasApplied,
 	}
 }
 
 func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 	s.ensureSyncMountInfra()
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), syncMountApplyOverallTimeout)
 	defer cancel()
 
 	if s.isVaultLocked() {
@@ -1187,10 +1842,11 @@ func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		StagingID          string   `json:"staging_id"`
-		SelectedAccountIDs []string `json:"selected_account_ids"`
-		ConflictPolicy     string   `json:"conflict_policy"` // skip | overwrite | keep_new
-		AutoMount          *bool    `json:"auto_mount"`
+		StagingID          string                    `json:"staging_id"`
+		SelectedAccountIDs []string                  `json:"selected_account_ids"`
+		ConflictPolicy     string                    `json:"conflict_policy"` // skip | overwrite | keep_new
+		AutoMount          *bool                     `json:"auto_mount"`
+		SelectedExtras     *SyncMountExtrasSelection `json:"selected_extras,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
 		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "应用同步请求参数非法")
@@ -1222,9 +1878,10 @@ func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 		selectedSet[strings.TrimSpace(id)] = true
 	}
 
-	summary := s.applySyncMountBundle(ctx, entry.bundle, selectedSet, policy, autoMount, true)
+	summary := s.applySyncMountBundle(ctx, entry.bundle, selectedSet, policy, autoMount, true, req.SelectedExtras)
 
 	s.markSyncMountTicketConsumed(ctx, entry.ticketID, entry.expiresAt)
+	s.syncMountStage.clearClientNonce(entry.ticketID)
 
 	if entry.mode == "lan" && entry.lanEndpoint != "" && len(entry.lanKAuth) > 0 {
 		go func(ep, sid, nonce string, kAuth []byte, cnt int) {
@@ -1249,7 +1906,7 @@ func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 		}(entry.lanEndpoint, entry.ticketID, entry.lanNonce, append([]byte(nil), entry.lanKAuth...), summary.SyncedCount)
 	}
 
-	s.RecordAuditEvent("", "sync_mount", "apply", "/", 0, nil, fmt.Sprintf("mode=%s synced=%d mounted=%d skipped=%d", entry.mode, summary.SyncedCount, summary.MountedCount, summary.SkippedCount))
+	s.RecordAuditEvent("", "sync_mount", "apply", "/", 0, nil, fmt.Sprintf("mode=%s synced=%d mounted=%d skipped=%d extras=%d", entry.mode, summary.SyncedCount, summary.MountedCount, summary.SkippedCount, len(summary.ExtrasApplied)))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,
 		"synced_count":       summary.SyncedCount,
@@ -1257,6 +1914,7 @@ func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 		"skipped_count":      summary.SkippedCount,
 		"failed_mount_count": summary.FailedMountCount,
 		"results":            summary.Results,
+		"extras_applied":     summary.ExtrasApplied,
 	})
 }
 
@@ -1429,12 +2087,8 @@ func (s *Server) handleCreateSyncMountReceiveSession(w http.ResponseWriter, r *h
 		}
 	}
 	if len(ips) == 0 {
-		for _, uStr := range discoverPrivateLANURLs("8730") {
-			if u, uErr := url.Parse(uStr); uErr == nil {
-				if host := u.Hostname(); host != "" {
-					ips = append(ips, host)
-				}
-			}
+		for _, ip := range discoverPreferredPrivateLANIPs() {
+			ips = append(ips, ip)
 			if len(ips) >= 3 {
 				break
 			}
@@ -1515,12 +2169,13 @@ func (s *Server) handleCreateSyncMountReceiveSession(w http.ResponseWriter, r *h
 	}
 
 	onReceive := func(cbCtx context.Context, bundle syncmount.SyncMountBundle) (syncmount.ReceiveApplyResult, error) {
+		defer bundle.Wipe()
 		if s.isVaultLocked() {
 			return syncmount.ReceiveApplyResult{}, errors.New("vault_locked")
 		}
-		applyCtx, cancel := context.WithTimeout(cbCtx, 60*time.Second)
+		applyCtx, cancel := context.WithTimeout(cbCtx, syncMountApplyOverallTimeout)
 		defer cancel()
-		sum := s.applySyncMountBundle(applyCtx, bundle, nil, policy, true, allowCrypt)
+		sum := s.applySyncMountBundle(applyCtx, bundle, nil, policy, true, allowCrypt, nil)
 		s.RecordAuditEvent("", "sync_mount", "receive_push", "/", 0, nil,
 			fmt.Sprintf("from=%s synced=%d mounted=%d skipped=%d", bundle.SourceDevice, sum.SyncedCount, sum.MountedCount, sum.SkippedCount))
 		return syncmount.ReceiveApplyResult{
@@ -1554,7 +2209,7 @@ func (s *Server) handleCreateSyncMountReceiveSession(w http.ResponseWriter, r *h
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	png, err := qrcode.Encode(uri, qrcode.Medium, 280)
+	png, err := qrcode.Encode(uri, qrcode.Medium, syncMountQRModuleScale)
 	if err != nil {
 		s.syncMountMgr.Revoke(sid)
 		writeJSONError(w, http.StatusInternalServerError, "生成接收配对二维码失败")
@@ -1766,11 +2421,12 @@ func (s *Server) handlePushSyncMountToPeer(w http.ResponseWriter, r *http.Reques
 	}
 
 	var req struct {
-		QRURI        string   `json:"qr_uri"`
-		Endpoint     string   `json:"endpoint"`
-		PIN          string   `json:"pin"`
-		DriveIDs     []string `json:"drive_ids"`
-		IncludeCrypt bool     `json:"include_crypt"`
+		QRURI        string                    `json:"qr_uri"`
+		Endpoint     string                    `json:"endpoint"`
+		PIN          string                    `json:"pin"`
+		DriveIDs     []string                  `json:"drive_ids"`
+		IncludeCrypt bool                      `json:"include_crypt"`
+		Extras       *SyncMountExtrasSelection `json:"extras,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
 		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, "推送请求参数格式非法")
@@ -1803,7 +2459,15 @@ func (s *Server) handlePushSyncMountToPeer(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	bundle, err := s.buildSyncMountBundle(ctx, req.DriveIDs, req.IncludeCrypt && probe.Info.AllowCrypt, probe.Info.SID)
+	pushExtras := req.Extras
+	if !probe.Info.AllowCrypt && pushExtras != nil {
+		safeCopy := *pushExtras
+		safeCopy.GlobalProxy = false
+		safeCopy.OAuthApps = false
+		pushExtras = &safeCopy
+	}
+
+	bundle, err := s.buildSyncMountBundle(ctx, req.DriveIDs, req.IncludeCrypt && probe.Info.AllowCrypt, probe.Info.SID, pushExtras)
 	if err != nil {
 		if err.Error() == "vault_locked" {
 			writeJSONErrorWithCode(w, http.StatusLocked, syncmount.CodeVaultLocked, "保险箱已锁定")
@@ -1812,14 +2476,7 @@ func (s *Server) handlePushSyncMountToPeer(w http.ResponseWriter, r *http.Reques
 		writeJSONErrorWithCode(w, http.StatusBadRequest, syncmount.CodeInvalidQRFormat, err.Error())
 		return
 	}
-	defer func() {
-		for i := range bundle.Drives {
-			bundle.Drives[i].CredentialPlainB64 = ""
-			if bundle.Drives[i].Crypt != nil {
-				bundle.Drives[i].Crypt.PassphrasePlainB64 = ""
-			}
-		}
-	}()
+	defer bundle.Wipe()
 
 	salt, err := base64.RawURLEncoding.DecodeString(probe.Info.Salt)
 	if err != nil || len(salt) != 16 {

@@ -844,6 +844,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleSaveMCPSettings(w, r)
 	case path == "/api/settings/mcp/rotate" && r.Method == http.MethodPost:
 		s.handleRotateMCPAuth(w, r)
+	case path == "/api/sync-mount/lan-ips" && r.Method == http.MethodGet:
+		s.handleListSyncMountLANIPs(w, r)
 	case path == "/api/sync-mount/sessions" && r.Method == http.MethodPost:
 		s.handleCreateSyncMountSession(w, r)
 	case strings.HasPrefix(path, "/api/sync-mount/sessions/") && r.Method == http.MethodGet:

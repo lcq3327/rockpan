@@ -6,10 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/syncmount"
 	"github.com/lcq3327/rockpan/core/vault"
@@ -397,7 +399,7 @@ func TestSyncMountPushToTVQRAndManualPINAndSecurity(t *testing.T) {
 		t.Fatalf("manual endpoint push failed: %d %s", st, string(pushRaw3))
 	}
 
-	// 7. Defense-in-depth: receiver with allowCrypt=false skips crypt drive even if embedded in bundle
+	// 7. Defense-in-depth: receiver with allowCrypt=false skips crypt drive AND sensitive proxy/oauth extras even if embedded in bundle
 	sum := tvSrv.applySyncMountBundle(ctx, syncmount.SyncMountBundle{
 		Drives: []syncmount.DriveSyncItem{{
 			AccountID:          "rogue-crypt",
@@ -407,11 +409,268 @@ func TestSyncMountPushToTVQRAndManualPINAndSecurity(t *testing.T) {
 			CredentialPlainB64: base64.StdEncoding.EncodeToString([]byte(`{}`)),
 			Crypt:              &syncmount.DriveCryptSyncPayload{Enabled: true},
 		}},
-	}, nil, "overwrite", false, false)
+		Extras: &syncmount.SyncExtrasBundle{
+			GlobalProxy: &syncmount.SyncProxyConfig{
+				Enabled:       true,
+				Type:          "http",
+				Host:          "127.0.0.1",
+				Port:          7890,
+				AuthPassPlain: "tv-should-not-import-pass",
+			},
+			OAuthApps: []syncmount.SyncOAuthAppItem{{
+				Driver:       "BaiduNetdisk",
+				ClientID:     "tv-cid",
+				ClientSecret: "tv-csec",
+			}},
+			MediaPrefs: json.RawMessage(`{"playback_rate":1.25}`),
+		},
+	}, nil, "overwrite", false, false, nil)
 	if sum.SkippedCount != 1 || sum.SyncedCount != 0 {
 		t.Fatalf("expected crypt drive skipped when allowCrypt=false, got %+v", sum)
 	}
 	if _, err := tvStore.GetAccount(ctx, "rogue-crypt"); err == nil {
 		t.Fatal("rogue crypt account must not be stored on TV")
+	}
+	if _, ok := tvSrv.loadOAuthAppEnvelope(ctx, "BaiduNetdisk"); ok {
+		t.Fatal("TV receiver (allowCrypt=false) must not import sensitive OAuth app credentials")
+	}
+	if rawProxy, _ := tvStore.GetPref(ctx, PrefNetworkProxy); strings.TrimSpace(rawProxy) != "" {
+		t.Fatalf("TV receiver (allowCrypt=false) must not import sensitive global proxy config, got %s", rawProxy)
+	}
+	if rawMP, _ := tvStore.GetPref(ctx, store.PrefMediaPrefs); !strings.Contains(rawMP, "1.25") {
+		t.Fatalf("TV receiver should still accept non-sensitive media_prefs, got %q", rawMP)
+	}
+}
+
+func TestDiscoverPrivateLANInterfaceRanking(t *testing.T) {
+	ranked := rankPrivateLANInterfaces([]rawLANInterface{
+		{Name: "docker0", IP: netip.MustParseAddr("172.17.0.1")},
+		{Name: "vEthernet (WSL)", IP: netip.MustParseAddr("172.24.80.1")},
+		{Name: "VMware Network Adapter VMnet8", IP: netip.MustParseAddr("192.168.180.1")},
+		{Name: "tailscale0", IP: netip.MustParseAddr("100.64.0.9")},
+		{Name: "eth0", IP: netip.MustParseAddr("169.254.12.34")},
+		{Name: "eth0", IP: netip.MustParseAddr("8.8.8.8")},
+		{Name: "Ethernet", IP: netip.MustParseAddr("10.0.0.8")},
+		{Name: "Wi-Fi", IP: netip.MustParseAddr("192.168.1.50")},
+	})
+
+	if len(ranked) != 6 {
+		t.Fatalf("expected 6 private/cgnat interfaces (filtering link-local & public), got %d: %+v", len(ranked), ranked)
+	}
+	if ranked[0].IP != "192.168.1.50" || ranked[0].Kind != "lan" || !ranked[0].Preferred {
+		t.Fatalf("expected Wi-Fi 192.168.1.50 first, got %+v", ranked[0])
+	}
+	if ranked[1].IP != "10.0.0.8" || ranked[1].Kind != "lan" {
+		t.Fatalf("expected Ethernet 10.0.0.8 second, got %+v", ranked[1])
+	}
+	if ranked[2].IP != "100.64.0.9" || ranked[2].Kind != "cgnat" {
+		t.Fatalf("expected Tailscale 100.64.0.9 third, got %+v", ranked[2])
+	}
+	for _, v := range ranked[3:] {
+		if v.Kind != "virtual" || v.Preferred {
+			t.Fatalf("expected virtual NICs ranked last and non-preferred, got %+v", v)
+		}
+	}
+}
+
+func TestSyncMountLANClaimGraceReuseAndExtrasRoundTrip(t *testing.T) {
+	lightKDF := syncmount.KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+	prevKDF := syncMountTestKDF
+	syncMountTestKDF = &lightKDF
+	defer func() { syncMountTestKDF = prevKDF }()
+
+	ctx := context.Background()
+	srcSealer, _ := vault.NewMemorySealer()
+	dstSealer, _ := vault.NewMemorySealer()
+	otherSealer, _ := vault.NewMemorySealer()
+	srcSrv, srcStore, srcVault := newTestDeviceServer(t, srcSealer, "src-pass-123456")
+	dstSrv, dstStore, dstVault := newTestDeviceServer(t, dstSealer, "dst-pass-654321")
+	otherSrv, _, _ := newTestDeviceServer(t, otherSealer, "oth-pass-999999")
+	defer func() { _ = srcSrv.Close(ctx) }()
+	defer func() { _ = dstSrv.Close(ctx) }()
+	defer func() { _ = otherSrv.Close(ctx) }()
+
+	// Seed drive + all 5 extras on srcSrv
+	c1, n1, _ := srcVault.SealCredential("acc-ex", []byte(`{"address":"http://127.0.0.1:9191/","username":"u1"}`))
+	_ = srcStore.SaveAccountWithCredential(ctx, store.Account{ID: "acc-ex", Driver: "BaiduNetdisk", Label: "WorkBaidu", Status: "ok"}, store.Credential{AccountID: "acc-ex", Cipher: c1, Nonce: n1})
+	_ = srcStore.SaveMount(ctx, store.Mount{ID: "mnt-ex", AccountID: "acc-ex", VFSPath: "/work", VolumeName: "WorkBaidu"})
+
+	// 1. GlobalProxy with Vault-sealed password
+	pC, pN, _ := srcVault.SealCredential(VaultProxyGlobalAAD, []byte("super-proxy-pass-99"))
+	_ = srcSrv.saveProxyEnvelope(ctx, driver.NetworkProxyEnvelope{
+		Enabled:           true,
+		Type:              "socks5",
+		Host:              "192.168.1.2",
+		Port:              1080,
+		Username:          "alice",
+		AuthPassCipherB64: base64.RawStdEncoding.EncodeToString(pC),
+		AuthPassNonceB64:  base64.RawStdEncoding.EncodeToString(pN),
+		DriveModes:        map[string]string{"acc-ex": ProxyModeGlobal},
+		ProxiedDriveIDs:   []string{"acc-ex"},
+	})
+
+	// 2. OAuthApp with Vault-sealed secret
+	oPayload, _ := json.Marshal(oauthAppSealedPayload{ClientID: "baidu-client-id-1234", ClientSecret: "baidu-super-secret-5678"})
+	oC, oN, _ := srcVault.SealCredential(VaultOAuthAppAADPrefix+"BaiduNetdisk", oPayload)
+	oPref, _ := json.Marshal(oauthAppPrefEnvelope{
+		Driver:       "BaiduNetdisk",
+		ClientIDMask: maskOAuthClientID("baidu-client-id-1234"),
+		CipherB64:    base64.RawStdEncoding.EncodeToString(oC),
+		NonceB64:     base64.RawStdEncoding.EncodeToString(oN),
+	})
+	_ = srcStore.SetPref(ctx, PrefOAuthAppPrefix+"BaiduNetdisk", string(oPref))
+
+	// 3. UnionPool
+	_, _ = srcStore.CreateUnionPool(ctx, store.UnionPool{
+		ID:          "pool-1",
+		Name:        "MergedPool",
+		WritePolicy: "most_free",
+		ReadPolicy:  "all_merge",
+		Enabled:     true,
+		MembersJSON: `[{"account_id":"acc-ex","root_path":"/","priority":1}]`,
+	})
+
+	// 4. Favorites
+	_ = srcSrv.saveQuickAccessList(ctx, PrefQuickAccessFavorites, []QuickAccessItem{
+		{DriveID: "acc-ex", Path: "/docs", Name: "Docs"},
+	})
+
+	// 5. MediaPrefs
+	_ = srcStore.SetPref(ctx, store.PrefMediaPrefs, `{"playback_rate":1.5,"auto_play_next":true}`)
+
+	// Check GET /api/sync-mount/lan-ips returns desensitized extras_summary
+	st, ipsRaw, _ := srcSrv.invokeInternalHandler(ctx, http.MethodGet, "/api/sync-mount/lan-ips", nil, srcSrv.handleListSyncMountLANIPs)
+	if st != http.StatusOK {
+		t.Fatalf("lan-ips expected 200, got %d %s", st, string(ipsRaw))
+	}
+	if strings.Contains(string(ipsRaw), "super-proxy-pass-99") || strings.Contains(string(ipsRaw), "baidu-super-secret-5678") {
+		t.Fatalf("lan-ips leaked secret: %s", string(ipsRaw))
+	}
+	var ipsDTO SyncMountLANIPsResponseDTO
+	_ = json.Unmarshal(ipsRaw, &ipsDTO)
+	if !ipsDTO.ExtrasSummary.GlobalProxyActive || len(ipsDTO.ExtrasSummary.OAuthAppDrivers) != 1 ||
+		ipsDTO.ExtrasSummary.UnionPoolCount != 1 || ipsDTO.ExtrasSummary.FavoriteCount != 1 || !ipsDTO.ExtrasSummary.HasMediaPrefs {
+		t.Fatalf("unexpected extras_summary: %+v", ipsDTO.ExtrasSummary)
+	}
+
+	// Create LAN session with all 5 extras
+	st, lanRaw, _ := srcSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/sessions", map[string]any{
+		"drive_ids": []string{"acc-ex"},
+		"mode":      "lan",
+		"bind_ips":  []string{"127.0.0.1"},
+		"extras": map[string]bool{
+			"global_proxy": true,
+			"oauth_apps":   true,
+			"union_pools":  true,
+			"favorites":    true,
+			"media_prefs":  true,
+		},
+	}, srcSrv.handleCreateSyncMountSession)
+	if st != http.StatusOK {
+		t.Fatalf("create LAN session with extras failed: %d %s", st, string(lanRaw))
+	}
+	var lanSess SyncMountSessionCreateDTO
+	_ = json.Unmarshal(lanRaw, &lanSess)
+	if len(lanSess.ExtrasIncluded) != 5 {
+		t.Fatalf("expected 5 extras_included, got %v", lanSess.ExtrasIncluded)
+	}
+
+	// First preview on dstSrv succeeds & leaks zero secrets
+	st, prev1Raw, _ := dstSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/preview", map[string]any{
+		"qr_uri": lanSess.QRURI,
+	}, dstSrv.handlePreviewSyncMount)
+	if st != http.StatusOK {
+		t.Fatalf("first LAN preview failed: %d %s", st, string(prev1Raw))
+	}
+	if strings.Contains(string(prev1Raw), "super-proxy-pass-99") || strings.Contains(string(prev1Raw), "baidu-super-secret-5678") {
+		t.Fatalf("preview leaked sensitive extras secret: %s", string(prev1Raw))
+	}
+	var prev1 SyncMountPreviewResponseDTO
+	_ = json.Unmarshal(prev1Raw, &prev1)
+	if prev1.Extras == nil || !prev1.Extras.HasGlobalProxy || len(prev1.Extras.OAuthAppDrivers) != 1 || prev1.Extras.UnionPoolCount != 1 || prev1.Extras.FavoriteCount != 1 || !prev1.Extras.HasMediaPrefs {
+		t.Fatalf("unexpected preview extras: %+v", prev1.Extras)
+	}
+
+	// Re-scan same LAN QR while staging active -> reuses staging without 410!
+	st, prev2Raw, _ := dstSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/preview", map[string]any{
+		"qr_uri": lanSess.QRURI,
+	}, dstSrv.handlePreviewSyncMount)
+	if st != http.StatusOK {
+		t.Fatalf("second LAN preview (active staging reuse) failed: %d %s", st, string(prev2Raw))
+	}
+
+	// Expire staging entry artificially (simulating user stayed > TTL on preview then re-scanned) -> re-pulls with stable clientNonce without 410!
+	dstSrv.syncMountStage.mu.Lock()
+	for k, e := range dstSrv.syncMountStage.entries {
+		e.wipe()
+		delete(dstSrv.syncMountStage.entries, k)
+	}
+	dstSrv.syncMountStage.mu.Unlock()
+
+	st, prev3Raw, _ := dstSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/preview", map[string]any{
+		"qr_uri": lanSess.QRURI,
+	}, dstSrv.handlePreviewSyncMount)
+	if st != http.StatusOK {
+		t.Fatalf("third LAN preview (stable clientNonce re-pull after staging expiry) failed: %d %s", st, string(prev3Raw))
+	}
+	var prev3 SyncMountPreviewResponseDTO
+	_ = json.Unmarshal(prev3Raw, &prev3)
+
+	// Different device (otherSrv) attempting to pull same claimed LAN QR MUST still get 410 Gone!
+	st, _, _ = otherSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/preview", map[string]any{
+		"qr_uri": lanSess.QRURI,
+	}, otherSrv.handlePreviewSyncMount)
+	if st != http.StatusGone {
+		t.Fatalf("expected 410 Gone for second device trying to claim LAN session, got %d", st)
+	}
+
+	// Apply on dstSrv with Favorites unchecked (4 of 5 extras applied)
+	st, applyRaw, _ := dstSrv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/apply", map[string]any{
+		"staging_id":      prev3.StagingID,
+		"conflict_policy": "overwrite",
+		"auto_mount":      false,
+		"selected_extras": map[string]bool{
+			"global_proxy": true,
+			"oauth_apps":   true,
+			"union_pools":  true,
+			"favorites":    false,
+			"media_prefs":  true,
+		},
+	}, dstSrv.handleApplySyncMount)
+	if st != http.StatusOK {
+		t.Fatalf("apply with extras failed: %d %s", st, string(applyRaw))
+	}
+
+	// Verify Vault re-sealing on dstSrv for GlobalProxy and OAuthApp
+	dstProxyEnv, err := dstSrv.loadProxyEnvelope(ctx)
+	if err != nil || !dstProxyEnv.Enabled || dstProxyEnv.Host != "192.168.1.2" {
+		t.Fatalf("dst global proxy mismatch: %+v err=%v", dstProxyEnv, err)
+	}
+	proxyC, _ := decodeMigrationB64(dstProxyEnv.AuthPassCipherB64)
+	proxyN, _ := decodeMigrationB64(dstProxyEnv.AuthPassNonceB64)
+	proxyPassPlain, err := dstVault.OpenCredential(VaultProxyGlobalAAD, proxyC, proxyN)
+	if err != nil || string(proxyPassPlain) != "super-proxy-pass-99" {
+		t.Fatalf("dst proxy password Vault reseal failed: %q err=%v", string(proxyPassPlain), err)
+	}
+
+	dstOAuthEnv, ok := dstSrv.loadOAuthAppEnvelope(ctx, "BaiduNetdisk")
+	if !ok {
+		t.Fatal("dst BaiduNetdisk OAuth app missing")
+	}
+	oaC, _ := decodeMigrationB64(dstOAuthEnv.CipherB64)
+	oaN, _ := decodeMigrationB64(dstOAuthEnv.NonceB64)
+	oaPlain, err := dstVault.OpenCredential(VaultOAuthAppAADPrefix+"BaiduNetdisk", oaC, oaN)
+	if err != nil || !strings.Contains(string(oaPlain), "baidu-super-secret-5678") {
+		t.Fatalf("dst OAuth secret Vault reseal failed: %q err=%v", string(oaPlain), err)
+	}
+
+	if pools, err := dstStore.ListUnionPools(ctx); err != nil || len(pools) != 1 || pools[0].Name != "MergedPool" {
+		t.Fatalf("dst union pools mismatch: %+v err=%v", pools, err)
+	}
+	if favs, _ := dstSrv.loadQuickAccessList(ctx, PrefQuickAccessFavorites); len(favs) != 0 {
+		t.Fatalf("expected favorites skipped when unchecked, got %+v", favs)
+	}
+	if rawMP, _ := dstStore.GetPref(ctx, store.PrefMediaPrefs); !strings.Contains(rawMP, "1.5") {
+		t.Fatalf("dst media prefs mismatch: %q", rawMP)
 	}
 }

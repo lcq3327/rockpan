@@ -10,7 +10,6 @@ import {
   GitCompareArrows,
   HardDrive,
   QrCode,
-  Smartphone,
   Trash2
 } from 'lucide-vue-next'
 import {
@@ -606,11 +605,11 @@ onUnmounted(() => window.removeEventListener('keydown', handleWorkspaceKeydown))
       </button>
       <button
         type="button"
-        class="rp-btn rp-btn--subtle rp-btn--sm"
+        class="rp-btn rp-btn--primary rp-btn--sm"
         @click="showSyncMountModal = true"
       >
-        <Smartphone :size="14" :stroke-width="1.6" />
-        <span>多端同步</span>
+        <QrCode :size="14" :stroke-width="1.8" />
+        <span>扫码同步</span>
       </button>
     </div>
 

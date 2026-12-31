@@ -2114,11 +2114,17 @@ export const api = {
     })
   },
 
+  async getSyncMountLANIPs(): Promise<SyncMountLANIPsResponseDTO> {
+    return requestJSON<SyncMountLANIPsResponseDTO>('/api/sync-mount/lan-ips')
+  },
+
   async createSyncMountSession(payload: {
     drive_ids: string[]
-    mode: 'offline' | 'lan'
+    mode?: 'offline' | 'lan'
     ttl_seconds?: number
     include_crypt?: boolean
+    bind_ips?: string[]
+    extras?: SyncMountExtrasSelectionDTO
   }): Promise<SyncMountSessionCreateDTO> {
     return requestJSON<SyncMountSessionCreateDTO>('/api/sync-mount/sessions', {
       method: 'POST',
@@ -2155,6 +2161,7 @@ export const api = {
     selected_account_ids?: string[]
     conflict_policy?: 'skip' | 'overwrite' | 'keep_new'
     auto_mount?: boolean
+    selected_extras?: SyncMountExtrasSelectionDTO
   }): Promise<SyncMountApplyResponseDTO> {
     return requestJSON<SyncMountApplyResponseDTO>('/api/sync-mount/apply', {
       method: 'POST',
@@ -2188,6 +2195,7 @@ export const api = {
     pin: string
     drive_ids: string[]
     include_crypt?: boolean
+    extras?: SyncMountExtrasSelectionDTO
   }): Promise<SyncMountPushResponseDTO> {
     return requestJSON<SyncMountPushResponseDTO>('/api/sync-mount/push', {
       method: 'POST',
@@ -3129,6 +3137,49 @@ export interface SyncMountQRFrameDTO {
   qr_data_url: string
 }
 
+export interface SyncMountLANInterfaceDTO {
+  ip: string
+  name: string
+  kind: 'lan' | 'cgnat' | 'virtual'
+  label: string
+  preferred: boolean
+}
+
+export interface SyncMountExtrasSelectionDTO {
+  global_proxy: boolean
+  oauth_apps: boolean
+  union_pools: boolean
+  favorites: boolean
+  media_prefs: boolean
+}
+
+export interface SyncMountExtrasAvailabilityDTO {
+  has_global_proxy: boolean
+  global_proxy_active: boolean
+  global_proxy_label?: string
+  oauth_app_drivers: string[]
+  union_pool_count: number
+  favorite_count: number
+  has_media_prefs: boolean
+}
+
+export interface SyncMountExtrasPreviewDTO {
+  has_global_proxy?: boolean
+  global_proxy_label?: string
+  oauth_app_drivers?: string[]
+  union_pool_count?: number
+  favorite_count?: number
+  has_media_prefs?: boolean
+}
+
+export interface SyncMountLANIPsResponseDTO {
+  interfaces: SyncMountLANInterfaceDTO[]
+  recommended_ips: string[]
+  has_physical_lan: boolean
+  firewall_hint: string
+  extras_summary: SyncMountExtrasAvailabilityDTO
+}
+
 export interface SyncMountSessionCreateDTO {
   session_id: string
   mode: 'offline' | 'lan'
@@ -3137,11 +3188,16 @@ export interface SyncMountSessionCreateDTO {
   expires_at: number
   drive_count: number
   frame_count: number
+  source_blocks?: number
+  redundant_frames?: number
   frames: SyncMountQRFrameDTO[]
   qr_uri?: string
   qr_data_url?: string
   endpoints?: string[]
   size_bytes: number
+  fallback_from?: string
+  fallback_reason?: string
+  extras_included?: string[]
 }
 
 export interface SyncMountSessionSnapshotDTO {
@@ -3179,6 +3235,7 @@ export interface SyncMountPreviewResponseDTO {
   expires_at: number
   drive_count: number
   drives: SyncMountDrivePreviewDTO[]
+  extras?: SyncMountExtrasPreviewDTO
 }
 
 export interface SyncMountApplyDriveResultDTO {
@@ -3197,6 +3254,7 @@ export interface SyncMountApplyResponseDTO {
   skipped_count: number
   failed_mount_count: number
   results: SyncMountApplyDriveResultDTO[]
+  extras_applied?: string[]
 }
 
 export interface SyncMountPushProbeResponseDTO {

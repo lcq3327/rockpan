@@ -4,13 +4,19 @@ import io.rockpan.app.data.api.isPrivateLanEndpointFormat
 import io.rockpan.app.data.api.isPrivateLanIpv4
 import io.rockpan.app.data.model.SyncMountApplyDriveResultDto
 import io.rockpan.app.data.model.SyncMountApplyResponseDto
+import io.rockpan.app.ui.screens.syncmount.MAX_FOUNTAIN_BLOCKS
 import io.rockpan.app.ui.screens.syncmount.ParsedSyncFrame
 import io.rockpan.app.ui.screens.syncmount.SyncMountChunkCollector
 import io.rockpan.app.ui.screens.syncmount.SyncMountCycleSpeed
+import io.rockpan.app.ui.screens.syncmount.SyncMountFountainCollector
 import io.rockpan.app.ui.screens.syncmount.applyRetryMountOutcome
+import io.rockpan.app.ui.screens.syncmount.decodeBase45
+import io.rockpan.app.ui.screens.syncmount.formatSyncExtraLabels
 import io.rockpan.app.ui.screens.syncmount.formatSyncMountErrorMessage
 import io.rockpan.app.ui.screens.syncmount.formatSyncPinDisplay
+import io.rockpan.app.ui.screens.syncmount.fountainBlockIndices
 import io.rockpan.app.ui.screens.syncmount.parseSyncMountFrame
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -114,5 +120,57 @@ class SyncMountHelpersTest {
         assertTrue(formatSyncMountErrorMessage("invalid_pin", null).contains("6 位"))
         assertTrue(formatSyncMountErrorMessage("lan_unreachable", null).contains("Wi-Fi"))
         assertTrue(formatSyncMountErrorMessage("vault_locked", null).contains("保险箱"))
+        assertEquals("全局代理 · 自建 OAuth · 媒体偏好", formatSyncExtraLabels(listOf("global_proxy", "oauth_apps", "media_prefs")))
+    }
+
+    @Test
+    fun `matches go fountain block indices and decodes go rpsf2 frames with dropped systematic block`() {
+        // Cross-language golden vector verified bit-for-bit against Go core/syncmount/fountain.go
+        assertEquals(listOf(0), fountainBlockIndices(6, 0L))
+        assertEquals(listOf(5), fountainBlockIndices(6, 5L))
+        assertEquals(listOf(0, 3, 5), fountainBlockIndices(6, 6L))
+        assertEquals(listOf(0, 4), fountainBlockIndices(6, 7L))
+        assertEquals(listOf(0, 2, 3), fountainBlockIndices(6, 8L))
+        assertEquals(listOf(0, 3), fountainBlockIndices(6, 9L))
+        assertEquals(listOf(3, 4), fountainBlockIndices(6, 10L))
+        assertEquals(listOf(0, 1, 5), fountainBlockIndices(6, 11L))
+
+        val expectedPayload = ByteArray(749)
+        val prefix = "RockPan-RPSF2-CrossLang-Golden-Vector-0123456789-".toByteArray(Charsets.UTF_8)
+        System.arraycopy(prefix, 0, expectedPayload, 0, prefix.size)
+        for (i in 49 until expectedPayload.size) {
+            expectedPayload[i] = ((i * 17 + 5) and 0x7F).toByte()
+        }
+
+        val goFrames = listOf(
+            "RPSF2:1E85F7EC:3:0:000TG0/IAQPCC7AZ-DCIAXNAKF6VN814E-PECEC/1DH19SVD1\$C-W5Z CHWEOJE746QF60R6J%6%47PW5B2BQDFQJ3YX7.2C460CK4KY8S3DZ61/K56Z9L1EL72TL6\$ZA72F783FM7N B%2G%841N89\$CG+0O95WN9+\$D2-1AA6IOAXZEX-2-A74PBJ FJ.3RB8ZPC.S05/4DC9LQDST1 /5:CAEOEEU2M:6UDB0PF0V3808GECNH0VV4*092FD9I1HW5P1A+CE+I23X6B2BQDFQJ3YX7.2C460CK4KY8S3DZ61/K56Z9L1EL72TL6\$ZA72F783FM7N B%2G%841N89\$CG+0O95WN9+\$D2-1AA6IOAXZEX-2-A712",
+            "RPSF2:1E85F7EC:3:1:8WDFZ1N46VIA1UE1 2957HJBWUFW 3+583KCAN0I\$4Q69YKD-N14%5C7ARIERO2Z%6/7BDJFDP3L*7T8C B0:P47+8F9DMC1UQ5%+987E8D2GR6O-A*7F*D32S7A.BH00PE4XS8-.C311BF5JT9R/DY12.F65UAK-EK23SG7 UB6.F634EH8MVCTY0\$350I98WDFZ1N46VIA1UE1 2957HJBWUFW 3+583KCAN0I\$4Q69YKD-N14%5C7ARIERO2Z%6/7BDJFDP3L*7T8C B0:P47+8F9DMC1UQ5%+987E8D2GR6O-A*7F*D32S7A.BH00PE4XS8-.C311BF5JT9R/DY12.F65UAK-EK23SG7 UB6.F634EH8MVC60",
+            "RPSF2:1E85F7EC:3:2:X-2-A74PBJ FJ.3RB8ZPC.S05/4DC9LQDST1 /5:CAEOEEU2M:6UDB0PF0V3808GECNH0VV4*092FD9I1HW5P1A+CE+I23X6B2BQDFQJ3YX7.2C460CK4KY8S3DZ61/K56Z9L1EL72TL6\$ZA72F783FM7N B%2G%841N89\$CG+0O95WN9+\$D2-1AA6IOAXZEX-2-A74PBJ FJ.3RB8ZPC.S05/4DC9LQDST1 /5:CAEOEEU2M:6UDB0PF0V3808GECNH0VV4*092FD9I1HW5P1A+CE+I23X6B2BQDFQJ3YX7.2C460CK4KY8S3DZ61/K56Z9L1EL72TL6\$ZA72F783FM7N B%2G%841N89\$CG+0O95WN9+\$D2-141",
+            "RPSF2:1E85F7EC:3:3:8WDTS1OIC.861R4+7FQID971K*96 B6/5582E\$CGA8O-1\$Y0+EDIJ0PV6O 0K+CY 01KD5+9NE5Y 0CY9D ALZB  BZYA.ZA2W5L\$DKX6S\$E6Y76%FKX6P ELX52 D9 A*YA+ BHZB9 ANYAP\$D/V5O\$EOX6A%F2Y7O\$E+X66 DHX5ZYAD ALZB  BZYA.ZA2W5L\$DKX6S\$E6Y76%FKX6P ELX52 D9 A*YA+ BHZB9 ANYAP\$D/V5O\$EOX6A%F2Y7O\$E+X66 DHX5ZYAD ALZB  BZYA.ZA2W5L\$DKX6S\$E6Y76%FKX6P ELX52 D9 A*YA+ BHZB9 ANYAP\$D/V5O\$EOX6A%F2Y7O\$E+X66 DHX5ZYAD ALZB32",
+            "RPSF2:1E85F7EC:3:4:SQFRZ6XA7MR9NM7AB7S81QO1*CD.N2.S81P3DH9V32OVFGJ23-B3HB2*93K3CDB21D3ED+NDP DX1E8*899FNE20S5T%867CSKF.P2J*5359PIC2WFG\$2%56MG9:TCL/FZ33CH6-R9I-CW109F3%P6F*9\$7D6D0SQ3C\$6Y5ABJDPO02%3V378HAUUD:Z0L445F7RSA4.DI21+F4OQ71+AN8E\$D1ER4/\$7K6B.JEBP1X%4H48*HBGVEU 1755 F8DTBZ.E432QG5AR8W+B99FNE20S5T%867CSKF.P2J*5359PIC2WFG\$2%56MG9:TCL/FZ33CH6-R9I-CW109F3%P6F*9\$7D6D0SQ3C\$6Y5ABJDPO02%3V378HAI2"
+        )
+
+        // Drop systematic block 0 completely, feed systematic 1 & 2 + parity droplets 3 & 4
+        val collector = SyncMountFountainCollector()
+        var completed: List<String>? = null
+        for (raw in listOf(goFrames[1], goFrames[2], goFrames[3], goFrames[4])) {
+            val parsed = parseSyncMountFrame(raw)
+            assertTrue("Expected RPSF2 fountain frame", parsed is ParsedSyncFrame.Fountain)
+            val outcome = collector.addFrame(parsed as ParsedSyncFrame.Fountain)
+            if (outcome.completedFrames != null) {
+                completed = outcome.completedFrames
+                break
+            }
+        }
+        assertNotNull("Expected fountain collector to recover dropped block 0", completed)
+        assertTrue(collector.isComplete)
+        assertArrayEquals(expectedPayload, collector.assemblePayloadOrNull())
+
+        // Reject exceeding MAX_FOUNTAIN_BLOCKS
+        val overBound = "RPSF2:AABBCCDD:${MAX_FOUNTAIN_BLOCKS + 1}:0:69"
+        assertTrue(parseSyncMountFrame(overBound) is ParsedSyncFrame.Unrecognized)
+
+        // Base45 preserves valid space character (value 36)
+        assertNotNull(decodeBase45(" 0"))
     }
 }

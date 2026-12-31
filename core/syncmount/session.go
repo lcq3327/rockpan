@@ -484,6 +484,8 @@ func (m *SessionManager) ServeLANHTTP(sid string, w http.ResponseWriter, r *http
 				writeSyncJSON(w, http.StatusGone, CodeTicketAlreadyUsed, "此同步码已被其他设备使用，请在桌面端重新生成")
 				return
 			}
+			// 同一设备在宽限窗内安全重拉时刷新活跃时间，避免预览停留后误报失效。
+			s.claimedAt = now
 		}
 		payload := append([]byte(nil), s.lanEnvelope...)
 		m.mu.Unlock()

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.Visibility
@@ -123,6 +124,7 @@ fun AddDriveScreen(
     onClose: () -> Unit,
     onConnected: (ConnectedDriveResult) -> Unit,
     onVaultLocked: () -> Unit,
+    onOpenSyncMount: () -> Unit = {},
     onBackupImported: (MigrationImportSummaryDto) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -343,6 +345,7 @@ fun AddDriveScreen(
                     isWideLayout = isWideLayout,
                     onToggleExtended = { vm.toggleExtendedExpanded() },
                     onSelectProvider = { vm.selectProvider(it) },
+                    onOpenSyncMount = onOpenSyncMount,
                     onImportBackupClick = { rpbakLauncher.launch(arrayOf("*/*")) },
                     modifier = bodyModifier
                 )
@@ -517,6 +520,7 @@ private fun ProviderPickerContent(
     isWideLayout: Boolean,
     onToggleExtended: () -> Unit,
     onSelectProvider: (DriveConnectProviderDto) -> Unit,
+    onOpenSyncMount: () -> Unit,
     onImportBackupClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -525,6 +529,56 @@ private fun ProviderPickerContent(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item {
+            Card(
+                onClick = onOpenSyncMount,
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(46.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Outlined.QrCodeScanner,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "扫电脑二维码一键导入",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = "同 Wi-Fi 单码秒传或离线动态码，一次导入全部网盘、代理与配置",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f)
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Outlined.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
+        }
+
         item {
             Text(
                 text = "选择要连接的云盘，凭证仅由本机保险箱加密保存，扫码与网页授权均在本机安全闭环完成。",

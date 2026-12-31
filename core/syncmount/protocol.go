@@ -26,8 +26,10 @@ import (
 )
 
 const (
-	// Magic 标识 RPSM1 二进制加密信封固定 5 字节魔数。
+	// Magic 标识 RPSM1 历史二进制加密信封固定 5 字节魔数（保持向后兼容）。
 	Magic = "RPSM1"
+	// MagicV2 标识 RPSM2 紧凑二进制信封固定 5 字节魔数（67 字节定长二进制头，消除 JSON 头膨胀）。
+	MagicV2 = "RPSM2"
 	// FormatVersion 为当前同步协议版本号。
 	FormatVersion = 1
 	// URISchemeHost 为单码/局域网深链前缀。
@@ -42,21 +44,24 @@ const (
 	// ClockSkewToleranceSec 为设备间时钟偏移容差（±60 秒）。
 	ClockSkewToleranceSec = 60
 
-	// SingleQRRawLimit 为单张静态二维码承载的原始密文上限字节数。
-	SingleQRRawLimit = 950
-	// MultiChunkRawSize 为动态分片模式下单片原始密文字节数（Base45 编码后约 975 字符，高容错易扫）。
-	MultiChunkRawSize = 650
+	// SingleQRRawLimit 为单张静态二维码承载的原始密文上限字节数（兼顾 Medium 15% 容错与易扫密度）。
+	SingleQRRawLimit = 700
+	// MultiChunkRawSize 为动态分片/喷泉码模式下单片原始字节上限。
+	MultiChunkRawSize = FountainBlockSize
 	// MaxBundleBytes 为解压后同步载荷大小安全上限（4 MiB，防压缩炸弹）。
 	MaxBundleBytes = 4 * 1024 * 1024
 	// MaxAuthFailures 为单会话连续签名/PIN 校验失败吊销阈值。
 	MaxAuthFailures = 5
-	// ClaimGraceWindow 为同一客户端网络抖动重拉宽限窗。
-	ClaimGraceWindow = 30 * time.Second
+	// ClaimGraceWindow 为同一客户端在票据有效期内重拉/预览超时重扫宽限窗。
+	ClaimGraceWindow = MaxTTLSec * time.Second
 
-	gcmNonceBytes = 12
-	gcmTagBytes   = 16
-	saltBytes     = 16
-	keyBytes      = 32
+	gcmNonceBytes        = 12
+	gcmTagBytes          = 16
+	saltBytes            = 16
+	jtiRawBytes          = 16
+	keyBytes             = 32
+	offlineV2FlagsArgon2 = 0x01
+	offlineV2HeaderBytes = 5 + 1 + jtiRawBytes + 8 + 2 + 4 + 1 + 2 + saltBytes + gcmNonceBytes
 
 	hkdfInfoQRSig     = "rockpan-sm-qr-sig"
 	hkdfInfoHTTP      = "rockpan-sm-http-auth"
@@ -139,7 +144,22 @@ type DriveCryptSyncPayload struct {
 	EncryptNames       bool   `json:"encrypt_names"`
 	ScopePrefix        string `json:"scope_prefix,omitempty"`
 	SaltB64            string `json:"salt_b64,omitempty"`
+	PassphrasePlain    string `json:"p,omitempty"`
 	PassphrasePlainB64 string `json:"passphrase_plain_b64,omitempty"`
+}
+
+// OpenPassphraseBytes 读取加密盘口令明文字节（优先新版原始 UTF-8，兼容旧版 Base64）。
+func (c *DriveCryptSyncPayload) OpenPassphraseBytes() ([]byte, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if c.PassphrasePlain != "" {
+		return []byte(c.PassphrasePlain), nil
+	}
+	if c.PassphrasePlainB64 != "" {
+		return base64.StdEncoding.DecodeString(c.PassphrasePlainB64)
+	}
+	return nil, nil
 }
 
 // DriveSyncItem 描述单个同步网盘的完整元数据与加密内凭证载荷。
@@ -159,17 +179,86 @@ type DriveSyncItem struct {
 	Proxy              string                 `json:"proxy,omitempty"`
 	UseOnlineAPI       bool                   `json:"use_online_api,omitempty"`
 	ExtraJSON          string                 `json:"extra_json,omitempty"`
-	CredentialPlainB64 string                 `json:"credential_plain_b64"`
+	CredentialPlain    string                 `json:"c,omitempty"`
+	CredentialPlainB64 string                 `json:"credential_plain_b64,omitempty"`
 	Crypt              *DriveCryptSyncPayload `json:"crypt,omitempty"`
 }
 
-// SyncMountBundle 为端到端密文内部携带的网盘同步包。
+// OpenCredentialBytes 读取网盘凭证明文字节（优先新版原始 UTF-8 避免 Base64 膨胀，向后兼容旧版 Base64）。
+func (d DriveSyncItem) OpenCredentialBytes() ([]byte, error) {
+	if d.CredentialPlain != "" {
+		return []byte(d.CredentialPlain), nil
+	}
+	if d.CredentialPlainB64 != "" {
+		return base64.StdEncoding.DecodeString(d.CredentialPlainB64)
+	}
+	return nil, errors.New("syncmount: 同步条目缺少网盘凭据载荷")
+}
+
+// SyncProxyConfig 描述端到端密文内同步的全局代理设置（认证口令落地即重封入 Vault proxy:global）。
+type SyncProxyConfig struct {
+	Enabled         bool              `json:"enabled"`
+	Type            string            `json:"type"`
+	Host            string            `json:"host"`
+	Port            int               `json:"port"`
+	Username        string            `json:"username,omitempty"`
+	AuthPassPlain   string            `json:"auth_pass_plain,omitempty"`
+	ProxiedDriveIDs []string          `json:"proxied_drive_ids,omitempty"`
+	DriveModes      map[string]string `json:"drive_modes,omitempty"`
+}
+
+// SyncOAuthAppItem 描述端到端密文内同步的自建开放平台 OAuth 凭据（落地即重封入 Vault oauth_app:<driver>）。
+type SyncOAuthAppItem struct {
+	Driver       string `json:"driver"`
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret"`
+}
+
+// SyncExtrasBundle 描述随网盘一并同步的可选配置扩展（向后兼容，缺省为空）。
+type SyncExtrasBundle struct {
+	GlobalProxy *SyncProxyConfig   `json:"global_proxy,omitempty"`
+	OAuthApps   []SyncOAuthAppItem `json:"oauth_apps,omitempty"`
+	UnionPools  json.RawMessage    `json:"union_pools,omitempty"`
+	Favorites   json.RawMessage    `json:"favorites,omitempty"`
+	MediaPrefs  json.RawMessage    `json:"media_prefs,omitempty"`
+}
+
+// SyncMountBundle 为端到端密文内部携带的网盘与可选配置同步包。
 type SyncMountBundle struct {
-	SchemaVersion int             `json:"schema_version"`
-	SessionID     string          `json:"session_id"`
-	ExportedAt    int64           `json:"exported_at"`
-	SourceDevice  string          `json:"source_device,omitempty"`
-	Drives        []DriveSyncItem `json:"drives"`
+	SchemaVersion int               `json:"schema_version"`
+	SessionID     string            `json:"session_id"`
+	ExportedAt    int64             `json:"exported_at"`
+	SourceDevice  string            `json:"source_device,omitempty"`
+	Drives        []DriveSyncItem   `json:"drives"`
+	Extras        *SyncExtrasBundle `json:"extras,omitempty"`
+}
+
+// Wipe 清除同步包内所有明文敏感引用（网盘凭据、Crypt 口令、代理密码、OAuth Secret）。
+func (b *SyncMountBundle) Wipe() {
+	if b == nil {
+		return
+	}
+	for i := range b.Drives {
+		b.Drives[i].CredentialPlain = ""
+		b.Drives[i].CredentialPlainB64 = ""
+		if b.Drives[i].Crypt != nil {
+			b.Drives[i].Crypt.PassphrasePlain = ""
+			b.Drives[i].Crypt.PassphrasePlainB64 = ""
+		}
+	}
+	b.Drives = nil
+	if b.Extras != nil {
+		if b.Extras.GlobalProxy != nil {
+			b.Extras.GlobalProxy.AuthPassPlain = ""
+		}
+		for i := range b.Extras.OAuthApps {
+			b.Extras.OAuthApps[i].ClientID = ""
+			b.Extras.OAuthApps[i].ClientSecret = ""
+		}
+		b.Extras.OAuthApps = nil
+		b.Extras.GlobalProxy = nil
+		b.Extras = nil
+	}
 }
 
 // OfflineEnvelopeHeader 为 RPSM1 离线信封明文头（整体作为 AES-256-GCM AAD 防篡改绑定）。
@@ -402,7 +491,88 @@ func checkExpiry(expUnix, nowUnix int64) error {
 	return nil
 }
 
-// SealOfflineEnvelope 将网盘同步包以 flate 压缩 + Argon2id(6位PIN) + AES-256-GCM 封装为 RPSM1 二进制流。
+func normalizeOfflineV2JTI(sessionID string) (jtiStr string, jtiRaw []byte, err error) {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed != "" {
+		if raw, dErr := base64.RawURLEncoding.DecodeString(trimmed); dErr == nil && len(raw) == jtiRawBytes {
+			return trimmed, raw, nil
+		}
+		sum := sha256.Sum256([]byte(trimmed))
+		raw := append([]byte(nil), sum[:jtiRawBytes]...)
+		return base64.RawURLEncoding.EncodeToString(raw), raw, nil
+	}
+	raw, err := randBytes(jtiRawBytes)
+	if err != nil {
+		return "", nil, err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), raw, nil
+}
+
+func packOfflineV2Envelope(jtiRaw []byte, expUnix int64, kdf KDFParams, driveCount int, salt, nonce, ct []byte) ([]byte, []byte, error) {
+	if len(jtiRaw) != jtiRawBytes || len(salt) != saltBytes || len(nonce) != gcmNonceBytes {
+		return nil, nil, errors.New("syncmount: RPSM2 信封头字段长度非法")
+	}
+	hdrBytes := make([]byte, offlineV2HeaderBytes)
+	copy(hdrBytes[0:5], MagicV2)
+	hdrBytes[5] = offlineV2FlagsArgon2
+	copy(hdrBytes[6:22], jtiRaw)
+	binary.BigEndian.PutUint64(hdrBytes[22:30], uint64(expUnix))
+	binary.BigEndian.PutUint16(hdrBytes[30:32], uint16(kdf.Time))
+	binary.BigEndian.PutUint32(hdrBytes[32:36], kdf.Memory)
+	hdrBytes[36] = kdf.Threads
+	binary.BigEndian.PutUint16(hdrBytes[37:39], uint16(driveCount))
+	copy(hdrBytes[39:55], salt)
+	copy(hdrBytes[55:67], nonce)
+
+	if ct == nil {
+		return nil, hdrBytes, nil
+	}
+	raw := make([]byte, 0, len(hdrBytes)+len(ct))
+	raw = append(raw, hdrBytes...)
+	raw = append(raw, ct...)
+	return raw, hdrBytes, nil
+}
+
+func unpackOfflineV2Envelope(raw []byte) (hdr OfflineEnvelopeHeader, hdrBytes, ct, salt, nonce []byte, err error) {
+	if len(raw) < offlineV2HeaderBytes+gcmTagBytes || len(raw) > MaxBundleBytes {
+		return OfflineEnvelopeHeader{}, nil, nil, nil, nil, newSyncErr(CodeInvalidQRFormat, "未识别为有效的 RockPan 同步数据包", nil)
+	}
+	if !bytes.Equal(raw[:5], []byte(MagicV2)) {
+		return OfflineEnvelopeHeader{}, nil, nil, nil, nil, newSyncErr(CodeInvalidQRFormat, "同步数据包协议头不匹配", nil)
+	}
+	if raw[5] != offlineV2FlagsArgon2 {
+		return OfflineEnvelopeHeader{}, nil, nil, nil, nil, newSyncErr(CodeInvalidQRFormat, "不支持的离线同步信封参数标志", nil)
+	}
+	hdrBytes = raw[:offlineV2HeaderBytes]
+	ct = raw[offlineV2HeaderBytes:]
+	jtiRaw := hdrBytes[6:22]
+	expUnix := int64(binary.BigEndian.Uint64(hdrBytes[22:30]))
+	kdf := KDFParams{
+		Time:    uint32(binary.BigEndian.Uint16(hdrBytes[30:32])),
+		Memory:  binary.BigEndian.Uint32(hdrBytes[32:36]),
+		Threads: hdrBytes[36],
+	}
+	cnt := int(binary.BigEndian.Uint16(hdrBytes[37:39]))
+	salt = append([]byte(nil), hdrBytes[39:55]...)
+	nonce = append([]byte(nil), hdrBytes[55:67]...)
+	if !isValidKDF(kdf) || cnt <= 0 {
+		return OfflineEnvelopeHeader{}, nil, nil, nil, nil, newSyncErr(CodeInvalidQRFormat, "离线同步信封 KDF 或网盘数量非法", nil)
+	}
+	hdr = OfflineEnvelopeHeader{
+		V:         FormatVersion,
+		Mode:      "off",
+		JTI:       base64.RawURLEncoding.EncodeToString(jtiRaw),
+		Exp:       expUnix,
+		KDF:       "argon2id",
+		KDFParams: kdf,
+		SaltB64:   base64.RawURLEncoding.EncodeToString(salt),
+		NonceB64:  base64.RawURLEncoding.EncodeToString(nonce),
+		Cnt:       cnt,
+	}
+	return hdr, hdrBytes, ct, salt, nonce, nil
+}
+
+// SealOfflineEnvelope 将网盘同步包以 flate 压缩 + Argon2id(6位PIN) + AES-256-GCM 封装为紧凑 RPSM2 二进制流。
 func SealOfflineEnvelope(bundle SyncMountBundle, pin string, expUnix int64, kdf KDFParams, argonDeriveFn func(pwd, salt []byte, p KDFParams) []byte) ([]byte, OfflineEnvelopeHeader, error) {
 	if err := ValidatePIN6(pin); err != nil {
 		return nil, OfflineEnvelopeHeader{}, err
@@ -416,15 +586,11 @@ func SealOfflineEnvelope(bundle SyncMountBundle, pin string, expUnix int64, kdf 
 	if !isValidKDF(kdf) {
 		return nil, OfflineEnvelopeHeader{}, errors.New("syncmount: 非法 Argon2id 参数")
 	}
-	jti := strings.TrimSpace(bundle.SessionID)
-	if jti == "" {
-		var err error
-		jti, err = GenerateRandomID()
-		if err != nil {
-			return nil, OfflineEnvelopeHeader{}, err
-		}
-		bundle.SessionID = jti
+	jti, jtiRaw, err := normalizeOfflineV2JTI(bundle.SessionID)
+	if err != nil {
+		return nil, OfflineEnvelopeHeader{}, err
 	}
+	bundle.SessionID = jti
 	bundle.SchemaVersion = FormatVersion
 	plainJSON, err := json.Marshal(bundle)
 	if err != nil {
@@ -449,6 +615,25 @@ func SealOfflineEnvelope(bundle SyncMountBundle, pin string, expUnix int64, kdf 
 	if err != nil {
 		return nil, OfflineEnvelopeHeader{}, err
 	}
+	_, hdrBytes, err := packOfflineV2Envelope(jtiRaw, expUnix, kdf, len(bundle.Drives), salt, nonce, nil)
+	if err != nil {
+		return nil, OfflineEnvelopeHeader{}, err
+	}
+
+	pinBytes := []byte(strings.TrimSpace(pin))
+	defer wipe(pinBytes)
+
+	key := argonDeriveFn(pinBytes, salt, kdf)
+	defer wipe(key)
+	gcm, err := newGCM(key)
+	if err != nil {
+		return nil, OfflineEnvelopeHeader{}, err
+	}
+	ct := gcm.Seal(nil, nonce, compressed, hdrBytes)
+	raw, _, err := packOfflineV2Envelope(jtiRaw, expUnix, kdf, len(bundle.Drives), salt, nonce, ct)
+	if err != nil {
+		return nil, OfflineEnvelopeHeader{}, err
+	}
 	hdr := OfflineEnvelopeHeader{
 		V:         FormatVersion,
 		Mode:      "off",
@@ -460,29 +645,22 @@ func SealOfflineEnvelope(bundle SyncMountBundle, pin string, expUnix int64, kdf 
 		NonceB64:  base64.RawURLEncoding.EncodeToString(nonce),
 		Cnt:       len(bundle.Drives),
 	}
-	hdrBytes, err := json.Marshal(hdr)
-	if err != nil {
-		return nil, OfflineEnvelopeHeader{}, err
-	}
-	pinBytes := []byte(strings.TrimSpace(pin))
-	defer wipe(pinBytes)
-
-	key := argonDeriveFn(pinBytes, salt, kdf)
-	defer wipe(key)
-	gcm, err := newGCM(key)
-	if err != nil {
-		return nil, OfflineEnvelopeHeader{}, err
-	}
-	ct := gcm.Seal(nil, nonce, compressed, hdrBytes)
-	raw, err := packEnvelope(hdrBytes, ct)
-	if err != nil {
-		return nil, OfflineEnvelopeHeader{}, err
-	}
 	return raw, hdr, nil
 }
 
-// ParseOfflineEnvelopeHeader 在要求用户输入 PIN 前预解析并校验信封格式与有效期。
+// ParseOfflineEnvelopeHeader 在要求用户输入 PIN 前预解析并校验信封格式与有效期（同时兼容 RPSM2 与历史 RPSM1）。
 func ParseOfflineEnvelopeHeader(raw []byte, now time.Time) (OfflineEnvelopeHeader, error) {
+	if len(raw) >= len(MagicV2) && bytes.Equal(raw[:len(MagicV2)], []byte(MagicV2)) {
+		hdr, _, _, _, _, err := unpackOfflineV2Envelope(raw)
+		if err != nil {
+			return OfflineEnvelopeHeader{}, err
+		}
+		if err := checkExpiry(hdr.Exp, now.Unix()); err != nil {
+			return hdr, err
+		}
+		return hdr, nil
+	}
+
 	hdrBytes, _, err := unpackEnvelope(raw)
 	if err != nil {
 		return OfflineEnvelopeHeader{}, err
@@ -500,33 +678,52 @@ func ParseOfflineEnvelopeHeader(raw []byte, now time.Time) (OfflineEnvelopeHeade
 	return hdr, nil
 }
 
-// OpenOfflineEnvelope 校验有效期并用 6 位数字 PIN 解密 RPSM1 离线信封。
+// OpenOfflineEnvelope 校验有效期并用 6 位数字 PIN 解密离线信封（同时兼容 RPSM2 与历史 RPSM1）。
 func OpenOfflineEnvelope(raw []byte, pin string, now time.Time, argonDeriveFn func(pwd, salt []byte, p KDFParams) []byte) (SyncMountBundle, OfflineEnvelopeHeader, error) {
 	if err := ValidatePIN6(pin); err != nil {
 		return SyncMountBundle{}, OfflineEnvelopeHeader{}, err
 	}
-	hdrBytes, ct, err := unpackEnvelope(raw)
-	if err != nil {
-		return SyncMountBundle{}, OfflineEnvelopeHeader{}, err
+
+	var (
+		hdr      OfflineEnvelopeHeader
+		hdrBytes []byte
+		ct       []byte
+		salt     []byte
+		nonce    []byte
+		err      error
+	)
+	if len(raw) >= len(MagicV2) && bytes.Equal(raw[:len(MagicV2)], []byte(MagicV2)) {
+		hdr, hdrBytes, ct, salt, nonce, err = unpackOfflineV2Envelope(raw)
+		if err != nil {
+			return SyncMountBundle{}, OfflineEnvelopeHeader{}, err
+		}
+		if err := checkExpiry(hdr.Exp, now.Unix()); err != nil {
+			return SyncMountBundle{}, hdr, err
+		}
+	} else {
+		hdrBytes, ct, err = unpackEnvelope(raw)
+		if err != nil {
+			return SyncMountBundle{}, OfflineEnvelopeHeader{}, err
+		}
+		if json.Unmarshal(hdrBytes, &hdr) != nil {
+			return SyncMountBundle{}, OfflineEnvelopeHeader{}, newSyncErr(CodeInvalidQRFormat, "同步信封头 JSON 解析失败", nil)
+		}
+		if hdr.V != FormatVersion || hdr.Mode != "off" || hdr.KDF != "argon2id" || !isValidKDF(hdr.KDFParams) || strings.TrimSpace(hdr.JTI) == "" {
+			return SyncMountBundle{}, OfflineEnvelopeHeader{}, newSyncErr(CodeInvalidQRFormat, "不支持的离线同步信封版本或参数", nil)
+		}
+		if err := checkExpiry(hdr.Exp, now.Unix()); err != nil {
+			return SyncMountBundle{}, hdr, err
+		}
+		salt, err = base64.RawURLEncoding.DecodeString(hdr.SaltB64)
+		if err != nil || len(salt) != saltBytes {
+			return SyncMountBundle{}, hdr, newSyncErr(CodeInvalidQRFormat, "离线同步信封盐值损坏", err)
+		}
+		nonce, err = base64.RawURLEncoding.DecodeString(hdr.NonceB64)
+		if err != nil || len(nonce) != gcmNonceBytes {
+			return SyncMountBundle{}, hdr, newSyncErr(CodeInvalidQRFormat, "离线同步信封 nonce 损坏", err)
+		}
 	}
-	var hdr OfflineEnvelopeHeader
-	if json.Unmarshal(hdrBytes, &hdr) != nil {
-		return SyncMountBundle{}, OfflineEnvelopeHeader{}, newSyncErr(CodeInvalidQRFormat, "同步信封头 JSON 解析失败", nil)
-	}
-	if hdr.V != FormatVersion || hdr.Mode != "off" || hdr.KDF != "argon2id" || !isValidKDF(hdr.KDFParams) || strings.TrimSpace(hdr.JTI) == "" {
-		return SyncMountBundle{}, OfflineEnvelopeHeader{}, newSyncErr(CodeInvalidQRFormat, "不支持的离线同步信封版本或参数", nil)
-	}
-	if err := checkExpiry(hdr.Exp, now.Unix()); err != nil {
-		return SyncMountBundle{}, hdr, err
-	}
-	salt, err := base64.RawURLEncoding.DecodeString(hdr.SaltB64)
-	if err != nil || len(salt) != saltBytes {
-		return SyncMountBundle{}, hdr, newSyncErr(CodeInvalidQRFormat, "离线同步信封盐值损坏", err)
-	}
-	nonce, err := base64.RawURLEncoding.DecodeString(hdr.NonceB64)
-	if err != nil || len(nonce) != gcmNonceBytes {
-		return SyncMountBundle{}, hdr, newSyncErr(CodeInvalidQRFormat, "离线同步信封 nonce 损坏", err)
-	}
+
 	pinBytes := []byte(strings.TrimSpace(pin))
 	defer wipe(pinBytes)
 
@@ -564,26 +761,26 @@ func ShortJTI(jti string) string {
 	return strings.ToUpper(hex.EncodeToString(sum[:4]))
 }
 
-// EncodeOfflineQRFrames 根据密文字节长度自动选择单码 URI 或 Base45 动态分片列表。
-func EncodeOfflineQRFrames(rawEnvelope []byte, jti string) []string {
+// EncodeOfflineQRFramesChecked 根据密文字节长度自动选择单码 URI 或 RPSF2 系统性优先 LT 喷泉码帧列表，并强制校验最大分片数上限。
+func EncodeOfflineQRFramesChecked(rawEnvelope []byte, jti string) (frames []string, sourceBlocks int, err error) {
+	if len(rawEnvelope) == 0 {
+		return nil, 0, newSyncErr(CodeInvalidQRFormat, "离线同步密文为空", nil)
+	}
 	if len(rawEnvelope) <= SingleQRRawLimit {
 		q := url.Values{}
 		q.Set("v", strconv.Itoa(FormatVersion))
 		q.Set("m", "off")
 		q.Set("d", base64.RawURLEncoding.EncodeToString(rawEnvelope))
-		return []string{URISchemeHost + "?" + q.Encode()}
+		return []string{URISchemeHost + "?" + q.Encode()}, 1, nil
 	}
-	jtiShort := ShortJTI(jti)
-	total := (len(rawEnvelope) + MultiChunkRawSize - 1) / MultiChunkRawSize
-	frames := make([]string, 0, total)
-	for i := 0; i < total; i++ {
-		start := i * MultiChunkRawSize
-		end := start + MultiChunkRawSize
-		if end > len(rawEnvelope) {
-			end = len(rawEnvelope)
-		}
-		chunkStr := EncodeBase45(rawEnvelope[start:end])
-		frames = append(frames, fmt.Sprintf("%s:%d/%d:%s:%s", Magic, i+1, total, jtiShort, chunkStr))
+	return EncodeFountainFrames(rawEnvelope, jti)
+}
+
+// EncodeOfflineQRFrames 根据密文字节长度自动选择单码 URI 或 RPSF2 喷泉码帧列表。
+func EncodeOfflineQRFrames(rawEnvelope []byte, jti string) []string {
+	frames, _, err := EncodeOfflineQRFramesChecked(rawEnvelope, jti)
+	if err != nil {
+		return nil
 	}
 	return frames
 }
@@ -611,9 +808,10 @@ func ParseOfflineSingleURI(rawURI string) ([]byte, error) {
 
 // ParseChunkFrame 解析单帧动态分片（RPSM1:<idx>/<total>:<JTI8>:<base45>）。
 func ParseChunkFrame(text string) (ChunkFrame, error) {
-	trimmed := strings.TrimSpace(text)
+	// 注意：Base45 字符表包含空格 ' '，仅裁剪首尾换行符。
+	trimmed := strings.Trim(text, "\r\n")
 	parts := strings.SplitN(trimmed, ":", 4)
-	if len(parts) != 4 || parts[0] != Magic {
+	if len(parts) != 4 || strings.TrimSpace(parts[0]) != Magic {
 		return ChunkFrame{}, newSyncErr(CodeInvalidQRFormat, "未识别为 RockPan 分片二维码", nil)
 	}
 	ratio := strings.SplitN(parts[1], "/", 2)
@@ -636,13 +834,17 @@ func ParseChunkFrame(text string) (ChunkFrame, error) {
 	return ChunkFrame{Index: idx, Total: total, JTIShort: jtiShort, Data: data}, nil
 }
 
-// ReassembleFrames 将乱序收集的动态分片重组为完整的 RPSM1 二进制信封。
+// ReassembleFrames 将乱序收集的单码 URI、RPSF2 喷泉码或历史 RPSM1 线性分片重组为完整的二进制信封。
 func ReassembleFrames(rawFrames []string) ([]byte, error) {
 	if len(rawFrames) == 0 {
 		return nil, newSyncErr(CodeInvalidQRFormat, "缺少同步二维码分片", nil)
 	}
-	if len(rawFrames) == 1 && strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawFrames[0])), "rockpan://") {
-		return ParseOfflineSingleURI(rawFrames[0])
+	first := strings.TrimSpace(rawFrames[0])
+	if len(rawFrames) == 1 && strings.HasPrefix(strings.ToLower(first), "rockpan://") {
+		return ParseOfflineSingleURI(first)
+	}
+	if strings.HasPrefix(first, FountainMagic+":") {
+		return ReassembleFountainFrames(rawFrames)
 	}
 	var expectedTotal int
 	var expectedJTI string
