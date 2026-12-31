@@ -62,12 +62,14 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.cache.ThumbnailCacheManager
+import io.rockpan.app.data.mount.AndroidFuseMountHelpers
 import io.rockpan.app.data.mount.AndroidFuseMountManager
 import io.rockpan.app.data.model.DriveFileEntryDto
 import io.rockpan.app.data.model.VaultStatusDto
 import io.rockpan.app.data.prefs.AppPreferences
 import io.rockpan.app.data.prefs.ThemeMode
 import io.rockpan.app.data.prefs.UiPreferences
+import io.rockpan.app.ui.components.MountStatusMiniBar
 import io.rockpan.app.ui.components.RockPanErrorView
 import io.rockpan.app.ui.components.RockPanLoadingView
 import io.rockpan.app.ui.screens.VaultUnlockScreen
@@ -362,10 +364,20 @@ private fun RockPanReadyShell(
     val searchState by searchViewModel.state.collectAsState()
     val transfersState by transfersViewModel.state.collectAsState()
     val profileState by profileViewModel.state.collectAsState()
+    val mountSummary by AndroidFuseMountManager.summary.collectAsState()
+    var dismissedMountBarSig by remember { mutableStateOf<String?>(null) }
 
     val showHint: (String) -> Unit = { msg ->
         scope.launch {
             snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(apiClient, homeState.drives, homeState.isInitialLoading) {
+        if (homeState.isInitialLoading) return@LaunchedEffect
+        runCatching { apiClient.getLocalMountStatus() }.onSuccess { st ->
+            AndroidFuseMountManager.refreshState(context, st.fuse.rootDir)
+            AndroidFuseMountManager.syncFromStatus(st)
         }
     }
 
@@ -419,6 +431,14 @@ private fun RockPanReadyShell(
     val useRail = widthSizeClass != WindowWidthSizeClass.Compact
     val isExpandedWidth = widthSizeClass == WindowWidthSizeClass.Expanded
     val activeTransfersCount = homeState.summary.activeTransfersCount
+    val isInLocalMountPage = activeTab == AppTab.PROFILE && profileState.subPage == ProfileSubPage.LOCAL_MOUNT
+    val isOverlayVisible = activeOverlay != null || showAddDriveWizard
+    val mountBarModel = AndroidFuseMountHelpers.buildMountBarVisualModel(
+        snapshot = mountSummary,
+        isInLocalMountPage = isInLocalMountPage,
+        isOverlayVisible = isOverlayVisible,
+        dismissedSignature = dismissedMountBarSig
+    )
 
     BackHandler(
         enabled = activeTab != AppTab.HOME && activeOverlay == null && !showAddDriveWizard
@@ -689,14 +709,26 @@ private fun RockPanReadyShell(
                     topBar = topBar,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     bottomBar = {
-                        if (audioState.hasActiveTrack && activeOverlay !is ActivePreviewOverlay.VideoPlayer) {
-                            AudioMiniBar(
-                                state = audioState,
-                                onExpand = { audioController.setSheetExpanded(true) },
-                                onTogglePlayPause = { audioController.togglePlayPause() },
-                                onSkipNext = { audioController.skipNext() },
-                                onClose = { audioController.stopAndClear() }
-                            )
+                        Column {
+                            if (mountBarModel != null) {
+                                MountStatusMiniBar(
+                                    model = mountBarModel,
+                                    onOpenLocalMount = {
+                                        activeTab = AppTab.PROFILE
+                                        profileViewModel.openSubPage(ProfileSubPage.LOCAL_MOUNT)
+                                    },
+                                    onDismiss = { dismissedMountBarSig = mountBarModel.signature }
+                                )
+                            }
+                            if (audioState.hasActiveTrack && activeOverlay !is ActivePreviewOverlay.VideoPlayer) {
+                                AudioMiniBar(
+                                    state = audioState,
+                                    onExpand = { audioController.setSheetExpanded(true) },
+                                    onTogglePlayPause = { audioController.togglePlayPause() },
+                                    onSkipNext = { audioController.skipNext() },
+                                    onClose = { audioController.stopAndClear() }
+                                )
+                            }
                         }
                     }
                 ) { innerPadding ->
@@ -710,6 +742,16 @@ private fun RockPanReadyShell(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 bottomBar = {
                     Column {
+                        if (mountBarModel != null) {
+                            MountStatusMiniBar(
+                                model = mountBarModel,
+                                onOpenLocalMount = {
+                                    activeTab = AppTab.PROFILE
+                                    profileViewModel.openSubPage(ProfileSubPage.LOCAL_MOUNT)
+                                },
+                                onDismiss = { dismissedMountBarSig = mountBarModel.signature }
+                            )
+                        }
                         if (audioState.hasActiveTrack && activeOverlay !is ActivePreviewOverlay.VideoPlayer) {
                             AudioMiniBar(
                                 state = audioState,

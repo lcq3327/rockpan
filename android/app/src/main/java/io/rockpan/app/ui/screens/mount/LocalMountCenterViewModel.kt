@@ -11,6 +11,7 @@ import io.rockpan.app.data.mount.AndroidFuseMountHelpers
 import io.rockpan.app.data.mount.AndroidFuseMountManager
 import io.rockpan.app.data.mount.FuseRuntimeState
 import io.rockpan.app.data.mount.PendingFuseUpload
+import io.rockpan.app.data.model.GatewayLanUpdateRequest
 import io.rockpan.app.data.model.LocalMountBatchRequest
 import io.rockpan.app.data.model.LocalMountConfigRequest
 import io.rockpan.app.data.model.LocalMountDriveModeRequest
@@ -29,6 +30,7 @@ data class LocalMountUiState(
     val fuseState: FuseRuntimeState = FuseRuntimeState(),
     val includeCryptInBatch: Boolean = false,
     val showWebDavPassword: Boolean = false,
+    val showLanPassword: Boolean = false,
     val errorMessage: String? = null,
     val feedbackMessage: String? = null
 )
@@ -64,12 +66,17 @@ class LocalMountCenterViewModel(
         _state.update { it.copy(showWebDavPassword = !it.showWebDavPassword) }
     }
 
+    fun toggleShowLanPassword() {
+        _state.update { it.copy(showLanPassword = !it.showLanPassword) }
+    }
+
     fun refresh() {
         viewModelScope.launch {
             _state.update { it.copy(isLoading = true, errorMessage = null) }
             try {
                 val status = apiClient.getLocalMountStatus()
                 AndroidFuseMountManager.refreshState(appContext, status.fuse.rootDir)
+                AndroidFuseMountManager.syncFromStatus(status)
                 _state.update { it.copy(isLoading = false, status = status) }
                 CoreKeepAliveService.requestRefresh(appContext)
             } catch (err: RockPanApiException) {
@@ -93,6 +100,7 @@ class LocalMountCenterViewModel(
             try {
                 val updated = apiClient.updateLocalMountConfig(req)
                 AndroidFuseMountManager.refreshState(appContext, updated.fuse.rootDir)
+                AndroidFuseMountManager.syncFromStatus(updated)
                 _state.update { it.copy(isMutating = false, status = updated, feedbackMessage = successHint) }
                 CoreKeepAliveService.requestRefresh(appContext)
             } catch (err: RockPanApiException) {
@@ -111,6 +119,7 @@ class LocalMountCenterViewModel(
                 val updated = apiClient.setLocalMountDriveMode(
                     LocalMountDriveModeRequest(driveId = driveId, mounted = mounted, readOnly = readOnly)
                 )
+                AndroidFuseMountManager.syncFromStatus(updated)
                 AndroidFuseMountManager.notifySafRootsChanged(appContext)
                 _state.update {
                     it.copy(
@@ -136,6 +145,76 @@ class LocalMountCenterViewModel(
         }
     }
 
+    fun renameDriveSubdir(driveId: String, newSubdir: String) {
+        val clean = newSubdir.trim()
+        AndroidFuseMountHelpers.validateMountSubdirName(clean)?.let { msg ->
+            _state.update { it.copy(feedbackMessage = msg) }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isMutating = true) }
+            try {
+                val updated = apiClient.setLocalMountDriveMode(
+                    LocalMountDriveModeRequest(driveId = driveId, mountSubdir = clean)
+                )
+                AndroidFuseMountManager.syncFromStatus(updated)
+                AndroidFuseMountManager.notifySafRootsChanged(appContext)
+                _state.update {
+                    it.copy(
+                        isMutating = false,
+                        status = updated,
+                        feedbackMessage = "已更新挂载目录名为 /$clean"
+                    )
+                }
+                CoreKeepAliveService.requestRefresh(appContext)
+                onDrivesMutated()
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(isMutating = false, feedbackMessage = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(isMutating = false, feedbackMessage = err.message ?: "修改挂载目录名失败") }
+            }
+        }
+    }
+
+    fun updateLanSharing(
+        enabled: Boolean,
+        bindIp: String? = null,
+        port: Int? = null,
+        passphrase: String? = null,
+        rotateCredential: Boolean = false,
+        successHint: String
+    ) {
+        val trimmedPass = passphrase?.trim()
+        if (!trimmedPass.isNullOrEmpty() && trimmedPass.length < 12) {
+            _state.update { it.copy(feedbackMessage = "局域网共享口令长度至少 12 位") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isMutating = true) }
+            try {
+                apiClient.setGatewayLan(
+                    GatewayLanUpdateRequest(
+                        enabled = enabled,
+                        bindIp = bindIp?.trim()?.takeIf { it.isNotEmpty() },
+                        port = port,
+                        passphrase = trimmedPass?.takeIf { it.isNotEmpty() },
+                        rotateCredential = rotateCredential
+                    )
+                )
+                val updated = apiClient.getLocalMountStatus()
+                AndroidFuseMountManager.syncFromStatus(updated)
+                _state.update { it.copy(isMutating = false, status = updated, feedbackMessage = successHint) }
+                CoreKeepAliveService.requestRefresh(appContext)
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                _state.update { it.copy(isMutating = false, feedbackMessage = err.message) }
+            } catch (err: Exception) {
+                _state.update { it.copy(isMutating = false, feedbackMessage = err.message ?: "更新局域网共享失败") }
+            }
+        }
+    }
+
     fun batchMountAll() {
         val includeCrypt = _state.value.includeCryptInBatch
         viewModelScope.launch {
@@ -144,6 +223,7 @@ class LocalMountCenterViewModel(
                 val res = apiClient.batchLocalMount(
                     LocalMountBatchRequest(action = "mount_all", includeCrypt = includeCrypt)
                 )
+                AndroidFuseMountManager.syncFromStatus(res.status)
                 AndroidFuseMountManager.notifySafRootsChanged(appContext)
                 val msg = buildString {
                     append("已挂载 ${res.succeeded} 个网盘")
@@ -168,12 +248,13 @@ class LocalMountCenterViewModel(
             try {
                 AndroidFuseMountManager.unmountFuse(appContext, _state.value.status.fuse.rootDir)
                 val res = apiClient.batchLocalMount(LocalMountBatchRequest(action = "unmount_all"))
+                AndroidFuseMountManager.syncFromStatus(res.status)
                 AndroidFuseMountManager.notifySafRootsChanged(appContext)
                 _state.update {
                     it.copy(
                         isMutating = false,
                         status = res.status,
-                        feedbackMessage = "已安全断开全部本地挂载（SAF / WebDAV / FUSE）"
+                        feedbackMessage = "已安全断开全部本地挂载（SAF / WebDAV / 局域网共享 / FUSE）"
                     )
                 }
                 CoreKeepAliveService.requestRefresh(appContext)
@@ -192,6 +273,7 @@ class LocalMountCenterViewModel(
             val curStatus = _state.value.status
             if (!enable) {
                 AndroidFuseMountManager.unmountFuse(appContext, curStatus.fuse.rootDir)
+                AndroidFuseMountManager.syncFromStatus(curStatus)
                 _state.update { it.copy(feedbackMessage = "已卸载 Root FUSE 本地目录挂载") }
                 CoreKeepAliveService.requestRefresh(appContext)
                 return@launch
@@ -202,12 +284,14 @@ class LocalMountCenterViewModel(
                 var latest = curStatus
                 if (!latest.webdav.enabled) {
                     latest = apiClient.updateLocalMountConfig(LocalMountConfigRequest(webdavEnabled = true))
+                    AndroidFuseMountManager.syncFromStatus(latest)
                     _state.update { it.copy(status = latest) }
                 }
                 val endpoints = CoreBridge.currentEndpoints()
                     ?: throw IllegalStateException("本机核心端点尚未就绪")
                 val res = AndroidFuseMountManager.mountFuse(appContext, latest, endpoints)
                 res.onSuccess { mp ->
+                    AndroidFuseMountManager.syncFromStatus(latest)
                     _state.update { it.copy(feedbackMessage = "已挂载真本地目录：$mp") }
                 }.onFailure { err ->
                     _state.update { it.copy(feedbackMessage = err.message ?: "Root FUSE 挂载失败") }

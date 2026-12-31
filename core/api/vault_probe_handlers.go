@@ -346,6 +346,7 @@ func (s *Server) handleVaultLock(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.Gateway != nil {
 		_ = s.cfg.Gateway.DisableLocalDAV(ctx)
+		_ = s.cfg.Gateway.DisableLAN(ctx)
 	}
 	if s.cfg.Platform != nil {
 		_ = s.cfg.Platform.UnmountAll(ctx)

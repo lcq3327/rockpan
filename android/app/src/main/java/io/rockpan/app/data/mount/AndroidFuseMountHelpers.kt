@@ -19,11 +19,34 @@ data class PendingFuseUpload(
         get() = vfsPath.replace('\\', '/').substringAfterLast('/').ifBlank { vfsPath }
 }
 
+data class MountBarSnapshot(
+    val mountedCount: Int = 0,
+    val totalCount: Int = 0,
+    val localWebDavEnabled: Boolean = false,
+    val localWebDavPort: Int = 8730,
+    val lanWebDavActive: Boolean = false,
+    val lanBaseUrl: String = "",
+    val fuseMounted: Boolean = false,
+    val fuseMountedPath: String = "",
+    val pendingUploadCount: Int = 0
+)
+
+data class MountBarVisualModel(
+    val signature: String,
+    val title: String,
+    val subtitle: String,
+    val actionLabel: String,
+    val isAlert: Boolean,
+    val isLanActive: Boolean,
+    val isFuseActive: Boolean
+)
+
 /**
  * 纯 Kotlin Root FUSE 挂载辅助逻辑（无 Android Framework 依赖，支持 JVM 单元测试全覆盖）。
  */
 object AndroidFuseMountHelpers {
     const val DEFAULT_MOUNT_ROOT = "/storage/emulated/0/RockPan"
+    private const val INVALID_SUBDIR_CHARS = "/\\:*?\"<>|"
 
     private val BLOCKED_PREFIXES = listOf(
         "/system",
@@ -36,6 +59,112 @@ object AndroidFuseMountHelpers {
         "/odm",
         "/apex"
     )
+
+    fun validateMountSubdirName(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return "挂载子目录名不能为空"
+        if (trimmed == "." || trimmed == "..") return "挂载子目录名不能为 . 或 .."
+        if (trimmed.codePointCount(0, trimmed.length) > 64) return "挂载子目录名长度不能超过 64 个字符"
+        if (trimmed.any { it.code < 0x20 || it.code == 0x7f || it in INVALID_SUBDIR_CHARS }) {
+            return "挂载子目录名不能包含 / \\ : * ? \" < > | 或控制字符"
+        }
+        if (trimmed.equals(".nomedia", ignoreCase = true) || trimmed.equals("SOURCE-CODE.txt", ignoreCase = true)) {
+            return "该目录名为系统保留名称，请换一个名称"
+        }
+        return null
+    }
+
+    fun suggestMountSubdirFromDriveName(driveName: String, fallback: String = "drive"): String {
+        val cleanFallback = fallback.trim().ifBlank { "drive" }
+        val replaced = buildString {
+            driveName.forEach { ch ->
+                if (ch.code < 0x20 || ch.code == 0x7f || ch in INVALID_SUBDIR_CHARS) {
+                    append(' ')
+                } else {
+                    append(ch)
+                }
+            }
+        }
+        val collapsed = replaced.trim().replace(Regex("\\s+"), " ")
+        val clipped = if (collapsed.codePointCount(0, collapsed.length) > 48) {
+            val endIdx = collapsed.offsetByCodePoints(0, 48)
+            collapsed.substring(0, endIdx).trim()
+        } else {
+            collapsed
+        }
+        if (clipped.isEmpty() || validateMountSubdirName(clipped) != null) {
+            return cleanFallback
+        }
+        return clipped
+    }
+
+    fun buildMountBarVisualModel(
+        snapshot: MountBarSnapshot,
+        isInLocalMountPage: Boolean,
+        isOverlayVisible: Boolean,
+        dismissedSignature: String?
+    ): MountBarVisualModel? {
+        if (isInLocalMountPage || isOverlayVisible) return null
+        val anyActive = snapshot.mountedCount > 0 ||
+            snapshot.localWebDavEnabled ||
+            snapshot.lanWebDavActive ||
+            snapshot.fuseMounted ||
+            snapshot.pendingUploadCount > 0
+        if (!anyActive) return null
+
+        val signature = "${snapshot.mountedCount}|${snapshot.localWebDavEnabled}|${snapshot.lanWebDavActive}|${snapshot.fuseMounted}|${snapshot.pendingUploadCount}"
+        if (snapshot.pendingUploadCount == 0 && dismissedSignature == signature) {
+            return null
+        }
+
+        val channels = buildList {
+            if (snapshot.fuseMounted) add("FUSE")
+            if (snapshot.localWebDavEnabled) add("本机 WebDAV")
+            if (snapshot.lanWebDavActive) add("局域网共享")
+            if (snapshot.mountedCount > 0) add("SAF")
+        }
+
+        if (snapshot.pendingUploadCount > 0) {
+            val chSuffix = if (channels.isNotEmpty()) " · ${channels.joinToString(" / ")}" else ""
+            return MountBarVisualModel(
+                signature = signature,
+                title = "有 ${snapshot.pendingUploadCount} 项本地写入待重传",
+                subtitle = "点击立即重试或清理暂存$chSuffix",
+                actionLabel = "去处理",
+                isAlert = true,
+                isLanActive = snapshot.lanWebDavActive,
+                isFuseActive = snapshot.fuseMounted
+            )
+        }
+
+        val title = when {
+            snapshot.fuseMounted -> "Root FUSE · 已挂载 ${snapshot.mountedCount} 盘"
+            snapshot.lanWebDavActive -> "局域网共享中 · ${snapshot.mountedCount} 盘"
+            snapshot.localWebDavEnabled -> "本机 WebDAV · ${snapshot.mountedCount} 盘"
+            else -> "本地磁盘已挂载 ${snapshot.mountedCount} 盘"
+        }
+        val detail = when {
+            snapshot.lanWebDavActive && snapshot.lanBaseUrl.isNotBlank() -> snapshot.lanBaseUrl
+            snapshot.fuseMounted && snapshot.fuseMountedPath.isNotBlank() -> snapshot.fuseMountedPath
+            snapshot.localWebDavEnabled -> "127.0.0.1:${snapshot.localWebDavPort}"
+            else -> "点击管理挂载与目录名"
+        }
+        val subtitle = if (channels.isNotEmpty()) {
+            "${channels.joinToString(" / ")} · $detail"
+        } else {
+            detail
+        }
+
+        return MountBarVisualModel(
+            signature = signature,
+            title = title,
+            subtitle = subtitle,
+            actionLabel = "管理",
+            isAlert = false,
+            isLanActive = snapshot.lanWebDavActive,
+            isFuseActive = snapshot.fuseMounted
+        )
+    }
 
     fun validateMountRootPath(raw: String): String? {
         val trimmed = raw.trim()

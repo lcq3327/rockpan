@@ -66,6 +66,8 @@ import io.rockpan.app.data.model.ListDrivesResponseDto
 import io.rockpan.app.data.model.ListMountsResponseDto
 import io.rockpan.app.data.model.CommitStageRequest
 import io.rockpan.app.data.model.CommitStageResponseDto
+import io.rockpan.app.data.model.GatewayLanUpdateRequest
+import io.rockpan.app.data.model.LocalLanWebDavStatusDto
 import io.rockpan.app.data.model.LocalMountBatchRequest
 import io.rockpan.app.data.model.LocalMountBatchResponseDto
 import io.rockpan.app.data.model.LocalMountConfigRequest
@@ -2068,6 +2070,19 @@ class RockPanApiClient(
         withContext(Dispatchers.IO) {
             val payload = json.encodeToString(CommitStageRequest.serializer(), req)
             val raw = postJson("/api/local-mount/commit-stage", payload)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun getGatewayLan(): LocalLanWebDavStatusDto =
+        withContext(Dispatchers.IO) {
+            val raw = getJson("/api/gateway/lan")
+            json.decodeFromString(raw)
+        }
+
+    suspend fun setGatewayLan(req: GatewayLanUpdateRequest): LocalLanWebDavStatusDto =
+        withContext(Dispatchers.IO) {
+            val payload = json.encodeToString(GatewayLanUpdateRequest.serializer(), req)
+            val raw = postJson("/api/gateway/lan", payload)
             json.decodeFromString(raw)
         }
 

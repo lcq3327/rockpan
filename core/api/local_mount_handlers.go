@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/guard"
@@ -68,25 +69,44 @@ type LocalFuseConfigDTO struct {
 	SyncThresholdMB int    `json:"sync_threshold_mb"`
 }
 
+// LocalLANWebDAVStatusDTO 描述受保护本机挂载中心视图中的局域网 WebDAV 共享状态与接入账密。
+type LocalLANWebDAVStatusDTO struct {
+	Enabled          bool     `json:"enabled"`
+	Active           bool     `json:"active"`
+	BindIP           string   `json:"bind_ip"`
+	Port             int      `json:"port"`
+	ListenAddr       string   `json:"listen_addr"`
+	BaseURL          string   `json:"base_url"`
+	BasicUser        string   `json:"basic_user"`
+	BasicKey         string   `json:"basic_key"`
+	HasCredential    bool     `json:"has_credential"`
+	CandidateIPs     []string `json:"candidate_ips"`
+	SourceCodePath   string   `json:"source_code_path"`
+	SourceCodeNotice string   `json:"source_code_notice"`
+	LANNotice        string   `json:"lan_notice"`
+}
+
 // LocalMountDriveItemDTO 描述单盘在本地挂载中心的挂载状态、权限与三通道访问地址。
 type LocalMountDriveItemDTO struct {
-	DriveID     string `json:"drive_id"`
-	Name        string `json:"name"`
-	Driver      string `json:"driver"`
-	DriverTitle string `json:"driver_title"`
-	Mounted     bool   `json:"mounted"`
-	ReadOnly    bool   `json:"read_only"`
-	IsCrypt     bool   `json:"is_crypt"`
-	IsTempShare bool   `json:"is_temp_share"`
-	VFSPath     string `json:"vfs_path"`
-	WebDAVURL   string `json:"webdav_url"`
-	SAFURI      string `json:"saf_uri"`
-	FuseSubdir  string `json:"fuse_subdir"`
+	DriveID      string `json:"drive_id"`
+	Name         string `json:"name"`
+	Driver       string `json:"driver"`
+	DriverTitle  string `json:"driver_title"`
+	Mounted      bool   `json:"mounted"`
+	ReadOnly     bool   `json:"read_only"`
+	IsCrypt      bool   `json:"is_crypt"`
+	IsTempShare  bool   `json:"is_temp_share"`
+	VFSPath      string `json:"vfs_path"`
+	WebDAVURL    string `json:"webdav_url"`
+	LANWebDAVURL string `json:"lan_webdav_url,omitempty"`
+	SAFURI       string `json:"saf_uri"`
+	FuseSubdir   string `json:"fuse_subdir"`
 }
 
 // LocalMountStatusDTO 汇总三通道本地挂载中心状态。
 type LocalMountStatusDTO struct {
 	WebDAV       LocalWebDAVStatusDTO     `json:"webdav"`
+	LAN          LocalLANWebDAVStatusDTO  `json:"lan"`
 	Fuse         LocalFuseConfigDTO       `json:"fuse"`
 	SAFAuthority string                   `json:"saf_authority"`
 	MountedCount int                      `json:"mounted_count"`
@@ -153,6 +173,28 @@ func validateFuseRootDir(raw string) (string, error) {
 		}
 	}
 	return clean, nil
+}
+
+func validateMountSubdirName(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", &apiStatusError{http.StatusBadRequest, "挂载子目录名不能为空"}
+	}
+	if trimmed == "." || trimmed == ".." {
+		return "", &apiStatusError{http.StatusBadRequest, "挂载子目录名不能为 . 或 .."}
+	}
+	if utf8.RuneCountInString(trimmed) > 64 {
+		return "", &apiStatusError{http.StatusBadRequest, "挂载子目录名长度不能超过 64 个字符"}
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f || strings.ContainsRune(`/\:*?"<>|`, r) {
+			return "", &apiStatusError{http.StatusBadRequest, `挂载子目录名不能包含 / \ : * ? " < > | 或控制字符`}
+		}
+	}
+	if strings.EqualFold(trimmed, ".nomedia") || strings.EqualFold(trimmed, "SOURCE-CODE.txt") {
+		return "", &apiStatusError{http.StatusBadRequest, "该目录名为系统保留名称，请换一个名称"}
+	}
+	return trimmed, nil
 }
 
 func (s *Server) sealWebDAVKey(plain string) (blobB64, nonceB64 string, err error) {
@@ -245,6 +287,23 @@ func (s *Server) buildLocalMountStatus(ctx context.Context) (LocalMountStatusDTO
 	if s.cfg.Gateway != nil {
 		davStatus = s.cfg.Gateway.LocalDAVStatus()
 	}
+	lanDTO := s.buildLANGatewayDTO(ctx)
+	lanStatusDTO := LocalLANWebDAVStatusDTO{
+		Enabled:          lanDTO.Enabled,
+		Active:           lanDTO.Active,
+		BindIP:           lanDTO.BindIP,
+		Port:             lanDTO.Port,
+		ListenAddr:       lanDTO.ListenAddr,
+		BaseURL:          lanDTO.BaseURL,
+		BasicUser:        lanDTO.BasicUser,
+		BasicKey:         s.openLANGatewayPassphrase(ctx),
+		HasCredential:    lanDTO.HasCredential,
+		CandidateIPs:     lanDTO.CandidateIPs,
+		SourceCodePath:   lanDTO.SourceCodePath,
+		SourceCodeNotice: lanDTO.SourceCodeNotice,
+		LANNotice:        lanDTO.LANNotice,
+	}
+	lanBaseTrimmed := strings.TrimRight(lanDTO.BaseURL, "/")
 	effPort := cfg.WebDAVPort
 	effUser := cfg.WebDAVUser
 	davRootURL := fmt.Sprintf("http://127.0.0.1:%d/", effPort)
@@ -301,19 +360,24 @@ func (s *Server) buildLocalMountStatus(ctx context.Context) (LocalMountStatusDTO
 			if mountID != "" {
 				safURI = "content://" + safAuth + "/root/" + mountID
 			}
+			lanWebDAVURL := ""
+			if lanDTO.Active && lanBaseTrimmed != "" {
+				lanWebDAVURL = lanBaseTrimmed + vfsPath
+			}
 			items = append(items, LocalMountDriveItemDTO{
-				DriveID:     acc.ID,
-				Name:        name,
-				Driver:      acc.Driver,
-				DriverTitle: friendlyDriverTitle(acc.Driver),
-				Mounted:     mounted,
-				ReadOnly:    readOnly,
-				IsCrypt:     isCrypt,
-				IsTempShare: false,
-				VFSPath:     vfsPath,
-				WebDAVURL:   strings.TrimRight(davRootURL, "/") + vfsPath,
-				SAFURI:      safURI,
-				FuseSubdir:  subdir,
+				DriveID:      acc.ID,
+				Name:         name,
+				Driver:       acc.Driver,
+				DriverTitle:  friendlyDriverTitle(acc.Driver),
+				Mounted:      mounted,
+				ReadOnly:     readOnly,
+				IsCrypt:      isCrypt,
+				IsTempShare:  false,
+				VFSPath:      vfsPath,
+				WebDAVURL:    strings.TrimRight(davRootURL, "/") + vfsPath,
+				LANWebDAVURL: lanWebDAVURL,
+				SAFURI:       safURI,
+				FuseSubdir:   subdir,
 			})
 		}
 
@@ -324,19 +388,24 @@ func (s *Server) buildLocalMountStatus(ctx context.Context) (LocalMountStatusDTO
 			if mounted {
 				mountedCount++
 			}
+			lanWebDAVURL := ""
+			if lanDTO.Active && lanBaseTrimmed != "" {
+				lanWebDAVURL = lanBaseTrimmed + tm.VFSPath
+			}
 			items = append(items, LocalMountDriveItemDTO{
-				DriveID:     tm.ID,
-				Name:        tm.Title,
-				Driver:      tm.Provider,
-				DriverTitle: friendlyDriverTitle(tm.Provider),
-				Mounted:     mounted,
-				ReadOnly:    true,
-				IsCrypt:     false,
-				IsTempShare: true,
-				VFSPath:     tm.VFSPath,
-				WebDAVURL:   strings.TrimRight(davRootURL, "/") + tm.VFSPath,
-				SAFURI:      "content://" + safAuth + "/root/" + tm.ID,
-				FuseSubdir:  strings.TrimPrefix(tm.VFSPath, "/"),
+				DriveID:      tm.ID,
+				Name:         tm.Title,
+				Driver:       tm.Provider,
+				DriverTitle:  friendlyDriverTitle(tm.Provider),
+				Mounted:      mounted,
+				ReadOnly:     true,
+				IsCrypt:      false,
+				IsTempShare:  true,
+				VFSPath:      tm.VFSPath,
+				WebDAVURL:    strings.TrimRight(davRootURL, "/") + tm.VFSPath,
+				LANWebDAVURL: lanWebDAVURL,
+				SAFURI:       "content://" + safAuth + "/root/" + tm.ID,
+				FuseSubdir:   strings.TrimPrefix(tm.VFSPath, "/"),
 			})
 		}
 	}
@@ -351,6 +420,7 @@ func (s *Server) buildLocalMountStatus(ctx context.Context) (LocalMountStatusDTO
 			BasicUser:  effUser,
 			BasicKey:   plainKey,
 		},
+		LAN: lanStatusDTO,
 		Fuse: LocalFuseConfigDTO{
 			RootDir:         cfg.FuseRootDir,
 			NoMedia:         cfg.FuseNoMedia,
@@ -496,9 +566,10 @@ func (s *Server) handleSetLocalMountDriveMode(w http.ResponseWriter, r *http.Req
 	defer cancel()
 
 	var req struct {
-		DriveID  string `json:"drive_id"`
-		Mounted  *bool  `json:"mounted"`
-		ReadOnly *bool  `json:"read_only"`
+		DriveID     string  `json:"drive_id"`
+		Mounted     *bool   `json:"mounted"`
+		ReadOnly    *bool   `json:"read_only"`
+		MountSubdir *string `json:"mount_subdir"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "单盘挂载参数非法")
@@ -517,6 +588,10 @@ func (s *Server) handleSetLocalMountDriveMode(w http.ResponseWriter, r *http.Req
 	}
 
 	if tempMeta != nil {
+		if req.MountSubdir != nil {
+			writeJSONError(w, http.StatusBadRequest, "临时分享挂载暂不支持自定义目录名")
+			return
+		}
 		if req.ReadOnly != nil && !*req.ReadOnly {
 			writeJSONError(w, http.StatusBadRequest, "临时分享挂载仅支持只读模式")
 			return
@@ -552,7 +627,74 @@ func (s *Server) handleSetLocalMountDriveMode(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	if req.ReadOnly != nil && m.ReadOnly != *req.ReadOnly {
+	subdirChanged := false
+	if req.MountSubdir != nil {
+		cleanSubdir, vErr := validateMountSubdirName(*req.MountSubdir)
+		if vErr != nil {
+			writeAPIStatusError(w, vErr)
+			return
+		}
+		newVFSPath := "/" + cleanSubdir
+		if newVFSPath != m.VFSPath {
+			allMounts, _ := s.cfg.Store.ListMounts(ctx)
+			for _, other := range allMounts {
+				if other.ID != m.ID && strings.EqualFold(strings.TrimRight(other.VFSPath, "/"), newVFSPath) {
+					writeJSONError(w, http.StatusConflict, fmt.Sprintf("挂载目录名「%s」已被其他网盘占用，请换一个名称", cleanSubdir))
+					return
+				}
+			}
+			tempList, _ := s.loadAndSweepTempShareMounts(ctx)
+			for _, tm := range tempList {
+				if strings.EqualFold(strings.TrimRight(tm.VFSPath, "/"), newVFSPath) {
+					writeJSONError(w, http.StatusConflict, fmt.Sprintf("挂载目录名「%s」已被其他网盘占用，请换一个名称", cleanSubdir))
+					return
+				}
+			}
+			for _, p := range s.loadPairedPeers(ctx) {
+				if strings.EqualFold(strings.TrimRight(peerVFSPath(p), "/"), newVFSPath) {
+					writeJSONError(w, http.StatusConflict, fmt.Sprintf("挂载目录名「%s」已被其他网盘占用，请换一个名称", cleanSubdir))
+					return
+				}
+			}
+
+			oldVFSPath := m.VFSPath
+			wasPlatform := s.isMountActiveInPlatform(m)
+			wasVFS := s.isMountActiveInVFS(oldVFSPath)
+			if wasPlatform && s.cfg.Platform != nil && m.Letter != "" {
+				_ = s.cfg.Platform.Unmount(ctx, m.Letter)
+			}
+			if s.cfg.VFS != nil {
+				s.cfg.VFS.Unmount(oldVFSPath)
+			}
+
+			m.VFSPath = newVFSPath
+			if req.ReadOnly != nil {
+				m.ReadOnly = *req.ReadOnly
+			}
+			if err := s.cfg.Store.SaveMount(ctx, m); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			s.RecordAuditEvent(acc.ID, acc.Driver, "local_mount_rename_subdir", newVFSPath, 0, nil, "old="+oldVFSPath)
+			subdirChanged = true
+
+			if req.Mounted == nil {
+				if wasPlatform {
+					if err := s.ActivateMount(ctx, m); err != nil {
+						writeAPIStatusError(w, err)
+						return
+					}
+				} else if wasVFS {
+					if err := s.activateVFSOnly(ctx, m); err != nil {
+						writeAPIStatusError(w, err)
+						return
+					}
+				}
+			}
+		}
+	}
+
+	if !subdirChanged && req.ReadOnly != nil && m.ReadOnly != *req.ReadOnly {
 		m.ReadOnly = *req.ReadOnly
 		if err := s.cfg.Store.SaveMount(ctx, m); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -636,6 +778,12 @@ func (s *Server) handleLocalMountBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.cfg.Gateway != nil {
 			_ = s.cfg.Gateway.DisableLocalDAV(ctx)
+			_ = s.cfg.Gateway.DisableLAN(ctx)
+		}
+		if pref, ok := s.loadLANGatewayPref(ctx); ok && pref.Enabled {
+			pref.Enabled = false
+			pref.UpdatedAt = time.Now().Unix()
+			_ = s.saveLANGatewayPref(ctx, pref)
 		}
 		status, _ := s.buildLocalMountStatus(ctx)
 		writeJSON(w, http.StatusOK, map[string]any{

@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DriveFileRenameOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
@@ -29,6 +30,9 @@ import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material.icons.outlined.WifiTethering
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -63,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.rockpan.app.data.api.RockPanApiClient
+import io.rockpan.app.data.mount.AndroidFuseMountHelpers
 import io.rockpan.app.data.model.LocalMountConfigRequest
 import io.rockpan.app.data.model.LocalMountDriveItemDto
 import io.rockpan.app.ui.theme.TabularNumberStyle
@@ -96,6 +101,19 @@ fun LocalMountCenterScreen(
 
     var portInput by remember(status.webdav.port) { mutableStateOf(status.webdav.port.toString()) }
     var rootDirInput by remember(status.fuse.rootDir) { mutableStateOf(status.fuse.rootDir) }
+    val initialLanPort = when {
+        status.lan.active && status.lan.port > 0 -> status.lan.port
+        status.lan.port > 0 && status.lan.port != status.webdav.port -> status.lan.port
+        status.webdav.port == 8731 -> 8732
+        else -> 8731
+    }
+    var lanPortInput by remember(status.lan.active, status.lan.port, status.webdav.port) {
+        mutableStateOf(initialLanPort.toString())
+    }
+    var selectedLanIp by remember(status.lan.bindIp, status.lan.candidateIps) {
+        mutableStateOf(status.lan.bindIp.ifBlank { status.lan.candidateIps.firstOrNull().orEmpty() })
+    }
+    var renamingDrive by remember { mutableStateOf<LocalMountDriveItemDto?>(null) }
 
     LaunchedEffect(state.feedbackMessage) {
         val msg = state.feedbackMessage ?: return@LaunchedEffect
@@ -132,7 +150,9 @@ fun LocalMountCenterScreen(
         // 一、状态总览与一键操作
         item {
             val modeText = when {
+                fuse.isMounted && status.lan.active -> "Root FUSE + 局域网共享 + WebDAV 运行中"
                 fuse.isMounted -> "Root FUSE + SAF + WebDAV 运行中"
+                status.lan.active -> "局域网共享 + 免 Root 模式运行中"
                 fuse.rootAvailable -> "Root 已就绪（当前免 Root 模式）"
                 else -> "免 Root 通用模式（SAF + 本机 WebDAV）"
             }
@@ -320,8 +340,10 @@ fun LocalMountCenterScreen(
                     busy = state.isMutating,
                     fuseRootDir = status.fuse.rootDir,
                     fuseMounted = fuse.isMounted,
+                    lanActive = status.lan.active,
                     onToggleMounted = { vm.setDriveMode(drive.driveId, mounted = it) },
-                    onToggleReadOnly = { vm.setDriveMode(drive.driveId, readOnly = it) }
+                    onToggleReadOnly = { vm.setDriveMode(drive.driveId, readOnly = it) },
+                    onRenameSubdir = { renamingDrive = drive }
                 )
             }
         }
@@ -492,7 +514,225 @@ fun LocalMountCenterScreen(
             }
         }
 
-        // 通道 3：Root FUSE 真本地磁盘
+        // 通道 3：局域网共享 WebDAV（同 Wi-Fi 电视/电脑直连）
+        item {
+            val lanPreviewBase = status.lan.baseUrl.ifBlank {
+                if (selectedLanIp.isNotBlank() && lanPortInput.isNotBlank()) "http://$selectedLanIp:$lanPortInput/" else ""
+            }
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    Icons.Outlined.WifiTethering,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = if (status.lan.active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text("3. 局域网共享（同 Wi-Fi 直连）", style = MaterialTheme.typography.titleMedium)
+                            }
+                            Text(
+                                "仅绑定选定的可信私网 / Tailscale IP，强口令 ≥12 位，锁定保险箱自动关闭。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = status.lan.active,
+                            enabled = !state.isMutating,
+                            onCheckedChange = { enable ->
+                                if (!enable) {
+                                    vm.updateLanSharing(
+                                        enabled = false,
+                                        successHint = "已关闭局域网共享 WebDAV"
+                                    )
+                                } else {
+                                    val ip = selectedLanIp.trim()
+                                    val p = lanPortInput.toIntOrNull()
+                                    if (ip.isEmpty()) {
+                                        onFeedback("请先连接局域网 Wi-Fi 或输入可信内网 IP")
+                                    } else if (p == null || p !in 1024..65535) {
+                                        onFeedback("局域网端口必须在 1024～65535 之间")
+                                    } else {
+                                        vm.updateLanSharing(
+                                            enabled = true,
+                                            bindIp = ip,
+                                            port = p,
+                                            successHint = "已开启局域网共享（http://$ip:$p）"
+                                        )
+                                    }
+                                }
+                            }
+                        )
+                    }
+
+                    if (status.lan.candidateIps.isNotEmpty()) {
+                        Text(
+                            "监听网卡 IP",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            status.lan.candidateIps.forEach { ip ->
+                                FilterChip(
+                                    selected = selectedLanIp == ip,
+                                    enabled = !state.isMutating,
+                                    onClick = { selectedLanIp = ip },
+                                    label = { Text(ip, style = TabularNumberStyle) }
+                                )
+                            }
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = selectedLanIp,
+                            onValueChange = { selectedLanIp = it.trim() },
+                            label = { Text("内网 IP（未自动检测到 Wi-Fi，可手动填写私网 IP）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = lanPortInput,
+                            onValueChange = { lanPortInput = it.filter(Char::isDigit).take(5) },
+                            label = { Text("共享端口（建议避开本机 ${status.webdav.port}）") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            enabled = !state.isMutating && selectedLanIp.isNotBlank() && (lanPortInput.toIntOrNull() in 1024..65535),
+                            onClick = {
+                                val p = lanPortInput.toIntOrNull() ?: return@Button
+                                if (status.lan.active) {
+                                    vm.updateLanSharing(
+                                        enabled = true,
+                                        bindIp = selectedLanIp,
+                                        port = p,
+                                        successHint = "已热更新局域网共享监听为 $selectedLanIp:$p"
+                                    )
+                                } else {
+                                    onFeedback("已暂存 IP 与端口，开启右上角开关即可生效")
+                                }
+                            }
+                        ) {
+                            Text("应用")
+                        }
+                    }
+
+                    if (status.lan.active || status.lan.hasCredential) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    "地址：${lanPreviewBase.ifBlank { "未开启" }}",
+                                    style = MaterialTheme.typography.bodySmall.merge(TabularNumberStyle)
+                                )
+                                Text(
+                                    "账号：${status.lan.basicUser.ifBlank { "rockpan" }}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    val keyText = when {
+                                        status.lan.basicKey.isBlank() -> "开启后自动生成 32 位强口令"
+                                        state.showLanPassword -> status.lan.basicKey
+                                        else -> "••••••••••••••••"
+                                    }
+                                    Text(
+                                        "口令：$keyText",
+                                        style = MaterialTheme.typography.bodySmall.merge(TabularNumberStyle),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (status.lan.basicKey.isNotBlank()) {
+                                        IconButton(onClick = { vm.toggleShowLanPassword() }) {
+                                            Icon(
+                                                if (state.showLanPassword) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                                contentDescription = if (state.showLanPassword) "隐藏局域网口令" else "显示局域网口令"
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                enabled = lanPreviewBase.isNotBlank(),
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(lanPreviewBase))
+                                    onFeedback("已复制局域网共享地址")
+                                }
+                            ) {
+                                Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("复制地址")
+                            }
+                            OutlinedButton(
+                                enabled = lanPreviewBase.isNotBlank() && status.lan.basicKey.isNotBlank(),
+                                onClick = {
+                                    val text = "$lanPreviewBase\n账号: ${status.lan.basicUser.ifBlank { "rockpan" }}\n口令: ${status.lan.basicKey}"
+                                    clipboard.setText(AnnotatedString(text))
+                                    onFeedback("已复制局域网共享完整连接信息")
+                                }
+                            ) {
+                                Text("复制全部")
+                            }
+                            TextButton(
+                                enabled = !state.isMutating && selectedLanIp.isNotBlank(),
+                                onClick = {
+                                    val p = lanPortInput.toIntOrNull() ?: initialLanPort
+                                    vm.updateLanSharing(
+                                        enabled = true,
+                                        bindIp = selectedLanIp,
+                                        port = p,
+                                        rotateCredential = true,
+                                        successHint = "已重置局域网共享强口令，请更新电视/电脑端配置"
+                                    )
+                                }
+                            ) {
+                                Text("重置口令")
+                            }
+                        }
+                    }
+
+                    if (status.lan.sourceCodeNotice.isNotBlank()) {
+                        Text(
+                            status.lan.sourceCodeNotice,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        // 通道 4：Root FUSE 真本地磁盘
         item {
             Card(
                 shape = RoundedCornerShape(18.dp),
@@ -510,7 +750,7 @@ fun LocalMountCenterScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("3. 真本地目录挂载（Root FUSE）", style = MaterialTheme.typography.titleMedium)
+                            Text("4. 真本地目录挂载（Root FUSE）", style = MaterialTheme.typography.titleMedium)
                             val rootLabel = when {
                                 !fuse.rootAvailable -> "未检测到 Root 权限（免 Root 通道仍可正常使用）"
                                 !fuse.fuseBinaryReady -> "已检测到 ${fuse.rootProvider}，当前包缺少 FUSE 组件"
@@ -621,16 +861,97 @@ fun LocalMountCenterScreen(
 
         item { Spacer(modifier = Modifier.height(16.dp)) }
     }
+
+    renamingDrive?.let { drive ->
+        var subdirInput by remember(drive.driveId) { mutableStateOf(drive.fuseSubdir) }
+        val trimmedInput = subdirInput.trim()
+        val validationError = if (subdirInput.isEmpty()) "挂载子目录名不能为空" else AndroidFuseMountHelpers.validateMountSubdirName(subdirInput)
+        val suggested = AndroidFuseMountHelpers.suggestMountSubdirFromDriveName(drive.name, drive.fuseSubdir)
+        val previewSubdir = trimmedInput.ifBlank { drive.fuseSubdir }
+        val previewFusePath = "${status.fuse.rootDir.trimEnd('/')}/$previewSubdir"
+        val previewWebDav = "${status.webdav.davRootUrl.trimEnd('/')}/$previewSubdir"
+
+        AlertDialog(
+            onDismissRequest = { renamingDrive = null },
+            title = { Text("自定义挂载子目录名") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "修改后将同步生效于 Root FUSE、本机 WebDAV 与局域网共享路径；已挂载网盘会自动热切换。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = subdirInput,
+                        onValueChange = { subdirInput = it },
+                        label = { Text("子目录名（如 百度影视）") },
+                        isError = validationError != null,
+                        supportingText = validationError?.let { msg -> { Text(msg) } },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (suggested.isNotBlank() && suggested != trimmedInput) {
+                        AssistChip(
+                            onClick = { subdirInput = suggested },
+                            label = { Text("按网盘名填充（$suggested）", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                "FUSE：$previewFusePath",
+                                style = MaterialTheme.typography.labelSmall.merge(TabularNumberStyle),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "WebDAV：$previewWebDav",
+                                style = MaterialTheme.typography.labelSmall.merge(TabularNumberStyle),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !state.isMutating && validationError == null,
+                    onClick = {
+                        vm.renameDriveSubdir(drive.driveId, trimmedInput)
+                        renamingDrive = null
+                    }
+                ) {
+                    Text("保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingDrive = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MountDriveItemCard(
     drive: LocalMountDriveItemDto,
     busy: Boolean,
     fuseRootDir: String,
     fuseMounted: Boolean,
+    lanActive: Boolean,
     onToggleMounted: (Boolean) -> Unit,
-    onToggleReadOnly: (Boolean) -> Unit
+    onToggleReadOnly: (Boolean) -> Unit,
+    onRenameSubdir: () -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -660,9 +981,12 @@ private fun MountDriveItemCard(
                             if (drive.isTempShare) append(" · 临时只读")
                             else if (drive.readOnly) append(" · 只读锁定")
                             else append(" · 全读写")
+                            if (drive.fuseSubdir.isNotBlank()) append(" · /${drive.fuseSubdir}")
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Switch(
@@ -674,10 +998,10 @@ private fun MountDriveItemCard(
 
             if (drive.mounted) {
                 Text(
-                    text = if (fuseMounted) {
-                        "本地路径：${fuseRootDir.trimEnd('/')}/${drive.fuseSubdir}"
-                    } else {
-                        "WebDAV：${drive.webdavUrl}"
+                    text = when {
+                        fuseMounted -> "本地路径：${fuseRootDir.trimEnd('/')}/${drive.fuseSubdir}"
+                        lanActive && drive.lanWebdavUrl.isNotBlank() -> "局域网：${drive.lanWebdavUrl}"
+                        else -> "WebDAV：${drive.webdavUrl}"
                     },
                     style = MaterialTheme.typography.labelSmall.merge(TabularNumberStyle),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -687,7 +1011,7 @@ private fun MountDriveItemCard(
             }
 
             if (!drive.isTempShare) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = !drive.readOnly,
                         enabled = !busy,
@@ -701,6 +1025,12 @@ private fun MountDriveItemCard(
                         onClick = { onToggleReadOnly(true) },
                         leadingIcon = { Icon(Icons.Outlined.Lock, contentDescription = null, modifier = Modifier.size(16.dp)) },
                         label = { Text("只读锁定") }
+                    )
+                    AssistChip(
+                        enabled = !busy,
+                        onClick = onRenameSubdir,
+                        leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("改目录名") }
                     )
                 }
             }

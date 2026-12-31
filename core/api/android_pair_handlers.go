@@ -468,6 +468,30 @@ func (s *Server) saveLANGatewayPref(ctx context.Context, pref lanGatewayPref) er
 	return s.cfg.Store.SetPref(ctx, prefGatewayLANState, string(b))
 }
 
+func (s *Server) openLANGatewayPassphrase(ctx context.Context) string {
+	if s.cfg.Vault == nil || !s.cfg.Vault.IsUnlocked() {
+		return ""
+	}
+	pref, ok := s.loadLANGatewayPref(ctx)
+	if !ok || pref.CipherB64 == "" || pref.NonceB64 == "" {
+		return ""
+	}
+	cBlob, err := base64.StdEncoding.DecodeString(pref.CipherB64)
+	if err != nil {
+		return ""
+	}
+	nonce, err := base64.StdEncoding.DecodeString(pref.NonceB64)
+	if err != nil {
+		return ""
+	}
+	plain, err := s.cfg.Vault.OpenCredential(lanGatewayCredAAD, cBlob, nonce)
+	if err != nil {
+		return ""
+	}
+	defer vault.WipeBytes(plain)
+	return string(plain)
+}
+
 func (s *Server) handleGetROMGuides(w http.ResponseWriter, r *http.Request) {
 	mfr := r.URL.Query().Get("manufacturer")
 	brand := r.URL.Query().Get("brand")

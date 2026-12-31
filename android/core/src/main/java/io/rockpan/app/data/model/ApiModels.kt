@@ -2338,6 +2338,33 @@ data class LocalWebDavStatusDto(
 )
 
 @Serializable
+data class LocalLanWebDavStatusDto(
+    val enabled: Boolean = false,
+    val active: Boolean = false,
+    @SerialName("bind_ip") val bindIp: String = "",
+    val port: Int = 8730,
+    @SerialName("listen_addr") val listenAddr: String = "",
+    @SerialName("base_url") val baseUrl: String = "",
+    @SerialName("basic_user") val basicUser: String = "rockpan",
+    @SerialName("basic_key") val basicKey: String = "",
+    @SerialName("has_credential") val hasCredential: Boolean = false,
+    @SerialName("candidate_ips") val candidateIps: List<String> = emptyList(),
+    @SerialName("source_code_path") val sourceCodePath: String = "/SOURCE-CODE.txt",
+    @SerialName("source_code_notice") val sourceCodeNotice: String = "",
+    @SerialName("lan_notice") val lanNotice: String = ""
+)
+
+@Serializable
+data class GatewayLanUpdateRequest(
+    val enabled: Boolean,
+    @SerialName("bind_ip") val bindIp: String? = null,
+    val port: Int? = null,
+    @SerialName("basic_user") val basicUser: String? = null,
+    val passphrase: String? = null,
+    @SerialName("rotate_credential") val rotateCredential: Boolean = false
+)
+
+@Serializable
 data class LocalFuseConfigDto(
     @SerialName("root_dir") val rootDir: String = "/storage/emulated/0/RockPan",
     val nomedia: Boolean = true,
@@ -2357,6 +2384,7 @@ data class LocalMountDriveItemDto(
     @SerialName("is_temp_share") val isTempShare: Boolean = false,
     @SerialName("vfs_path") val vfsPath: String = "",
     @SerialName("webdav_url") val webdavUrl: String = "",
+    @SerialName("lan_webdav_url") val lanWebdavUrl: String = "",
     @SerialName("saf_uri") val safUri: String = "",
     @SerialName("fuse_subdir") val fuseSubdir: String = ""
 )
@@ -2364,6 +2392,7 @@ data class LocalMountDriveItemDto(
 @Serializable
 data class LocalMountStatusDto(
     val webdav: LocalWebDavStatusDto = LocalWebDavStatusDto(),
+    val lan: LocalLanWebDavStatusDto = LocalLanWebDavStatusDto(),
     val fuse: LocalFuseConfigDto = LocalFuseConfigDto(),
     @SerialName("saf_authority") val safAuthority: String = "io.rockpan.documents",
     @SerialName("mounted_count") val mountedCount: Int = 0,
@@ -2387,7 +2416,8 @@ data class LocalMountConfigRequest(
 data class LocalMountDriveModeRequest(
     @SerialName("drive_id") val driveId: String,
     val mounted: Boolean? = null,
-    @SerialName("read_only") val readOnly: Boolean? = null
+    @SerialName("read_only") val readOnly: Boolean? = null,
+    @SerialName("mount_subdir") val mountSubdir: String? = null
 )
 
 @Serializable

@@ -67,4 +67,69 @@ class AndroidFuseMountHelpersTest {
         assertEquals(128L, parsed[0].sizeBytes)
         assertEquals("offline", parsed[0].error)
     }
+
+    @Test
+    fun validateMountSubdirNameChecksRules() {
+        assertNull(AndroidFuseMountHelpers.validateMountSubdirName("百度网盘"))
+        assertNull(AndroidFuseMountHelpers.validateMountSubdirName("My Movies 4K"))
+        assertNotNull(AndroidFuseMountHelpers.validateMountSubdirName(""))
+        assertNotNull(AndroidFuseMountHelpers.validateMountSubdirName("   "))
+        assertNotNull(AndroidFuseMountHelpers.validateMountSubdirName("."))
+        assertNotNull(AndroidFuseMountHelpers.validateMountSubdirName(".."))
+        assertNotNull(AndroidFuseMountHelpers.validateMountSubdirName("a/b"))
+        assertNotNull(AndroidFuseMountHelpers.validateMountSubdirName("a:b"))
+        assertNotNull(AndroidFuseMountHelpers.validateMountSubdirName("a*b"))
+        assertNotNull(AndroidFuseMountHelpers.validateMountSubdirName(".nomedia"))
+        assertNotNull(AndroidFuseMountHelpers.validateMountSubdirName("SOURCE-CODE.txt"))
+        assertNotNull(AndroidFuseMountHelpers.validateMountSubdirName("source-code.txt"))
+        assertNotNull(AndroidFuseMountHelpers.validateMountSubdirName("盘".repeat(65)))
+    }
+
+    @Test
+    fun suggestMountSubdirFromDriveNameSanitizesAndFallsBack() {
+        assertEquals("百度 影视 4K", AndroidFuseMountHelpers.suggestMountSubdirFromDriveName("百度/影视:4K*"))
+        assertEquals("drive-abc", AndroidFuseMountHelpers.suggestMountSubdirFromDriveName(".nomedia", "drive-abc"))
+        assertEquals("drive-abc", AndroidFuseMountHelpers.suggestMountSubdirFromDriveName("///:::", "drive-abc"))
+        val longName = "云".repeat(60)
+        assertEquals(48, AndroidFuseMountHelpers.suggestMountSubdirFromDriveName(longName).length)
+    }
+
+    @Test
+    fun buildMountBarVisualModelHandlesVisibilityDismissAndAlert() {
+        val idle = MountBarSnapshot()
+        assertNull(AndroidFuseMountHelpers.buildMountBarVisualModel(idle, isInLocalMountPage = false, isOverlayVisible = false, dismissedSignature = null))
+
+        val active = MountBarSnapshot(
+            mountedCount = 2,
+            totalCount = 3,
+            localWebDavEnabled = true,
+            localWebDavPort = 8730,
+            lanWebDavActive = true,
+            lanBaseUrl = "http://192.168.1.10:8731",
+            fuseMounted = false
+        )
+        // 挂载中心页面或全屏覆盖层内自动隐藏
+        assertNull(AndroidFuseMountHelpers.buildMountBarVisualModel(active, isInLocalMountPage = true, isOverlayVisible = false, dismissedSignature = null))
+        assertNull(AndroidFuseMountHelpers.buildMountBarVisualModel(active, isInLocalMountPage = false, isOverlayVisible = true, dismissedSignature = null))
+
+        val shown = AndroidFuseMountHelpers.buildMountBarVisualModel(active, isInLocalMountPage = false, isOverlayVisible = false, dismissedSignature = null)
+        assertNotNull(shown)
+        assertTrue(shown!!.isLanActive)
+        assertTrue(shown.title.contains("局域网共享"))
+
+        // 同签名收起后隐藏，状态变化后重新出现
+        assertNull(AndroidFuseMountHelpers.buildMountBarVisualModel(active, isInLocalMountPage = false, isOverlayVisible = false, dismissedSignature = shown.signature))
+        val changed = active.copy(mountedCount = 3)
+        assertNotNull(AndroidFuseMountHelpers.buildMountBarVisualModel(changed, isInLocalMountPage = false, isOverlayVisible = false, dismissedSignature = shown.signature))
+
+        // 待重传告警不可被普通关闭签名屏蔽
+        val alert = active.copy(pendingUploadCount = 2)
+        val alertModel = AndroidFuseMountHelpers.buildMountBarVisualModel(alert, isInLocalMountPage = false, isOverlayVisible = false, dismissedSignature = shown.signature)
+        assertNotNull(alertModel)
+        assertTrue(alertModel!!.isAlert)
+        assertEquals("去处理", alertModel.actionLabel)
+        assertTrue(alertModel.title.contains("2"))
+        val stillShown = AndroidFuseMountHelpers.buildMountBarVisualModel(alert, isInLocalMountPage = false, isOverlayVisible = false, dismissedSignature = alertModel.signature)
+        assertNotNull(stillShown)
+    }
 }

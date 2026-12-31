@@ -40,11 +40,31 @@ object AndroidFuseMountManager {
     private val _state = MutableStateFlow(FuseRuntimeState())
     val state: StateFlow<FuseRuntimeState> = _state.asStateFlow()
 
+    private val _summary = MutableStateFlow(MountBarSnapshot())
+    val summary: StateFlow<MountBarSnapshot> = _summary.asStateFlow()
+
     @Volatile
     private var activeProcess: Process? = null
 
     @Volatile
     private var activeMountPoint: String = ""
+
+    fun syncFromStatus(status: LocalMountStatusDto) {
+        val fs = _state.value
+        _summary.update {
+            it.copy(
+                mountedCount = status.mountedCount,
+                totalCount = status.totalCount,
+                localWebDavEnabled = status.webdav.enabled,
+                localWebDavPort = status.webdav.port,
+                lanWebDavActive = status.lan.active,
+                lanBaseUrl = status.lan.baseUrl,
+                fuseMounted = fs.isMounted,
+                fuseMountedPath = fs.mountedPath,
+                pendingUploadCount = fs.pendingUploads.size
+            )
+        }
+    }
 
     fun notifySafRootsChanged(context: Context) {
         runCatching {
@@ -77,6 +97,7 @@ object AndroidFuseMountManager {
         val staleCount = if (!procAlive) foundMounts.size else 0
         val pending = AndroidFuseMountHelpers.readPendingUploadsFile(stageDir(appCtx))
 
+        val resolvedMountedPath = if (isMounted) foundMounts.first() else ""
         _state.update {
             it.copy(
                 rootAvailable = rootOk,
@@ -84,9 +105,16 @@ object AndroidFuseMountManager {
                 fuseDevicePresent = devFuse,
                 fuseBinaryReady = binReady,
                 isMounted = isMounted,
-                mountedPath = if (isMounted) foundMounts.first() else "",
+                mountedPath = resolvedMountedPath,
                 staleMountCount = staleCount,
                 pendingUploads = pending
+            )
+        }
+        _summary.update {
+            it.copy(
+                fuseMounted = isMounted,
+                fuseMountedPath = resolvedMountedPath,
+                pendingUploadCount = pending.size
             )
         }
     }
@@ -284,6 +312,16 @@ object AndroidFuseMountManager {
         if (activeProcess?.isAlive == true || _state.value.isMounted || _state.value.staleMountCount > 0) {
             unmountFuse(context, target)
         }
+        _summary.update {
+            it.copy(
+                mountedCount = 0,
+                localWebDavEnabled = false,
+                lanWebDavActive = false,
+                lanBaseUrl = "",
+                fuseMounted = false,
+                fuseMountedPath = ""
+            )
+        }
         notifySafRootsChanged(context)
     }
 
@@ -326,6 +364,7 @@ object AndroidFuseMountManager {
         val file = File(dir, "pending_uploads.json")
         runCatching { file.writeText(AndroidFuseMountHelpers.formatPendingUploadsJson(remaining)) }
         _state.update { it.copy(pendingUploads = remaining) }
+        _summary.update { it.copy(pendingUploadCount = remaining.size) }
     }
 
     private fun readProcMounts(useSu: Boolean): String {

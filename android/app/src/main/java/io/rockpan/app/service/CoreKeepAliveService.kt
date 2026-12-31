@@ -98,14 +98,22 @@ class CoreKeepAliveService : Service() {
             }
             consecutiveFailures.set(0)
             val activeCount = health.optInt("active_mounts", 0)
+            val localDavEnabled = health.optBoolean("local_dav_enabled", false)
+            val lanDavEnabled = health.optBoolean("lan_dav_enabled", false)
             val fuseMounted = AndroidFuseMountManager.state.value.isMounted
-            val modePrefix = if (fuseMounted) "Root FUSE + SAF" else "免 Root SAF/WebDAV"
-            val summary = if (activeCount > 0 || fuseMounted) {
-                "$modePrefix · $activeCount 个网盘挂载运行中"
-            } else {
-                "核心就绪 · 点击进入挂载中心管理本地磁盘"
+            val modePrefix = when {
+                lanDavEnabled && fuseMounted -> "局域网共享 + Root FUSE"
+                lanDavEnabled -> "局域网共享 + SAF"
+                fuseMounted -> "Root FUSE + SAF"
+                else -> "免 Root SAF/WebDAV"
             }
-            updateNotification(activeCount, summary)
+            val summary = when {
+                activeCount > 0 || fuseMounted -> "$modePrefix · $activeCount 个网盘挂载运行中"
+                lanDavEnabled -> "局域网共享运行中 · 点击管理"
+                localDavEnabled -> "本机 WebDAV 运行中 · 点击管理"
+                else -> "核心就绪 · 点击进入挂载中心管理本地磁盘"
+            }
+            updateNotification(activeCount, summary, keepDisconnectAction = activeCount > 0 || fuseMounted || localDavEnabled || lanDavEnabled)
         } catch (_: Exception) {
             val fails = consecutiveFailures.incrementAndGet()
             if (fails >= MAX_FAILURES_BEFORE_RESTART) {
@@ -120,12 +128,12 @@ class CoreKeepAliveService : Service() {
         }
     }
 
-    private fun updateNotification(activeMounts: Int, contentText: String) {
+    private fun updateNotification(activeMounts: Int, contentText: String, keepDisconnectAction: Boolean = false) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        nm.notify(NOTIFICATION_ID, buildNotification(activeMounts, contentText))
+        nm.notify(NOTIFICATION_ID, buildNotification(activeMounts, contentText, keepDisconnectAction))
     }
 
-    private fun buildNotification(activeMounts: Int, contentText: String): Notification {
+    private fun buildNotification(activeMounts: Int, contentText: String, keepDisconnectAction: Boolean = false): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -143,7 +151,7 @@ class CoreKeepAliveService : Service() {
             .setNumber(activeMounts)
             .setOngoing(true)
             .setContentIntent(pi)
-        if (activeMounts > 0 || fuseMounted) {
+        if (keepDisconnectAction || activeMounts > 0 || fuseMounted) {
             val unmountIntent = Intent(this, CoreKeepAliveService::class.java).apply {
                 action = ACTION_UNMOUNT_ALL
             }

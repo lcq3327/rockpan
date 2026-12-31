@@ -555,6 +555,8 @@ func (rt *Runtime) CallJSON(rawReq string) string {
 		snap["uptime_s"] = int64(time.Since(startedAt).Seconds())
 		snap["vault_unlocked"] = vlt != nil && vlt.IsUnlocked()
 		snap["active_mounts"] = len(vfsInst.ListMounts())
+		snap["local_dav_enabled"] = gwSrv != nil && gwSrv.LocalDAVStatus().Enabled
+		snap["lan_dav_enabled"] = gwSrv != nil && gwSrv.LANStatus().Enabled
 		return marshalOK(snap)
 
 	case "update_hints":
@@ -685,6 +687,7 @@ func (rt *Runtime) CallJSON(rawReq string) string {
 		defer cancel()
 		if gwSrv != nil {
 			_ = gwSrv.DisableLocalDAV(shutCtx)
+			_ = gwSrv.DisableLAN(shutCtx)
 		}
 		if platMgr != nil {
 			_ = platMgr.UnmountAll(shutCtx)
