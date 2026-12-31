@@ -95,7 +95,8 @@ func main() {
 		buildLocalFlag          = flag.Bool("build-local-bundles", false, "在本机编译并打包 Windows 桌面端与 Linux amd64/arm64 无头端全套合规包")
 		targetsFlag             = flag.String("targets", "all", "配合 --build-local-bundles 指定构建目标（all 或逗号分隔：windows,linux-amd64,linux-arm64）")
 		requireWinFspFlag       = flag.Bool("require-winfsp", false, "编译 Windows 桌面包时强制要求存在 WinFsp Developer SDK (fuse.h)")
-		buildAndroidSOFlag      = flag.Bool("build-android-so", false, "编译 Android c-shared 动态库 librockpan.so 并注入版本与私有 OAuth 变量")
+		buildAndroidSOFlag      = flag.Bool("build-android-so", false, "编译 Android c-shared 动态库 librockpan.so 与纯 Go librockpan_fuse.so 并注入版本与私有 OAuth 变量")
+		buildAndroidFuseFlag    = flag.Bool("build-android-fuse", false, "仅编译纯 Go Android Root FUSE 守护进程 librockpan_fuse.so（零 NDK 依赖）")
 		androidArchFlag         = flag.String("android-arch", "arm64", "Android 目标架构：arm64 | arm | amd64")
 		androidCCFlag           = flag.String("android-cc", "", "Android NDK clang 路径（缺省读取环境变量 CC）")
 		androidOutFlag          = flag.String("android-out", "", "Android librockpan.so 输出路径（默认 android/app/src/main/jniLibs/<abi>/librockpan.so）")
@@ -130,12 +131,12 @@ func main() {
 
 	extractPath := strings.TrimSpace(*extractChangelogFlag)
 	extractNotesPath := strings.TrimSpace(*extractReleaseNotesFlag)
-	if !*syncPatchFlag && !*buildLocalFlag && !*buildAndroidSOFlag && *pkgBinFlag == "" && !*publishGHFlag && !*checkChangelogFlag && extractPath == "" && extractNotesPath == "" {
-		fatalf("请至少指定一项操作：--sync-patch-summary、--build-local-bundles、--build-android-so、--package-binary、--verify-zip、--check-changelog、--extract-changelog、--extract-release-notes 或 --publish-github")
+	if !*syncPatchFlag && !*buildLocalFlag && !*buildAndroidSOFlag && !*buildAndroidFuseFlag && *pkgBinFlag == "" && !*publishGHFlag && !*checkChangelogFlag && extractPath == "" && extractNotesPath == "" {
+		fatalf("请至少指定一项操作：--sync-patch-summary、--build-local-bundles、--build-android-so、--build-android-fuse、--package-binary、--verify-zip、--check-changelog、--extract-changelog、--extract-release-notes 或 --publish-github")
 	}
 
 	releaseVer := strings.TrimSpace(*versionFlag)
-	if releaseVer == "" && (*pkgBinFlag != "" || *buildLocalFlag || *buildAndroidSOFlag || *publishGHFlag || *checkChangelogFlag || extractPath != "" || extractNotesPath != "") {
+	if releaseVer == "" && (*pkgBinFlag != "" || *buildLocalFlag || *buildAndroidSOFlag || *buildAndroidFuseFlag || *publishGHFlag || *checkChangelogFlag || extractPath != "" || extractNotesPath != "") {
 		releaseVer, err = ResolveRepoReleaseVersion(absRoot)
 		if err != nil {
 			if *publishGHFlag || *checkChangelogFlag || extractPath != "" || extractNotesPath != "" || !errors.Is(err, os.ErrNotExist) {
@@ -272,6 +273,24 @@ func main() {
 			fatalf("构建本地多平台合规包失败: %v", err)
 		}
 		producedZips = append(producedZips, zips...)
+	}
+
+	if *buildAndroidFuseFlag {
+		arches := []string{strings.TrimSpace(*androidArchFlag)}
+		if arches[0] == "" || strings.EqualFold(arches[0], "all") {
+			arches = []string{"arm64", "arm", "amd64"}
+		}
+		for _, arch := range arches {
+			out := ""
+			if len(arches) == 1 {
+				out = *androidOutFlag
+			}
+			fusePath, err := buildAndroidFuseBin(absRoot, arch, *androidCCFlag, out, releaseVer, commit, builtUTC)
+			if err != nil {
+				fatalf("构建 Android Root FUSE 守护进程 (%s) 失败: %v", arch, err)
+			}
+			fmt.Printf("✅ 已生成 Android FUSE 守护二进制: %s\n", fusePath)
+		}
 	}
 
 	if *buildAndroidSOFlag {
@@ -763,6 +782,52 @@ func buildAndroidSharedLib(repoRoot, arch, ccPath, outPath, ver, commit, builtUT
 	goBin := resolveGoBinary()
 	if out, err := runCmd(repoRoot, env, goBin, "build", "-buildmode=c-shared", "-trimpath", "-ldflags", baseLD, "-o", target, "./cmd/rockpan-android"); err != nil {
 		return "", fmt.Errorf("%v\n%s", err, redactBuildSecrets(out, oauth))
+	}
+	if _, err := buildAndroidFuseBin(repoRoot, arch, cc, "", ver, commit, builtUTC); err != nil {
+		return "", fmt.Errorf("顺带编译 librockpan_fuse.so 失败: %w", err)
+	}
+	return target, nil
+}
+
+func buildAndroidFuseBin(repoRoot, arch, ccPath, outPath, ver, commit, builtUTC string) (string, error) {
+	var abi, goArch, goArm string
+	switch strings.ToLower(strings.TrimSpace(arch)) {
+	case "arm64", "arm64-v8a":
+		abi, goArch = "arm64-v8a", "arm64"
+	case "arm", "armeabi-v7a":
+		abi, goArch, goArm = "armeabi-v7a", "arm", "7"
+	case "amd64", "x86_64":
+		abi, goArch = "x86_64", "amd64"
+	default:
+		return "", fmt.Errorf("不支持的 Android 架构 %q（可选 arm64 | arm | amd64）", arch)
+	}
+
+	target := strings.TrimSpace(outPath)
+	if target == "" {
+		target = filepath.Join(repoRoot, "android", "app", "src", "main", "fuseLibs", abi, "librockpan_fuse.so")
+	} else if !filepath.IsAbs(target) {
+		target = filepath.Join(repoRoot, target)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return "", err
+	}
+
+	cc := strings.TrimSpace(ccPath)
+	var env []string
+	if cc != "" {
+		// CI / 传入 NDK clang 时产出标准 Android Bionic PIE ELF（全架构含 armeabi-v7a 均原生支持）。
+		env = []string{"CGO_ENABLED=1", "GOOS=android", "GOARCH=" + goArch, "CC=" + cc}
+	} else {
+		// 无 NDK 环境编出纯静态零外部依赖 Linux ELF，避免 android/arm 无 CGO 链接限制。
+		env = []string{"CGO_ENABLED=0", "GOOS=linux", "GOARCH=" + goArch}
+	}
+	if goArm != "" {
+		env = append(env, "GOARM="+goArm)
+	}
+	baseLD := BuildReleaseLDFlags(ver, commit, builtUTC, OAuthBuildConfig{})
+	goBin := resolveGoBinary()
+	if out, err := runCmd(repoRoot, env, goBin, "build", "-trimpath", "-ldflags", baseLD, "-o", target, "./cmd/rockpan-fuse"); err != nil {
+		return "", fmt.Errorf("%v\n%s", err, out)
 	}
 	return target, nil
 }

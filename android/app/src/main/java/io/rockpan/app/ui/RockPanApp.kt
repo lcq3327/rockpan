@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.cache.ThumbnailCacheManager
+import io.rockpan.app.data.mount.AndroidFuseMountManager
 import io.rockpan.app.data.model.DriveFileEntryDto
 import io.rockpan.app.data.model.VaultStatusDto
 import io.rockpan.app.data.prefs.AppPreferences
@@ -295,6 +296,7 @@ private fun RockPanReadyShell(
             dlnaCastTarget = null
             showAddDriveWizard = false
             thumbnailCacheManager.clearCryptCache()
+            scope.launch { AndroidFuseMountManager.unmountAll(context) }
             onVaultLocked()
         }
     }
@@ -432,6 +434,7 @@ private fun RockPanReadyShell(
 
     val lockNow: () -> Unit = {
         scope.launch {
+            AndroidFuseMountManager.unmountAll(context)
             runCatching { apiClient.lockVault() }
             handleVaultLocked()
         }
@@ -464,6 +467,10 @@ private fun RockPanReadyShell(
                 onOpenAddDrive = { showAddDriveWizard = true },
                 onOpenTransfers = { activeTab = AppTab.TRANSFERS },
                 onOpenSystemFiles = onOpenSystemFiles,
+                onOpenLocalMount = {
+                    activeTab = AppTab.PROFILE
+                    profileViewModel.openSubPage(ProfileSubPage.LOCAL_MOUNT)
+                },
                 modifier = contentModifier
             )
 

@@ -680,6 +680,22 @@ func (rt *Runtime) CallJSON(rawReq string) string {
 	case "photo_backup_config":
 		return handlePhotoBackupConfigBridge(st)
 
+	case "unmount_all":
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if gwSrv != nil {
+			_ = gwSrv.DisableLocalDAV(shutCtx)
+		}
+		if platMgr != nil {
+			_ = platMgr.UnmountAll(shutCtx)
+		}
+		if vfsInst != nil {
+			for _, b := range vfsInst.ListMounts() {
+				vfsInst.Unmount(b.Mount.VFSPath)
+			}
+		}
+		return marshalOK(map[string]any{"unmounted": true})
+
 	default:
 		return marshalErr(errs.WrapWithDetail(errs.ErrNotSupported, "android", "call", "unknown_op", fmt.Sprintf("未知桥接指令: %q", req.Op), nil))
 	}

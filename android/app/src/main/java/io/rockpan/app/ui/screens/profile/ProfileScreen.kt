@@ -48,6 +48,7 @@ import androidx.compose.material.icons.outlined.OfflinePin
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Tune
@@ -111,6 +112,7 @@ import io.rockpan.app.data.prefs.ThemeMode
 import io.rockpan.app.data.prefs.UiPreferences
 import io.rockpan.app.data.system.AndroidKeepAliveHelper
 import io.rockpan.app.ui.components.RockPanEmptyView
+import io.rockpan.app.ui.screens.mount.LocalMountCenterScreen
 import io.rockpan.app.ui.screens.sync.FolderDiffScreen
 import io.rockpan.app.ui.screens.sync.OneWayBackupScreen
 import io.rockpan.app.ui.screens.sync.TwoWaySyncScreen
@@ -252,6 +254,20 @@ fun ProfileScreen(
                     onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
                     onVaultLocked = onCoreVaultLocked,
                     onDrivesSynced = {
+                        viewModel.refreshOverview()
+                        onDrivesMutated()
+                    },
+                    onFeedback = onShowHint,
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
+                ProfileSubPage.LOCAL_MOUNT -> LocalMountCenterScreen(
+                    apiClient = apiClient,
+                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onOpenSystemFiles = onOpenSystemFiles,
+                    onVaultLocked = onCoreVaultLocked,
+                    onDrivesMutated = {
                         viewModel.refreshOverview()
                         onDrivesMutated()
                     },
@@ -458,6 +474,19 @@ fun ProfileScreen(
                 onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
                 onVaultLocked = onCoreVaultLocked,
                 onDrivesSynced = {
+                    viewModel.refreshOverview()
+                    onDrivesMutated()
+                },
+                onFeedback = onShowHint,
+                modifier = modifier
+            )
+
+            ProfileSubPage.LOCAL_MOUNT -> LocalMountCenterScreen(
+                apiClient = apiClient,
+                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onOpenSystemFiles = onOpenSystemFiles,
+                onVaultLocked = onCoreVaultLocked,
+                onDrivesMutated = {
                     viewModel.refreshOverview()
                     onDrivesMutated()
                 },
@@ -721,6 +750,14 @@ private fun ProfileMainContent(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
                 Column {
+                    ListItem(
+                        headlineContent = { Text("本地挂载中心") },
+                        supportingContent = { Text("免 Root SAF / 固定 WebDAV 与 Root FUSE 真本地磁盘") },
+                        leadingContent = { Icon(Icons.Outlined.Storage, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.LOCAL_MOUNT) }
+                    )
+                    HorizontalDivider()
                     ListItem(
                         headlineContent = { Text("分享链接免转存解析") },
                         supportingContent = {

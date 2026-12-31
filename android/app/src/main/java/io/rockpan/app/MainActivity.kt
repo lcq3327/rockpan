@@ -24,6 +24,7 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.lifecycleScope
 import io.rockpan.app.core.CoreBridge
 import io.rockpan.app.data.api.RockPanApiClient
+import io.rockpan.app.data.mount.AndroidFuseMountManager
 import io.rockpan.app.data.cache.ThumbnailCacheManager
 import io.rockpan.app.data.prefs.AppPreferences
 import io.rockpan.app.service.CoreKeepAliveService
@@ -204,6 +205,8 @@ class MainActivity : ComponentActivity() {
                     val client = RockPanApiClient(baseUrl = apiBase, apiToken = apiToken)
                     activeApiClient = client
                     val vaultStatus = client.getVaultStatus()
+                    // 仅清理上次异常退出遗留的僵死挂载点，绝不静默重挂。
+                    runCatching { AndroidFuseMountManager.cleanupStaleMountsOnBoot(applicationContext) }
                     if (vaultStatus.locked && vaultStatus.hasMasterPassword) {
                         thumbnailCacheManager.clearCryptCache()
                         CoreBootState.VaultLocked(client, vaultStatus)

@@ -13,8 +13,8 @@ android {
         applicationId = "io.rockpan.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2260
-        versionName = "2.26.0"
+        versionCode = 2270
+        versionName = "2.27.0"
 
         ndk {
             // 对齐设计方案 §22.8：由 cmd/rockpan-android -buildmode=c-shared 产出对应 ABI 的 librockpan.so
@@ -50,7 +50,18 @@ android {
         jvmTarget = "17"
     }
 
+    sourceSets {
+        getByName("main") {
+            // 仅向手机端 :app 打入纯 Go Root FUSE 守护进程，保持 :tv APK 零增重
+            jniLibs.srcDir("src/main/fuseLibs")
+        }
+    }
+
     packaging {
+        jniLibs {
+            // 确保 librockpan_fuse.so 安装后解压至 nativeLibraryDir 具备可执行路径供 su -mm 拉起
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }

@@ -508,7 +508,11 @@ jobs:
             cp android/tv/build/outputs/apk/debug/tv-armeabi-v7a-debug.apk "${APK_TV_ARM32}"
           fi
 
-          # 校验分架构 TV APK 原生库严格隔离
+          # 校验手机端 APK 已打包纯 Go Root FUSE 守护进程，分架构 TV APK 原生库严格隔离
+          PHONE_LIST="$(unzip -l "${APK_PHONE}")"
+          echo "${PHONE_LIST}" | grep -q "lib/arm64-v8a/librockpan_fuse.so"
+          echo "${PHONE_LIST}" | grep -q "lib/armeabi-v7a/librockpan_fuse.so"
+
           ARM64_LIST="$(unzip -l "${APK_TV_ARM64}")"
           echo "${ARM64_LIST}" | grep -q "lib/arm64-v8a/librockpan.so"
           echo "${ARM64_LIST}" | grep -q "lib/arm64-v8a/libffmpegJNI.so"

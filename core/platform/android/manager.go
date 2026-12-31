@@ -77,6 +77,15 @@ func (m *Manager) Hints() RuntimeHints {
 	return h
 }
 
+// SAFAuthority 返回当前生效的 Android DocumentsProvider Authority。
+func (m *Manager) SAFAuthority() string {
+	h := m.Hints()
+	if strings.TrimSpace(h.Authority) == "" {
+		return DefaultAuthority
+	}
+	return strings.TrimSpace(h.Authority)
+}
+
 // PreflightCheck 执行 Android 环境只读预检（SAF 提供器、Keystore 硬件密钥、后台省电策略）。
 func (m *Manager) PreflightCheck(_ context.Context) (platform.PreflightReport, error) {
 	h := m.Hints()

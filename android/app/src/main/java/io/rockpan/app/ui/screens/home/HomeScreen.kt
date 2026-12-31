@@ -30,6 +30,7 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.OfflinePin
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
@@ -91,6 +92,7 @@ fun HomeScreen(
     onOpenAddDrive: () -> Unit,
     onOpenTransfers: () -> Unit,
     onOpenSystemFiles: () -> Unit,
+    onOpenLocalMount: () -> Unit = onOpenSystemFiles,
     modifier: Modifier = Modifier
 ) {
     if (state.isInitialLoading && state.drives.isEmpty()) {
@@ -137,7 +139,8 @@ fun HomeScreen(
                     onOpenTrash = onOpenTrash,
                     onOpenAddDrive = onOpenAddDrive,
                     onOpenTransfers = onOpenTransfers,
-                    onOpenSystemFiles = onOpenSystemFiles
+                    onOpenSystemFiles = onOpenSystemFiles,
+                    onOpenLocalMount = onOpenLocalMount
                 )
             }
 
@@ -467,10 +470,12 @@ private fun QuickActionsStrip(
     onOpenTrash: () -> Unit,
     onOpenAddDrive: () -> Unit,
     onOpenTransfers: () -> Unit,
-    onOpenSystemFiles: () -> Unit
+    onOpenSystemFiles: () -> Unit,
+    onOpenLocalMount: () -> Unit
 ) {
     val actions = listOf(
         Triple("跨盘搜索", Icons.Outlined.Search, onOpenSearch) to null,
+        Triple("本地挂载", Icons.Outlined.Storage, onOpenLocalMount) to null,
         Triple("云端相册", Icons.Outlined.PhotoLibrary, onOpenAlbum) to null,
         Triple("回收站", Icons.Outlined.DeleteOutline, onOpenTrash) to null,
         Triple("添加网盘", Icons.Outlined.AddCircleOutline, onOpenAddDrive) to null,

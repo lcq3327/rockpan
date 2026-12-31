@@ -64,6 +64,13 @@ import io.rockpan.app.data.model.ImportPairQrResponseDto
 import io.rockpan.app.data.model.LanCandidatesResponseDto
 import io.rockpan.app.data.model.ListDrivesResponseDto
 import io.rockpan.app.data.model.ListMountsResponseDto
+import io.rockpan.app.data.model.CommitStageRequest
+import io.rockpan.app.data.model.CommitStageResponseDto
+import io.rockpan.app.data.model.LocalMountBatchRequest
+import io.rockpan.app.data.model.LocalMountBatchResponseDto
+import io.rockpan.app.data.model.LocalMountConfigRequest
+import io.rockpan.app.data.model.LocalMountDriveModeRequest
+import io.rockpan.app.data.model.LocalMountStatusDto
 import io.rockpan.app.data.model.MediaLibraryResponseDto
 import io.rockpan.app.data.model.MediaLibrarySourceAddResponseDto
 import io.rockpan.app.data.model.MediaLibrarySourceCreateRequest
@@ -2029,6 +2036,40 @@ class RockPanApiClient(
 
     private fun encodeQueryValue(raw: String): String =
         URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
+
+    suspend fun getLocalMountStatus(): LocalMountStatusDto =
+        withContext(Dispatchers.IO) {
+            val raw = getJson("/api/local-mount/status")
+            json.decodeFromString(raw)
+        }
+
+    suspend fun updateLocalMountConfig(req: LocalMountConfigRequest): LocalMountStatusDto =
+        withContext(Dispatchers.IO) {
+            val payload = json.encodeToString(LocalMountConfigRequest.serializer(), req)
+            val raw = postJson("/api/local-mount/config", payload)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun setLocalMountDriveMode(req: LocalMountDriveModeRequest): LocalMountStatusDto =
+        withContext(Dispatchers.IO) {
+            val payload = json.encodeToString(LocalMountDriveModeRequest.serializer(), req)
+            val raw = postJson("/api/local-mount/drive-mode", payload)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun batchLocalMount(req: LocalMountBatchRequest): LocalMountBatchResponseDto =
+        withContext(Dispatchers.IO) {
+            val payload = json.encodeToString(LocalMountBatchRequest.serializer(), req)
+            val raw = postJson("/api/local-mount/batch", payload)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun commitStagedUpload(req: CommitStageRequest): CommitStageResponseDto =
+        withContext(Dispatchers.IO) {
+            val payload = json.encodeToString(CommitStageRequest.serializer(), req)
+            val raw = postJson("/api/local-mount/commit-stage", payload)
+            json.decodeFromString(raw)
+        }
 
     private fun resolveUrl(path: String): String {
         val clean = if (path.startsWith("/")) path else "/$path"

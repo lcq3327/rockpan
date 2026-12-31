@@ -21,7 +21,8 @@ enum class ProfileSubPage {
     AUTO_RULES,
     UNION_POOLS,
     MIGRATION_BACKUP,
-    SYNC_MOUNT
+    SYNC_MOUNT,
+    LOCAL_MOUNT
 }
 
 data class PairUriPreview(

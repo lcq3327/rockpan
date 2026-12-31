@@ -14,6 +14,8 @@ import android.os.PowerManager
 import io.rockpan.app.MainActivity
 import io.rockpan.app.R
 import io.rockpan.app.core.CoreBridge
+import io.rockpan.app.data.mount.AndroidFuseMountManager
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -57,10 +59,23 @@ class CoreKeepAliveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        worker.execute {
-            runCatching { CoreBridge.syncRuntimeHints(applicationContext, foregroundRunning = true) }
+        when (intent?.action) {
+            ACTION_UNMOUNT_ALL -> worker.execute { handleUnmountAllAction() }
+            ACTION_REFRESH_STATUS -> worker.execute { checkHealthAndSelfHeal() }
+            else -> worker.execute {
+                runCatching { CoreBridge.syncRuntimeHints(applicationContext, foregroundRunning = true) }
+            }
         }
         return START_STICKY
+    }
+
+    private fun handleUnmountAllAction() {
+        runCatching {
+            runBlocking { AndroidFuseMountManager.unmountAll(applicationContext) }
+            CoreBridge.call(JSONObject().put("op", "unmount_all"))
+            AndroidFuseMountManager.notifySafRootsChanged(applicationContext)
+        }
+        updateNotification(0, "已断开全部本地挂载 · 点击进入重新挂载")
     }
 
     override fun onDestroy() {
@@ -83,10 +98,12 @@ class CoreKeepAliveService : Service() {
             }
             consecutiveFailures.set(0)
             val activeCount = health.optInt("active_mounts", 0)
-            val summary = if (activeCount > 0) {
-                "$activeCount 个网盘挂载运行中 · 系统文件管理器可直接访问"
+            val fuseMounted = AndroidFuseMountManager.state.value.isMounted
+            val modePrefix = if (fuseMounted) "Root FUSE + SAF" else "免 Root SAF/WebDAV"
+            val summary = if (activeCount > 0 || fuseMounted) {
+                "$modePrefix · $activeCount 个网盘挂载运行中"
             } else {
-                "核心就绪 · 点击进入添加并挂载网盘"
+                "核心就绪 · 点击进入挂载中心管理本地磁盘"
             }
             updateNotification(activeCount, summary)
         } catch (_: Exception) {
@@ -118,14 +135,33 @@ class CoreKeepAliveService : Service() {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        return Notification.Builder(this, CHANNEL_ID)
+        val fuseMounted = AndroidFuseMountManager.state.value.isMounted
+        val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setContentTitle(getString(R.string.keepalive_notification_title))
             .setContentText(contentText)
             .setNumber(activeMounts)
             .setOngoing(true)
             .setContentIntent(pi)
-            .build()
+        if (activeMounts > 0 || fuseMounted) {
+            val unmountIntent = Intent(this, CoreKeepAliveService::class.java).apply {
+                action = ACTION_UNMOUNT_ALL
+            }
+            val unmountPi = PendingIntent.getService(
+                this,
+                1,
+                unmountIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(
+                Notification.Action.Builder(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    "一键断开全部",
+                    unmountPi
+                ).build()
+            )
+        }
+        return builder.build()
     }
 
     private fun ensureChannel() {
@@ -157,9 +193,20 @@ class CoreKeepAliveService : Service() {
     }
 
     companion object {
+        const val ACTION_UNMOUNT_ALL = "io.rockpan.app.action.UNMOUNT_ALL"
+        const val ACTION_REFRESH_STATUS = "io.rockpan.app.action.REFRESH_STATUS"
         private const val CHANNEL_ID = "rockpan_keepalive_v1"
         private const val NOTIFICATION_ID = 8730
         private const val HEALTH_INTERVAL_MS = 30_000L
         private const val MAX_FAILURES_BEFORE_RESTART = 3
+
+        fun requestRefresh(context: Context) {
+            runCatching {
+                val intent = Intent(context.applicationContext, CoreKeepAliveService::class.java).apply {
+                    action = ACTION_REFRESH_STATUS
+                }
+                context.applicationContext.startService(intent)
+            }
+        }
     }
 }

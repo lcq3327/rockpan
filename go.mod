@@ -6,6 +6,7 @@ require (
 	github.com/OpenListTeam/OpenList/v4 v4.2.10
 	github.com/OpenListTeam/wopan-sdk-go v0.1.5
 	github.com/go-resty/resty/v2 v2.17.2
+	github.com/hanwen/go-fuse/v2 v2.10.1
 	github.com/makiuchi-d/gozxing v0.1.1
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/webview/webview_go v0.0.0-20240831120633-6173450d4dd6

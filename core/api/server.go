@@ -591,6 +591,16 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleGetGatewayLAN(w, r)
 	case path == "/api/gateway/lan" && r.Method == http.MethodPost:
 		s.handleSetGatewayLAN(w, r)
+	case path == "/api/local-mount/status" && r.Method == http.MethodGet:
+		s.handleGetLocalMountStatus(w, r)
+	case path == "/api/local-mount/config" && r.Method == http.MethodPost:
+		s.handleUpdateLocalMountConfig(w, r)
+	case path == "/api/local-mount/drive-mode" && r.Method == http.MethodPost:
+		s.handleSetLocalMountDriveMode(w, r)
+	case path == "/api/local-mount/batch" && r.Method == http.MethodPost:
+		s.handleLocalMountBatch(w, r)
+	case path == "/api/local-mount/commit-stage" && r.Method == http.MethodPost:
+		s.handleLocalMountCommitStage(w, r)
 	case path == "/api/mobile/rom-guides" && r.Method == http.MethodGet:
 		s.handleGetROMGuides(w, r)
 	case path == "/api/mobile/lan-candidates" && r.Method == http.MethodGet:

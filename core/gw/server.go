@@ -160,8 +160,10 @@ type Server struct {
 	remuxState          *remuxManager
 	lastMediaActiveUnix atomic.Int64
 
-	lanMu  sync.RWMutex
-	lanSrv *Server
+	lanMu       sync.RWMutex
+	lanSrv      *Server
+	localDAVMu  sync.RWMutex
+	localDAVSrv *Server
 }
 
 // MarkMediaStreamActive 记录最近一次活跃音视频流请求时间戳，用于观影期间后台传输让渡。
@@ -297,6 +299,7 @@ func (s *Server) Start() error {
 
 // Close 优雅停止主网关与可能开启的局域网子网关监听，并清理分块读句柄与 FFmpeg 转码会话。
 func (s *Server) Close(ctx context.Context) error {
+	_ = s.DisableLocalDAV(ctx)
 	_ = s.DisableLAN(ctx)
 	if s.remuxState != nil {
 		s.remuxState.closeAll()
@@ -600,6 +603,14 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "PROPPATCH" {
 		http.Error(w, "Not Implemented", http.StatusNotImplemented)
 		return
+	}
+
+	// 4b. 只读挂载写操作显式返回 403 Forbidden（避免 x/net/webdav 将 os.ErrPermission 误报为 404 导致 FUSE/管理器提示路径不存在）。
+	if r.Method == http.MethodPut || r.Method == "MKCOL" || r.Method == http.MethodDelete || r.Method == "MOVE" {
+		if binding, _, resErr := s.cfg.VFS.Resolve(effVFSPath); resErr == nil && binding.Mount.ReadOnly {
+			http.Error(w, "Read-only mount", http.StatusForbidden)
+			return
+		}
 	}
 
 	// 5. PUT 的 If-Match / If-None-Match ETag 条件并发保护（兼容 Obsidian Remotely Save 冲突检测与防覆盖新建）。

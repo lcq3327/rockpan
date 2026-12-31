@@ -2322,6 +2322,105 @@ data class MediaLibraryResponseDto(
     @SerialName("total_episodes") val totalEpisodes: Int = 0,
     val sources: List<MediaLibrarySourceDto> = emptyList(),
     @SerialName("continue_watching") val continueWatching: List<MediaContinueWatchingDto> = emptyList(),
-    val movies: List<MediaLibraryItemDto> = emptyList(),
-    val series: List<MediaLibraryItemDto> = emptyList()
+    @SerialName("movies") val movies: List<MediaLibraryItemDto> = emptyList(),
+    @SerialName("series") val series: List<MediaLibraryItemDto> = emptyList()
+)
+
+@Serializable
+data class LocalWebDavStatusDto(
+    val enabled: Boolean = false,
+    @SerialName("listen_addr") val listenAddr: String = "",
+    val port: Int = 8730,
+    @SerialName("base_url") val baseUrl: String = "",
+    @SerialName("dav_root_url") val davRootUrl: String = "",
+    @SerialName("basic_user") val basicUser: String = "",
+    @SerialName("basic_key") val basicKey: String = ""
+)
+
+@Serializable
+data class LocalFuseConfigDto(
+    @SerialName("root_dir") val rootDir: String = "/storage/emulated/0/RockPan",
+    val nomedia: Boolean = true,
+    @SerialName("write_cache_mb") val writeCacheMb: Int = 1024,
+    @SerialName("sync_threshold_mb") val syncThresholdMb: Int = 16
+)
+
+@Serializable
+data class LocalMountDriveItemDto(
+    @SerialName("drive_id") val driveId: String = "",
+    val name: String = "",
+    val driver: String = "",
+    @SerialName("driver_title") val driverTitle: String = "",
+    val mounted: Boolean = false,
+    @SerialName("read_only") val readOnly: Boolean = false,
+    @SerialName("is_crypt") val isCrypt: Boolean = false,
+    @SerialName("is_temp_share") val isTempShare: Boolean = false,
+    @SerialName("vfs_path") val vfsPath: String = "",
+    @SerialName("webdav_url") val webdavUrl: String = "",
+    @SerialName("saf_uri") val safUri: String = "",
+    @SerialName("fuse_subdir") val fuseSubdir: String = ""
+)
+
+@Serializable
+data class LocalMountStatusDto(
+    val webdav: LocalWebDavStatusDto = LocalWebDavStatusDto(),
+    val fuse: LocalFuseConfigDto = LocalFuseConfigDto(),
+    @SerialName("saf_authority") val safAuthority: String = "io.rockpan.documents",
+    @SerialName("mounted_count") val mountedCount: Int = 0,
+    @SerialName("total_count") val totalCount: Int = 0,
+    val drives: List<LocalMountDriveItemDto> = emptyList()
+)
+
+@Serializable
+data class LocalMountConfigRequest(
+    @SerialName("webdav_enabled") val webdavEnabled: Boolean? = null,
+    @SerialName("webdav_port") val webdavPort: Int? = null,
+    @SerialName("webdav_user") val webdavUser: String? = null,
+    @SerialName("rotate_webdav_key") val rotateWebdavKey: Boolean = false,
+    @SerialName("fuse_root_dir") val fuseRootDir: String? = null,
+    @SerialName("fuse_nomedia") val fuseNomedia: Boolean? = null,
+    @SerialName("fuse_write_cache_mb") val fuseWriteCacheMb: Int? = null,
+    @SerialName("fuse_sync_threshold_mb") val fuseSyncThresholdMb: Int? = null
+)
+
+@Serializable
+data class LocalMountDriveModeRequest(
+    @SerialName("drive_id") val driveId: String,
+    val mounted: Boolean? = null,
+    @SerialName("read_only") val readOnly: Boolean? = null
+)
+
+@Serializable
+data class LocalMountBatchRequest(
+    val action: String,
+    @SerialName("include_crypt") val includeCrypt: Boolean = false
+)
+
+@Serializable
+data class LocalMountBatchResponseDto(
+    val ok: Boolean = false,
+    val action: String = "",
+    val succeeded: Int = 0,
+    val skipped: Int = 0,
+    @SerialName("skipped_crypt") val skippedCrypt: Int = 0,
+    val failed: Int = 0,
+    val errors: List<String> = emptyList(),
+    val status: LocalMountStatusDto = LocalMountStatusDto()
+)
+
+@Serializable
+data class CommitStageRequest(
+    @SerialName("vfs_path") val vfsPath: String,
+    @SerialName("stage_file") val stageFile: String,
+    val async: Boolean = false,
+    @SerialName("delete_stage") val deleteStage: Boolean = true
+)
+
+@Serializable
+data class CommitStageResponseDto(
+    val ok: Boolean = false,
+    val mode: String = "",
+    @SerialName("task_id") val taskId: String = "",
+    @SerialName("vfs_path") val vfsPath: String = "",
+    val size: Long = 0L
 )
