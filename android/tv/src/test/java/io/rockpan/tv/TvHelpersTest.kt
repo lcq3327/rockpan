@@ -4,10 +4,12 @@ import io.rockpan.app.data.model.DriveCryptDto
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.DriveFileEntryDto
 import io.rockpan.app.data.model.DriveSubtitleTrackDto
+import io.rockpan.app.data.model.MediaContinueWatchingDto
 import io.rockpan.app.data.model.MediaLibraryEpisodeDto
 import io.rockpan.app.data.model.MediaLibraryItemDto
 import io.rockpan.app.data.model.MediaLibrarySeasonDto
 import io.rockpan.app.data.model.QuickAccessItemDto
+import io.rockpan.app.data.model.RecentMediaProgressItemDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -425,5 +427,188 @@ class TvHelpersTest {
         assertTrue(tvReconnectStageLabel(1).contains("恢复"))
         assertTrue(tvReconnectStageLabel(2).contains("直链"))
         assertTrue(tvReconnectStageLabel(3).contains("重置"))
+    }
+
+    @Test
+    fun `handles merged 4-tab navigation and library empty states`() {
+        assertEquals(listOf("library", "drives", "search", "settings"), TV_TOP_NAV_KEYS)
+        assertEquals(0, resolveTvNavTabIndex(0, -1))
+        assertEquals(1, resolveTvNavTabIndex(0, 1))
+        assertEquals(3, resolveTvNavTabIndex(2, 5))
+        assertEquals(0, resolveTvNavTabIndex(1, -1))
+
+        assertEquals(TvLibraryEmptyState.NO_DRIVES, resolveTvLibraryEmptyState(0, 0, 0))
+        assertEquals(TvLibraryEmptyState.NO_DRIVES, resolveTvLibraryEmptyState(0, 2, 10))
+        assertEquals(TvLibraryEmptyState.NO_SOURCES, resolveTvLibraryEmptyState(2, 0, 0))
+        assertEquals(TvLibraryEmptyState.READY, resolveTvLibraryEmptyState(2, 1, 0))
+        assertEquals(TvLibraryEmptyState.READY, resolveTvLibraryEmptyState(1, 0, 3))
+    }
+
+    @Test
+    fun `formats hero metadata and merges continue watching deduplicated`() {
+        val movie = MediaLibraryItemDto(
+            id = "m-1",
+            kind = "movie",
+            title = "沙丘2",
+            year = 2024,
+            rating = 8.46,
+            plot = "保罗·厄崔迪与弗雷曼人同行。",
+            genres = listOf("科幻", "冒险", "剧情"),
+            qualityTags = listOf("4K", "DV", "HDR"),
+            audioTags = listOf("Atmos"),
+            posterPath = "/movies/dune/poster.jpg",
+            backdropPath = "/movies/dune/backdrop.jpg",
+            driveId = "d1",
+            driveLabel = "夸克网盘",
+            positionSec = 600.0,
+            durationSec = 3600.0
+        )
+        val heroMovie = buildTvHeroShowcaseFromLibraryItem(movie)
+        assertEquals("沙丘2", heroMovie.title)
+        assertEquals("/movies/dune/backdrop.jpg", heroMovie.backdropPath)
+        assertEquals("★ 8.5", heroMovie.ratingBadge)
+        assertTrue(heroMovie.metaLineItems.contains("2024"))
+        assertTrue(heroMovie.metaLineItems.contains("剩余 50 分钟"))
+        assertTrue(heroMovie.techTags.contains("4K"))
+        assertTrue(heroMovie.techTags.contains("Atmos"))
+        assertTrue(heroMovie.synopsis.contains("弗雷曼人"))
+
+        val cwLib = MediaContinueWatchingDto(
+            key = "cw-1",
+            kind = "series",
+            isUpNext = true,
+            title = "庆余年",
+            episodeBadge = "S01E05",
+            driveId = "d1",
+            driveLabel = "百度网盘",
+            path = "/show/s1/e5.mkv",
+            fileName = "庆余年.S01E05.2160p.HDR10.mkv",
+            posterPath = "/show/poster.jpg"
+        )
+        val heroCw = buildTvHeroShowcaseFromContinueWatching(cwLib)
+        assertEquals("庆余年", heroCw.title)
+        assertTrue(heroCw.metaLineItems.contains("下一集待看"))
+        assertTrue(heroCw.metaLineItems.contains("S01E05"))
+        assertTrue(heroCw.techTags.contains("4K"))
+
+        val recents = listOf(
+            // 重复条目应被去重
+            RecentMediaProgressItemDto(
+                driveId = "d1",
+                driveLabel = "百度网盘",
+                path = "/show/s1/e5.mkv",
+                fileName = "庆余年.S01E05.2160p.HDR10.mkv",
+                positionSec = 100.0,
+                durationSec = 2400.0
+            ),
+            // 非库内直播条目应并入并清洗片名
+            RecentMediaProgressItemDto(
+                driveId = "d2",
+                driveLabel = "天翼云盘",
+                path = "/raw/Interstellar.2014.2160p.BluRay.HDR10.HEVC.mkv",
+                fileName = "Interstellar.2014.2160p.BluRay.HDR10.HEVC.mkv",
+                positionSec = 900.0,
+                durationSec = 6000.0
+            )
+        )
+        val merged = mergeTvContinueWatching(listOf(cwLib), recents, maxItems = 10)
+        assertEquals(2, merged.size)
+        assertEquals("庆余年", merged[0].title)
+        assertTrue(merged[1].title.contains("Interstellar"))
+        assertFalse(merged[1].title.contains("2160p"))
+        assertFalse(merged[1].title.contains("BluRay"))
+    }
+
+    @Test
+    fun `resolves cross-drive episode still source with safe driveId binding`() {
+        val show = MediaLibraryItemDto(
+            id = "s-1",
+            kind = "series",
+            title = "三体",
+            driveId = "d1",
+            backdropPath = "/s/fanart.jpg"
+        )
+        val epWithBackdrop = MediaLibraryEpisodeDto(
+            driveId = "d2",
+            path = "/s2/e1.mkv",
+            backdropPath = "/s2/e1-thumb.jpg"
+        )
+        val r1 = resolveTvEpisodeStillSource(show, "/s/season1.jpg", epWithBackdrop)
+        assertEquals(TvImageSourceRef("d2", "/s2/e1-thumb.jpg"), r1)
+
+        val epFallbackSeason = MediaLibraryEpisodeDto(driveId = "d2", path = "/s2/e2.mkv")
+        val r2 = resolveTvEpisodeStillSource(show, "/s/season1.jpg", epFallbackSeason)
+        assertEquals(TvImageSourceRef("d1", "/s/season1.jpg"), r2)
+
+        val r3 = resolveTvEpisodeStillSource(show, "", epFallbackSeason)
+        assertEquals(TvImageSourceRef("d1", "/s/fanart.jpg"), r3)
+
+        val r4 = resolveTvEpisodeStillSource(show.copy(backdropPath = ""), "", epFallbackSeason)
+        assertNull(r4)
+    }
+
+    @Test
+    fun `cleans player osd title and builds tech badges cleanly`() {
+        val t1 = formatTvPlayerOsdTitle("Dune.Part.Two.2024.2160p.BluRay.REMUX.DV.HDR10.Atmos.HEVC.mkv")
+        assertTrue(t1.contains("Dune Part Two"))
+        assertFalse(t1.contains(".mkv"))
+        assertFalse(t1.contains("2160p"))
+        assertFalse(t1.contains("BluRay"))
+        assertFalse(t1.contains("REMUX"))
+
+        val t2 = formatTvPlayerOsdTitle("庆余年.S01E08.1080p.WEB-DL.H265.mp4")
+        assertTrue(t2.contains("庆余年"))
+        assertTrue(t2.contains("S01E08"))
+        assertFalse(t2.contains("WEB-DL"))
+        assertFalse(t2.contains(".mp4"))
+
+        val badges = buildTvPlayerTechBadges(
+            qualityLabel = "原画",
+            audioLabel = "国语 TrueHD",
+            subtitleLabel = "简中特效",
+            qualityTags = listOf("4K", "DV", "Atmos"),
+            playbackSpeed = 1.25f
+        )
+        assertEquals(listOf("原画", "4K", "DV", "Atmos", "国语 TrueHD", "字幕: 简中特效", "1.25x"), badges)
+
+        val defaultBadges = buildTvPlayerTechBadges(
+            qualityLabel = "1080p",
+            audioLabel = "默认音轨",
+            subtitleLabel = "无字幕",
+            qualityTags = emptyList(),
+            playbackSpeed = 1.0f
+        )
+        assertEquals(listOf("1080p"), defaultBadges)
+    }
+
+    @Test
+    fun `transitions two-layer player osd state deterministically`() {
+        // 播放中按暂停 -> 轻态 OSD；暂停态超时不自动隐藏
+        val pausedLight = reduceTvPlayerOsdLayer(TvPlayerOsdLayer.HIDDEN, TvPlayerOsdAction.PLAY_PAUSE_TOGGLE, isPlayingAfter = false)
+        assertEquals(TvPlayerOsdLayer.LIGHT, pausedLight)
+        assertEquals(
+            TvPlayerOsdLayer.LIGHT,
+            reduceTvPlayerOsdLayer(pausedLight, TvPlayerOsdAction.AUTO_HIDE_TIMEOUT, isPlayingAfter = false)
+        )
+
+        // 恢复播放 -> 轻态 OSD，3 秒超时后隐藏
+        val resumedLight = reduceTvPlayerOsdLayer(pausedLight, TvPlayerOsdAction.PLAY_PAUSE_TOGGLE, isPlayingAfter = true)
+        assertEquals(TvPlayerOsdLayer.LIGHT, resumedLight)
+        assertEquals(
+            TvPlayerOsdLayer.HIDDEN,
+            reduceTvPlayerOsdLayer(resumedLight, TvPlayerOsdAction.AUTO_HIDE_TIMEOUT, isPlayingAfter = true)
+        )
+
+        // 快进快退呼出轻态 OSD；下键打开重态面板；返回键优先关闭重态面板
+        val seekLight = reduceTvPlayerOsdLayer(TvPlayerOsdLayer.HIDDEN, TvPlayerOsdAction.SEEK, isPlayingAfter = true)
+        assertEquals(TvPlayerOsdLayer.LIGHT, seekLight)
+        val heavy = reduceTvPlayerOsdLayer(seekLight, TvPlayerOsdAction.OPEN_PANEL, isPlayingAfter = true)
+        assertEquals(TvPlayerOsdLayer.HEAVY, heavy)
+        // 重态面板不因自动超时隐藏
+        assertEquals(TvPlayerOsdLayer.HEAVY, reduceTvPlayerOsdLayer(heavy, TvPlayerOsdAction.AUTO_HIDE_TIMEOUT, isPlayingAfter = true))
+        // 重态按返回 -> 收起回 HIDDEN
+        assertEquals(TvPlayerOsdLayer.HIDDEN, reduceTvPlayerOsdLayer(heavy, TvPlayerOsdAction.BACK_PRESS, isPlayingAfter = true))
+        // 轻态按返回保持轻态（由双击返回退出逻辑处理）
+        assertEquals(TvPlayerOsdLayer.LIGHT, reduceTvPlayerOsdLayer(seekLight, TvPlayerOsdAction.BACK_PRESS, isPlayingAfter = true))
     }
 }

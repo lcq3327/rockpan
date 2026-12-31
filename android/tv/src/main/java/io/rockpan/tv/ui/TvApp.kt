@@ -2,24 +2,23 @@ package io.rockpan.tv.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Cloud
-import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SystemUpdateAlt
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -37,23 +36,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.tv.material3.Border
 import androidx.tv.material3.Button
 import androidx.tv.material3.ButtonDefaults
 import androidx.tv.material3.ClickableSurfaceDefaults
-import androidx.tv.material3.DrawerValue
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Glow
-import androidx.tv.material3.NavigationDrawer
-import androidx.tv.material3.NavigationDrawerItem
-import androidx.tv.material3.NavigationDrawerItemDefaults
 import androidx.tv.material3.Surface as TvSurface
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.cache.ThumbnailCacheManager
@@ -67,12 +62,12 @@ import io.rockpan.tv.ui.components.TvPinMode
 import io.rockpan.tv.ui.components.TvPinPadOverlay
 import io.rockpan.tv.ui.screens.TvAddDriveScreen
 import io.rockpan.tv.ui.screens.TvDrivesScreen
-import io.rockpan.tv.ui.screens.TvHomeScreen
 import io.rockpan.tv.ui.screens.TvMediaLibraryScreen
 import io.rockpan.tv.ui.screens.TvSearchScreen
 import io.rockpan.tv.ui.screens.TvSettingsScreen
 import io.rockpan.tv.ui.screens.TvVideoPlayerScreen
 import io.rockpan.tv.ui.theme.TvPalette
+import io.rockpan.tv.ui.theme.TvTypography
 import kotlinx.coroutines.launch
 
 sealed interface TvBootState {
@@ -82,8 +77,8 @@ sealed interface TvBootState {
     data class Ready(val apiClient: RockPanApiClient) : TvBootState
 }
 
+/** 融合首页与影视库后的 4 项悬浮顶部胶囊导航。 */
 enum class TvNavTab(val label: String, val icon: ImageVector) {
-    HOME("首页", Icons.Outlined.Home),
     LIBRARY("影视库", Icons.Outlined.VideoLibrary),
     DRIVES("网盘", Icons.Outlined.Cloud),
     SEARCH("搜索", Icons.Outlined.Search),
@@ -120,7 +115,7 @@ fun TvApp(
                     Text(
                         text = "正在启动 RockPan TV 内核…",
                         color = TvPalette.TextPrimary,
-                        fontSize = 18.sp
+                        style = TvTypography.SectionTitle
                     )
                 }
             }
@@ -136,13 +131,12 @@ fun TvApp(
                     Text(
                         text = "内核启动失败",
                         color = TvPalette.Danger,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.SemiBold
+                        style = TvTypography.ScreenTitle
                     )
                     Text(
                         text = bootState.message,
                         color = TvPalette.TextSecondary,
-                        fontSize = 16.sp
+                        style = TvTypography.Body
                     )
                     TvPrimaryButton(label = "重新启动", onClick = onRetryBoot)
                 }
@@ -178,32 +172,32 @@ private fun TvVaultUnlockScreen(
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(
             modifier = Modifier
-                .width(460.dp)
-                .background(TvPalette.Surface, RoundedCornerShape(20.dp))
+                .width(480.dp)
+                .background(TvPalette.SurfaceOverlay, RoundedCornerShape(22.dp))
+                .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(22.dp))
                 .padding(32.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text(
                 text = "解锁 RockPan TV 保险箱",
                 color = TvPalette.TextPrimary,
-                fontSize = 24.sp,
-                fontWeight = FontWeight.SemiBold
+                style = TvTypography.ScreenTitle
             )
             Text(
                 text = "检测到该设备已启用主密码，请输入主密码以继续观看。",
                 color = TvPalette.TextSecondary,
-                fontSize = 15.sp
+                style = TvTypography.Body
             )
             OutlinedTextField(
                 value = password,
                 onValueChange = { password = it },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
-                label = { Text("主密码") },
+                label = { Text("主密码", style = TvTypography.Label) },
                 modifier = Modifier.fillMaxWidth()
             )
             if (errMsg != null) {
-                Text(text = errMsg.orEmpty(), color = TvPalette.Danger, fontSize = 14.sp)
+                Text(text = errMsg.orEmpty(), color = TvPalette.Danger, style = TvTypography.LabelMedium)
             }
             TvPrimaryButton(
                 label = if (busy) "正在解锁…" else "解锁进入",
@@ -226,7 +220,6 @@ private fun TvVaultUnlockScreen(
     }
 }
 
-@OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun TvReadyShell(
     apiClient: RockPanApiClient,
@@ -234,16 +227,16 @@ private fun TvReadyShell(
 ) {
     val context = LocalContext.current
     val prefsStore = remember(context) { TvPrefsStore(context.applicationContext) }
-    var activeTab by remember { mutableStateOf(TvNavTab.HOME) }
+    var activeTab by remember { mutableStateOf(TvNavTab.LIBRARY) }
     var showAddDrive by remember { mutableStateOf(false) }
     var drivesRefreshTick by remember { mutableIntStateOf(0) }
     var targetDriveId by remember { mutableStateOf<String?>(null) }
     var targetDrivePath by remember { mutableStateOf("/") }
-    var pendingLibraryItemId by remember { mutableStateOf<String?>(null) }
     var highlightVideoPath by remember { mutableStateOf<String?>(null) }
     var autoResumedBanner by remember { mutableStateOf(false) }
     var didAutoResumeLaunch by remember { mutableStateOf(false) }
     var playerPayload by remember { mutableStateOf<TvPlayerPayload?>(null) }
+    var hideTopNav by remember { mutableStateOf(false) }
     var launchPinUnlocked by remember(prefsStore) {
         mutableStateOf(!(prefsStore.isPinEnabled() && prefsStore.pinProtectLaunch))
     }
@@ -257,6 +250,7 @@ private fun TvReadyShell(
         if (prefsStore.isPinEnabled() && prefsStore.pinProtectSettings && !settingsPinUnlocked) {
             pendingPinGate = "settings"
         } else {
+            hideTopNav = false
             activeTab = TvNavTab.SETTINGS
         }
     }
@@ -331,7 +325,10 @@ private fun TvReadyShell(
                 val target = pendingPinGate
                 pendingPinGate = null
                 if (target == "add_drive") showAddDrive = true
-                else activeTab = TvNavTab.SETTINGS
+                else {
+                    hideTopNav = false
+                    activeTab = TvNavTab.SETTINGS
+                }
             },
             onCancel = { pendingPinGate = null }
         )
@@ -345,6 +342,7 @@ private fun TvReadyShell(
             videos = currentPlayer.videos,
             initialIndex = currentPlayer.initialIndex,
             apiClient = apiClient,
+            thumbnailCacheManager = thumbnailCacheManager,
             prefsStore = prefsStore,
             posterByPath = currentPlayer.posterByPath,
             onVideoStarted = { did, entry ->
@@ -368,245 +366,549 @@ private fun TvReadyShell(
             onConnected = {
                 showAddDrive = false
                 drivesRefreshTick += 1
-                activeTab = TvNavTab.HOME
+                hideTopNav = false
+                activeTab = TvNavTab.LIBRARY
             },
             onClose = { showAddDrive = false }
         )
         return
     }
 
-    NavigationDrawer(
-        drawerContent = { drawerValue ->
-            Column(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .background(TvPalette.Surface)
-                    .padding(horizontal = 12.dp, vertical = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .background(TvPalette.Accent, RoundedCornerShape(8.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "R",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp
-                        )
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(TvPalette.Background)
+    ) {
+        // 主视图全屏铺展，影视库 Hero 剧照自然延伸至悬浮导航栏后方
+        when (activeTab) {
+            TvNavTab.LIBRARY -> {
+                TvMediaLibraryScreen(
+                    apiClient = apiClient,
+                    thumbnailCacheManager = thumbnailCacheManager,
+                    refreshTick = drivesRefreshTick,
+                    onOverlayModeChanged = { hideTopNav = it },
+                    onOpenDrivesTab = {
+                        hideTopNav = false
+                        activeTab = TvNavTab.DRIVES
+                    },
+                    onOpenDrive = { driveId, path ->
+                        targetDriveId = driveId
+                        targetDrivePath = path
+                        highlightVideoPath = null
+                        autoResumedBanner = false
+                        hideTopNav = false
+                        activeTab = TvNavTab.DRIVES
+                    },
+                    onAddDrive = { requestOpenAddDrive() },
+                    onPlayVideo = { driveId, videos, index, posterByPath ->
+                        playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
                     }
-                    if (drawerValue == DrawerValue.Open) {
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Text(
-                            text = "RockPan TV",
-                            color = TvPalette.TextPrimary,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                )
+            }
+
+            TvNavTab.DRIVES -> {
+                TvDrivesScreen(
+                    apiClient = apiClient,
+                    thumbnailCacheManager = thumbnailCacheManager,
+                    prefsStore = prefsStore,
+                    initialDriveId = targetDriveId,
+                    initialPath = targetDrivePath,
+                    highlightVideoPath = highlightVideoPath,
+                    autoResumedBanner = autoResumedBanner,
+                    onDismissAutoResumedBanner = { autoResumedBanner = false },
+                    refreshTick = drivesRefreshTick,
+                    onAddDrive = { requestOpenAddDrive() },
+                    onPlayVideo = { driveId, videos, index, posterByPath ->
+                        playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
+                    },
+                    onFavoriteChanged = { drivesRefreshTick += 1 },
+                    onLibraryChanged = { drivesRefreshTick += 1 }
+                )
+            }
+
+            TvNavTab.SEARCH -> {
+                TvSearchScreen(
+                    apiClient = apiClient,
+                    prefsStore = prefsStore,
+                    onPlayVideo = { driveId, entry ->
+                        playerPayload = TvPlayerPayload(driveId, listOf(entry), 0)
                     }
-                }
-                Spacer(modifier = Modifier.height(12.dp))
-                TvNavTab.entries.forEach { tab ->
-                    NavigationDrawerItem(
-                        selected = activeTab == tab,
-                        onClick = {
-                            if (tab == TvNavTab.SETTINGS) requestOpenSettings()
-                            else activeTab = tab
-                        },
-                        leadingContent = {
-                            Icon(
-                                imageVector = tab.icon,
-                                contentDescription = tab.label,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        },
-                        colors = NavigationDrawerItemDefaults.colors(
-                            selectedContainerColor = TvPalette.Accent.copy(alpha = 0.25f),
-                            selectedContentColor = TvPalette.FocusRing,
-                            focusedContainerColor = TvPalette.SurfaceFocused,
-                            focusedContentColor = TvPalette.TextPrimary,
-                            contentColor = TvPalette.TextSecondary
-                        )
-                    ) {
-                        Text(
-                            text = tab.label,
-                            fontSize = 15.sp,
-                            fontWeight = if (activeTab == tab) FontWeight.SemiBold else FontWeight.Normal
-                        )
-                    }
-                }
+                )
+            }
+
+            TvNavTab.SETTINGS -> {
+                TvSettingsScreen(
+                    apiClient = apiClient,
+                    thumbnailCacheManager = thumbnailCacheManager,
+                    prefsStore = prefsStore,
+                    refreshTick = drivesRefreshTick,
+                    onAddDrive = { requestOpenAddDrive() },
+                    onDrivesChanged = { drivesRefreshTick += 1 },
+                    onRequestLockNow = {
+                        if (prefsStore.isPinEnabled()) {
+                            settingsPinUnlocked = false
+                            launchPinUnlocked = false
+                        }
+                    },
+                    onUpdateDismissed = { updateNoticeVersion = null }
+                )
             }
         }
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(TvPalette.Background)
-        ) {
-            when (activeTab) {
-                TvNavTab.HOME -> {
-                    TvHomeScreen(
-                        apiClient = apiClient,
-                        thumbnailCacheManager = thumbnailCacheManager,
-                        prefsStore = prefsStore,
-                        refreshTick = drivesRefreshTick,
-                        updateNoticeVersion = updateNoticeVersion,
-                        onOpenSettings = { requestOpenSettings() },
-                        onOpenDrive = { driveId, path ->
-                            targetDriveId = driveId
-                            targetDrivePath = path
-                            highlightVideoPath = null
-                            autoResumedBanner = false
-                            activeTab = TvNavTab.DRIVES
-                        },
-                        onOpenLibrary = { activeTab = TvNavTab.LIBRARY },
-                        onOpenLibraryItem = { itemId ->
-                            pendingLibraryItemId = itemId
-                            activeTab = TvNavTab.LIBRARY
-                        },
-                        onAddDrive = { requestOpenAddDrive() },
-                        onPlayVideo = { driveId, videos, index, posterByPath ->
-                            playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
-                        }
-                    )
-                }
 
-                TvNavTab.LIBRARY -> {
-                    TvMediaLibraryScreen(
-                        apiClient = apiClient,
-                        thumbnailCacheManager = thumbnailCacheManager,
-                        refreshTick = drivesRefreshTick,
-                        initialItemId = pendingLibraryItemId,
-                        onConsumeInitialItemId = { pendingLibraryItemId = null },
-                        onOpenDrive = { driveId, path ->
-                            targetDriveId = driveId
-                            targetDrivePath = path
-                            highlightVideoPath = null
-                            autoResumedBanner = false
-                            activeTab = TvNavTab.DRIVES
-                        },
-                        onPlayVideo = { driveId, videos, index, posterByPath ->
-                            playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
-                        }
-                    )
-                }
-
-                TvNavTab.DRIVES -> {
-                    TvDrivesScreen(
-                        apiClient = apiClient,
-                        thumbnailCacheManager = thumbnailCacheManager,
-                        prefsStore = prefsStore,
-                        initialDriveId = targetDriveId,
-                        initialPath = targetDrivePath,
-                        highlightVideoPath = highlightVideoPath,
-                        autoResumedBanner = autoResumedBanner,
-                        onDismissAutoResumedBanner = { autoResumedBanner = false },
-                        refreshTick = drivesRefreshTick,
-                        onAddDrive = { requestOpenAddDrive() },
-                        onPlayVideo = { driveId, videos, index, posterByPath ->
-                            playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
-                        },
-                        onFavoriteChanged = { drivesRefreshTick += 1 },
-                        onLibraryChanged = { drivesRefreshTick += 1 }
-                    )
-                }
-
-                TvNavTab.SEARCH -> {
-                    TvSearchScreen(
-                        apiClient = apiClient,
-                        prefsStore = prefsStore,
-                        onPlayVideo = { driveId, entry ->
-                            playerPayload = TvPlayerPayload(driveId, listOf(entry), 0)
-                        }
-                    )
-                }
-
-                TvNavTab.SETTINGS -> {
-                    TvSettingsScreen(
-                        apiClient = apiClient,
-                        thumbnailCacheManager = thumbnailCacheManager,
-                        prefsStore = prefsStore,
-                        refreshTick = drivesRefreshTick,
-                        onAddDrive = { requestOpenAddDrive() },
-                        onDrivesChanged = { drivesRefreshTick += 1 },
-                        onRequestLockNow = {
-                            if (prefsStore.isPinEnabled()) {
-                                settingsPinUnlocked = false
-                                launchPinUnlocked = false
-                            }
-                        },
-                        onUpdateDismissed = { updateNoticeVersion = null }
-                    )
-                }
-            }
+        // 悬浮半透明顶部胶囊导航栏（尊重 5% 过扫描安全区）
+        if (!hideTopNav) {
+            TvFloatingTopNavBar(
+                activeTab = activeTab,
+                updateNoticeVersion = updateNoticeVersion,
+                onSelectTab = { tab ->
+                    hideTopNav = false
+                    if (tab == TvNavTab.SETTINGS) requestOpenSettings()
+                    else activeTab = tab
+                },
+                onOpenUpdate = { requestOpenSettings() },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .zIndex(5f)
+            )
         }
     }
 }
 
+@Composable
+private fun TvFloatingTopNavBar(
+    activeTab: TvNavTab,
+    updateNoticeVersion: String?,
+    onSelectTab: (TvNavTab) -> Unit,
+    onOpenUpdate: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier.padding(start = 48.dp, end = 48.dp, top = 24.dp)
+    ) {
+        // 左侧轻量化品牌标志
+        Row(
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .background(TvPalette.NavBarGlass, RoundedCornerShape(99.dp))
+                .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(99.dp))
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .background(TvPalette.Accent, RoundedCornerShape(7.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "R",
+                    color = TvPalette.White,
+                    style = TvTypography.CardTitle
+                )
+            }
+            Text(
+                text = "RockPan TV",
+                color = TvPalette.TextPrimary,
+                style = TvTypography.CardTitle
+            )
+        }
+
+        // 居中 4 项半透明磨砂导航胶囊
+        Row(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .background(TvPalette.NavBarGlass, RoundedCornerShape(99.dp))
+                .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(99.dp))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TvNavTab.entries.forEach { tab ->
+                TvNavPill(
+                    label = tab.label,
+                    icon = tab.icon,
+                    selected = activeTab == tab,
+                    onClick = { onSelectTab(tab) }
+                )
+            }
+        }
+
+        // 右侧轻量版本提醒胶囊（仅检测到新版本且未忽略时展示）
+        if (!updateNoticeVersion.isNullOrBlank()) {
+            TvGlassButton(
+                label = "新版 $updateNoticeVersion",
+                icon = Icons.Outlined.SystemUpdateAlt,
+                accentContent = true,
+                onClick = onOpenUpdate,
+                modifier = Modifier.align(Alignment.CenterEnd)
+            )
+        }
+    }
+}
+
+/** 实心高对比主播放 / 主操作按钮（暗色影院背景上的亮白实心 CTA，焦点切冰蓝高光）。 */
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun TvPrimaryButton(
     label: String,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null
 ) {
     var focused by remember { mutableStateOf(false) }
     Button(
         onClick = onClick,
         modifier = modifier
-            .zIndex(if (focused) 1f else 0f)
+            .zIndex(if (focused) 2f else 0f)
             .onFocusChanged { focused = it.isFocused },
         colors = ButtonDefaults.colors(
-            containerColor = TvPalette.Accent,
-            contentColor = Color.White,
-            focusedContainerColor = TvPalette.FocusRing,
-            focusedContentColor = TvPalette.Background
+            containerColor = TvPalette.PrimaryButtonContainer,
+            contentColor = TvPalette.PrimaryButtonContent,
+            focusedContainerColor = TvPalette.PrimaryButtonFocused,
+            focusedContentColor = TvPalette.PrimaryButtonFocusedContent
         ),
         scale = ButtonDefaults.scale(focusedScale = 1.05f, pressedScale = 0.97f),
         glow = ButtonDefaults.glow(
             focusedGlow = Glow(
-                elevationColor = TvPalette.FocusRing.copy(alpha = 0.48f),
-                elevation = 14.dp
+                elevationColor = TvPalette.FocusRing.copy(alpha = 0.52f),
+                elevation = 16.dp
             )
         ),
         border = ButtonDefaults.border(
             focusedBorder = Border(
-                border = BorderStroke(2.dp, Color.White.copy(alpha = 0.85f)),
+                border = BorderStroke(2.dp, TvPalette.White),
                 shape = RoundedCornerShape(99.dp)
             )
         )
     ) {
-        Text(text = label, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+        }
+        Text(text = label, style = TvTypography.BodyMedium)
     }
 }
 
+/** 磨砂玻璃次操作按钮（半透明底 + 细高光边，用于详情页次按钮、工具栏与弹窗操作）。 */
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+fun TvGlassButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    accentContent: Boolean = false,
+    dangerContent: Boolean = false
+) {
+    var focused by remember { mutableStateOf(false) }
+    val contentTint = when {
+        dangerContent -> TvPalette.Danger
+        accentContent -> TvPalette.FocusRing
+        else -> TvPalette.TextPrimary
+    }
+    TvSurface(
+        onClick = onClick,
+        modifier = modifier
+            .zIndex(if (focused) 2f else 0f)
+            .onFocusChanged { focused = it.isFocused },
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(99.dp)),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = TvPalette.SurfaceGlass,
+            focusedContainerColor = TvPalette.SurfaceGlassFocused,
+            contentColor = contentTint,
+            focusedContentColor = TvPalette.White
+        ),
+        border = ClickableSurfaceDefaults.border(
+            border = Border(
+                border = BorderStroke(1.dp, TvPalette.BorderSubtle),
+                shape = RoundedCornerShape(99.dp)
+            ),
+            focusedBorder = Border(
+                border = BorderStroke(2.dp, TvPalette.FocusRing),
+                shape = RoundedCornerShape(99.dp)
+            )
+        ),
+        glow = ClickableSurfaceDefaults.glow(
+            focusedGlow = Glow(
+                elevationColor = TvPalette.FocusRing.copy(alpha = 0.36f),
+                elevation = 12.dp
+            )
+        ),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f, pressedScale = 0.97f)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Text(text = label, style = TvTypography.BodyMedium)
+        }
+    }
+}
+
+/** 顶部悬浮导航栏半透明胶囊项。 */
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+fun TvNavPill(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var focused by remember { mutableStateOf(false) }
+    TvSurface(
+        onClick = onClick,
+        modifier = modifier
+            .zIndex(if (focused) 2f else 0f)
+            .onFocusChanged { focused = it.isFocused },
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(99.dp)),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = if (selected) TvPalette.AccentMuted else Color.Transparent,
+            focusedContainerColor = TvPalette.PrimaryButtonContainer,
+            contentColor = if (selected) TvPalette.FocusRing else TvPalette.TextSecondary,
+            focusedContentColor = TvPalette.PrimaryButtonContent
+        ),
+        border = ClickableSurfaceDefaults.border(
+            border = if (selected) {
+                Border(
+                    border = BorderStroke(1.dp, TvPalette.FocusRing.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(99.dp)
+                )
+            } else {
+                Border.None
+            },
+            focusedBorder = Border(
+                border = BorderStroke(2.dp, TvPalette.FocusRing),
+                shape = RoundedCornerShape(99.dp)
+            )
+        ),
+        glow = ClickableSurfaceDefaults.glow(
+            focusedGlow = Glow(
+                elevationColor = TvPalette.FocusRing.copy(alpha = 0.45f),
+                elevation = 12.dp
+            )
+        ),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f, pressedScale = 0.97f)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(19.dp)
+            )
+            Text(text = label, style = TvTypography.BodyMedium)
+        }
+    }
+}
+
+/** 半透明筛选芯片 / 切季胶囊 / 播放器面板标签芯片。 */
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+fun TvFilterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
+    leadingIcon: ImageVector? = null,
+    accentColor: Color = TvPalette.FocusRing
+) {
+    var focused by remember { mutableStateOf(false) }
+    TvSurface(
+        onClick = onClick,
+        onLongClick = onLongClick,
+        modifier = modifier
+            .zIndex(if (focused) 2f else 0f)
+            .onFocusChanged { focused = it.isFocused },
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(99.dp)),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = if (selected) TvPalette.AccentMuted else TvPalette.SurfaceGlass,
+            focusedContainerColor = TvPalette.SurfaceGlassFocused,
+            contentColor = if (selected) accentColor else TvPalette.TextPrimary,
+            focusedContentColor = TvPalette.White
+        ),
+        border = ClickableSurfaceDefaults.border(
+            border = Border(
+                border = BorderStroke(1.dp, if (selected) accentColor.copy(alpha = 0.65f) else TvPalette.BorderSubtle),
+                shape = RoundedCornerShape(99.dp)
+            ),
+            focusedBorder = Border(
+                border = BorderStroke(2.dp, TvPalette.FocusRing),
+                shape = RoundedCornerShape(99.dp)
+            )
+        ),
+        glow = ClickableSurfaceDefaults.glow(
+            focusedGlow = Glow(
+                elevationColor = TvPalette.FocusRing.copy(alpha = 0.35f),
+                elevation = 10.dp
+            )
+        ),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f, pressedScale = 0.97f)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+            Text(text = label, style = TvTypography.LabelMedium)
+        }
+    }
+}
+
+/**
+ * 无框纯净海报 / 剧照卡焦点容器：
+ * 去除厚重灰框与底板砖块感，焦点态呈现柔和缩放 + 细白蓝高光框 + 光晕 + 提层。
+ */
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+fun TvPosterCardSurface(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
+    cornerRadius: Dp = 12.dp,
+    focusedScale: Float = 1.06f,
+    onFocusChanged: ((Boolean) -> Unit)? = null,
+    content: @Composable () -> Unit
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val shape: Shape = RoundedCornerShape(cornerRadius)
+    TvSurface(
+        onClick = onClick,
+        onLongClick = onLongClick,
+        modifier = modifier
+            .zIndex(if (isFocused) 3f else 0f)
+            .onFocusChanged {
+                isFocused = it.isFocused
+                onFocusChanged?.invoke(it.isFocused)
+            },
+        shape = ClickableSurfaceDefaults.shape(shape),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = TvPalette.Surface,
+            focusedContainerColor = TvPalette.Surface,
+            contentColor = TvPalette.TextPrimary,
+            focusedContentColor = TvPalette.TextPrimary
+        ),
+        border = ClickableSurfaceDefaults.border(
+            border = Border(
+                border = BorderStroke(0.5.dp, TvPalette.BorderSubtle.copy(alpha = 0.28f)),
+                shape = shape
+            ),
+            focusedBorder = Border(
+                border = BorderStroke(2.5.dp, TvPalette.FocusRing),
+                shape = shape
+            )
+        ),
+        glow = ClickableSurfaceDefaults.glow(
+            focusedGlow = Glow(
+                elevationColor = TvPalette.FocusRing.copy(alpha = 0.48f),
+                elevation = 18.dp
+            )
+        ),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = focusedScale, pressedScale = 0.97f)
+    ) {
+        content()
+    }
+}
+
+/** 舒展可聚焦列表 / 设置分类与选项行容器（低噪声静态底，清晰焦点高光）。 */
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+fun TvListRowSurface(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    selected: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
+    onFocusChanged: ((Boolean) -> Unit)? = null,
+    content: @Composable () -> Unit
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(14.dp)
+    TvSurface(
+        onClick = onClick,
+        onLongClick = onLongClick,
+        modifier = modifier
+            .zIndex(if (isFocused) 2f else 0f)
+            .onFocusChanged {
+                isFocused = it.isFocused
+                onFocusChanged?.invoke(it.isFocused)
+            },
+        shape = ClickableSurfaceDefaults.shape(shape),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = if (selected) TvPalette.AccentMuted else TvPalette.Surface.copy(alpha = 0.72f),
+            focusedContainerColor = TvPalette.SurfaceFocused,
+            contentColor = if (selected) TvPalette.FocusRing else TvPalette.TextPrimary,
+            focusedContentColor = TvPalette.White
+        ),
+        border = ClickableSurfaceDefaults.border(
+            border = Border(
+                border = BorderStroke(1.dp, if (selected) TvPalette.FocusRing.copy(alpha = 0.55f) else TvPalette.Border.copy(alpha = 0.45f)),
+                shape = shape
+            ),
+            focusedBorder = Border(
+                border = BorderStroke(2.dp, TvPalette.FocusRing),
+                shape = shape
+            )
+        ),
+        glow = ClickableSurfaceDefaults.glow(
+            focusedGlow = Glow(
+                elevationColor = TvPalette.FocusRing.copy(alpha = 0.32f),
+                elevation = 12.dp
+            )
+        ),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f, pressedScale = 0.99f)
+    ) {
+        content()
+    }
+}
+
+/** 结构化卡片容器（用于网盘瓦片、PIN 键盘、文件夹卡片等）。 */
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun TvCardSurface(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
-    focusedScale: Float = 1.05f,
+    focusedScale: Float = 1.04f,
     onFocusChanged: ((Boolean) -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
     var isFocused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(14.dp)
     TvSurface(
         onClick = onClick,
         onLongClick = onLongClick,
         modifier = modifier
-            .zIndex(if (isFocused) 1f else 0f)
+            .zIndex(if (isFocused) 2f else 0f)
             .onFocusChanged {
                 isFocused = it.isFocused
                 onFocusChanged?.invoke(it.isFocused)
             },
-        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(14.dp)),
+        shape = ClickableSurfaceDefaults.shape(shape),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = TvPalette.Surface,
             focusedContainerColor = TvPalette.SurfaceFocused,
@@ -616,17 +918,17 @@ fun TvCardSurface(
         border = ClickableSurfaceDefaults.border(
             border = Border(
                 border = BorderStroke(1.dp, TvPalette.Border.copy(alpha = 0.55f)),
-                shape = RoundedCornerShape(14.dp)
+                shape = shape
             ),
             focusedBorder = Border(
-                border = BorderStroke(2.5.dp, TvPalette.FocusRing),
-                shape = RoundedCornerShape(14.dp)
+                border = BorderStroke(2.dp, TvPalette.FocusRing),
+                shape = shape
             )
         ),
         glow = ClickableSurfaceDefaults.glow(
             focusedGlow = Glow(
-                elevationColor = TvPalette.FocusRing.copy(alpha = 0.40f),
-                elevation = 16.dp
+                elevationColor = TvPalette.FocusRing.copy(alpha = 0.38f),
+                elevation = 14.dp
             )
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = focusedScale, pressedScale = 0.97f)

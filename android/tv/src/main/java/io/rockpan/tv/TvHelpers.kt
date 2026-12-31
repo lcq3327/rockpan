@@ -3,8 +3,11 @@ package io.rockpan.tv
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.DriveFileEntryDto
 import io.rockpan.app.data.model.DriveSubtitleTrackDto
+import io.rockpan.app.data.model.MediaContinueWatchingDto
+import io.rockpan.app.data.model.MediaLibraryEpisodeDto
 import io.rockpan.app.data.model.MediaLibraryItemDto
 import io.rockpan.app.data.model.QuickAccessItemDto
+import io.rockpan.app.data.model.RecentMediaProgressItemDto
 import io.rockpan.app.ui.screens.preview.PreviewKind
 import io.rockpan.app.ui.screens.preview.classifyPreviewKind
 import io.rockpan.app.ui.screens.preview.formatMediaDuration
@@ -77,13 +80,20 @@ private val EPISODE_CN_REGEX = Regex("""(第\d{1,4}[集话期])""")
 private val EPISODE_EP_REGEX = Regex("""(?i)(?:^|[._\s\-\[\(])(EP?\d{1,3})(?:$|[._\s\-\]\)])""")
 
 private val QUALITY_MATCHERS: List<Pair<String, Regex>> = listOf(
-    "4K" to Regex("""(?i)(?:^|[._\s\-\[\(])(4K|2160p)(?:$|[._\s\-\]\)])"""),
-    "1080p" to Regex("""(?i)(?:^|[._\s\-\[\(])(1080p)(?:$|[._\s\-\]\)])"""),
-    "720p" to Regex("""(?i)(?:^|[._\s\-\[\(])(720p)(?:$|[._\s\-\]\)])"""),
-    "DV" to Regex("""(?i)(?:^|[._\s\-\[\(])(DV|DoVi)(?:$|[._\s\-\]\)])|杜比视界"""),
-    "HDR" to Regex("""(?i)(?:^|[._\s\-\[\(])(HDR10\+?|HDR)(?:$|[._\s\-\]\)])"""),
-    "HEVC" to Regex("""(?i)(?:^|[._\s\-\[\(])(HEVC|H\.?265|x265)(?:$|[._\s\-\]\)])"""),
-    "60fps" to Regex("""(?i)(?:^|[._\s\-\[\(])(60fps)(?:$|[._\s\-\]\)])""")
+    "4K" to Regex("""(?i)(?:^|[._\s\-\[\(])(4K|2160p)(?=$|[._\s\-\]\)])"""),
+    "1080p" to Regex("""(?i)(?:^|[._\s\-\[\(])(1080p)(?=$|[._\s\-\]\)])"""),
+    "720p" to Regex("""(?i)(?:^|[._\s\-\[\(])(720p)(?=$|[._\s\-\]\)])"""),
+    "DV" to Regex("""(?i)(?:^|[._\s\-\[\(])(DV|DoVi)(?=$|[._\s\-\]\)])|杜比视界"""),
+    "HDR" to Regex("""(?i)(?:^|[._\s\-\[\(])(HDR10\+?|HDR)(?=$|[._\s\-\]\)])"""),
+    "HEVC" to Regex("""(?i)(?:^|[._\s\-\[\(])(HEVC|H\.?265|x265)(?=$|[._\s\-\]\)])"""),
+    "60fps" to Regex("""(?i)(?:^|[._\s\-\[\(])(60fps)(?=$|[._\s\-\]\)])"""),
+    "Atmos" to Regex("""(?i)(?:^|[._\s\-\[\(])(Atmos)(?=$|[._\s\-\]\)])|杜比全景声"""),
+    "TrueHD" to Regex("""(?i)(?:^|[._\s\-\[\(])(TrueHD)(?=$|[._\s\-\]\)])"""),
+    "DTS" to Regex("""(?i)(?:^|[._\s\-\[\(])(DTS[\-._ ]?HD|DTS[\-._ ]?X|DTS)(?=$|[._\s\-\]\)])""")
+)
+
+private val RELEASE_NOISE_REGEX = Regex(
+    """(?i)(?:^|[._\s\-\[\(])(BluRay|Blu\-Ray|BDRip|REMUX|WEB\-?DL|WEBRip|HDTV|DDP5\.?1|DD5\.?1|AAC2\.?0|AAC|FLAC|10bit|8bit|H\.?264|x264|AVC)(?=$|[._\s\-\]\)])"""
 )
 
 private val FOLDER_POSTER_STEMS = setOf("poster", "folder", "cover", "fanart", "backdrop")
@@ -149,7 +159,8 @@ fun parseTvVideoTitle(fileName: String): TvParsedVideoTitle {
             cleaned = regex.replace(cleaned, " ")
         }
     }
-    // 清理空括号和多余连接符
+    // 清理发行组/编码杂项、空括号和多余连接符
+    cleaned = RELEASE_NOISE_REGEX.replace(cleaned, " ")
     cleaned = cleaned
         .replace(Regex("""\[\s*\]|\(\s*\)"""), " ")
         .replace(Regex("""\s+"""), " ")
@@ -979,4 +990,262 @@ fun tvReconnectStageLabel(attempt: Int): String = when {
     attempt <= 1 -> "恢复断点连接中…"
     attempt == 2 -> "重新签发网盘直链中…"
     else -> "重置网络通道并自愈中…"
+}
+
+// ---------- Phase 3：4 Tab 融合导航、空库态、Hero 元数据与双层播放器 OSD ----------
+
+/** 合并「首页」与「影视库」后的 4 项悬浮顶部胶囊导航顺序。 */
+val TV_TOP_NAV_KEYS: List<String> = listOf("library", "drives", "search", "settings")
+
+enum class TvLibraryEmptyState {
+    NO_DRIVES,
+    NO_SOURCES,
+    READY
+}
+
+fun resolveTvLibraryEmptyState(
+    visibleDriveCount: Int,
+    sourceCount: Int,
+    itemCount: Int
+): TvLibraryEmptyState = when {
+    visibleDriveCount <= 0 -> TvLibraryEmptyState.NO_DRIVES
+    sourceCount <= 0 && itemCount <= 0 -> TvLibraryEmptyState.NO_SOURCES
+    else -> TvLibraryEmptyState.READY
+}
+
+fun resolveTvNavTabIndex(currentIndex: Int, delta: Int, tabCount: Int = TV_TOP_NAV_KEYS.size): Int {
+    if (tabCount <= 0) return 0
+    return (currentIndex + delta).coerceIn(0, tabCount - 1)
+}
+
+data class TvImageSourceRef(
+    val driveId: String,
+    val path: String
+)
+
+/**
+ * 为剧集选集卡解析 16:9 剧照来源：
+ * 优先单集 backdrop -> 单集 poster -> 季封面 -> 剧集背景图；跨盘剧集严格绑定对应网盘 driveId。
+ */
+fun resolveTvEpisodeStillSource(
+    item: MediaLibraryItemDto,
+    seasonPosterPath: String,
+    episode: MediaLibraryEpisodeDto
+): TvImageSourceRef? {
+    val epDrive = episode.driveId.ifBlank { item.driveId }
+    if (epDrive.isNotBlank() && episode.backdropPath.isNotBlank()) {
+        return TvImageSourceRef(epDrive, episode.backdropPath)
+    }
+    if (epDrive.isNotBlank() && episode.posterPath.isNotBlank()) {
+        return TvImageSourceRef(epDrive, episode.posterPath)
+    }
+    val showDrive = item.driveId.ifBlank { epDrive }
+    if (showDrive.isNotBlank() && seasonPosterPath.isNotBlank()) {
+        return TvImageSourceRef(showDrive, seasonPosterPath)
+    }
+    if (showDrive.isNotBlank() && item.backdropPath.isNotBlank()) {
+        return TvImageSourceRef(showDrive, item.backdropPath)
+    }
+    return null
+}
+
+/**
+ * 合并影视库继续观看（含跨盘「下一集待看」）与普通网盘播放进度，按 driveId+path 去重。
+ */
+fun mergeTvContinueWatching(
+    libraryItems: List<MediaContinueWatchingDto>,
+    recentItems: List<RecentMediaProgressItemDto>,
+    maxItems: Int = 16
+): List<MediaContinueWatchingDto> {
+    if (maxItems <= 0) return emptyList()
+    val seen = mutableSetOf<String>()
+    val merged = mutableListOf<MediaContinueWatchingDto>()
+    for (cw in libraryItems) {
+        val k = "${cw.driveId}:${cw.path}"
+        if (cw.driveId.isNotBlank() && cw.path.isNotBlank() && seen.add(k)) {
+            merged += cw
+            if (merged.size >= maxItems) return merged
+        }
+    }
+    for (rec in recentItems) {
+        val k = "${rec.driveId}:${rec.path}"
+        if (rec.driveId.isBlank() || rec.path.isBlank() || !seen.add(k)) continue
+        val parsed = parseTvVideoTitle(rec.fileName)
+        merged += MediaContinueWatchingDto(
+            key = "recent:$k",
+            kind = if (parsed.episodeBadge != null) "series" else "movie",
+            isUpNext = false,
+            title = parsed.displayTitle,
+            episodeBadge = parsed.episodeBadge.orEmpty(),
+            driveId = rec.driveId,
+            driveLabel = rec.driveLabel,
+            path = rec.path,
+            fileName = rec.fileName,
+            posterPath = rec.posterPath,
+            backdropPath = rec.posterPath,
+            positionSec = rec.positionSec,
+            durationSec = rec.durationSec,
+            qualityTags = parsed.qualityTags,
+            updatedAt = rec.updatedAt
+        )
+        if (merged.size >= maxItems) break
+    }
+    return merged
+}
+
+data class TvHeroShowcase(
+    val id: String,
+    val title: String,
+    val backdropDriveId: String,
+    val backdropPath: String,
+    val metaLineItems: List<String>,
+    val techTags: List<String>,
+    val ratingBadge: String,
+    val synopsis: String,
+    val actionHint: String
+)
+
+fun buildTvHeroShowcaseFromLibraryItem(item: MediaLibraryItemDto): TvHeroShowcase {
+    val cleanTitle = item.title.ifBlank { parseTvVideoTitle(item.fileName).displayTitle }
+    val meta = buildList {
+        if (item.year > 0) add(item.year.toString())
+        if (item.kind == "series" && item.totalEpisodes > 0) {
+            if (item.watchedEpisodes > 0) add("已看 ${item.watchedEpisodes}/${item.totalEpisodes} 集")
+            else add("共 ${item.totalEpisodes} 集")
+        } else if (item.kind == "movie") {
+            if (item.completed) add("已看完")
+            else if (item.durationSec > 0 && item.positionSec >= 3.0) {
+                add(formatTvRemainingText(item.positionSec, item.durationSec))
+            } else if (item.durationSec > 0) {
+                add(formatMediaDuration((item.durationSec * 1000.0).toLong()))
+            }
+        }
+        item.genres.take(2).forEach(::add)
+        if (item.driveIds.size > 1) add("跨 ${item.driveIds.size} 盘")
+        else if (item.driveLabel.isNotBlank()) add(item.driveLabel)
+    }
+    val tech = (item.qualityTags + item.audioTags).distinct().take(4)
+    val synopsis = item.plot.trim().ifBlank {
+        if (item.kind == "series") "已自动聚合季集与本地简介，按确定键查看分季剧照并续播"
+        else "按确定键查看影片详情、音画规格并立即播放"
+    }
+    val hint = if (item.kind == "series") "按确定查看详情与选集" else "按确定查看详情与播放"
+    return TvHeroShowcase(
+        id = "lib:${item.id}",
+        title = cleanTitle,
+        backdropDriveId = item.driveId,
+        backdropPath = item.backdropPath.ifBlank { item.posterPath },
+        metaLineItems = meta,
+        techTags = tech,
+        ratingBadge = formatTvRatingBadge(item.rating),
+        synopsis = synopsis,
+        actionHint = hint
+    )
+}
+
+fun buildTvHeroShowcaseFromContinueWatching(cw: MediaContinueWatchingDto): TvHeroShowcase {
+    val parsed = parseTvVideoTitle(cw.fileName.ifBlank { cw.title })
+    val cleanTitle = cw.title.ifBlank { parsed.displayTitle }
+    val meta = buildList {
+        if (cw.isUpNext) add("下一集待看")
+        if (cw.episodeBadge.isNotBlank()) add(cw.episodeBadge)
+        else parsed.episodeBadge?.let(::add)
+        if (!cw.isUpNext && cw.positionSec >= 3.0) {
+            add(formatTvRemainingText(cw.positionSec, cw.durationSec))
+        }
+        if (cw.driveLabel.isNotBlank()) add(cw.driveLabel)
+    }
+    val tech = (cw.qualityTags + parsed.qualityTags).distinct().take(4)
+    val synopsis = when {
+        cw.subtitle.isNotBlank() -> cw.subtitle
+        cw.isUpNext -> "上一集已看完，已为你准备好下一集 · 按确定键立即连播"
+        cw.durationSec > 0 -> "上次看到 ${formatMediaDuration((cw.positionSec * 1000.0).toLong())} · ${formatTvRemainingText(cw.positionSec, cw.durationSec)}"
+        else -> "按确定键继续播放，长按打开更多操作"
+    }
+    return TvHeroShowcase(
+        id = "cw:${cw.key.ifBlank { "${cw.driveId}:${cw.path}" }}",
+        title = cleanTitle,
+        backdropDriveId = cw.driveId,
+        backdropPath = cw.backdropPath.ifBlank { cw.posterPath },
+        metaLineItems = meta,
+        techTags = tech,
+        ratingBadge = "",
+        synopsis = synopsis,
+        actionHint = if (cw.isUpNext) "按确定立即播放下一集 · 长按更多" else "按确定继续播放 · 长按更多"
+    )
+}
+
+enum class TvPlayerOsdLayer {
+    HIDDEN,
+    LIGHT,
+    HEAVY
+}
+
+enum class TvPlayerOsdAction {
+    PLAY_PAUSE_TOGGLE,
+    SEEK,
+    OPEN_PANEL,
+    CLOSE_PANEL,
+    AUTO_HIDE_TIMEOUT,
+    BACK_PRESS
+}
+
+/**
+ * 轻重双层播放器 OSD 纯状态转移函数：
+ * - 播放/暂停或左右快进快退呼出轻态 OSD（暂停态常驻，播放态 3 秒超时自动收起）；
+ * - 下键/菜单键展开重态控制面板；
+ * - 返回键在重态时优先收起面板，轻态/隐藏态交给双击返回防误触。
+ */
+fun reduceTvPlayerOsdLayer(
+    current: TvPlayerOsdLayer,
+    action: TvPlayerOsdAction,
+    isPlayingAfter: Boolean
+): TvPlayerOsdLayer = when (action) {
+    TvPlayerOsdAction.OPEN_PANEL -> TvPlayerOsdLayer.HEAVY
+    TvPlayerOsdAction.CLOSE_PANEL -> TvPlayerOsdLayer.HIDDEN
+    TvPlayerOsdAction.PLAY_PAUSE_TOGGLE -> TvPlayerOsdLayer.LIGHT
+    TvPlayerOsdAction.SEEK -> if (current == TvPlayerOsdLayer.HEAVY) TvPlayerOsdLayer.HEAVY else TvPlayerOsdLayer.LIGHT
+    TvPlayerOsdAction.AUTO_HIDE_TIMEOUT ->
+        if (current == TvPlayerOsdLayer.LIGHT && isPlayingAfter) TvPlayerOsdLayer.HIDDEN else current
+    TvPlayerOsdAction.BACK_PRESS ->
+        if (current == TvPlayerOsdLayer.HEAVY) TvPlayerOsdLayer.HIDDEN else current
+}
+
+/**
+ * 生成播放器轻/重 OSD 展示的清洗后片名，绝不裸露原始扩展名或编码参数串。
+ */
+fun formatTvPlayerOsdTitle(fileName: String): String {
+    val parsed = parseTvVideoTitle(fileName)
+    val badge = parsed.episodeBadge?.trim().orEmpty()
+    val title = parsed.displayTitle.trim()
+    if (badge.isEmpty()) return title
+    if (title.contains(badge, ignoreCase = true)) return title
+    return "$title · $badge"
+}
+
+/**
+ * 组装播放器 OSD 顶部/底部技术规格徽标（画质 / 编码 / 音轨 / 字幕 / 倍速）。
+ */
+fun buildTvPlayerTechBadges(
+    qualityLabel: String?,
+    audioLabel: String?,
+    subtitleLabel: String?,
+    qualityTags: List<String>,
+    playbackSpeed: Float
+): List<String> = buildList {
+    val q = qualityLabel?.trim().orEmpty()
+    if (q.isNotEmpty()) add(q)
+    qualityTags.forEach { tag ->
+        val clean = tag.trim()
+        if (clean.isNotEmpty() && none { it.equals(clean, ignoreCase = true) } && size < 4) {
+            add(clean)
+        }
+    }
+    val audio = audioLabel?.trim().orEmpty()
+    if (audio.isNotEmpty() && audio != "默认音轨") add(audio)
+    val sub = subtitleLabel?.trim().orEmpty()
+    if (sub.isNotEmpty() && sub != "无字幕") add("字幕: $sub")
+    if (kotlin.math.abs(playbackSpeed - 1.0f) >= 0.05f) {
+        add("${playbackSpeed}x")
+    }
 }

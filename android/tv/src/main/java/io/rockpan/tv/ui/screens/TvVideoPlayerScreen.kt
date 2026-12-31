@@ -10,24 +10,35 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.PauseCircleOutline
+import androidx.compose.material.icons.outlined.PlayCircleOutline
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -50,10 +61,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -72,6 +81,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import io.rockpan.app.data.api.RockPanApiClient
+import io.rockpan.app.data.cache.ThumbnailCacheManager
 import io.rockpan.app.data.model.DriveFileEntryDto
 import io.rockpan.app.data.model.DriveSubtitleTrackDto
 import io.rockpan.app.data.model.MediaMetaItemDto
@@ -91,32 +101,41 @@ import io.rockpan.app.ui.screens.preview.pickInitialVideoQuality
 import io.rockpan.app.ui.screens.preview.shouldSaveResumeProgress
 import io.rockpan.tv.TvPlaybackErrorKind
 import io.rockpan.tv.TvPlaybackErrorPlan
+import io.rockpan.tv.TvPlayerOsdAction
+import io.rockpan.tv.TvPlayerOsdLayer
 import io.rockpan.tv.TvPreferredSubtitleLang
 import io.rockpan.tv.TvSubtitleEdgePreset
 import io.rockpan.tv.TvSubtitleStyleConfig
 import io.rockpan.tv.TvTrackCandidate
 import io.rockpan.tv.TvTrackMemoryEntry
+import io.rockpan.tv.buildTvPlayerTechBadges
 import io.rockpan.tv.clampSubtitleOffsetMs
 import io.rockpan.tv.classifyTvPlaybackError
 import io.rockpan.tv.data.TvPrefsStore
 import io.rockpan.tv.formatSubtitleOffsetLabel
+import io.rockpan.tv.formatTvPlayerOsdTitle
 import io.rockpan.tv.matchTvAudioTrackIndex
 import io.rockpan.tv.matchTvEmbeddedSubtitleIndex
 import io.rockpan.tv.matchTvExternalSubtitle
 import io.rockpan.tv.normalizeTvTrackLang
 import io.rockpan.tv.parseTvVideoTitle
+import io.rockpan.tv.reduceTvPlayerOsdLayer
 import io.rockpan.tv.tvReconnectBackoffMs
 import io.rockpan.tv.tvReconnectStageLabel
 import io.rockpan.tv.tvSeekDeltaMs
-import io.rockpan.tv.ui.TvCardSurface
+import io.rockpan.tv.ui.TvFilterChip
+import io.rockpan.tv.ui.TvGlassButton
+import io.rockpan.tv.ui.TvPosterCardSurface
 import io.rockpan.tv.ui.TvPrimaryButton
 import io.rockpan.tv.ui.theme.TvPalette
+import io.rockpan.tv.ui.theme.TvTypography
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 private enum class TvPanelTab(val label: String) {
     EPISODES("选集"),
@@ -159,12 +178,14 @@ private fun applySubtitleStyleToPlayerView(view: PlayerView?, style: TvSubtitleS
 }
 
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TvVideoPlayerScreen(
     driveId: String,
     videos: List<DriveFileEntryDto>,
     initialIndex: Int,
     apiClient: RockPanApiClient,
+    thumbnailCacheManager: ThumbnailCacheManager,
     prefsStore: TvPrefsStore,
     posterByPath: Map<String, String> = emptyMap(),
     onVideoStarted: (driveId: String, entry: DriveFileEntryDto) -> Unit = { _, _ -> },
@@ -179,6 +200,8 @@ fun TvVideoPlayerScreen(
     var currentIndex by remember { mutableIntStateOf(initialIndex.coerceIn(0, (videos.size - 1).coerceAtLeast(0))) }
     val currentEntry = videos.getOrNull(currentIndex) ?: return
     val parentDir = remember(currentEntry.path) { parentRelPath(currentEntry.path) }
+    val parsedCurrent = remember(currentEntry.name) { parseTvVideoTitle(currentEntry.name) }
+    val cleanDisplayTitle = remember(currentEntry.name) { formatTvPlayerOsdTitle(currentEntry.name) }
 
     var isLoading by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
@@ -217,7 +240,10 @@ fun TvVideoPlayerScreen(
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
 
-    var panelOpen by remember { mutableStateOf(false) }
+    // 轻重双层 OSD 状态
+    var osdLayer by remember { mutableStateOf(TvPlayerOsdLayer.HIDDEN) }
+    var lightOsdPing by remember { mutableIntStateOf(0) }
+    var seekBadgeText by remember { mutableStateOf<String?>(null) }
     var panelTab by remember { mutableStateOf(TvPanelTab.EPISODES) }
     var hudText by remember { mutableStateOf<String?>(null) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
@@ -244,6 +270,11 @@ fun TvVideoPlayerScreen(
 
     fun showHud(msg: String) {
         hudText = msg
+    }
+
+    fun closeHeavyPanel() {
+        osdLayer = reduceTvPlayerOsdLayer(osdLayer, TvPlayerOsdAction.CLOSE_PANEL, isPlaying)
+        runCatching { playerFocusRequester.requestFocus() }
     }
 
     fun persistProgress(entry: DriveFileEntryDto, posMs: Long, durMs: Long) {
@@ -455,8 +486,22 @@ fun TvVideoPlayerScreen(
 
     LaunchedEffect(hudText) {
         if (hudText != null) {
-            delay(1_800L)
+            delay(2_000L)
             hudText = null
+        }
+    }
+
+    // 轻态 OSD：播放态约 3 秒自动淡出；暂停态保持可见方便阅览进度与片名
+    LaunchedEffect(osdLayer, isPlaying, lightOsdPing) {
+        if (osdLayer == TvPlayerOsdLayer.LIGHT) {
+            if (isPlaying) {
+                delay(3_000L)
+                osdLayer = reduceTvPlayerOsdLayer(osdLayer, TvPlayerOsdAction.AUTO_HIDE_TIMEOUT, isPlaying)
+                seekBadgeText = null
+            } else if (seekBadgeText != null) {
+                delay(1_500L)
+                seekBadgeText = null
+            }
         }
     }
 
@@ -464,9 +509,9 @@ fun TvVideoPlayerScreen(
         runCatching { playerFocusRequester.requestFocus() }
     }
 
-    LaunchedEffect(panelOpen) {
+    LaunchedEffect(osdLayer) {
         delay(60L)
-        if (panelOpen) {
+        if (osdLayer == TvPlayerOsdLayer.HEAVY) {
             runCatching { panelFocusRequester.requestFocus() }
         } else if (errorMessage == null) {
             runCatching { playerFocusRequester.requestFocus() }
@@ -482,8 +527,8 @@ fun TvVideoPlayerScreen(
 
     BackHandler {
         when {
-            panelOpen -> {
-                panelOpen = false
+            osdLayer == TvPlayerOsdLayer.HEAVY -> {
+                osdLayer = reduceTvPlayerOsdLayer(osdLayer, TvPlayerOsdAction.BACK_PRESS, isPlaying)
                 runCatching { playerFocusRequester.requestFocus() }
             }
 
@@ -802,14 +847,29 @@ fun TvVideoPlayerScreen(
         }
     }
 
+    val currentQualityLabel = activeQuality?.label?.ifBlank { "原画" } ?: "原画"
+    val currentAudioLabel = audioTracks.firstOrNull { it.selected }?.label ?: "默认音轨"
+    val currentSubLabel = selectedSub?.let { it.label.ifBlank { it.name } }
+        ?: textTracks.firstOrNull { it.key == selectedEmbeddedSubKey || it.selected }?.label
+        ?: "无字幕"
+    val techBadges = remember(currentQualityLabel, currentAudioLabel, currentSubLabel, parsedCurrent.qualityTags, playbackSpeed) {
+        buildTvPlayerTechBadges(
+            qualityLabel = currentQualityLabel,
+            audioLabel = currentAudioLabel,
+            subtitleLabel = currentSubLabel,
+            qualityTags = parsedCurrent.qualityTags,
+            playbackSpeed = playbackSpeed
+        )
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(TvPalette.Scrim)
             .focusRequester(playerFocusRequester)
             .focusable()
             .onPreviewKeyEvent { ev ->
-                if (panelOpen) return@onPreviewKeyEvent false
+                if (osdLayer == TvPlayerOsdLayer.HEAVY) return@onPreviewKeyEvent false
                 val native = ev.nativeKeyEvent
                 if (native.action != AndroidKeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
                 when (native.keyCode) {
@@ -818,7 +878,9 @@ fun TvVideoPlayerScreen(
                         val target = (exoPlayer.currentPosition + delta).coerceAtLeast(0L)
                         exoPlayer.seekTo(target)
                         positionMs = target
-                        showHud("快退至 ${formatMediaDuration(target)}")
+                        seekBadgeText = "快退 ${abs(delta) / 1000}s"
+                        osdLayer = reduceTvPlayerOsdLayer(osdLayer, TvPlayerOsdAction.SEEK, isPlaying)
+                        lightOsdPing += 1
                         true
                     }
 
@@ -828,36 +890,33 @@ fun TvVideoPlayerScreen(
                         val target = (exoPlayer.currentPosition + delta).coerceAtMost(dur)
                         exoPlayer.seekTo(target)
                         positionMs = target
-                        showHud("快进至 ${formatMediaDuration(target)}")
+                        seekBadgeText = "快进 +${abs(delta) / 1000}s"
+                        osdLayer = reduceTvPlayerOsdLayer(osdLayer, TvPlayerOsdAction.SEEK, isPlaying)
+                        lightOsdPing += 1
                         true
                     }
 
                     AndroidKeyEvent.KEYCODE_DPAD_CENTER,
                     AndroidKeyEvent.KEYCODE_ENTER,
                     AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                        if (exoPlayer.isPlaying) {
-                            exoPlayer.pause()
-                            showHud("已暂停")
-                        } else {
-                            exoPlayer.play()
-                            showHud("继续播放")
-                        }
+                        val willPlay = !exoPlayer.isPlaying
+                        if (willPlay) exoPlayer.play() else exoPlayer.pause()
+                        isPlaying = willPlay
+                        seekBadgeText = null
+                        osdLayer = reduceTvPlayerOsdLayer(osdLayer, TvPlayerOsdAction.PLAY_PAUSE_TOGGLE, willPlay)
+                        lightOsdPing += 1
                         true
                     }
 
                     AndroidKeyEvent.KEYCODE_DPAD_UP -> {
-                        val qLabel = activeQuality?.label?.ifBlank { "原画" } ?: "原画"
-                        val aLabel = audioTracks.firstOrNull { it.selected }?.label ?: "默认音轨"
-                        val sLabel = selectedSub?.let { it.label.ifBlank { it.name } }
-                            ?: textTracks.firstOrNull { it.key == selectedEmbeddedSubKey || it.selected }?.label
-                            ?: "无字幕"
-                        showHud("$qLabel · $aLabel · $sLabel")
+                        showHud("$currentQualityLabel · $currentAudioLabel · $currentSubLabel")
                         true
                     }
 
                     AndroidKeyEvent.KEYCODE_DPAD_DOWN,
                     AndroidKeyEvent.KEYCODE_MENU -> {
-                        panelOpen = true
+                        seekBadgeText = null
+                        osdLayer = reduceTvPlayerOsdLayer(osdLayer, TvPlayerOsdAction.OPEN_PANEL, isPlaying)
                         true
                     }
 
@@ -895,12 +954,14 @@ fun TvVideoPlayerScreen(
             )
         }
 
+        // 断流自动重连提示框（统一半透明影院玻璃质感）
         if (reconnectStage != null && errorMessage == null) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .background(TvPalette.Surface.copy(alpha = 0.94f), RoundedCornerShape(18.dp))
-                    .padding(horizontal = 28.dp, vertical = 22.dp),
+                    .background(TvPalette.SurfaceOverlay, RoundedCornerShape(20.dp))
+                    .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(20.dp))
+                    .padding(horizontal = 32.dp, vertical = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -908,51 +969,62 @@ fun TvVideoPlayerScreen(
                 Text(
                     text = if (manualHealing) "正在执行自愈重连…" else "连接中断，正在自动重连（第 $reconnectAttempt/$reconnectMax 次）",
                     color = TvPalette.TextPrimary,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold
+                    style = TvTypography.CardTitle
                 )
                 Text(
                     text = reconnectStage.orEmpty(),
                     color = TvPalette.TextSecondary,
-                    fontSize = 13.sp
+                    style = TvTypography.Label
                 )
-                TvCardSurface(onClick = {
-                    val url = activeQuality?.url ?: streamUrl
-                    if (url.isNotBlank()) {
-                        reconnectJob?.cancel()
-                        reconnectStage = null
-                        AndroidFileBridge.openLoopbackExternalPlayer(context, url, "video/*", currentEntry.name)
+                TvGlassButton(
+                    label = "切外部播放",
+                    accentContent = true,
+                    onClick = {
+                        val url = activeQuality?.url ?: streamUrl
+                        if (url.isNotBlank()) {
+                            reconnectJob?.cancel()
+                            reconnectStage = null
+                            AndroidFileBridge.openLoopbackExternalPlayer(context, url, "video/*", currentEntry.name)
+                        }
                     }
-                }) {
-                    Text(
-                        text = "切外部播放",
-                        color = TvPalette.Warning,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                    )
-                }
+                )
             }
         }
 
-        if (hudText != null) {
+        // 上键状态 HUD / 提示胶囊（半透明影院玻璃质感）
+        AnimatedVisibility(
+            visible = hudText != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 32.dp)
+        ) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 36.dp)
-                    .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 22.dp, vertical = 10.dp)
+                    .background(TvPalette.SurfaceGlass, RoundedCornerShape(99.dp))
+                    .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(99.dp))
+                    .padding(horizontal = 24.dp, vertical = 10.dp)
             ) {
-                Text(hudText.orEmpty(), color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    text = hudText.orEmpty(),
+                    color = TvPalette.TextPrimary,
+                    style = TvTypography.BodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 
+        // 片尾 5 秒连播倒计时（半透明影院玻璃质感）
         if (nextCountdownSec > 0 && currentIndex < videos.lastIndex) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(40.dp)
-                    .background(TvPalette.Surface.copy(alpha = 0.94f), RoundedCornerShape(16.dp))
-                    .padding(20.dp)
+                    .padding(horizontal = 48.dp, vertical = 40.dp)
+                    .background(TvPalette.SurfaceOverlay, RoundedCornerShape(18.dp))
+                    .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(18.dp))
+                    .padding(horizontal = 22.dp, vertical = 18.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -961,19 +1033,18 @@ fun TvVideoPlayerScreen(
                     Text(
                         text = "${nextCountdownSec}s 后自动播放下一集",
                         color = TvPalette.TextPrimary,
-                        fontSize = 16.sp
+                        style = TvTypography.Numeric
                     )
                     TvPrimaryButton(label = "立即播放", onClick = {
                         nextCountdownSec = 0
                         currentIndex += 1
                     })
-                    TvCardSurface(onClick = { nextCountdownSec = 0 }) {
-                        Text("取消", modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), fontSize = 14.sp)
-                    }
+                    TvGlassButton(label = "取消", onClick = { nextCountdownSec = 0 })
                 }
             }
         }
 
+        // 播放错误与自愈引导浮层（半透明影院玻璃质感）
         if (errorMessage != null) {
             val plan = errorPlan
             val preferExternal = plan?.preferExternalPlayer == true
@@ -986,32 +1057,32 @@ fun TvVideoPlayerScreen(
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .background(TvPalette.Surface.copy(alpha = 0.96f), RoundedCornerShape(18.dp))
-                    .padding(horizontal = 32.dp, vertical = 26.dp),
+                    .background(TvPalette.SurfaceOverlay, RoundedCornerShape(22.dp))
+                    .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(22.dp))
+                    .padding(horizontal = 36.dp, vertical = 28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
                     text = plan?.title ?: errorMessage.orEmpty(),
-                    color = Color.White,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold
+                    color = TvPalette.TextPrimary,
+                    style = TvTypography.SectionTitle
                 )
                 if (!plan?.hint.isNullOrBlank()) {
                     Text(
                         text = plan?.hint.orEmpty(),
                         color = TvPalette.TextSecondary,
-                        fontSize = 13.sp
+                        style = TvTypography.Body
                     )
                 }
                 if (errorDetailCode.isNotBlank()) {
                     Text(
                         text = errorDetailCode,
                         color = TvPalette.TextMuted,
-                        fontSize = 11.sp
+                        style = TvTypography.NumericSmall
                     )
                 }
-                Spacer(modifier = Modifier.height(2.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (preferExternal) {
                         TvPrimaryButton(
@@ -1019,35 +1090,34 @@ fun TvVideoPlayerScreen(
                             onClick = openExternal,
                             modifier = Modifier.focusRequester(errorPrimaryFocus)
                         )
-                        TvCardSurface(onClick = { manualHealAndRetry() }) {
-                            Text("自愈重连", modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp), fontSize = 14.sp)
-                        }
+                        TvGlassButton(label = "自愈重连", onClick = { manualHealAndRetry() })
                     } else {
                         TvPrimaryButton(
                             label = "自愈重连",
                             onClick = { manualHealAndRetry() },
                             modifier = Modifier.focusRequester(errorPrimaryFocus)
                         )
-                        TvCardSurface(onClick = openExternal) {
-                            Text("外部播放器打开", color = TvPalette.Warning, modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp), fontSize = 14.sp)
+                        TvGlassButton(label = "外部播放器打开", accentContent = true, onClick = openExternal)
+                    }
+                    TvGlassButton(
+                        label = "返回",
+                        onClick = {
+                            reconnectJob?.cancel()
+                            persistProgress(currentEntry, exoPlayer.currentPosition, exoPlayer.duration)
+                            onClose()
                         }
-                    }
-                    TvCardSurface(onClick = {
-                        reconnectJob?.cancel()
-                        persistProgress(currentEntry, exoPlayer.currentPosition, exoPlayer.duration)
-                        onClose()
-                    }) {
-                        Text("返回", modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp), fontSize = 14.sp)
-                    }
+                    )
                 }
             }
         }
 
-        // 底部 TV 影院控制面板
+        val ratio = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+
+        // 轻态 OSD：暂停 / 播放 / 左右快进快退时底部优雅滑入，播放态约 3 秒自动隐藏
         AnimatedVisibility(
-            visible = panelOpen,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            visible = osdLayer == TvPlayerOsdLayer.LIGHT && errorMessage == null,
+            enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
+            exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Column(
@@ -1055,34 +1125,151 @@ fun TvVideoPlayerScreen(
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.92f))
+                            0.0f to Color.Transparent,
+                            0.35f to TvPalette.ScrimMedium,
+                            1.0f to TvPalette.ScrimHeavy
                         )
                     )
-                    .padding(horizontal = 48.dp, vertical = 28.dp),
+                    .padding(start = 48.dp, end = 48.dp, top = 44.dp, bottom = 30.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Outlined.PlayCircleOutline else Icons.Outlined.PauseCircleOutline,
+                        contentDescription = if (isPlaying) "正在播放" else "已暂停",
+                        tint = TvPalette.FocusRing,
+                        modifier = Modifier.size(34.dp)
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = cleanDisplayTitle,
+                                color = TvPalette.TextPrimary,
+                                style = TvTypography.SectionTitle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (seekBadgeText != null) {
+                                TvMetaPill(text = seekBadgeText.orEmpty(), color = TvPalette.Warning)
+                            } else if (!isPlaying) {
+                                TvMetaPill(text = "已暂停", color = TvPalette.FocusRing)
+                            }
+                        }
+                        if (techBadges.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                techBadges.take(5).forEach { badge ->
+                                    TvTechBadge(tag = badge)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                LinearProgressIndicator(
+                    progress = { ratio },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(99.dp)),
+                    color = TvPalette.FocusRing,
+                    trackColor = TvPalette.TrackInactive
+                )
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = currentEntry.name,
-                        color = Color.White,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
+                        text = formatMediaDuration(positionMs),
+                        color = TvPalette.TextPrimary,
+                        style = TvTypography.Numeric
                     )
-                    Spacer(modifier = Modifier.width(16.dp))
+                    Text(
+                        text = "下键 / 菜单键 打开控制面板 · 左右键快进快退",
+                        color = TvPalette.TextMuted,
+                        style = TvTypography.Label
+                    )
+                    Text(
+                        text = formatMediaDuration(durationMs),
+                        color = TvPalette.TextSecondary,
+                        style = TvTypography.Numeric
+                    )
+                }
+            }
+        }
+
+        // 重态 OSD（下键 / 菜单键）：半透明深色磨砂底部控制面板
+        AnimatedVisibility(
+            visible = osdLayer == TvPlayerOsdLayer.HEAVY,
+            enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
+            exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        TvPalette.SurfaceOverlay,
+                        RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = TvPalette.BorderSubtle,
+                        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+                    )
+                    .padding(horizontal = 48.dp, vertical = 26.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = cleanDisplayTitle,
+                            color = TvPalette.TextPrimary,
+                            style = TvTypography.SectionTitle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (techBadges.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                techBadges.take(5).forEach { badge ->
+                                    TvTechBadge(tag = badge)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(18.dp))
                     Text(
                         text = "${formatMediaDuration(positionMs)} / ${formatMediaDuration(durationMs)}",
                         color = TvPalette.TextSecondary,
-                        fontSize = 15.sp
+                        style = TvTypography.Numeric
                     )
                 }
-                val ratio = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+
                 LinearProgressIndicator(
                     progress = { ratio },
                     modifier = Modifier
@@ -1090,35 +1277,29 @@ fun TvVideoPlayerScreen(
                         .height(5.dp)
                         .clip(RoundedCornerShape(99.dp)),
                     color = TvPalette.FocusRing,
-                    trackColor = TvPalette.Border
+                    trackColor = TvPalette.TrackInactive
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     TvPanelTab.entries.forEachIndexed { idx, tab ->
-                        val active = panelTab == tab
-                        TvCardSurface(
+                        TvFilterChip(
+                            label = tab.label,
+                            selected = panelTab == tab,
                             onClick = { panelTab = tab },
                             modifier = if (idx == 0) Modifier.focusRequester(panelFocusRequester) else Modifier
-                        ) {
-                            Text(
-                                text = tab.label,
-                                color = if (active) TvPalette.FocusRing else TvPalette.TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                            )
-                        }
+                        )
                     }
                     Spacer(modifier = Modifier.weight(1f))
-                    TvCardSurface(onClick = {
-                        panelOpen = false
-                        runCatching { playerFocusRequester.requestFocus() }
-                    }) {
-                        Text("收起面板", fontSize = 14.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
-                    }
+                    TvGlassButton(label = "收起面板", onClick = { closeHeavyPanel() })
                 }
+
                 LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(end = 12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    contentPadding = PaddingValues(vertical = 4.dp, horizontal = 2.dp)
                 ) {
                     when (panelTab) {
                         TvPanelTab.EPISODES -> {
@@ -1126,45 +1307,78 @@ fun TvVideoPlayerScreen(
                                 val active = idx == currentIndex
                                 val parsed = remember(ep.name) { parseTvVideoTitle(ep.name) }
                                 val epMeta = episodeMetaMap[ep.path]
-                                val subStatus = when {
+                                val epPoster = posterByPath[ep.path].orEmpty().ifBlank { epMeta?.posterPath.orEmpty() }
+                                val epCode = parsed.episodeBadge ?: "第${idx + 1}集"
+                                val epRatio = when {
                                     epMeta == null -> null
-                                    epMeta.completed -> "已看完 · ${formatMediaDuration((epMeta.durationSec * 1000).toLong())}"
-                                    epMeta.durationSec > 0 && epMeta.positionSec >= 3.0 -> {
-                                        val pct = ((epMeta.positionSec / epMeta.durationSec) * 100).toInt().coerceIn(0, 99)
-                                        "看到 ${pct}% · ${formatMediaDuration((epMeta.durationSec * 1000).toLong())}"
-                                    }
-                                    epMeta.durationSec > 0 -> formatMediaDuration((epMeta.durationSec * 1000).toLong())
+                                    epMeta.completed -> 1f
+                                    epMeta.durationSec > 0 && epMeta.positionSec >= 3.0 ->
+                                        (epMeta.positionSec / epMeta.durationSec).toFloat().coerceIn(0f, 1f)
                                     else -> null
                                 }
-                                TvCardSurface(onClick = {
-                                    if (idx != currentIndex) {
-                                        persistProgress(currentEntry, exoPlayer.currentPosition, exoPlayer.duration)
-                                        currentIndex = idx
-                                        panelOpen = false
+                                val epDur = if (epMeta != null && epMeta.durationSec > 0) {
+                                    formatMediaDuration((epMeta.durationSec * 1000).toLong())
+                                } else null
+                                val epSub = when {
+                                    active -> "正在播放"
+                                    epMeta?.completed == true -> "已看完"
+                                    epMeta != null && epMeta.durationSec > 0 && epMeta.positionSec >= 3.0 -> {
+                                        val pct = ((epMeta.positionSec / epMeta.durationSec) * 100).toInt().coerceIn(1, 99)
+                                        "已看 $pct%"
                                     }
-                                }) {
-                                    Column(
+                                    else -> epCode
+                                }
+
+                                Column(
+                                    modifier = Modifier.width(224.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    TvPosterCardSurface(
+                                        onClick = {
+                                            if (idx != currentIndex) {
+                                                persistProgress(currentEntry, exoPlayer.currentPosition, exoPlayer.duration)
+                                                currentIndex = idx
+                                                closeHeavyPanel()
+                                            }
+                                        },
                                         modifier = Modifier
-                                            .width(236.dp)
-                                            .padding(horizontal = 14.dp, vertical = 9.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            .fillMaxWidth()
+                                            .aspectRatio(16f / 9f),
+                                        focusedScale = 1.05f
                                     ) {
-                                        Text(
-                                            text = "${idx + 1}. ${parsed.episodeBadge ?: parsed.displayTitle}",
-                                            color = if (active) TvPalette.FocusRing else TvPalette.TextPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                            fontSize = 14.sp
-                                        )
-                                        Text(
-                                            text = subStatus ?: parsed.displayTitle,
-                                            color = if (epMeta?.completed == true) TvPalette.Success else TvPalette.TextSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            fontSize = 11.sp
+                                        TvCinemaPosterArtwork(
+                                            apiClient = apiClient,
+                                            thumbnailCacheManager = thumbnailCacheManager,
+                                            driveId = driveId,
+                                            posterPath = epPoster,
+                                            titleSeed = ep.name,
+                                            episodeBadge = epCode,
+                                            qualityTags = parsed.qualityTags,
+                                            topLeftPill = if (active) "播放中" else epCode,
+                                            topLeftAccent = if (active) TvPalette.FocusRing else TvPalette.TextPrimary,
+                                            bottomRightPill = epDur,
+                                            progressRatio = epRatio,
+                                            imageWidthPx = 420,
+                                            modifier = Modifier.fillMaxSize()
                                         )
                                     }
+                                    Text(
+                                        text = parsed.displayTitle,
+                                        color = if (active) TvPalette.FocusRing else TvPalette.TextPrimary,
+                                        style = TvTypography.LabelMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = epSub,
+                                        color = when {
+                                            active -> TvPalette.FocusRing
+                                            epMeta?.completed == true -> TvPalette.Success
+                                            else -> TvPalette.TextSecondary
+                                        },
+                                        style = TvTypography.NumericSmall,
+                                        maxLines = 1
+                                    )
                                 }
                             }
                         }
@@ -1172,299 +1386,278 @@ fun TvVideoPlayerScreen(
                         TvPanelTab.QUALITY -> {
                             items(qualities, key = { it.id }) { opt ->
                                 val active = activeQuality?.id == opt.id
-                                TvCardSurface(onClick = {
-                                    if (!active && AndroidFileBridge.isLoopbackHttpUrl(opt.url)) {
-                                        val pos = exoPlayer.currentPosition.coerceAtLeast(positionMs)
-                                        attemptedIds = attemptedIds - opt.id
-                                        activeQuality = opt
-                                        streamUrl = opt.url
-                                        readyForAttempt = false
-                                        attemptSeq += 1
-                                        exoPlayer.setMediaItem(buildMediaItem(opt.url, currentEntry, selectedSub, opt.type), pos)
-                                        exoPlayer.setPlaybackSpeed(playbackSpeed)
-                                        exoPlayer.prepare()
-                                        exoPlayer.playWhenReady = true
-                                        showHud("已切换至「${opt.label}」")
-                                        panelOpen = false
+                                TvFilterChip(
+                                    label = opt.label,
+                                    selected = active,
+                                    onClick = {
+                                        if (!active && AndroidFileBridge.isLoopbackHttpUrl(opt.url)) {
+                                            val pos = exoPlayer.currentPosition.coerceAtLeast(positionMs)
+                                            attemptedIds = attemptedIds - opt.id
+                                            activeQuality = opt
+                                            streamUrl = opt.url
+                                            readyForAttempt = false
+                                            attemptSeq += 1
+                                            exoPlayer.setMediaItem(buildMediaItem(opt.url, currentEntry, selectedSub, opt.type), pos)
+                                            exoPlayer.setPlaybackSpeed(playbackSpeed)
+                                            exoPlayer.prepare()
+                                            exoPlayer.playWhenReady = true
+                                            showHud("已切换至「${opt.label}」")
+                                            closeHeavyPanel()
+                                        }
                                     }
-                                }) {
-                                    Text(
-                                        text = opt.label,
-                                        color = if (active) TvPalette.FocusRing else TvPalette.TextPrimary,
-                                        fontSize = 14.sp,
-                                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
-                                    )
-                                }
+                                )
                             }
                         }
 
                         TvPanelTab.AUDIO -> {
                             if (audioTracks.isEmpty()) {
-                                item { Text("当前为单音轨", color = TvPalette.TextSecondary, fontSize = 14.sp) }
+                                item {
+                                    Text(
+                                        text = "当前影片仅包含单一音轨",
+                                        color = TvPalette.TextSecondary,
+                                        style = TvTypography.Body,
+                                        modifier = Modifier.padding(vertical = 8.dp)
+                                    )
+                                }
                             } else {
                                 items(audioTracks, key = { it.key }) { tr ->
-                                    TvCardSurface(onClick = {
-                                        val ov = TrackSelectionOverride(tr.group.mediaTrackGroup, listOf(tr.trackIndex))
-                                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                                            .buildUpon()
-                                            .setOverrideForType(ov)
-                                            .build()
-                                        saveDirTrackMemory {
-                                            it.copy(
-                                                audioLang = normalizeTvTrackLang(tr.lang, tr.rawLabel),
-                                                audioLabel = tr.label
-                                            )
+                                    TvFilterChip(
+                                        label = tr.label,
+                                        selected = tr.selected,
+                                        onClick = {
+                                            val ov = TrackSelectionOverride(tr.group.mediaTrackGroup, listOf(tr.trackIndex))
+                                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                                .buildUpon()
+                                                .setOverrideForType(ov)
+                                                .build()
+                                            saveDirTrackMemory {
+                                                it.copy(
+                                                    audioLang = normalizeTvTrackLang(tr.lang, tr.rawLabel),
+                                                    audioLabel = tr.label
+                                                )
+                                            }
+                                            showHud("音轨：${tr.label}")
+                                            closeHeavyPanel()
                                         }
-                                        showHud("音轨：${tr.label}")
-                                        panelOpen = false
-                                    }) {
-                                        Text(
-                                            text = tr.label,
-                                            color = if (tr.selected) TvPalette.FocusRing else TvPalette.TextPrimary,
-                                            fontSize = 14.sp,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                                        )
-                                    }
+                                    )
                                 }
                             }
                         }
 
                         TvPanelTab.SUBTITLE -> {
                             item {
-                                TvCardSurface(onClick = {
-                                    selectedSub = null
-                                    selectedEmbeddedSubKey = null
-                                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                                        .buildUpon()
-                                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                                        .build()
-                                    saveDirTrackMemory {
-                                        it.copy(
-                                            subtitleMode = "off",
-                                            subtitleLang = "",
-                                            subtitleLabel = "",
-                                            subtitleOffsetMs = 0
-                                        )
+                                TvFilterChip(
+                                    label = "关闭字幕",
+                                    selected = selectedSub == null && selectedEmbeddedSubKey == null,
+                                    onClick = {
+                                        selectedSub = null
+                                        selectedEmbeddedSubKey = null
+                                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                            .buildUpon()
+                                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                                            .build()
+                                        saveDirTrackMemory {
+                                            it.copy(
+                                                subtitleMode = "off",
+                                                subtitleLang = "",
+                                                subtitleLabel = "",
+                                                subtitleOffsetMs = 0
+                                            )
+                                        }
+                                        showHud("已关闭字幕")
+                                        closeHeavyPanel()
                                     }
-                                    showHud("已关闭字幕")
-                                    panelOpen = false
-                                }) {
-                                    Text(
-                                        "关闭字幕",
-                                        color = if (selectedSub == null && selectedEmbeddedSubKey == null) TvPalette.FocusRing else TvPalette.TextPrimary,
-                                        fontSize = 14.sp,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                                    )
-                                }
+                                )
                             }
                             items(externalSubs, key = { it.path }) { tr ->
                                 val active = selectedSub?.path == tr.path
-                                TvCardSurface(onClick = {
-                                    val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                                    selectedSub = tr
-                                    selectedEmbeddedSubKey = null
-                                    val normLang = normalizeTvTrackLang(tr.lang, tr.label.ifBlank { tr.name })
-                                    val lbl = tr.label.ifBlank { tr.name }
-                                    saveDirTrackMemory {
-                                        it.copy(
-                                            subtitleMode = "external",
-                                            subtitleLang = normLang,
-                                            subtitleLabel = lbl,
-                                            subtitleOffsetMs = subtitleOffsetMs
-                                        )
-                                    }
-                                    if (normLang.isNotBlank()) {
-                                        scope.launch {
-                                            runCatching { apiClient.saveMediaPrefs(mediaPrefs.copy(subtitleLang = normLang)) }
-                                                .onSuccess { mediaPrefs = it }
+                                TvFilterChip(
+                                    label = tr.label.ifBlank { tr.name },
+                                    selected = active,
+                                    onClick = {
+                                        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                        selectedSub = tr
+                                        selectedEmbeddedSubKey = null
+                                        val normLang = normalizeTvTrackLang(tr.lang, tr.label.ifBlank { tr.name })
+                                        val lbl = tr.label.ifBlank { tr.name }
+                                        saveDirTrackMemory {
+                                            it.copy(
+                                                subtitleMode = "external",
+                                                subtitleLang = normLang,
+                                                subtitleLabel = lbl,
+                                                subtitleOffsetMs = subtitleOffsetMs
+                                            )
                                         }
+                                        if (normLang.isNotBlank()) {
+                                            scope.launch {
+                                                runCatching { apiClient.saveMediaPrefs(mediaPrefs.copy(subtitleLang = normLang)) }
+                                                    .onSuccess { mediaPrefs = it }
+                                            }
+                                        }
+                                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                            .buildUpon()
+                                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                            .build()
+                                        exoPlayer.setMediaItem(
+                                            buildMediaItem(streamUrl, currentEntry, tr, activeQuality?.type.orEmpty(), subtitleOffsetMs),
+                                            pos
+                                        )
+                                        exoPlayer.prepare()
+                                        exoPlayer.playWhenReady = true
+                                        showHud("字幕：$lbl")
+                                        closeHeavyPanel()
                                     }
-                                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                                        .buildUpon()
-                                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                                        .build()
-                                    exoPlayer.setMediaItem(
-                                        buildMediaItem(streamUrl, currentEntry, tr, activeQuality?.type.orEmpty(), subtitleOffsetMs),
-                                        pos
-                                    )
-                                    exoPlayer.prepare()
-                                    exoPlayer.playWhenReady = true
-                                    showHud("字幕：$lbl")
-                                    panelOpen = false
-                                }) {
-                                    Text(
-                                        text = tr.label.ifBlank { tr.name },
-                                        color = if (active) TvPalette.FocusRing else TvPalette.TextPrimary,
-                                        fontSize = 14.sp,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                                    )
-                                }
+                                )
                             }
                             items(textTracks, key = { it.key }) { tr ->
                                 val active = selectedEmbeddedSubKey == tr.key || (selectedSub == null && tr.selected)
-                                TvCardSurface(onClick = {
-                                    selectedSub = null
-                                    selectedEmbeddedSubKey = tr.key
-                                    val normLang = normalizeTvTrackLang(tr.lang, tr.rawLabel)
-                                    saveDirTrackMemory {
-                                        it.copy(
-                                            subtitleMode = "embedded",
-                                            subtitleLang = normLang,
-                                            subtitleLabel = tr.label
-                                        )
+                                TvFilterChip(
+                                    label = tr.label,
+                                    selected = active,
+                                    onClick = {
+                                        selectedSub = null
+                                        selectedEmbeddedSubKey = tr.key
+                                        val normLang = normalizeTvTrackLang(tr.lang, tr.rawLabel)
+                                        saveDirTrackMemory {
+                                            it.copy(
+                                                subtitleMode = "embedded",
+                                                subtitleLang = normLang,
+                                                subtitleLabel = tr.label
+                                            )
+                                        }
+                                        val ov = TrackSelectionOverride(tr.group.mediaTrackGroup, listOf(tr.trackIndex))
+                                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                            .buildUpon()
+                                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                            .setOverrideForType(ov)
+                                            .build()
+                                        showHud("字幕：${tr.label}")
+                                        closeHeavyPanel()
                                     }
-                                    val ov = TrackSelectionOverride(tr.group.mediaTrackGroup, listOf(tr.trackIndex))
-                                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                                        .buildUpon()
-                                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                                        .setOverrideForType(ov)
-                                        .build()
-                                    showHud("字幕：${tr.label}")
-                                    panelOpen = false
-                                }) {
-                                    Text(
-                                        text = tr.label,
-                                        color = if (active) TvPalette.FocusRing else TvPalette.TextPrimary,
-                                        fontSize = 14.sp,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                                    )
-                                }
+                                )
                             }
                         }
 
                         TvPanelTab.MORE -> {
                             items(PlaybackSpeedPresets) { rate ->
-                                val active = kotlin.math.abs(rate - playbackSpeed) < 0.05f
-                                TvCardSurface(onClick = {
-                                    playbackSpeed = rate
-                                    exoPlayer.setPlaybackSpeed(rate)
-                                    scope.launch {
-                                        runCatching { apiClient.saveMediaPrefs(mediaPrefs.copy(playbackRate = rate.toDouble())) }
+                                val active = abs(rate - playbackSpeed) < 0.05f
+                                TvFilterChip(
+                                    label = formatSpeedLabel(rate),
+                                    selected = active,
+                                    onClick = {
+                                        playbackSpeed = rate
+                                        exoPlayer.setPlaybackSpeed(rate)
+                                        scope.launch {
+                                            runCatching { apiClient.saveMediaPrefs(mediaPrefs.copy(playbackRate = rate.toDouble())) }
+                                        }
+                                        showHud("倍速 ${formatSpeedLabel(rate)}")
+                                        closeHeavyPanel()
                                     }
-                                    showHud("倍速 ${formatSpeedLabel(rate)}")
-                                    panelOpen = false
-                                }) {
-                                    Text(
-                                        text = formatSpeedLabel(rate),
-                                        color = if (active) TvPalette.FocusRing else TvPalette.TextPrimary,
-                                        fontSize = 14.sp,
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                                    )
-                                }
+                                )
                             }
                             item {
-                                TvCardSurface(onClick = {
-                                    val next = !mediaPrefs.autoPlayNext
-                                    scope.launch {
-                                        runCatching { apiClient.saveMediaPrefs(mediaPrefs.copy(autoPlayNext = next)) }
-                                            .onSuccess {
-                                                mediaPrefs = it
-                                                showHud(if (it.autoPlayNext) "自动连播：开" else "自动连播：关")
-                                            }
-                                            .onFailure {
-                                                showHud("保存自动连播偏好失败")
-                                            }
+                                TvFilterChip(
+                                    label = if (mediaPrefs.autoPlayNext) "自动连播：开" else "自动连播：关",
+                                    selected = mediaPrefs.autoPlayNext,
+                                    onClick = {
+                                        val next = !mediaPrefs.autoPlayNext
+                                        scope.launch {
+                                            runCatching { apiClient.saveMediaPrefs(mediaPrefs.copy(autoPlayNext = next)) }
+                                                .onSuccess {
+                                                    mediaPrefs = it
+                                                    showHud(if (it.autoPlayNext) "自动连播：开" else "自动连播：关")
+                                                }
+                                                .onFailure {
+                                                    showHud("保存自动连播偏好失败")
+                                                }
+                                        }
                                     }
-                                }) {
-                                    Text(
-                                        text = if (mediaPrefs.autoPlayNext) "自动连播：开" else "自动连播：关",
-                                        color = if (mediaPrefs.autoPlayNext) TvPalette.FocusRing else TvPalette.TextPrimary,
-                                        fontSize = 14.sp,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                                    )
-                                }
+                                )
                             }
                             item {
-                                TvCardSurface(onClick = {
-                                    val url = activeQuality?.url ?: streamUrl
-                                    if (url.isNotBlank()) {
-                                        exoPlayer.pause()
-                                        AndroidFileBridge.openLoopbackExternalPlayer(context, url, "video/*", currentEntry.name)
+                                TvGlassButton(
+                                    label = "外部播放器 (Kodi/VLC/Nova)",
+                                    accentContent = true,
+                                    onClick = {
+                                        val url = activeQuality?.url ?: streamUrl
+                                        if (url.isNotBlank()) {
+                                            exoPlayer.pause()
+                                            AndroidFileBridge.openLoopbackExternalPlayer(context, url, "video/*", currentEntry.name)
+                                        }
                                     }
-                                }) {
-                                    Text(
-                                        "外部播放器 (Kodi/VLC/Nova)",
-                                        color = TvPalette.Warning,
-                                        fontSize = 14.sp,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                                    )
-                                }
+                                )
                             }
                         }
                     }
                 }
+
+                // 字幕外观定制与时间轴偏移子行
                 if (panelTab == TvPanelTab.SUBTITLE) {
                     LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(end = 12.dp)
+                        contentPadding = PaddingValues(vertical = 2.dp)
                     ) {
                         item {
-                            TvCardSurface(onClick = {
-                                val next = subtitleStyle.copy(size = subtitleStyle.size.next())
-                                updateSubtitleStyle(next, "字号：${next.size.label}")
-                            }) {
-                                Text("字号：${subtitleStyle.size.label}", color = TvPalette.TextPrimary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
-                            }
+                            TvFilterChip(
+                                label = "字号：${subtitleStyle.size.label}",
+                                selected = false,
+                                onClick = {
+                                    val next = subtitleStyle.copy(size = subtitleStyle.size.next())
+                                    updateSubtitleStyle(next, "字号：${next.size.label}")
+                                }
+                            )
                         }
                         item {
-                            TvCardSurface(onClick = {
-                                val next = subtitleStyle.copy(edge = subtitleStyle.edge.next())
-                                updateSubtitleStyle(next, "描边：${next.edge.label}")
-                            }) {
-                                Text("描边：${subtitleStyle.edge.label}", color = TvPalette.TextPrimary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
-                            }
+                            TvFilterChip(
+                                label = "描边：${subtitleStyle.edge.label}",
+                                selected = false,
+                                onClick = {
+                                    val next = subtitleStyle.copy(edge = subtitleStyle.edge.next())
+                                    updateSubtitleStyle(next, "描边：${next.edge.label}")
+                                }
+                            )
                         }
                         item {
-                            TvCardSurface(onClick = {
-                                val next = subtitleStyle.copy(color = subtitleStyle.color.next())
-                                updateSubtitleStyle(next, "颜色：${next.color.label}")
-                            }) {
-                                Text("颜色：${subtitleStyle.color.label}", color = TvPalette.TextPrimary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
-                            }
+                            TvFilterChip(
+                                label = "颜色：${subtitleStyle.color.label}",
+                                selected = false,
+                                onClick = {
+                                    val next = subtitleStyle.copy(color = subtitleStyle.color.next())
+                                    updateSubtitleStyle(next, "颜色：${next.color.label}")
+                                }
+                            )
                         }
                         item {
-                            TvCardSurface(onClick = {
-                                val next = subtitleStyle.copy(background = subtitleStyle.background.next())
-                                updateSubtitleStyle(next, "底色：${next.background.label}")
-                            }) {
-                                Text("底色：${subtitleStyle.background.label}", color = TvPalette.TextPrimary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
-                            }
+                            TvFilterChip(
+                                label = "底色：${subtitleStyle.background.label}",
+                                selected = false,
+                                onClick = {
+                                    val next = subtitleStyle.copy(background = subtitleStyle.background.next())
+                                    updateSubtitleStyle(next, "底色：${next.background.label}")
+                                }
+                            )
                         }
                         if (selectedSub != null) {
+                            item { TvFilterChip(label = "-1.0s", selected = false, onClick = { shiftExternalSubtitle(subtitleOffsetMs - 1000) }) }
+                            item { TvFilterChip(label = "-0.5s", selected = false, onClick = { shiftExternalSubtitle(subtitleOffsetMs - 500) }) }
                             item {
-                                TvCardSurface(onClick = { shiftExternalSubtitle(subtitleOffsetMs - 1000) }) {
-                                    Text("-1.0s", color = TvPalette.FocusRing, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-                                }
+                                TvFilterChip(
+                                    label = "偏移 ${formatSubtitleOffsetLabel(subtitleOffsetMs)}（归零）",
+                                    selected = subtitleOffsetMs != 0,
+                                    onClick = { shiftExternalSubtitle(0) }
+                                )
                             }
-                            item {
-                                TvCardSurface(onClick = { shiftExternalSubtitle(subtitleOffsetMs - 500) }) {
-                                    Text("-0.5s", color = TvPalette.FocusRing, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-                                }
-                            }
-                            item {
-                                TvCardSurface(onClick = { shiftExternalSubtitle(0) }) {
-                                    Text("偏移 ${formatSubtitleOffsetLabel(subtitleOffsetMs)}（归零）", color = TvPalette.TextPrimary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-                                }
-                            }
-                            item {
-                                TvCardSurface(onClick = { shiftExternalSubtitle(subtitleOffsetMs + 500) }) {
-                                    Text("+0.5s", color = TvPalette.FocusRing, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-                                }
-                            }
-                            item {
-                                TvCardSurface(onClick = { shiftExternalSubtitle(subtitleOffsetMs + 1000) }) {
-                                    Text("+1.0s", color = TvPalette.FocusRing, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-                                }
-                            }
+                            item { TvFilterChip(label = "+0.5s", selected = false, onClick = { shiftExternalSubtitle(subtitleOffsetMs + 500) }) }
+                            item { TvFilterChip(label = "+1.0s", selected = false, onClick = { shiftExternalSubtitle(subtitleOffsetMs + 1000) }) }
                         } else if (selectedEmbeddedSubKey != null || textTracks.any { it.selected }) {
                             item {
                                 Text(
                                     text = "内封字幕暂不支持时间轴偏移",
                                     color = TvPalette.TextSecondary,
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    style = TvTypography.Label,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
                                 )
                             }
                         }

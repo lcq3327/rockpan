@@ -3,6 +3,7 @@ package io.rockpan.tv.ui.components
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,15 +29,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import io.rockpan.tv.isValidTvPinFormat
 import io.rockpan.tv.ui.TvCardSurface
-import io.rockpan.tv.ui.TvPrimaryButton
+import io.rockpan.tv.ui.TvGlassButton
 import io.rockpan.tv.ui.theme.TvPalette
+import io.rockpan.tv.ui.theme.TvTypography
 import kotlinx.coroutines.delay
 
 enum class TvPinMode {
@@ -149,7 +148,7 @@ fun TvPinPadOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(TvPalette.Background.copy(alpha = 0.96f))
+            .background(TvPalette.SurfaceOverlay)
             .onPreviewKeyEvent { ev ->
                 val native = ev.nativeKeyEvent
                 if (native.action != AndroidKeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
@@ -171,8 +170,9 @@ fun TvPinPadOverlay(
     ) {
         Column(
             modifier = Modifier
-                .width(440.dp)
+                .width(460.dp)
                 .background(TvPalette.Surface, RoundedCornerShape(22.dp))
+                .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(22.dp))
                 .padding(horizontal = 32.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -180,13 +180,12 @@ fun TvPinPadOverlay(
             Text(
                 text = title,
                 color = TvPalette.TextPrimary,
-                fontSize = 23.sp,
-                fontWeight = FontWeight.Bold
+                style = TvTypography.ScreenTitle
             )
             Text(
                 text = effectiveSubtitle,
                 color = TvPalette.TextSecondary,
-                fontSize = 14.sp
+                style = TvTypography.Label
             )
 
             // 6 格圆点进度指示
@@ -209,11 +208,11 @@ fun TvPinPadOverlay(
             }
 
             if (errorMsg != null) {
-                Text(text = errorMsg.orEmpty(), color = TvPalette.Danger, fontSize = 13.sp)
+                Text(text = errorMsg.orEmpty(), color = TvPalette.Danger, style = TvTypography.LabelMedium)
             } else if (cooldownSec > 0) {
-                Text(text = "锁定冷却中：${cooldownSec}s", color = TvPalette.Warning, fontSize = 13.sp)
+                Text(text = "锁定冷却中：${cooldownSec}s", color = TvPalette.Warning, style = TvTypography.NumericSmall)
             } else {
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(20.dp))
             }
 
             val rows = listOf(
@@ -255,8 +254,7 @@ fun TvPinPadOverlay(
                                             "退格" -> TvPalette.TextSecondary
                                             else -> TvPalette.TextPrimary
                                         },
-                                        fontSize = if (key.length == 1) 20.sp else 15.sp,
-                                        fontWeight = FontWeight.SemiBold
+                                        style = if (key.length == 1) TvTypography.KeypadDigit else TvTypography.BodyMedium
                                     )
                                 }
                             }
@@ -266,7 +264,7 @@ fun TvPinPadOverlay(
             }
 
             if (dismissible) {
-                TvPrimaryButton(label = "取消", onClick = onCancel)
+                TvGlassButton(label = "取消", onClick = onCancel)
             }
         }
     }

@@ -6,6 +6,7 @@ import android.util.Base64
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.PhonelinkSetup
 import androidx.compose.material.icons.outlined.QrCode2
@@ -38,11 +40,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.api.discoverPrivateLanIpv4s
 import io.rockpan.app.data.model.DriveConnectStartRequest
@@ -51,10 +50,12 @@ import io.rockpan.tv.TV_NATIVE_QR_DRIVERS
 import io.rockpan.tv.data.TvLanImportServer
 import io.rockpan.tv.formatTvSyncCountdown
 import io.rockpan.tv.formatTvSyncPin
-import io.rockpan.tv.ui.TvCardSurface
+import io.rockpan.tv.ui.TvGlassButton
+import io.rockpan.tv.ui.TvListRowSurface
 import io.rockpan.tv.ui.TvPrimaryButton
 import io.rockpan.tv.ui.theme.TvOverscanPadding
 import io.rockpan.tv.ui.theme.TvPalette
+import io.rockpan.tv.ui.theme.TvTypography
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -262,20 +263,19 @@ fun TvAddDriveScreen(
         // 左侧：手机/电脑一键同步 + 5 大原生扫码盘 + .rpbak 兜底
         Column(
             modifier = Modifier
-                .width(310.dp)
+                .width(320.dp)
                 .fillMaxHeight(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
                 text = "添加网盘账号",
                 color = TvPalette.TextPrimary,
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Bold
+                style = TvTypography.ScreenTitle
             )
             Text(
                 text = "全程免遥控器打字",
                 color = TvPalette.TextSecondary,
-                fontSize = 13.sp
+                style = TvTypography.Label
             )
             LazyColumn(
                 modifier = Modifier.weight(1f),
@@ -283,14 +283,14 @@ fun TvAddDriveScreen(
             ) {
                 item {
                     val active = selectedKey == MODE_SYNC_MOUNT_RECEIVE
-                    TvCardSurface(
+                    TvListRowSurface(
                         onClick = { selectedKey = MODE_SYNC_MOUNT_RECEIVE },
+                        selected = active,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(if (active) TvPalette.Accent.copy(alpha = 0.25f) else TvPalette.Surface)
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -301,23 +301,23 @@ fun TvAddDriveScreen(
                                 tint = if (active) TvPalette.FocusRing else TvPalette.Accent,
                                 modifier = Modifier.size(22.dp)
                             )
-                            Column {
-                                Text("手机 / 电脑一键同步", color = TvPalette.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                                Text("扫码或输口令免密导入（推荐）", color = TvPalette.TextSecondary, fontSize = 12.sp)
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("手机 / 电脑一键同步", color = TvPalette.TextPrimary, style = TvTypography.CardTitle)
+                                Text("扫码或输口令免密导入（推荐）", color = TvPalette.TextSecondary, style = TvTypography.Label)
                             }
                         }
                     }
                 }
                 items(TV_NATIVE_QR_DRIVERS, key = { it.driver }) { spec ->
                     val active = selectedKey == spec.driver
-                    TvCardSurface(
+                    TvListRowSurface(
                         onClick = { selectedKey = spec.driver },
+                        selected = active,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(if (active) TvPalette.Accent.copy(alpha = 0.25f) else TvPalette.Surface)
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -328,23 +328,23 @@ fun TvAddDriveScreen(
                                 tint = if (active) TvPalette.FocusRing else TvPalette.TextSecondary,
                                 modifier = Modifier.size(22.dp)
                             )
-                            Column {
-                                Text(spec.title, color = TvPalette.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-                                Text(spec.subtitle, color = TvPalette.TextSecondary, fontSize = 12.sp)
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(spec.title, color = TvPalette.TextPrimary, style = TvTypography.CardTitle)
+                                Text(spec.subtitle, color = TvPalette.TextSecondary, style = TvTypography.Label)
                             }
                         }
                     }
                 }
                 item {
                     val active = selectedKey == MODE_LAN_IMPORT
-                    TvCardSurface(
+                    TvListRowSurface(
                         onClick = { selectedKey = MODE_LAN_IMPORT },
+                        selected = active,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(if (active) TvPalette.Accent.copy(alpha = 0.25f) else TvPalette.Surface)
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -355,19 +355,20 @@ fun TvAddDriveScreen(
                                 tint = if (active) TvPalette.FocusRing else TvPalette.Warning,
                                 modifier = Modifier.size(22.dp)
                             )
-                            Column {
-                                Text("手机导入 .rpbak", color = TvPalette.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-                                Text("上传备份包兜底导入", color = TvPalette.TextSecondary, fontSize = 12.sp)
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("手机导入 .rpbak", color = TvPalette.TextPrimary, style = TvTypography.CardTitle)
+                                Text("上传备份包兜底导入", color = TvPalette.TextSecondary, style = TvTypography.Label)
                             }
                         }
                     }
                 }
             }
-            TvCardSurface(onClick = onClose, modifier = Modifier.fillMaxWidth()) {
-                Box(modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
-                    Text("返回", color = TvPalette.TextPrimary, fontSize = 15.sp)
-                }
-            }
+            TvGlassButton(
+                label = "返回",
+                icon = Icons.AutoMirrored.Outlined.ArrowBack,
+                onClick = onClose,
+                modifier = Modifier.fillMaxWidth()
+            )
         }
 
         // 右侧：大屏展示区
@@ -375,7 +376,8 @@ fun TvAddDriveScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
-                .background(TvPalette.Surface, RoundedCornerShape(20.dp))
+                .background(TvPalette.Surface, RoundedCornerShape(22.dp))
+                .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(22.dp))
                 .padding(32.dp),
             contentAlignment = Alignment.Center
         ) {
@@ -386,8 +388,8 @@ fun TvAddDriveScreen(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(240.dp)
-                            .background(Color.White, RoundedCornerShape(16.dp))
+                            .size(244.dp)
+                            .background(TvPalette.White, RoundedCornerShape(16.dp))
                             .padding(14.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -399,7 +401,7 @@ fun TvAddDriveScreen(
                                 modifier = Modifier.fillMaxSize()
                             )
                             isBusy -> CircularProgressIndicator(color = TvPalette.Accent)
-                            else -> Text("暂无配对码", color = TvPalette.Background, fontSize = 14.sp)
+                            else -> Text("暂无配对码", color = TvPalette.Background, style = TvTypography.LabelMedium)
                         }
                     }
 
@@ -410,27 +412,25 @@ fun TvAddDriveScreen(
                         Text(
                             text = errText ?: statusText,
                             color = if (errText != null) TvPalette.Danger else TvPalette.TextPrimary,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Medium
+                            style = TvTypography.BodyMedium
                         )
                         if (receivePin.isNotBlank()) {
                             Column(
                                 modifier = Modifier
                                     .background(TvPalette.Background, RoundedCornerShape(14.dp))
+                                    .border(1.dp, TvPalette.Border, RoundedCornerShape(14.dp))
                                     .padding(horizontal = 20.dp, vertical = 14.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
                                     text = "6 位临时配对口令（手机扫码 / 电脑推送时输入）",
                                     color = TvPalette.TextSecondary,
-                                    fontSize = 12.sp
+                                    style = TvTypography.Label
                                 )
                                 Text(
                                     text = formatTvSyncPin(receivePin),
                                     color = TvPalette.FocusRing,
-                                    fontSize = 34.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 4.sp
+                                    style = TvTypography.NumericLarge
                                 )
                             }
                         }
@@ -439,13 +439,13 @@ fun TvAddDriveScreen(
                             Text(
                                 text = "局域网地址：${receiveEndpoints.first()}  ·  剩余 $rem",
                                 color = TvPalette.TextSecondary,
-                                fontSize = 14.sp
+                                style = TvTypography.NumericSmall
                             )
                         }
                         Text(
                             text = "电视隐私保护：仅接收普通网盘，自动跳过透明加密盘",
                             color = TvPalette.Warning,
-                            fontSize = 13.sp
+                            style = TvTypography.LabelMedium
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         TvPrimaryButton(
@@ -462,7 +462,7 @@ fun TvAddDriveScreen(
                     Box(
                         modifier = Modifier
                             .size(260.dp)
-                            .background(Color.White, RoundedCornerShape(16.dp))
+                            .background(TvPalette.White, RoundedCornerShape(16.dp))
                             .padding(14.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -475,20 +475,19 @@ fun TvAddDriveScreen(
                             )
 
                             isBusy -> CircularProgressIndicator(color = TvPalette.Accent)
-                            else -> Text("暂无二维码", color = TvPalette.Background, fontSize = 14.sp)
+                            else -> Text("暂无二维码", color = TvPalette.Background, style = TvTypography.LabelMedium)
                         }
                     }
                     Text(
                         text = errText ?: statusText,
                         color = if (errText != null) TvPalette.Danger else TvPalette.TextPrimary,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Medium
+                        style = TvTypography.BodyMedium
                     )
                     if (lanUrl.isNotBlank() && selectedKey == MODE_LAN_IMPORT) {
                         Text(
                             text = lanUrl,
                             color = TvPalette.TextSecondary,
-                            fontSize = 13.sp
+                            style = TvTypography.NumericSmall
                         )
                     }
                     Spacer(modifier = Modifier.height(4.dp))
