@@ -326,13 +326,15 @@ fun LocalMountCenterScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TextButton(
                                         enabled = !state.isMutating,
-                                        onClick = { vm.retryPendingUpload(item) }
+                                        onClick = { vm.retryPendingUpload(item) },
+                                        modifier = Modifier.heightIn(min = 48.dp)
                                     ) {
                                         Text("立即重试", color = MaterialTheme.colorScheme.onErrorContainer)
                                     }
                                     TextButton(
                                         enabled = !state.isMutating,
-                                        onClick = { vm.discardPendingUpload(item) }
+                                        onClick = { vm.discardPendingUpload(item) },
+                                        modifier = Modifier.heightIn(min = 48.dp)
                                     ) {
                                         Text("丢弃暂存", color = MaterialTheme.colorScheme.error)
                                     }
@@ -519,9 +521,11 @@ fun LocalMountCenterScreen(
                                         val ip = selectedLanIp.trim()
                                         val p = lanPortInput.toIntOrNull()
                                         if (ip.isEmpty()) {
-                                            onFeedback("请先连接局域网 Wi-Fi，或在下方「高级设置」填写内网 IP")
+                                            vm.reportAdvancedConfigError("未检测到可用局域网 IP，请先连接 Wi-Fi 或展开「高级设置」手动填写")
                                         } else if (p == null || p !in 1024..65535) {
-                                            onFeedback("请在「高级设置」检查局域网端口设置")
+                                            vm.reportAdvancedConfigError("局域网共享端口无效（需在 1024～65535 之间），请展开「高级设置」调整")
+                                        } else if (status.webdav.enabled && p == status.webdav.port) {
+                                            vm.reportAdvancedConfigError("局域网共享端口 $p 与本机 WebDAV 端口冲突，请展开「高级设置」修改端口")
                                         } else {
                                             vm.updateLanSharing(
                                                 enabled = true,
@@ -692,6 +696,7 @@ fun LocalMountCenterScreen(
 
         // 四、默认折叠的高级设置区（统一收纳端口、网卡 IP、.nomedia、写入缓存阈值与僵死挂载清理）
         item(key = "mount_advanced_card") {
+            val hasAdvError = !state.advancedConfigError.isNullOrBlank()
             RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
@@ -702,24 +707,82 @@ fun LocalMountCenterScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         SemanticIconBadge(
-                            icon = Icons.Outlined.Tune,
-                            tint = semantic.other,
-                            containerColor = semantic.otherContainer
+                            icon = if (hasAdvError) Icons.Outlined.WarningAmber else Icons.Outlined.Tune,
+                            tint = if (hasAdvError) MaterialTheme.colorScheme.error else semantic.other,
+                            containerColor = if (hasAdvError) MaterialTheme.colorScheme.errorContainer else semantic.otherContainer
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("高级设置", style = MaterialTheme.typography.titleSmall)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text("高级设置", style = MaterialTheme.typography.titleSmall)
+                                if (hasAdvError) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = MaterialTheme.colorScheme.errorContainer
+                                    ) {
+                                        Text(
+                                            text = "配置异常",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Text(
-                                "端口、网卡 IP、挂载路径、.nomedia 与写入缓存",
+                                text = if (hasAdvError) {
+                                    state.advancedConfigError.orEmpty()
+                                } else {
+                                    "端口、网卡 IP、挂载路径、.nomedia 与写入缓存"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (hasAdvError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Icon(
                             imageVector = if (advancedExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
                             contentDescription = if (advancedExpanded) "收起高级设置" else "展开高级设置",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = if (hasAdvError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+
+                    if (hasAdvError) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (!advancedExpanded) {
+                                TextButton(
+                                    onClick = { advancedExpanded = true },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("展开排查")
+                                }
+                            }
+                            if (state.canRetryAdvancedConfig) {
+                                TextButton(
+                                    enabled = !state.isMutating,
+                                    onClick = { vm.retryLastAdvancedConfig() },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("重试保存")
+                                }
+                            }
+                            TextButton(
+                                onClick = { vm.clearAdvancedConfigError() },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text("忽略", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                     }
 
                     AnimatedVisibility(visible = advancedExpanded) {
@@ -771,7 +834,8 @@ fun LocalMountCenterScreen(
                                         LocalMountConfigRequest(rotateWebdavKey = true),
                                         "已重置本机 WebDAV 口令"
                                     )
-                                }
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp)
                             ) {
                                 Text("重置本机 WebDAV 口令")
                             }
@@ -849,7 +913,8 @@ fun LocalMountCenterScreen(
                                             rotateCredential = true,
                                             successHint = "已重置局域网共享口令"
                                         )
-                                    }
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp)
                                 ) {
                                     Text("重置局域网强口令")
                                 }
@@ -1013,7 +1078,10 @@ fun LocalMountCenterScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { renamingDrive = null }) {
+                TextButton(
+                    onClick = { renamingDrive = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
                     Text("取消")
                 }
             }

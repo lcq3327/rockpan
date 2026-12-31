@@ -103,7 +103,14 @@ data class RockPanSemanticColors(
     val code: Color,
     val codeContainer: Color,
     val other: Color,
-    val otherContainer: Color
+    val otherContainer: Color,
+    // 媒体预览与深色悬浮覆盖层令牌（视频占位底、通透操作栏、激活/加密强调色）
+    val mediaPlaceholderBg: Color,
+    val mediaPlaceholderGradientStart: Color,
+    val mediaPlaceholderGradientEnd: Color,
+    val mediaOverlayScrim: Color,
+    val mediaAccentPrimary: Color,
+    val mediaAccentWarm: Color
 )
 
 val LightSemanticColors = RockPanSemanticColors(
@@ -131,7 +138,13 @@ val LightSemanticColors = RockPanSemanticColors(
     code = Color(0xFF059669),
     codeContainer = Color(0xFFD1FAE5),
     other = Color(0xFF475569),
-    otherContainer = Color(0xFFE2E8F0)
+    otherContainer = Color(0xFFE2E8F0),
+    mediaPlaceholderBg = Color(0xFF141923),
+    mediaPlaceholderGradientStart = Color(0xFF1C2331),
+    mediaPlaceholderGradientEnd = Color(0xFF0E131C),
+    mediaOverlayScrim = Color(0xFF0F131B),
+    mediaAccentPrimary = Color(0xFF7AB8FF),
+    mediaAccentWarm = Color(0xFFFFD166)
 )
 
 val DarkSemanticColors = RockPanSemanticColors(
@@ -159,5 +172,11 @@ val DarkSemanticColors = RockPanSemanticColors(
     code = Color(0xFF34D399),
     codeContainer = Color(0xFF0F3A2B),
     other = Color(0xFF94A3B8),
-    otherContainer = Color(0xFF252F3F)
+    otherContainer = Color(0xFF252F3F),
+    mediaPlaceholderBg = Color(0xFF141923),
+    mediaPlaceholderGradientStart = Color(0xFF1C2331),
+    mediaPlaceholderGradientEnd = Color(0xFF0E131C),
+    mediaOverlayScrim = Color(0xFF0F131B),
+    mediaAccentPrimary = Color(0xFF7AB8FF),
+    mediaAccentWarm = Color(0xFFFFD166)
 )

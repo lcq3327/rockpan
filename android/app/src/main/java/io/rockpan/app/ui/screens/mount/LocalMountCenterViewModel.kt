@@ -32,8 +32,26 @@ data class LocalMountUiState(
     val showWebDavPassword: Boolean = false,
     val showLanPassword: Boolean = false,
     val errorMessage: String? = null,
+    val advancedConfigError: String? = null,
+    val canRetryAdvancedConfig: Boolean = false,
     val feedbackMessage: String? = null
 )
+
+private sealed interface RetryableAdvancedOp {
+    data class Config(
+        val req: LocalMountConfigRequest,
+        val successHint: String
+    ) : RetryableAdvancedOp
+
+    data class LanSharing(
+        val enabled: Boolean,
+        val bindIp: String?,
+        val port: Int?,
+        val passphrase: String?,
+        val rotateCredential: Boolean,
+        val successHint: String
+    ) : RetryableAdvancedOp
+}
 
 class LocalMountCenterViewModel(
     private val appContext: Context,
@@ -44,6 +62,7 @@ class LocalMountCenterViewModel(
 
     private val _state = MutableStateFlow(LocalMountUiState())
     val state: StateFlow<LocalMountUiState> = _state.asStateFlow()
+    private var lastFailedAdvancedOp: RetryableAdvancedOp? = null
 
     init {
         viewModelScope.launch {
@@ -56,6 +75,39 @@ class LocalMountCenterViewModel(
 
     fun consumeFeedback() {
         _state.update { it.copy(feedbackMessage = null) }
+    }
+
+    fun reportAdvancedConfigError(message: String) {
+        lastFailedAdvancedOp = null
+        _state.update {
+            it.copy(
+                advancedConfigError = message,
+                canRetryAdvancedConfig = false,
+                feedbackMessage = message
+            )
+        }
+    }
+
+    fun clearAdvancedConfigError() {
+        lastFailedAdvancedOp = null
+        _state.update {
+            it.copy(advancedConfigError = null, canRetryAdvancedConfig = false)
+        }
+    }
+
+    fun retryLastAdvancedConfig() {
+        val op = lastFailedAdvancedOp ?: return
+        when (op) {
+            is RetryableAdvancedOp.Config -> updateConfig(op.req, op.successHint)
+            is RetryableAdvancedOp.LanSharing -> updateLanSharing(
+                enabled = op.enabled,
+                bindIp = op.bindIp,
+                port = op.port,
+                passphrase = op.passphrase,
+                rotateCredential = op.rotateCredential,
+                successHint = op.successHint
+            )
+        }
     }
 
     fun setIncludeCryptInBatch(include: Boolean) {
@@ -92,7 +144,14 @@ class LocalMountCenterViewModel(
         viewModelScope.launch {
             if (req.fuseRootDir != null) {
                 AndroidFuseMountHelpers.validateMountRootPath(req.fuseRootDir!!)?.let { msg ->
-                    _state.update { it.copy(feedbackMessage = msg) }
+                    lastFailedAdvancedOp = null
+                    _state.update {
+                        it.copy(
+                            advancedConfigError = msg,
+                            canRetryAdvancedConfig = false,
+                            feedbackMessage = msg
+                        )
+                    }
                     return@launch
                 }
             }
@@ -101,13 +160,39 @@ class LocalMountCenterViewModel(
                 val updated = apiClient.updateLocalMountConfig(req)
                 AndroidFuseMountManager.refreshState(appContext, updated.fuse.rootDir)
                 AndroidFuseMountManager.syncFromStatus(updated)
-                _state.update { it.copy(isMutating = false, status = updated, feedbackMessage = successHint) }
+                lastFailedAdvancedOp = null
+                _state.update {
+                    it.copy(
+                        isMutating = false,
+                        status = updated,
+                        advancedConfigError = null,
+                        canRetryAdvancedConfig = false,
+                        feedbackMessage = successHint
+                    )
+                }
                 CoreKeepAliveService.requestRefresh(appContext)
             } catch (err: RockPanApiException) {
                 if (handleVaultLock(err)) return@launch
-                _state.update { it.copy(isMutating = false, feedbackMessage = err.message) }
+                lastFailedAdvancedOp = RetryableAdvancedOp.Config(req, successHint)
+                _state.update {
+                    it.copy(
+                        isMutating = false,
+                        advancedConfigError = err.message,
+                        canRetryAdvancedConfig = true,
+                        feedbackMessage = err.message
+                    )
+                }
             } catch (err: Exception) {
-                _state.update { it.copy(isMutating = false, feedbackMessage = err.message ?: "更新配置失败") }
+                val msg = err.message ?: "更新配置失败"
+                lastFailedAdvancedOp = RetryableAdvancedOp.Config(req, successHint)
+                _state.update {
+                    it.copy(
+                        isMutating = false,
+                        advancedConfigError = msg,
+                        canRetryAdvancedConfig = true,
+                        feedbackMessage = msg
+                    )
+                }
             }
         }
     }
@@ -187,7 +272,15 @@ class LocalMountCenterViewModel(
     ) {
         val trimmedPass = passphrase?.trim()
         if (!trimmedPass.isNullOrEmpty() && trimmedPass.length < 12) {
-            _state.update { it.copy(feedbackMessage = "局域网共享口令长度至少 12 位") }
+            val msg = "局域网共享口令长度至少 12 位"
+            lastFailedAdvancedOp = null
+            _state.update {
+                it.copy(
+                    advancedConfigError = msg,
+                    canRetryAdvancedConfig = false,
+                    feedbackMessage = msg
+                )
+            }
             return
         }
         viewModelScope.launch {
@@ -204,13 +297,53 @@ class LocalMountCenterViewModel(
                 )
                 val updated = apiClient.getLocalMountStatus()
                 AndroidFuseMountManager.syncFromStatus(updated)
-                _state.update { it.copy(isMutating = false, status = updated, feedbackMessage = successHint) }
+                lastFailedAdvancedOp = null
+                _state.update {
+                    it.copy(
+                        isMutating = false,
+                        status = updated,
+                        advancedConfigError = null,
+                        canRetryAdvancedConfig = false,
+                        feedbackMessage = successHint
+                    )
+                }
                 CoreKeepAliveService.requestRefresh(appContext)
             } catch (err: RockPanApiException) {
                 if (handleVaultLock(err)) return@launch
-                _state.update { it.copy(isMutating = false, feedbackMessage = err.message) }
+                lastFailedAdvancedOp = RetryableAdvancedOp.LanSharing(
+                    enabled = enabled,
+                    bindIp = bindIp,
+                    port = port,
+                    passphrase = passphrase,
+                    rotateCredential = rotateCredential,
+                    successHint = successHint
+                )
+                _state.update {
+                    it.copy(
+                        isMutating = false,
+                        advancedConfigError = err.message,
+                        canRetryAdvancedConfig = true,
+                        feedbackMessage = err.message
+                    )
+                }
             } catch (err: Exception) {
-                _state.update { it.copy(isMutating = false, feedbackMessage = err.message ?: "更新局域网共享失败") }
+                val msg = err.message ?: "更新局域网共享失败"
+                lastFailedAdvancedOp = RetryableAdvancedOp.LanSharing(
+                    enabled = enabled,
+                    bindIp = bindIp,
+                    port = port,
+                    passphrase = passphrase,
+                    rotateCredential = rotateCredential,
+                    successHint = successHint
+                )
+                _state.update {
+                    it.copy(
+                        isMutating = false,
+                        advancedConfigError = msg,
+                        canRetryAdvancedConfig = true,
+                        feedbackMessage = msg
+                    )
+                }
             }
         }
     }

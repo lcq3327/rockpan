@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,6 +56,14 @@ const (
 
 // videoThumbAllowLoopbackForTest 仅限单测覆盖以允许本地 httptest 回环桩；生产环境恒为 false 严格拦截 SSRF。
 var videoThumbAllowLoopbackForTest = false
+
+// videoThumbLookupIPFunc 默认使用标准库 DNS 解析；单测可注入可控 DNS 结果验证 SSRF 防护。
+var videoThumbLookupIPFunc = func(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
+// videoThumbDialIPFunc 默认走 net.Dialer；单测可在 SSRF IP 校验放行后将公网目标路由至本地桩验证重定向防护。
+var videoThumbDialIPFunc func(ctx context.Context, dialer *net.Dialer, network, ipStr, port string) (net.Conn, error)
 
 var (
 	srtCueTimeLineRE   = regexp.MustCompile(`^(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}(.*)$`)
@@ -1413,7 +1422,7 @@ func buildVideoThumbHTTPClient() *http.Client {
 			if err != nil {
 				return nil, err
 			}
-			ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+			ips, err := videoThumbLookupIPFunc(ctx, host)
 			if err != nil {
 				return nil, err
 			}
@@ -1424,7 +1433,15 @@ func buildVideoThumbHTTPClient() *http.Client {
 			}
 			var lastErr error
 			for _, ip := range ips {
-				conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				var (
+					conn net.Conn
+					dErr error
+				)
+				if videoThumbDialIPFunc != nil {
+					conn, dErr = videoThumbDialIPFunc(ctx, dialer, network, ip.String(), port)
+				} else {
+					conn, dErr = dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				}
 				if dErr == nil {
 					return conn, nil
 				}
@@ -1453,51 +1470,193 @@ func looksLikeWebP(raw []byte) bool {
 	return len(raw) >= 12 && bytes.Equal(raw[:4], []byte("RIFF")) && bytes.Equal(raw[8:12], []byte("WEBP"))
 }
 
-func encodeProxyThumbBytes(raw []byte, targetW int) ([]byte, string, bool) {
+func checkThumbDimensions(w, h int) (int, string) {
+	if w <= 0 || h <= 0 {
+		return http.StatusUnsupportedMediaType, "非法图片尺寸，已跳过缩略图处理"
+	}
+	if w > thumbMaxDimension || h > thumbMaxDimension || int64(w)*int64(h) > thumbMaxPixels {
+		return http.StatusRequestEntityTooLarge, "图片分辨率超出缩略图安全解码上限"
+	}
+	return 0, ""
+}
+
+func parseWebPVP8Dimensions(payload []byte) (int, int, bool) {
+	// RFC 6386 VP8 关键帧头至少 10 字节：3B frame tag（bit0==0 为关键帧）+ 3B 起始码 9d 01 2a + 2B 宽 + 2B 高。
+	if len(payload) < 10 {
+		return 0, 0, false
+	}
+	if payload[0]&0x01 != 0 {
+		return 0, 0, false
+	}
+	if payload[3] != 0x9d || payload[4] != 0x01 || payload[5] != 0x2a {
+		return 0, 0, false
+	}
+	w := int(binary.LittleEndian.Uint16(payload[6:8]) & 0x3FFF)
+	h := int(binary.LittleEndian.Uint16(payload[8:10]) & 0x3FFF)
+	return w, h, w > 0 && h > 0
+}
+
+func parseWebPVP8LDimensions(payload []byte) (int, int, bool) {
+	// VP8L 无损流头至少 5 字节：0x2F 签名 + 32 位位域（14 位宽-1 | 14 位高-1 | 1 位 alpha | 3 位版本==0）。
+	if len(payload) < 5 || payload[0] != 0x2F {
+		return 0, 0, false
+	}
+	bits := binary.LittleEndian.Uint32(payload[1:5])
+	if (bits>>29)&0x07 != 0 {
+		return 0, 0, false
+	}
+	w := int(bits&0x3FFF) + 1
+	h := int((bits>>14)&0x3FFF) + 1
+	return w, h, w > 0 && h > 0
+}
+
+// parseAndValidateStaticWebP 使用纯标准库解析 RIFF WebP 容器头（VP8 / VP8L / VP8X），
+// 拒绝畸形容器、动画 WebP（VP8X 0x02 动画位或 ANIM/ANMF 块）及超出服务端像素上限的图片。
+func parseAndValidateStaticWebP(raw []byte) (int, int, int, string) {
+	if len(raw) < 20 || !looksLikeWebP(raw) {
+		return 0, 0, http.StatusUnsupportedMediaType, "非法或残缺的 WebP 文件头"
+	}
+	riffSize := int64(binary.LittleEndian.Uint32(raw[4:8]))
+	containerEnd := riffSize + 8
+	if riffSize < 12 || containerEnd > int64(len(raw)) {
+		return 0, 0, http.StatusUnsupportedMediaType, "WebP RIFF 容器长度非法"
+	}
+
+	chunkID := string(raw[12:16])
+	chunkSize := int64(binary.LittleEndian.Uint32(raw[16:20]))
+	if chunkSize <= 0 || 20+chunkSize > containerEnd {
+		return 0, 0, http.StatusUnsupportedMediaType, "WebP 首块长度越界"
+	}
+	payload := raw[20 : 20+chunkSize]
+
+	switch chunkID {
+	case "VP8 ":
+		w, h, ok := parseWebPVP8Dimensions(payload)
+		if !ok {
+			return 0, 0, http.StatusUnsupportedMediaType, "无法解析 WebP VP8 关键帧头"
+		}
+		if st, msg := checkThumbDimensions(w, h); st != 0 {
+			return w, h, st, msg
+		}
+		return w, h, 0, ""
+
+	case "VP8L":
+		w, h, ok := parseWebPVP8LDimensions(payload)
+		if !ok {
+			return 0, 0, http.StatusUnsupportedMediaType, "无法解析 WebP VP8L 无损帧头"
+		}
+		if st, msg := checkThumbDimensions(w, h); st != 0 {
+			return w, h, st, msg
+		}
+		return w, h, 0, ""
+
+	case "VP8X":
+		if chunkSize != 10 {
+			return 0, 0, http.StatusUnsupportedMediaType, "WebP VP8X 扩展头长度非法"
+		}
+		flags := payload[0]
+		if flags&0x02 != 0 {
+			return 0, 0, http.StatusUnsupportedMediaType, "暂不支持动画 WebP 缩略图"
+		}
+		w := (int(payload[4]) | int(payload[5])<<8 | int(payload[6])<<16) + 1
+		h := (int(payload[7]) | int(payload[8])<<8 | int(payload[9])<<16) + 1
+		if st, msg := checkThumbDimensions(w, h); st != 0 {
+			return w, h, st, msg
+		}
+
+		// 继续扫描后续 RIFF 子块，拦截隐藏 ANIM/ANMF 动画块或尺寸伪造的 VP8/VP8L 子块。
+		offset := int64(20) + chunkSize + (chunkSize & 1)
+		for offset+8 <= containerEnd {
+			subID := string(raw[offset : offset+4])
+			subSize := int64(binary.LittleEndian.Uint32(raw[offset+4 : offset+8]))
+			if subSize < 0 || offset+8+subSize > containerEnd {
+				return 0, 0, http.StatusUnsupportedMediaType, "WebP 扩展子块长度越界"
+			}
+			subPayload := raw[offset+8 : offset+8+subSize]
+			switch subID {
+			case "ANIM", "ANMF":
+				return 0, 0, http.StatusUnsupportedMediaType, "暂不支持动画 WebP 缩略图"
+			case "VP8 ":
+				sw, sh, ok := parseWebPVP8Dimensions(subPayload)
+				if !ok {
+					return 0, 0, http.StatusUnsupportedMediaType, "WebP VP8X 内嵌 VP8 帧头非法"
+				}
+				if st, msg := checkThumbDimensions(sw, sh); st != 0 {
+					return sw, sh, st, msg
+				}
+			case "VP8L":
+				sw, sh, ok := parseWebPVP8LDimensions(subPayload)
+				if !ok {
+					return 0, 0, http.StatusUnsupportedMediaType, "WebP VP8X 内嵌 VP8L 帧头非法"
+				}
+				if st, msg := checkThumbDimensions(sw, sh); st != 0 {
+					return sw, sh, st, msg
+				}
+			}
+			offset += 8 + subSize + (subSize & 1)
+		}
+		return w, h, 0, ""
+
+	default:
+		return 0, 0, http.StatusUnsupportedMediaType, "不支持的 WebP 容器块类型"
+	}
+}
+
+func encodeProxyThumbBytes(raw []byte, targetW int) ([]byte, string, int, string, bool) {
 	if len(raw) == 0 {
-		return nil, "", false
+		return nil, "", http.StatusNotFound, "空缩略图内容", false
 	}
 	sniff := raw[:min(512, len(raw))]
 	if looksLikeScriptableMarkup(sniff) {
-		return nil, "", false
+		return nil, "", http.StatusUnsupportedMediaType, "安全拦截：禁止脚本或 SVG 标记", false
 	}
-	if outBytes, outMime, encCode, _ := encodeJPEGThumbnail(raw, targetW); encCode == 0 && len(outBytes) > 0 {
-		return outBytes, outMime, true
+	if looksLikeWebP(raw) {
+		if _, _, st, msg := parseAndValidateStaticWebP(raw); st != 0 {
+			return nil, "", st, msg, true
+		}
+		if int64(len(raw)) > thumbPassThroughMaxBytes {
+			return nil, "", http.StatusRequestEntityTooLarge, "WebP 缩略图超出 2 MiB 安全透传上限", true
+		}
+		return raw, "image/webp", 0, "", false
 	}
-	if looksLikeWebP(raw) && int64(len(raw)) <= thumbPassThroughMaxBytes {
-		return raw, "image/webp", true
+	outBytes, outMime, encCode, encErr := encodeJPEGThumbnail(raw, targetW)
+	if encCode == 0 && len(outBytes) > 0 {
+		return outBytes, outMime, 0, "", false
 	}
-	return nil, "", false
+	return nil, "", encCode, encErr, false
 }
 
-func (s *Server) fetchUpstreamVideoThumb(ctx context.Context, rawURL string, targetW int) ([]byte, string, bool) {
+func (s *Server) fetchUpstreamVideoThumb(ctx context.Context, rawURL string, targetW int) ([]byte, string, int, string, bool) {
 	parsedURL, err := validateVideoThumbURL(rawURL)
 	if err != nil {
-		return nil, "", false
+		return nil, "", 0, "", false
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, videoThumbFetchTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, parsedURL.String(), nil)
 	if err != nil {
-		return nil, "", false
+		return nil, "", 0, "", false
 	}
 	req.Header.Set("Accept", "image/jpeg,image/png,image/webp,image/*;q=0.8")
 
 	resp, err := buildVideoThumbHTTPClient().Do(req)
 	if err != nil {
-		return nil, "", false
+		return nil, "", 0, "", false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", false
+		return nil, "", 0, "", false
 	}
 	if resp.ContentLength > videoThumbMaxSourceBytes {
-		return nil, "", false
+		return nil, "", http.StatusRequestEntityTooLarge, "上游视频缩略图超过体积上限", false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, videoThumbMaxSourceBytes+1))
-	if err != nil || len(raw) == 0 || int64(len(raw)) > videoThumbMaxSourceBytes {
-		return nil, "", false
+	if err != nil || len(raw) == 0 {
+		return nil, "", 0, "", false
+	}
+	if int64(len(raw)) > videoThumbMaxSourceBytes {
+		return nil, "", http.StatusRequestEntityTooLarge, "上游视频缩略图超过体积上限", false
 	}
 	return encodeProxyThumbBytes(raw, targetW)
 }
@@ -1537,45 +1696,45 @@ func selectSiblingPosterEntry(videoBase string, entries []driver.Entry) (driver.
 	return best, bestScore > 0
 }
 
-func (s *Server) fetchSiblingPosterThumb(ctx context.Context, fullVideoVFSPath string, targetW int) ([]byte, string, bool) {
+func (s *Server) fetchSiblingPosterThumb(ctx context.Context, fullVideoVFSPath string, targetW int) ([]byte, string, int, string, bool) {
 	parentVFS := stdpath.Dir(fullVideoVFSPath)
 	if parentVFS == "" || parentVFS == "." {
-		return nil, "", false
+		return nil, "", 0, "", false
 	}
 	listCtx, cancel := context.WithTimeout(ctx, vfsMetaOpTimeout)
 	defer cancel()
 	entries, err := s.cfg.VFS.List(listCtx, parentVFS)
 	if err != nil || len(entries) == 0 {
-		return nil, "", false
+		return nil, "", 0, "", false
 	}
 	poster, found := selectSiblingPosterEntry(stdpath.Base(fullVideoVFSPath), entries)
 	if !found {
-		return nil, "", false
+		return nil, "", 0, "", false
 	}
 	posterVFS := poster.Path
 	if posterVFS == "" {
 		posterVFS = stdpath.Join(parentVFS, poster.Name)
 	}
 	if s.cfg.VFS.IsEncryptedPath(posterVFS) || s.isPathCryptConfiguredInStore(listCtx, posterVFS) {
-		return nil, "", false
+		return nil, "", 0, "", false
 	}
 
 	lk, _, err := s.cfg.VFS.ResolveLink(listCtx, posterVFS, make(http.Header))
 	if err != nil || lk == nil || lk.OpenRange == nil || lk.ContentLength > thumbMaxSourceBytes {
-		return nil, "", false
+		return nil, "", 0, "", false
 	}
 	streamCtx, streamCancel := context.WithCancel(ctx)
 	defer streamCancel()
 	rc, err := lk.OpenRange(streamCtx, 0, thumbMaxSourceBytes+1)
 	if err != nil {
-		return nil, "", false
+		return nil, "", 0, "", false
 	}
 	idleRC := guard.NewIdleTimeoutReadCloser(rc, streamCancel, "video_poster_thumb", 15*time.Second)
 	defer idleRC.Close()
 
 	raw, rdErr := io.ReadAll(io.LimitReader(idleRC, thumbMaxSourceBytes+1))
 	if rdErr != nil || len(raw) == 0 || int64(len(raw)) > thumbMaxSourceBytes {
-		return nil, "", false
+		return nil, "", 0, "", false
 	}
 	return encodeProxyThumbBytes(raw, targetW)
 }
@@ -1621,17 +1780,33 @@ func (s *Server) handleVideoThumbnail(w http.ResponseWriter, r *http.Request, dr
 	}
 
 	var (
-		outBytes []byte
-		outMime  string
-		ok       bool
+		outBytes       []byte
+		outMime        string
+		rejectStatus   int
+		rejectMsg      string
+		hasWebPReject  bool
 	)
 	if strings.TrimSpace(ent.ThumbURL) != "" {
-		outBytes, outMime, ok = s.fetchUpstreamVideoThumb(r.Context(), ent.ThumbURL, targetW)
+		b, m, st, msg, webpRejected := s.fetchUpstreamVideoThumb(r.Context(), ent.ThumbURL, targetW)
+		if st == 0 && len(b) > 0 {
+			outBytes, outMime = b, m
+		} else if webpRejected {
+			rejectStatus, rejectMsg, hasWebPReject = st, msg, true
+		}
 	}
-	if !ok {
-		outBytes, outMime, ok = s.fetchSiblingPosterThumb(r.Context(), fullVFSPath, targetW)
+	if len(outBytes) == 0 {
+		b, m, st, msg, webpRejected := s.fetchSiblingPosterThumb(r.Context(), fullVFSPath, targetW)
+		if st == 0 && len(b) > 0 {
+			outBytes, outMime = b, m
+		} else if webpRejected && !hasWebPReject {
+			rejectStatus, rejectMsg, hasWebPReject = st, msg, true
+		}
 	}
-	if !ok || len(outBytes) == 0 {
+	if len(outBytes) == 0 {
+		if hasWebPReject && (rejectStatus == http.StatusUnsupportedMediaType || rejectStatus == http.StatusRequestEntityTooLarge) {
+			writeJSONError(w, rejectStatus, rejectMsg)
+			return
+		}
 		writeJSONError(w, http.StatusNotFound, "该视频暂无可用封面缩略图")
 		return
 	}
@@ -1771,13 +1946,37 @@ func (s *Server) handleDriveThumbnail(w http.ResponseWriter, r *http.Request, dr
 			writeJSONError(w, encCode, encErr)
 			return
 		}
-	default:
+	case ".webp":
+		if _, _, st, msg := parseAndValidateStaticWebP(raw); st != 0 {
+			writeJSONError(w, st, msg)
+			return
+		}
 		if int64(len(raw)) > thumbPassThroughMaxBytes {
-			writeJSONError(w, http.StatusUnsupportedMediaType, "该拓展格式大图暂不直传缩略图")
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "WebP 图片超过 2 MiB 缩略图安全透传上限")
 			return
 		}
 		outBytes = raw
-		outMime = spec.mimeType
+		outMime = "image/webp"
+	default:
+		if looksLikeWebP(raw) {
+			if _, _, st, msg := parseAndValidateStaticWebP(raw); st != 0 {
+				writeJSONError(w, st, msg)
+				return
+			}
+			if int64(len(raw)) > thumbPassThroughMaxBytes {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "WebP 图片超过 2 MiB 缩略图安全透传上限")
+				return
+			}
+			outBytes = raw
+			outMime = "image/webp"
+		} else {
+			if int64(len(raw)) > thumbPassThroughMaxBytes {
+				writeJSONError(w, http.StatusUnsupportedMediaType, "该拓展格式大图暂不直传缩略图")
+				return
+			}
+			outBytes = raw
+			outMime = spec.mimeType
+		}
 	}
 
 	s.thumbCacheMu.Lock()

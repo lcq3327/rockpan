@@ -2,6 +2,7 @@ package io.rockpan.app
 
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.ui.screens.profile.ProfileSubPage
+import io.rockpan.app.ui.screens.profile.ProfileSubPageNavState
 import io.rockpan.app.ui.screens.profile.formatConsumerAppVersion
 import io.rockpan.app.ui.screens.profile.formatTempMountRemainingDays
 import io.rockpan.app.ui.screens.profile.matchingShareAccounts
@@ -65,9 +66,9 @@ class ProfileHelpersTest {
 
     @Test
     fun `formats consumer version subtitle and classifies toolbox children`() {
-        assertEquals("RockPan 2.29.0", formatConsumerAppVersion("v2.29.0"))
-        assertEquals("RockPan 2.29.0", formatConsumerAppVersion("2.29.0"))
-        assertEquals("RockPan 2.29.0", formatConsumerAppVersion("dev"))
+        assertEquals("RockPan 2.30.0", formatConsumerAppVersion("v2.30.0"))
+        assertEquals("RockPan 2.30.0", formatConsumerAppVersion("2.30.0"))
+        assertEquals("RockPan 2.30.0", formatConsumerAppVersion("dev"))
 
         assertTrue(ProfileSubPage.FOLDER_DIFF.isToolboxChild)
         assertTrue(ProfileSubPage.TWO_WAY_SYNC.isToolboxChild)
@@ -85,5 +86,42 @@ class ProfileHelpersTest {
         assertFalse(ProfileSubPage.ADVANCED_TOOLBOX.isToolboxChild)
         assertFalse(ProfileSubPage.LOCAL_MOUNT.isToolboxChild)
         assertFalse(ProfileSubPage.OFFLINE_CACHE.isToolboxChild)
+    }
+
+    @Test
+    fun `subpage back stack preserves toolbox origin across cross-page jumps`() {
+        var nav = ProfileSubPageNavState()
+        // 从高级工具箱进入去重清理 -> 再跨跳到删除保护设置
+        nav = nav.open(ProfileSubPage.ADVANCED_TOOLBOX)
+        nav = nav.open(ProfileSubPage.DEDUPE_CLEANUP, fromToolbox = true)
+        assertTrue(nav.openedFromToolbox)
+        assertEquals(listOf(ProfileSubPage.ADVANCED_TOOLBOX), nav.backStack)
+
+        nav = nav.push(ProfileSubPage.PROXY_AND_DRIVES)
+        assertEquals(ProfileSubPage.PROXY_AND_DRIVES, nav.current)
+        assertTrue(nav.openedFromToolbox)
+        assertEquals(listOf(ProfileSubPage.ADVANCED_TOOLBOX, ProfileSubPage.DEDUPE_CLEANUP), nav.backStack)
+
+        // 逐级返回：删除保护设置 -> 去重清理 -> 高级工具箱 -> 概览
+        nav = nav.pop()
+        assertEquals(ProfileSubPage.DEDUPE_CLEANUP, nav.current)
+        assertTrue(nav.openedFromToolbox)
+
+        nav = nav.pop()
+        assertEquals(ProfileSubPage.ADVANCED_TOOLBOX, nav.current)
+        assertFalse(nav.openedFromToolbox)
+
+        nav = nav.pop()
+        assertEquals(ProfileSubPage.NONE, nav.current)
+        assertTrue(nav.backStack.isEmpty())
+
+        // 从回收站（非工具箱入口）跨跳到删除保护设置，返回回到回收站再回到概览
+        var trashNav = ProfileSubPageNavState().open(ProfileSubPage.TRASH_CENTER)
+        trashNav = trashNav.push(ProfileSubPage.PROXY_AND_DRIVES)
+        assertEquals(listOf(ProfileSubPage.TRASH_CENTER), trashNav.backStack)
+        trashNav = trashNav.pop()
+        assertEquals(ProfileSubPage.TRASH_CENTER, trashNav.current)
+        trashNav = trashNav.pop()
+        assertEquals(ProfileSubPage.NONE, trashNav.current)
     }
 }

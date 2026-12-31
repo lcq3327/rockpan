@@ -108,9 +108,10 @@ type Server struct {
 	authKey    string
 	webConsole *webConsoleState
 	partStreamKey []byte
-	diagLogs      *diagLogRing
-	vaultOpMu     sync.Mutex
-	probeSched    *driver.ProbeScheduler
+	diagLogs        *diagLogRing
+	vaultOpMu       sync.Mutex
+	vaultPwdLimiter *masterPasswordRateLimiter
+	probeSched      *driver.ProbeScheduler
 	statusNotes   sync.Map
 	scanSessions  sync.Map
 	smsSessions   sync.Map

@@ -183,7 +183,7 @@ fun ProfileScreen(
         }
     }
 
-    BackHandler(enabled = !isWideLayout && state.subPage != ProfileSubPage.NONE) {
+    BackHandler(enabled = state.subPage != ProfileSubPage.NONE) {
         viewModel.navigateBackSubPage()
     }
 
@@ -247,11 +247,11 @@ fun ProfileScreen(
                     drives = drives,
                     apiClient = apiClient,
                     onBack = { viewModel.navigateBackSubPage() },
-                    onOpenDeleteSettings = { viewModel.openSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
+                    onOpenDeleteSettings = { viewModel.pushSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
                     onVaultLocked = onCoreVaultLocked,
                     onDataMutated = onDrivesMutated,
                     onFeedback = onShowHint,
-                    showBackButton = false,
+                    showBackButton = state.subPageBackStack.isNotEmpty(),
                     modifier = Modifier.weight(1f)
                 )
 
@@ -298,7 +298,7 @@ fun ProfileScreen(
                     drives = drives,
                     viewModel = viewModel,
                     onBack = { viewModel.navigateBackSubPage() },
-                    showBackButton = state.openedFromToolbox,
+                    showBackButton = state.openedFromToolbox || state.subPageBackStack.isNotEmpty(),
                     modifier = Modifier.weight(1f)
                 )
 
@@ -355,11 +355,11 @@ fun ProfileScreen(
                     drives = drives,
                     apiClient = apiClient,
                     onBack = { viewModel.navigateBackSubPage() },
-                    onOpenDeleteSettings = { viewModel.openSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
+                    onOpenDeleteSettings = { viewModel.pushSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
                     onVaultLocked = onCoreVaultLocked,
                     onDataMutated = onDrivesMutated,
                     onFeedback = onShowHint,
-                    showBackButton = state.openedFromToolbox,
+                    showBackButton = state.openedFromToolbox || state.subPageBackStack.isNotEmpty(),
                     modifier = Modifier.weight(1f)
                 )
 
@@ -477,7 +477,7 @@ fun ProfileScreen(
                 drives = drives,
                 apiClient = apiClient,
                 onBack = { viewModel.navigateBackSubPage() },
-                onOpenDeleteSettings = { viewModel.openSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
+                onOpenDeleteSettings = { viewModel.pushSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
                 onVaultLocked = onCoreVaultLocked,
                 onDataMutated = onDrivesMutated,
                 onFeedback = onShowHint,
@@ -576,7 +576,7 @@ fun ProfileScreen(
                 drives = drives,
                 apiClient = apiClient,
                 onBack = { viewModel.navigateBackSubPage() },
-                onOpenDeleteSettings = { viewModel.openSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
+                onOpenDeleteSettings = { viewModel.pushSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
                 onVaultLocked = onCoreVaultLocked,
                 onDataMutated = onDrivesMutated,
                 onFeedback = onShowHint,
@@ -702,7 +702,7 @@ private fun ProfileMainContent(
 ) {
     val context = LocalContext.current
     val semantic = MaterialTheme.semanticColors
-    val appVer = preflight?.appVersion?.takeIf { it.isNotBlank() } ?: vaultStatus.appVersion.ifBlank { "2.29.0" }
+    val appVer = preflight?.appVersion?.takeIf { it.isNotBlank() } ?: vaultStatus.appVersion.ifBlank { "2.30.0" }
     val versionSubtitle = formatConsumerAppVersion(appVer)
 
     LazyColumn(

@@ -76,6 +76,7 @@ import io.rockpan.app.data.model.DriveFileEntryDto
 import io.rockpan.app.data.model.PhotoExifResponseDto
 import io.rockpan.app.ui.screens.album.formatExifDetailRows
 import io.rockpan.app.ui.theme.TabularNumberStyle
+import io.rockpan.app.ui.theme.semanticColors
 import io.rockpan.app.utils.formatByteSize
 import io.rockpan.app.utils.formatMiddleEllipsis
 import io.rockpan.app.utils.formatRelativeTime
@@ -189,7 +190,7 @@ fun ImageLightboxScreen(
         ) {
             Surface(
                 shape = RoundedCornerShape(22.dp),
-                color = Color(0xFF10141C).copy(alpha = 0.68f),
+                color = MaterialTheme.semanticColors.mediaOverlayScrim.copy(alpha = 0.68f),
                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -221,7 +222,7 @@ fun ImageLightboxScreen(
                                 Icon(
                                     imageVector = Icons.Outlined.Lock,
                                     contentDescription = "加密作用域",
-                                    tint = Color(0xFFFFD166),
+                                    tint = MaterialTheme.semanticColors.mediaAccentWarm,
                                     modifier = Modifier.size(15.dp)
                                 )
                             }
@@ -269,7 +270,7 @@ fun ImageLightboxScreen(
         ) {
             Surface(
                 shape = RoundedCornerShape(999.dp),
-                color = Color(0xFF10141C).copy(alpha = 0.68f),
+                color = MaterialTheme.semanticColors.mediaOverlayScrim.copy(alpha = 0.68f),
                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
             ) {
                 Row(

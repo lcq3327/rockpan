@@ -3,15 +3,20 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,16 +28,19 @@ import (
 )
 
 type stubVideoThumbDriver struct {
-	accountID        string
-	entries          map[string]driver.Entry
-	dirEntries       map[string][]driver.Entry
-	fileData         map[string][]byte
-	videoResolveHits atomic.Int32
+	accountID         string
+	entries           map[string]driver.Entry
+	dirEntries        map[string][]driver.Entry
+	fileData          map[string][]byte
+	videoResolveHits  atomic.Int32
+	posterResolveHits atomic.Int32
+	listHits          atomic.Int32
 }
 
 func (d *stubVideoThumbDriver) AccountID() string  { return d.accountID }
 func (d *stubVideoThumbDriver) DriverName() string { return "Quark" }
 func (d *stubVideoThumbDriver) List(_ context.Context, dirPath string) ([]driver.Entry, error) {
+	d.listHits.Add(1)
 	return d.dirEntries[dirPath], nil
 }
 func (d *stubVideoThumbDriver) Stat(_ context.Context, relPath string) (driver.Entry, error) {
@@ -45,6 +53,8 @@ func (d *stubVideoThumbDriver) Stat(_ context.Context, relPath string) (driver.E
 func (d *stubVideoThumbDriver) ResolveLink(_ context.Context, relPath string, _ http.Header) (*driver.ResolvedLink, error) {
 	if isVideoThumbnailFile(relPath) {
 		d.videoResolveHits.Add(1)
+	} else {
+		d.posterResolveHits.Add(1)
 	}
 	data, ok := d.fileData[relPath]
 	if !ok {
@@ -382,5 +392,462 @@ func TestVaultMasterPasswordVerifyAction(t *testing.T) {
 	})
 	if respOK.StatusCode != http.StatusOK {
 		t.Fatalf("正确主密码验证期望 200，实际=%d body=%s", respOK.StatusCode, string(bodyOK))
+	}
+}
+
+func makeRIFFWebPChunk(chunkID string, payload []byte) []byte {
+	var chunk bytes.Buffer
+	chunk.WriteString(chunkID)
+	var sz [4]byte
+	binary.LittleEndian.PutUint32(sz[:], uint32(len(payload)))
+	chunk.Write(sz[:])
+	chunk.Write(payload)
+	if len(payload)%2 == 1 {
+		chunk.WriteByte(0)
+	}
+	return chunk.Bytes()
+}
+
+func wrapRIFFWebP(chunks ...[]byte) []byte {
+	var body bytes.Buffer
+	body.WriteString("WEBP")
+	for _, c := range chunks {
+		body.Write(c)
+	}
+	var out bytes.Buffer
+	out.WriteString("RIFF")
+	var sz [4]byte
+	binary.LittleEndian.PutUint32(sz[:], uint32(body.Len()))
+	out.Write(sz[:])
+	out.Write(body.Bytes())
+	return out.Bytes()
+}
+
+func makeTestWebPVP8(w, h int) []byte {
+	payload := make([]byte, 12)
+	payload[0] = 0x10 // key frame (bit 0 == 0)
+	payload[3] = 0x9d
+	payload[4] = 0x01
+	payload[5] = 0x2a
+	binary.LittleEndian.PutUint16(payload[6:8], uint16(w)&0x3FFF)
+	binary.LittleEndian.PutUint16(payload[8:10], uint16(h)&0x3FFF)
+	return wrapRIFFWebP(makeRIFFWebPChunk("VP8 ", payload))
+}
+
+func makeTestWebPVP8L(w, h int) []byte {
+	payload := make([]byte, 8)
+	payload[0] = 0x2F
+	bits := uint32((w-1)&0x3FFF) | (uint32((h-1)&0x3FFF) << 14)
+	binary.LittleEndian.PutUint32(payload[1:5], bits)
+	return wrapRIFFWebP(makeRIFFWebPChunk("VP8L", payload))
+}
+
+func makeTestWebPVP8X(w, h int, flags byte, extraChunks ...[]byte) []byte {
+	payload := make([]byte, 10)
+	payload[0] = flags
+	wm1 := w - 1
+	hm1 := h - 1
+	payload[4] = byte(wm1 & 0xFF)
+	payload[5] = byte((wm1 >> 8) & 0xFF)
+	payload[6] = byte((wm1 >> 16) & 0xFF)
+	payload[7] = byte(hm1 & 0xFF)
+	payload[8] = byte((hm1 >> 8) & 0xFF)
+	payload[9] = byte((hm1 >> 16) & 0xFF)
+	chunks := append([][]byte{makeRIFFWebPChunk("VP8X", payload)}, extraChunks...)
+	return wrapRIFFWebP(chunks...)
+}
+
+func TestWebPHeaderValidationAndThumbnailGuards(t *testing.T) {
+	orig := videoThumbAllowLoopbackForTest
+	videoThumbAllowLoopbackForTest = true
+	defer func() { videoThumbAllowLoopbackForTest = orig }()
+
+	staticVP8 := makeTestWebPVP8(640, 360)
+	staticVP8L := makeTestWebPVP8L(800, 600)
+	staticVP8X := makeTestWebPVP8X(1280, 720, 0x00, makeRIFFWebPChunk("VP8 ", makeTestWebPVP8(1280, 720)[20:]))
+	animatedVP8X := makeTestWebPVP8X(640, 360, 0x02)
+	hiddenAnimVP8X := makeTestWebPVP8X(640, 360, 0x00, makeRIFFWebPChunk("ANIM", make([]byte, 6)))
+	bombVP8XDim := makeTestWebPVP8X(thumbMaxDimension+1, 100, 0x00)
+	bombVP8XPixels := makeTestWebPVP8X(9000, 9000, 0x00) // 81,000,000 > 64,000,000
+	bombVP8LPixels := makeTestWebPVP8L(9000, 9000)
+	bombVP8Pixels := makeTestWebPVP8(9000, 9000)
+	corruptWebP := []byte("RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00bad!")
+
+	// 1. 直接单元测试解析器
+	for _, tc := range []struct {
+		name     string
+		data     []byte
+		wantCode int
+		wantW    int
+		wantH    int
+	}{
+		{"static_vp8", staticVP8, 0, 640, 360},
+		{"static_vp8l", staticVP8L, 0, 800, 600},
+		{"static_vp8x", staticVP8X, 0, 1280, 720},
+		{"animated_vp8x_flag", animatedVP8X, http.StatusUnsupportedMediaType, 0, 0},
+		{"animated_vp8x_anim_chunk", hiddenAnimVP8X, http.StatusUnsupportedMediaType, 0, 0},
+		{"bomb_vp8x_dim", bombVP8XDim, http.StatusRequestEntityTooLarge, thumbMaxDimension + 1, 100},
+		{"bomb_vp8x_pixels", bombVP8XPixels, http.StatusRequestEntityTooLarge, 9000, 9000},
+		{"bomb_vp8l_pixels", bombVP8LPixels, http.StatusRequestEntityTooLarge, 9000, 9000},
+		{"bomb_vp8_pixels", bombVP8Pixels, http.StatusRequestEntityTooLarge, 9000, 9000},
+		{"corrupt_webp", corruptWebP, http.StatusUnsupportedMediaType, 0, 0},
+	} {
+		w, h, code, msg := parseAndValidateStaticWebP(tc.data)
+		if code != tc.wantCode {
+			t.Errorf("%s: code=%d want=%d (w=%d h=%d msg=%s)", tc.name, code, tc.wantCode, w, h, msg)
+		}
+		if tc.wantCode == 0 && (w != tc.wantW || h != tc.wantH) {
+			t.Errorf("%s: dims=%dx%d want=%dx%d", tc.name, w, h, tc.wantW, tc.wantH)
+		}
+	}
+
+	// 2. 端到端 HTTP 检验：图片直出 .webp 与视频上游封面 WebP 均拦截动画与超像素炸弹
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/webp")
+		switch r.URL.Path {
+		case "/ok.webp":
+			_, _ = w.Write(staticVP8L)
+		case "/anim.webp":
+			_, _ = w.Write(animatedVP8X)
+		case "/bomb.webp":
+			_, _ = w.Write(bombVP8XPixels)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	modTime := time.Unix(1735000000, 0)
+	drv := &stubVideoThumbDriver{
+		accountID: "acc-webp",
+		entries: map[string]driver.Entry{
+			"/ok.webp":     {ID: "i1", Path: "/ok.webp", Name: "ok.webp", Size: int64(len(staticVP8)), ModTime: modTime},
+			"/anim.webp":   {ID: "i2", Path: "/anim.webp", Name: "anim.webp", Size: int64(len(animatedVP8X)), ModTime: modTime},
+			"/bomb.webp":   {ID: "i3", Path: "/bomb.webp", Name: "bomb.webp", Size: int64(len(bombVP8XPixels)), ModTime: modTime},
+			"/v_ok.mp4":    {ID: "v1", Path: "/v_ok.mp4", Name: "v_ok.mp4", Size: 1024, ModTime: modTime, ThumbURL: upstream.URL + "/ok.webp"},
+			"/v_anim.mp4":  {ID: "v2", Path: "/v_anim.mp4", Name: "v_anim.mp4", Size: 1024, ModTime: modTime, ThumbURL: upstream.URL + "/anim.webp"},
+			"/v_bomb.mp4":  {ID: "v3", Path: "/v_bomb.mp4", Name: "v_bomb.mp4", Size: 1024, ModTime: modTime, ThumbURL: upstream.URL + "/bomb.webp"},
+		},
+		dirEntries: map[string][]driver.Entry{},
+		fileData: map[string][]byte{
+			"/ok.webp":   staticVP8,
+			"/anim.webp": animatedVP8X,
+			"/bomb.webp": bombVP8XPixels,
+		},
+	}
+	srv, accID := newVideoThumbTestServer(t, drv, "")
+
+	for _, tc := range []struct {
+		path       string
+		wantStatus int
+		wantCT     string
+	}{
+		{"/ok.webp", http.StatusOK, "image/webp"},
+		{"/anim.webp", http.StatusUnsupportedMediaType, ""},
+		{"/bomb.webp", http.StatusRequestEntityTooLarge, ""},
+		{"/v_ok.mp4", http.StatusOK, "image/webp"},
+		{"/v_anim.mp4", http.StatusUnsupportedMediaType, ""},
+		{"/v_bomb.mp4", http.StatusRequestEntityTooLarge, ""},
+	} {
+		resp, body := callS803API(t, srv, http.MethodGet, "/api/drives/"+accID+"/thumb?path="+url.QueryEscape(tc.path)+"&w=240", nil)
+		if resp.StatusCode != tc.wantStatus {
+			t.Fatalf("path=%s: status=%d want=%d body=%s", tc.path, resp.StatusCode, tc.wantStatus, string(body))
+		}
+		if tc.wantCT != "" && resp.Header.Get("Content-Type") != tc.wantCT {
+			t.Fatalf("path=%s: ct=%s want=%s", tc.path, resp.Header.Get("Content-Type"), tc.wantCT)
+		}
+	}
+}
+
+func TestHandleDriveThumbnailVideoPartialCryptScopeZeroRead(t *testing.T) {
+	orig := videoThumbAllowLoopbackForTest
+	videoThumbAllowLoopbackForTest = true
+	defer func() { videoThumbAllowLoopbackForTest = orig }()
+
+	pngBytes := makeTestPNGBytes(t, 320, 180, color.RGBA{R: 16, G: 185, B: 129, A: 255})
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer upstream.Close()
+
+	modTime := time.Unix(1735000000, 0)
+	drv := &stubVideoThumbDriver{
+		accountID: "acc-partial-crypt",
+		entries: map[string]driver.Entry{
+			"/公开目录/open.mp4": {
+				ID:       "pub1",
+				Path:     "/公开目录/open.mp4",
+				Name:     "open.mp4",
+				Size:     1024 * 1024,
+				ModTime:  modTime,
+				ThumbURL: upstream.URL + "/open.png",
+			},
+			"/私密保险箱/family.mp4": {
+				ID:       "sec1",
+				Path:     "/私密保险箱/family.mp4",
+				Name:     "family.mp4",
+				Size:     1024 * 1024,
+				ModTime:  modTime,
+				ThumbURL: upstream.URL + "/secret.png",
+			},
+			"/私密保险箱/family.jpg": {
+				ID:      "secp1",
+				Path:    "/私密保险箱/family.jpg",
+				Name:    "family.jpg",
+				Size:    int64(len(pngBytes)),
+				ModTime: modTime,
+			},
+		},
+		dirEntries: map[string][]driver.Entry{
+			"/私密保险箱": {
+				{ID: "sec1", Path: "/私密保险箱/family.mp4", Name: "family.mp4", Size: 1024, ModTime: modTime},
+				{ID: "secp1", Path: "/私密保险箱/family.jpg", Name: "family.jpg", Size: int64(len(pngBytes)), ModTime: modTime},
+			},
+		},
+		fileData: map[string][]byte{
+			"/私密保险箱/family.jpg": pngBytes,
+		},
+	}
+
+	srv, accID := newVideoThumbTestServer(t, drv, "/私密保险箱")
+
+	// 1. 局部加密前缀下的视频：必须 403，且上游封面与同目录海报均零读取
+	respSec, bodySec := callS803API(t, srv, http.MethodGet, "/api/drives/"+accID+"/thumb?path="+url.QueryEscape("/私密保险箱/family.mp4")+"&w=240", nil)
+	if respSec.StatusCode != http.StatusForbidden || !strings.Contains(string(bodySec), "crypt_video_thumb_blocked") {
+		t.Fatalf("局部加密路径视频封面期望 403 crypt_video_thumb_blocked，实际=%d body=%s", respSec.StatusCode, string(bodySec))
+	}
+	if upstreamHits.Load() != 0 || drv.posterResolveHits.Load() != 0 || drv.listHits.Load() != 0 || drv.videoResolveHits.Load() != 0 {
+		t.Fatalf("局部加密目录禁止任何上游或海报读取: upstream=%d poster=%d list=%d video=%d",
+			upstreamHits.Load(), drv.posterResolveHits.Load(), drv.listHits.Load(), drv.videoResolveHits.Load())
+	}
+
+	// 2. 同盘非加密前缀路径不受影响，正常代理返回 200
+	respPub, bodyPub := callS803API(t, srv, http.MethodGet, "/api/drives/"+accID+"/thumb?path="+url.QueryEscape("/公开目录/open.mp4")+"&w=240", nil)
+	if respPub.StatusCode != http.StatusOK {
+		t.Fatalf("同盘非加密目录视频封面期望 200，实际=%d body=%s", respPub.StatusCode, string(bodyPub))
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("非加密目录期望触发 1 次上游封面读取，实际=%d", upstreamHits.Load())
+	}
+}
+
+func TestVideoThumbnailSSRFControllableDNSAndRedirectToPrivate(t *testing.T) {
+	origAllow := videoThumbAllowLoopbackForTest
+	origLookup := videoThumbLookupIPFunc
+	origDial := videoThumbDialIPFunc
+	videoThumbAllowLoopbackForTest = false
+	defer func() {
+		videoThumbAllowLoopbackForTest = origAllow
+		videoThumbLookupIPFunc = origLookup
+		videoThumbDialIPFunc = origDial
+	}()
+
+	var firstHopHits atomic.Int32
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		firstHopHits.Add(1)
+		switch r.URL.Path {
+		case "/redirect-to-ip":
+			http.Redirect(w, r, "http://192.168.1.50/secret.jpg", http.StatusFound)
+		case "/redirect-to-dns-private":
+			http.Redirect(w, r, "http://internal-target.example.test/secret.jpg", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer redirectSrv.Close()
+
+	var nonPublicDials atomic.Int32
+	videoThumbLookupIPFunc = func(_ context.Context, host string) ([]net.IP, error) {
+		switch strings.ToLower(host) {
+		case "rebind-loopback.example.test":
+			return []net.IP{net.ParseIP("127.0.0.1")}, nil
+		case "rebind-ula.example.test":
+			return []net.IP{net.ParseIP("fd12:3456:789a::1")}, nil
+		case "public-cdn.example.test":
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
+		case "internal-target.example.test":
+			return []net.IP{net.ParseIP("10.0.0.8")}, nil
+		default:
+			return nil, errors.New("unexpected dns host: " + host)
+		}
+	}
+	videoThumbDialIPFunc = func(ctx context.Context, dialer *net.Dialer, network, ipStr, port string) (net.Conn, error) {
+		if ipStr == "93.184.216.34" {
+			return dialer.DialContext(ctx, network, redirectSrv.Listener.Addr().String())
+		}
+		nonPublicDials.Add(1)
+		return nil, errors.New("unexpected dial to non-public ip: " + ipStr)
+	}
+
+	client := buildVideoThumbHTTPClient()
+
+	// 1. 可控 DNS 解析至 127.0.0.1 -> 拦截
+	if _, err := client.Get("http://rebind-loopback.example.test/cover.jpg"); err == nil || !errors.Is(err, errs.ErrOutboundBlocked) {
+		t.Fatalf("DNS 解析到 127.0.0.1 期望 ErrOutboundBlocked，实际=%v", err)
+	}
+	// 2. 可控 DNS 解析至 IPv6 ULA (fc00::/7) -> 拦截
+	if _, err := client.Get("http://rebind-ula.example.test/cover.jpg"); err == nil || !errors.Is(err, errs.ErrOutboundBlocked) {
+		t.Fatalf("DNS 解析到 IPv6 ULA 期望 ErrOutboundBlocked，实际=%v", err)
+	}
+	// 3. 公网首跳重定向至私网字面量 IP (192.168.1.50) -> 拦截
+	if _, err := client.Get("http://public-cdn.example.test/redirect-to-ip"); err == nil {
+		t.Fatalf("公网首跳重定向至 192.168.1.50 期望被拦截，但成功了")
+	}
+	// 4. 公网首跳重定向至私网 DNS 域名 (10.0.0.8) -> 拦截
+	if _, err := client.Get("http://public-cdn.example.test/redirect-to-dns-private"); err == nil || !errors.Is(err, errs.ErrOutboundBlocked) {
+		t.Fatalf("公网首跳重定向至私网 DNS 期望 ErrOutboundBlocked，实际=%v", err)
+	}
+	if firstHopHits.Load() != 2 {
+		t.Fatalf("期望命中 2 次公网首跳重定向桩，实际=%d", firstHopHits.Load())
+	}
+	if nonPublicDials.Load() != 0 {
+		t.Fatalf("严禁对私网或回环地址发起拨号，实际=%d", nonPublicDials.Load())
+	}
+}
+
+func TestVaultMasterPasswordSharedRateLimiterAndRace(t *testing.T) {
+	drv := &stubVideoThumbDriver{
+		accountID:  "acc-ratelimit",
+		entries:    map[string]driver.Entry{},
+		dirEntries: map[string][]driver.Entry{},
+		fileData:   map[string][]byte{},
+	}
+	srv, _ := newVideoThumbTestServer(t, drv, "")
+
+	var clockMu sync.Mutex
+	fakeNow := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	srv.vaultPwdLimiter = &masterPasswordRateLimiter{
+		nowFn: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return fakeNow
+		},
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	const secretPwd = "MasterPwd#2026Safe!"
+	const wrongPwd = "WrongAttempt#999999!"
+
+	respEnable, bodyEnable := callS803API(t, srv, http.MethodPost, "/api/vault/master-password", map[string]any{
+		"action":       "enable",
+		"new_password": secretPwd,
+	})
+	if respEnable.StatusCode != http.StatusOK {
+		t.Fatalf("开启主密码失败: code=%d body=%s", respEnable.StatusCode, string(bodyEnable))
+	}
+
+	// 1. 跨接口共享计数：verify(2次) + change(1次) + disable(1次) 均返回 403
+	for i := 0; i < 2; i++ {
+		r, _ := callS803API(t, srv, http.MethodPost, "/api/vault/master-password", map[string]any{
+			"action":           "verify",
+			"current_password": wrongPwd,
+		})
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("第 %d 次错误 verify 期望 403，实际=%d", i+1, r.StatusCode)
+		}
+	}
+	if r, _ := callS803API(t, srv, http.MethodPost, "/api/vault/master-password", map[string]any{
+		"action":           "change",
+		"current_password": wrongPwd,
+		"new_password":     "AnotherNewPwd#123",
+	}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("第 3 次错误 change 期望 403，实际=%d", r.StatusCode)
+	}
+	if r, _ := callS803API(t, srv, http.MethodPost, "/api/vault/master-password", map[string]any{
+		"action":           "disable",
+		"current_password": wrongPwd,
+	}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("第 4 次错误 disable 期望 403，实际=%d", r.StatusCode)
+	}
+
+	// 2. 锁定保险箱后第 5 次错误 unlock 触发共享限流并返回 429 + Retry-After
+	if r, body := callS803API(t, srv, http.MethodPost, "/api/vault/lock", nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("锁定保险箱失败: code=%d body=%s", r.StatusCode, string(body))
+	}
+	r5, b5 := callS803API(t, srv, http.MethodPost, "/api/vault/unlock", map[string]any{
+		"password": wrongPwd,
+	})
+	if r5.StatusCode != http.StatusTooManyRequests || strings.TrimSpace(r5.Header.Get("Retry-After")) == "" {
+		t.Fatalf("第 5 次连续错误期望 429 且带 Retry-After，实际 code=%d retry=%q body=%s",
+			r5.StatusCode, r5.Header.Get("Retry-After"), string(b5))
+	}
+
+	// 3. 锁定期内即使输入正确密码也必须返回 429
+	rLockedRight, _ := callS803API(t, srv, http.MethodPost, "/api/vault/unlock", map[string]any{
+		"password": secretPwd,
+	})
+	if rLockedRight.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("限流锁定期内正确密码也应被拒 429，实际=%d", rLockedRight.StatusCode)
+	}
+
+	// 4. 经过 61 秒冷却后恢复，正确密码解锁成功并重置计数
+	advanceClock(61 * time.Second)
+	rUnlockOK, bUnlockOK := callS803API(t, srv, http.MethodPost, "/api/vault/unlock", map[string]any{
+		"password": secretPwd,
+	})
+	if rUnlockOK.StatusCode != http.StatusOK {
+		t.Fatalf("冷却后正确解锁期望 200，实际=%d body=%s", rUnlockOK.StatusCode, string(bUnlockOK))
+	}
+
+	// 5. 失败 3 次后成功 1 次应清零计数，再次失败不应立刻 429
+	for i := 0; i < 3; i++ {
+		if r, _ := callS803API(t, srv, http.MethodPost, "/api/vault/master-password", map[string]any{
+			"action":           "verify",
+			"current_password": wrongPwd,
+		}); r.StatusCode != http.StatusForbidden {
+			t.Fatalf("重置后第 %d 次错误期望 403，实际=%d", i+1, r.StatusCode)
+		}
+	}
+	if r, _ := callS803API(t, srv, http.MethodPost, "/api/vault/master-password", map[string]any{
+		"action":           "verify",
+		"current_password": secretPwd,
+	}); r.StatusCode != http.StatusOK {
+		t.Fatalf("正确验证期望 200，实际=%d", r.StatusCode)
+	}
+	if r, _ := callS803API(t, srv, http.MethodPost, "/api/vault/master-password", map[string]any{
+		"action":           "verify",
+		"current_password": wrongPwd,
+	}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("成功后计数应已重置，首次错误期望 403，实际=%d", r.StatusCode)
+	}
+
+	// 6. 并发 -race 压测 + 审计日志脱敏校验（严禁出现明文主密码）
+	var wg sync.WaitGroup
+	var got429 atomic.Int32
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			action := "verify"
+			if idx%2 == 1 {
+				action = "disable"
+			}
+			r, _ := callS803API(t, srv, http.MethodPost, "/api/vault/master-password", map[string]any{
+				"action":           action,
+				"current_password": wrongPwd,
+			})
+			if r.StatusCode == http.StatusTooManyRequests {
+				got429.Add(1)
+			}
+		}(g)
+	}
+	wg.Wait()
+	if got429.Load() == 0 {
+		t.Fatalf("并发 8 次错误尝试后期望触发至少一次 429 限流")
+	}
+
+	if srv.diagLogs != nil {
+		for _, entry := range srv.diagLogs.Snapshot() {
+			if strings.Contains(entry, secretPwd) || strings.Contains(entry, wrongPwd) {
+				t.Fatalf("审计日志严禁包含明文主密码: %s", entry)
+			}
+		}
 	}
 }

@@ -1417,7 +1417,7 @@ private fun FilesGridContent(
                             .fillMaxWidth()
                             .aspectRatio(1f)
                             .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
-                            .background(if (isVideo) Color(0xFF141923) else iconBg.copy(alpha = 0.52f)),
+                            .background(if (isVideo) MaterialTheme.semanticColors.mediaPlaceholderBg else iconBg.copy(alpha = 0.52f)),
                         contentAlignment = Alignment.Center
                     ) {
                         when {
@@ -1444,7 +1444,10 @@ private fun FilesGridContent(
                                         .fillMaxSize()
                                         .background(
                                             Brush.linearGradient(
-                                                listOf(Color(0xFF1C2331), Color(0xFF0E131C))
+                                                listOf(
+                                                    MaterialTheme.semanticColors.mediaPlaceholderGradientStart,
+                                                    MaterialTheme.semanticColors.mediaPlaceholderGradientEnd
+                                                )
                                             )
                                         ),
                                     contentAlignment = Alignment.Center
@@ -1547,7 +1550,7 @@ private fun FilesGridContent(
                                     Icon(
                                         Icons.Filled.Star,
                                         contentDescription = "已收藏",
-                                        tint = if (isVideo) Color(0xFFFFD166) else MaterialTheme.colorScheme.primary,
+                                        tint = if (isVideo) MaterialTheme.semanticColors.mediaAccentWarm else MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(14.dp)
                                     )
                                 }
@@ -1555,7 +1558,7 @@ private fun FilesGridContent(
                                     Icon(
                                         Icons.Outlined.Lock,
                                         contentDescription = "加密区",
-                                        tint = if (isVideo) Color(0xFFFFD166) else MaterialTheme.colorScheme.secondary,
+                                        tint = if (isVideo) MaterialTheme.semanticColors.mediaAccentWarm else MaterialTheme.colorScheme.secondary,
                                         modifier = Modifier.size(14.dp)
                                     )
                                 }

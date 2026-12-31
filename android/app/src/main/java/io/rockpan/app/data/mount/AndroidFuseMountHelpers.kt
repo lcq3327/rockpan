@@ -38,7 +38,8 @@ data class MountBarVisualModel(
     val actionLabel: String,
     val isAlert: Boolean,
     val isLanActive: Boolean,
-    val isFuseActive: Boolean
+    val isFuseActive: Boolean,
+    val alertCount: Int = 0
 )
 
 /**
@@ -133,7 +134,8 @@ object AndroidFuseMountHelpers {
                 actionLabel = "去处理",
                 isAlert = true,
                 isLanActive = snapshot.lanWebDavActive,
-                isFuseActive = snapshot.fuseMounted
+                isFuseActive = snapshot.fuseMounted,
+                alertCount = snapshot.pendingUploadCount
             )
         }
 

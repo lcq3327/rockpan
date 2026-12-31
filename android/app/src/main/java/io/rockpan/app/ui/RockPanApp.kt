@@ -229,11 +229,11 @@ fun RockPanApp(
                         BiometricVaultHelper.authenticateAndDecrypt(
                             activity = activity,
                             onDecrypted = { plainBytes ->
-                                scope.launch {
+                                BiometricVaultHelper.launchWithWipedSecret(scope, plainBytes) { secretBytes ->
                                     submitting = true
                                     unlockError = null
                                     try {
-                                        val pwd = plainBytes.toString(Charsets.UTF_8)
+                                        val pwd = secretBytes.toString(Charsets.UTF_8)
                                         val status = state.apiClient.unlockVault(pwd)
                                         if (status.unlocked && !status.locked) {
                                             onVaultUnlocked(status)
@@ -247,7 +247,6 @@ fun RockPanApp(
                                         biometricReady = false
                                         unlockError = err.message ?: "生物识别解锁失败，请输入主密码"
                                     } finally {
-                                        BiometricVaultHelper.wipeBytes(plainBytes)
                                         submitting = false
                                     }
                                 }
@@ -508,8 +507,12 @@ private fun RockPanReadyShell(
         dismissedSignature = dismissedMountBarSig
     )
 
+    val hasProfileSubPage = activeTab == AppTab.PROFILE && profileState.subPage != ProfileSubPage.NONE
     BackHandler(
-        enabled = activeTab != AppTab.HOME && activeOverlay == null && !showAddDriveWizard
+        enabled = activeTab != AppTab.HOME &&
+            activeOverlay == null &&
+            !showAddDriveWizard &&
+            !hasProfileSubPage
     ) {
         activeTab = AppTab.HOME
     }

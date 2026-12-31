@@ -114,6 +114,7 @@ import io.rockpan.app.data.model.VideoQualityOptionDto
 import io.rockpan.app.data.transfer.AndroidFileBridge
 import io.rockpan.app.ui.screens.dlna.DlnaCastSheet
 import io.rockpan.app.ui.theme.TabularNumberStyle
+import io.rockpan.app.ui.theme.semanticColors
 import io.rockpan.app.utils.formatMiddleEllipsis
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -857,7 +858,7 @@ fun VideoPlayerScreen(
                 // 顶部通透悬浮控制条
                 Surface(
                     shape = RoundedCornerShape(22.dp),
-                    color = Color(0xFF0E121A).copy(alpha = 0.70f),
+                    color = MaterialTheme.semanticColors.mediaOverlayScrim.copy(alpha = 0.70f),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -898,7 +899,7 @@ fun VideoPlayerScreen(
                             Icon(
                                 Icons.Outlined.Lock,
                                 contentDescription = "加密视频不记录断点",
-                                tint = Color(0xFFFFD166),
+                                tint = MaterialTheme.semanticColors.mediaAccentWarm,
                                 modifier = Modifier.size(16.dp)
                             )
                         }
@@ -981,7 +982,7 @@ fun VideoPlayerScreen(
                                 Icon(
                                     Icons.Outlined.Subtitles,
                                     contentDescription = "字幕",
-                                    tint = if (selectedSubtitle != null || selectedEmbeddedSubKey != null) Color(0xFF7AB8FF) else Color.White
+                                    tint = if (selectedSubtitle != null || selectedEmbeddedSubKey != null) MaterialTheme.semanticColors.mediaAccentPrimary else Color.White
                                 )
                             }
                             DropdownMenu(
@@ -1133,7 +1134,7 @@ fun VideoPlayerScreen(
                 // 底部通透悬浮进度条与切集控制面板
                 Surface(
                     shape = RoundedCornerShape(22.dp),
-                    color = Color(0xFF0E121A).copy(alpha = 0.72f),
+                    color = MaterialTheme.semanticColors.mediaOverlayScrim.copy(alpha = 0.72f),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1170,7 +1171,7 @@ fun VideoPlayerScreen(
                             },
                             colors = SliderDefaults.colors(
                                 thumbColor = Color.White,
-                                activeTrackColor = Color(0xFF7AB8FF),
+                                activeTrackColor = MaterialTheme.semanticColors.mediaAccentPrimary,
                                 inactiveTrackColor = Color.White.copy(alpha = 0.3f)
                             ),
                             modifier = Modifier

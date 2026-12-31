@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：桌面↔手机扫码同步双轨升级、Review 闭环与发布 / `v2.29.0`
-- 已完成卡片与里程碑：74 张基础与专项卡片 + `v2.6.1`～`v2.29.0` 全端持续迭代（含安卓纯原生 `A0-00`～`A3-08`、桌面端 `D-01`～`D-06` 与 `v2.26.0` 多盘快切/托盘自愈、播放器 `P-01`～`P-02`、电视端 `TV-01`～`TV-05` 与 `v2.25.0`、MCP `v2.20.0`、扫码同步 `v2.21.0`～`v2.22.0` 与 `v2.29.0` 双轨/喷泉码/`zxing-cpp` 升级、凭据健康与直链自愈 `v2.24.0`、安卓三通道本地挂载中心 `v2.27.0`～`v2.28.0`，基线 `v2.29.0`）
+- 阶段：安卓端极简通透消费风 UI 重塑、安全加固与全端发版 / `v2.30.0`
+- 已完成卡片与里程碑：74 张基础与专项卡片 + `v2.6.1`～`v2.30.0` 全端持续迭代（含安卓纯原生 `A0-00`～`A3-08`、桌面端 `D-01`～`D-06` 与 `v2.26.0` 多盘快切/托盘自愈、播放器 `P-01`～`P-02`、电视端 `TV-01`～`TV-05` 与 `v2.25.0`、MCP `v2.20.0`、扫码同步 `v2.21.0`～`v2.22.0` 与 `v2.29.0` 双轨/喷泉码/`zxing-cpp` 升级、凭据健康与直链自愈 `v2.24.0`、安卓三通道本地挂载中心 `v2.27.0`～`v2.28.0`、安卓消费风 UI 重塑/视频封面代理/生物识别保险箱与安全加固 `v2.30.0`，基线 `v2.30.0`）
 - 待开发卡片：无（已进入稳定演进态，按需规划下一阶段）
 - 进行中：无
 - 阻塞：无
@@ -120,5 +120,10 @@
 
 ## Phase-2 安卓端极简通透消费风 UI 重塑、生物识别解锁与视频缩略图代理 ✅ 2026-12-31
 - 已完成：后端 `core/driver/{types,manager}.go` 与 `core/vfs/vfs.go` 经结构化类型断言透出可选 `ThumbURL`（零改动 `third_party/openlist/`），`core/api/media_preview_handlers.go` 扩展 `/api/drives/{id}/thumb` 支持非加密视频封面代理（SSRF 守卫+重定向/字节上限+LRU+同目录海报回退+D-020 加密隔离），`core/vault/vault.go` 与 `core/api/vault_probe_handlers.go` 新增 `verify` 动作验证主密码（补全 `-race` 单测）；`:app` 完善 M3 5 级 Surface/`RockPanShapes`/`RockPanSemanticColors` 语义文件分类色/`InfoHelpButton`/`RockPanSurfaceCard`，`RockPanApp.kt`+`MountStatusMiniBar.kt` 根治二级页双顶栏、合并悬浮底条为 `UnifiedBottomAccessoryBar` 并接入 `SaveableStateHolder` 与淡入切换，瘦身 `HomeScreen`（固定 4 格高频入口）与 `ProfileScreen`（收拢 11 项运维工具至 `高级工具箱`、版本副标题 `RockPan 2.29.0`），精修 `FilesScreen`（薄顶栏、语义彩色图标、网格视频封面+胶片占位与格式徽标、4 格快捷宫格操作单）、`LocalMountCenterScreen`（默认折叠高级设置）、`TransfersScreen`（去双层 SegmentedButton、热区 `>=48.dp`）与三类通透悬浮媒体预览栏；仅向 `:app` 引入 `androidx.biometric:biometric:1.1.0`，`MainActivity` 切 `FragmentActivity`，新增硬件绑定 `BiometricVaultHelper` 接入 `VaultUnlockScreen` 与保险箱安全弹窗（`:tv` APK 零泄漏）
-- 未完成：待调度方安排 Code Review 后统一升版发版 `v2.30.0`（当前仅本地提交于隔离分支 `kettu/rockpan-phase-2-ui`）
+- 未完成：Review 发现的 5 项 P1 + 5 项高价值 P2 已在下节闭环并发布 `v2.30.0`
 - 坑：① `handleVaultUnlock` 在保险箱已解锁态直接返回 200 不校验密码，开启生物识别前须走 `POST /api/vault/master-password` 的 `action="verify"` 经 `Vault.VerifyMasterPassword` 实校验并在改密/关密时清除硬件密钥与密文；② `classifyPreviewFile` 同时服务 `/preview` 与压缩包预览，视频缩略图识别须独立走 `isVideoThumbnailFile` 避免放开视频原文件走 inline preview；③ `core/vfs/vfs.go` 的 `toVFSEntry` 须显式透传 `ThumbURL`，且视频缩略图接口路由为 `/api/drives/{id}/thumb`
+
+## v2.30.0 Phase 2 Code Review 全面闭环与全端发版 ✅ 2026-12-31
+- 已完成：Go 后端 `core/api/media_preview_handlers.go` 新增纯标准库 RIFF WebP 容器头解析校验（`parseAndValidateStaticWebP`，支持 `VP8 ` / `VP8L` / `VP8X` 并拦截动画 `0x02`/`ANIM`/`ANMF` 与超 `thumbMaxDimension`/`thumbMaxPixels` 炸弹返回 415/413），`core/api/vault_probe_handlers.go` & `server.go` 为 `unlock`/`verify`/`change`/`disable` 接入线程安全共享限流器（连续 5 次错密锁 60s 返回 429 + `Retry-After` + 脱敏审计），`core/api/video_thumb_test.go` 补齐 WebP 校验、局部 Crypt 前缀零读取、可控 DNS 解析 `127.0.0.1`/ULA 与公网首跳重定向私网 SSRF 及共享限流 `-race` 单测；Android `:app` 在 `BiometricVaultHelper.kt` & `RockPanApp.kt` 落地 `launchWithWipedSecret`（同步复制+`try/finally`+`invokeOnCompletion` 杜绝未启动取消泄漏），`RockPanApp.kt`/`ProfileScreen.kt`/`ProfileViewModel.kt`/`ProfileHelpers.kt` 修复平板返回键跳过子页并维护 `ProfileSubPageNavState` 子页返回栈，`MountStatusMiniBar.kt` 引入 `AccessoryBarSelectionState` 允许告警期切音频并带告警角标一键切回，`LocalMountCenterScreen.kt`/`ViewModel.kt` 保留高级配置失败态并在折叠标题展示告警+展开/重试，补齐 `TextButton` `48.dp` 热区并将 `FilesScreen`/`ImageLightboxScreen`/`VideoPlayerScreen` 字面颜色收敛至 `RockPanSemanticColors`；全端升版 `v2.30.0`（`versionCode = 2300`）并更新 `CHANGELOG.md`
+- 未完成：无（已本地全量验证并推送 `main` 与 `v2.30.0` 标签）
+- 坑：① 生物识别 `onAuthenticationSucceeded` 回调若直接把 `plainBytes` 丢进 `rememberCoroutineScope().launch`，当作用域在协程启动前取消时协程体内的 `try/finally` 永不执行；必须由回调本身在 `finally` 同步擦除原数组，并通过 `invokeOnCompletion` 托管独立副本；② `buildVideoThumbHTTPClient()` 可通过包级 `videoThumbLookupIPFunc` / `videoThumbDialIPFunc` 钩子在不修改生产拨号逻辑的前提下稳定离线回归 DNS 重绑定与首跳公网重定向私网 SSRF

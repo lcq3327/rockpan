@@ -9,8 +9,12 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import java.io.File
 import java.security.KeyStore
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -148,7 +152,8 @@ object BiometricVaultHelper {
 
     /**
      * 唤起系统强生物识别并解密封存的主密码字节。
-     * 调用方使用完 plainBytes 后必须立即执行 wipeBytes(plainBytes)。
+     * 注意：本方法持有 plainBytes 所有权并在 onDecrypted 返回或抛出异常后立即执行 fill(0) 擦除；
+     * 若调用方需跨协程异步消费，请立即通过 [launchWithWipedSecret] 移交确定性所有权副本。
      */
     fun authenticateAndDecrypt(
         activity: FragmentActivity,
@@ -198,15 +203,17 @@ object BiometricVaultHelper {
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    var plainBytes: ByteArray? = null
                     try {
                         val authedCipher = result.cryptoObject?.cipher
                             ?: throw IllegalStateException("未获取到安全解密句柄")
-                        val plainBytes = authedCipher.doFinal(ciphertext)
+                        plainBytes = authedCipher.doFinal(ciphertext)
                         onDecrypted(plainBytes)
                     } catch (_: Exception) {
                         clear(activity)
                         onInvalidated("生物识别解密失败，请使用主密码解锁")
                     } finally {
+                        plainBytes?.let { wipeBytes(it) }
                         wipeBytes(iv)
                         wipeBytes(ciphertext)
                     }
@@ -259,6 +266,52 @@ object BiometricVaultHelper {
         val iv = blob.copyOfRange(2, 2 + ivLen)
         val ciphertext = blob.copyOfRange(2 + ivLen, blob.size)
         return iv to ciphertext
+    }
+
+    /**
+     * 以确定性所有权将敏感明文字节交接给异步协程消费：
+     * 1) 同步复制私有缓冲并立即擦除调用方传入的 [secretBytes]；
+     * 2) 通过 try/finally + Job.invokeOnCompletion 双重兜底，确保无论正常完成、抛出异常，
+     *    还是 [scope] 在协程启动前/已处于取消态，均确定性执行 fill(0) 擦除。
+     */
+    fun launchWithWipedSecret(
+        scope: CoroutineScope,
+        secretBytes: ByteArray,
+        block: suspend (ByteArray) -> Unit
+    ): Job {
+        val ownedCopy = secretBytes.copyOf()
+        wipeBytes(secretBytes)
+        return launchWipingOwnedBuffer(scope, ownedCopy, block)
+    }
+
+    internal fun launchWipingOwnedBuffer(
+        scope: CoroutineScope,
+        ownedCopy: ByteArray,
+        block: suspend (ByteArray) -> Unit
+    ): Job {
+        val wiped = AtomicBoolean(false)
+        fun wipeOnce() {
+            if (wiped.compareAndSet(false, true)) {
+                wipeBytes(ownedCopy)
+            }
+        }
+        val job = try {
+            scope.launch {
+                try {
+                    block(ownedCopy)
+                } finally {
+                    wipeOnce()
+                }
+            }
+        } catch (err: Throwable) {
+            wipeOnce()
+            throw err
+        }
+        job.invokeOnCompletion { wipeOnce() }
+        if (job.isCancelled || job.isCompleted) {
+            wipeOnce()
+        }
+        return job
     }
 
     fun wipeBytes(buf: ByteArray) {

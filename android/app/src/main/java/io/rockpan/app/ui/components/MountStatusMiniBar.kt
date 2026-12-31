@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,6 +26,8 @@ import androidx.compose.material.icons.outlined.SkipNext
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material.icons.outlined.WifiTethering
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,7 +37,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -50,14 +55,62 @@ import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.ui.theme.semanticColors
 import io.rockpan.app.utils.formatMiddleEllipsis
 
-private enum class AccessoryBarMode {
+internal enum class AccessoryBarMode {
     MOUNT,
     AUDIO
+}
+
+internal data class AccessoryBarSelectionState(
+    val preferredMode: AccessoryBarMode = AccessoryBarMode.AUDIO,
+    val temporaryAudioDuringAlert: Boolean = false,
+    val lastAlertCount: Int = 0
+) {
+    fun onAlertStateChanged(isAlert: Boolean, alertCount: Int): AccessoryBarSelectionState {
+        val effectiveCount = if (isAlert) alertCount.coerceAtLeast(1) else 0
+        return when {
+            effectiveCount == 0 -> copy(
+                temporaryAudioDuringAlert = false,
+                lastAlertCount = 0
+            )
+            effectiveCount > lastAlertCount -> copy(
+                preferredMode = AccessoryBarMode.MOUNT,
+                temporaryAudioDuringAlert = false,
+                lastAlertCount = effectiveCount
+            )
+            else -> copy(lastAlertCount = effectiveCount)
+        }
+    }
+
+    fun switchToAudio(isAlert: Boolean): AccessoryBarSelectionState = copy(
+        preferredMode = AccessoryBarMode.AUDIO,
+        temporaryAudioDuringAlert = isAlert
+    )
+
+    fun switchToMount(): AccessoryBarSelectionState = copy(
+        preferredMode = AccessoryBarMode.MOUNT,
+        temporaryAudioDuringAlert = false
+    )
+
+    fun resolveActiveMode(hasMount: Boolean, hasAudio: Boolean, mountIsAlert: Boolean): AccessoryBarMode {
+        return when {
+            hasMount && hasAudio -> {
+                if (mountIsAlert && !temporaryAudioDuringAlert) {
+                    AccessoryBarMode.MOUNT
+                } else {
+                    preferredMode
+                }
+            }
+            hasAudio -> AccessoryBarMode.AUDIO
+            else -> AccessoryBarMode.MOUNT
+        }
+    }
 }
 
 /**
  * 统一悬浮底部配件胶囊：将挂载状态与后台音频条合二为一，
  * 同一时刻仅呈现单个轻盈胶囊，彻底杜绝双浮条 + 导航栏三层叠压。
+ * 当挂载告警与音频同时存在时，允许用户点击音符按钮临时切至音频条，同时保留醒目告警角标可一键切回；
+ * 告警数量新增时自动恢复告警展示。
  */
 @Composable
 fun UnifiedBottomAccessoryBar(
@@ -76,15 +129,23 @@ fun UnifiedBottomAccessoryBar(
     val hasAudio = showAudio && audioState.hasActiveTrack && audioState.currentTrack != null
     if (!hasMount && !hasAudio) return
 
-    var preferredMode by remember { mutableStateOf(AccessoryBarMode.AUDIO) }
-
-    val activeMode = when {
-        hasMount && hasAudio -> {
-            if (mountModel!!.isAlert) AccessoryBarMode.MOUNT else preferredMode
-        }
-        hasAudio -> AccessoryBarMode.AUDIO
-        else -> AccessoryBarMode.MOUNT
+    val mountIsAlert = mountModel?.isAlert == true
+    val mountAlertCount = if (mountIsAlert) mountModel!!.alertCount.coerceAtLeast(1) else 0
+    var selectionState by remember {
+        mutableStateOf(
+            AccessoryBarSelectionState().onAlertStateChanged(mountIsAlert, mountAlertCount)
+        )
     }
+
+    LaunchedEffect(mountIsAlert, mountAlertCount) {
+        selectionState = selectionState.onAlertStateChanged(mountIsAlert, mountAlertCount)
+    }
+
+    val activeMode = selectionState.resolveActiveMode(
+        hasMount = hasMount,
+        hasAudio = hasAudio,
+        mountIsAlert = mountIsAlert
+    )
 
     AnimatedContent(
         targetState = activeMode,
@@ -100,7 +161,7 @@ fun UnifiedBottomAccessoryBar(
                     onOpenLocalMount = onOpenLocalMount,
                     onDismiss = onDismissMount,
                     switchToAudioAction = if (hasAudio) {
-                        { preferredMode = AccessoryBarMode.AUDIO }
+                        { selectionState = selectionState.switchToAudio(isAlert = model.isAlert) }
                     } else {
                         null
                     }
@@ -115,11 +176,12 @@ fun UnifiedBottomAccessoryBar(
                     onSkipNext = onSkipAudioNext,
                     onClose = onCloseAudio,
                     switchToMountAction = if (hasMount) {
-                        { preferredMode = AccessoryBarMode.MOUNT }
+                        { selectionState = selectionState.switchToMount() }
                     } else {
                         null
                     },
-                    mountHasAlert = mountModel?.isAlert == true
+                    mountHasAlert = mountIsAlert,
+                    mountAlertCount = mountAlertCount
                 )
             }
         }
@@ -231,7 +293,10 @@ fun MountStatusMiniBar(
                     )
                 }
             }
-            TextButton(onClick = onOpenLocalMount) {
+            TextButton(
+                onClick = onOpenLocalMount,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
                 Text(
                     text = model.actionLabel,
                     color = if (model.isAlert) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.primary
@@ -259,7 +324,8 @@ private fun CompactAudioAccessoryCapsule(
     onSkipNext: () -> Unit,
     onClose: () -> Unit,
     switchToMountAction: (() -> Unit)?,
-    mountHasAlert: Boolean
+    mountHasAlert: Boolean,
+    mountAlertCount: Int = 0
 ) {
     val track = state.currentTrack ?: return
     val semantic = MaterialTheme.semanticColors
@@ -324,12 +390,34 @@ private fun CompactAudioAccessoryCapsule(
                 }
                 if (switchToMountAction != null) {
                     IconButton(onClick = switchToMountAction) {
-                        Icon(
-                            imageVector = if (mountHasAlert) Icons.Outlined.WarningAmber else Icons.Outlined.Storage,
-                            contentDescription = "切换到本地挂载状态",
-                            tint = if (mountHasAlert) MaterialTheme.colorScheme.error else semantic.success,
-                            modifier = Modifier.size(19.dp)
-                        )
+                        if (mountHasAlert) {
+                            BadgedBox(
+                                badge = {
+                                    Badge(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = MaterialTheme.colorScheme.onError
+                                    ) {
+                                        Text(
+                                            text = if (mountAlertCount > 99) "99+" else mountAlertCount.coerceAtLeast(1).toString()
+                                        )
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.WarningAmber,
+                                    contentDescription = "切回挂载告警",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.Storage,
+                                contentDescription = "切换到本地挂载状态",
+                                tint = semantic.success,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
                     }
                 }
                 if (state.isBuffering) {

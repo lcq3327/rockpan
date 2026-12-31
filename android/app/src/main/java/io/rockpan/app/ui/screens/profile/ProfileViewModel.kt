@@ -39,6 +39,7 @@ import kotlinx.coroutines.launch
 
 data class ProfileUiState(
     val subPage: ProfileSubPage = ProfileSubPage.NONE,
+    val subPageBackStack: List<ProfileSubPage> = emptyList(),
     val openedFromToolbox: Boolean = false,
     val feedbackMessage: String? = null,
     // 离线缓存
@@ -181,13 +182,45 @@ class ProfileViewModel(
     }
 
     fun openSubPage(page: ProfileSubPage, fromToolbox: Boolean = false) {
+        val nextNav = ProfileSubPageNavState(
+            current = _state.value.subPage,
+            backStack = _state.value.subPageBackStack,
+            openedFromToolbox = _state.value.openedFromToolbox
+        ).open(page = page, fromToolbox = fromToolbox)
+        applySubPageNavigation(nextNav)
+    }
+
+    /**
+     * 从当前子页跨跳到另一个子页（例如 回收站 / 去重清理 -> 删除保护设置），
+     * 将当前子页压入返回栈并保留工具箱来源，确保返回层级逐级回退。
+     */
+    fun pushSubPage(page: ProfileSubPage) {
+        val nextNav = ProfileSubPageNavState(
+            current = _state.value.subPage,
+            backStack = _state.value.subPageBackStack,
+            openedFromToolbox = _state.value.openedFromToolbox
+        ).push(page)
+        applySubPageNavigation(nextNav)
+    }
+
+    fun navigateBackSubPage() {
+        val nextNav = ProfileSubPageNavState(
+            current = _state.value.subPage,
+            backStack = _state.value.subPageBackStack,
+            openedFromToolbox = _state.value.openedFromToolbox
+        ).pop()
+        applySubPageNavigation(nextNav)
+    }
+
+    private fun applySubPageNavigation(nav: ProfileSubPageNavState) {
         _state.update {
             it.copy(
-                subPage = page,
-                openedFromToolbox = fromToolbox && page.isToolboxChild
+                subPage = nav.current,
+                subPageBackStack = nav.backStack,
+                openedFromToolbox = nav.openedFromToolbox
             )
         }
-        when (page) {
+        when (nav.current) {
             ProfileSubPage.OFFLINE_CACHE -> refreshOfflineCache()
             ProfileSubPage.SHARE_PARSER -> refreshShareSettings()
             ProfileSubPage.ROM_KEEPALIVE -> loadRomGuides()
@@ -209,19 +242,12 @@ class ProfileViewModel(
         }
     }
 
-    fun navigateBackSubPage() {
-        val st = _state.value
-        if (st.openedFromToolbox && st.subPage.isToolboxChild) {
-            openSubPage(ProfileSubPage.ADVANCED_TOOLBOX, fromToolbox = false)
-        } else {
-            openSubPage(ProfileSubPage.NONE, fromToolbox = false)
-        }
-    }
-
     fun openFolderDiffWithCloud(driveId: String, relDir: String) {
         _state.update {
             it.copy(
                 subPage = ProfileSubPage.FOLDER_DIFF,
+                subPageBackStack = emptyList(),
+                openedFromToolbox = false,
                 initialDiffCloudTarget = driveId to relDir.ifBlank { "/" }
             )
         }
@@ -239,6 +265,7 @@ class ProfileViewModel(
         _state.update {
             it.copy(
                 subPage = ProfileSubPage.NONE,
+                subPageBackStack = emptyList(),
                 openedFromToolbox = false,
                 showMasterPasswordSheet = false,
                 showDirectLinkRiskDialog = false,

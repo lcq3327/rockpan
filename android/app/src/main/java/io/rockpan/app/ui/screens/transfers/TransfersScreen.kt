@@ -346,7 +346,10 @@ private fun TransferQueueContent(
                                     color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
                                 )
                             }
-                            TextButton(onClick = { viewModel.setWifiOnly(false) }) {
+                            TextButton(
+                                onClick = { viewModel.setWifiOnly(false) },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
                                 Text("允许流量")
                             }
                         }
@@ -822,7 +825,10 @@ private fun TaskRateLimitDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) { Text("取消") }
         }
     )
 }
@@ -861,7 +867,10 @@ private fun DeleteTransferTaskDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) { Text("取消") }
         }
     )
 }

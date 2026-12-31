@@ -43,12 +43,68 @@ enum class ProfileSubPage {
 }
 
 /**
- * 将版本号格式化为简洁消费级副标题（例如 "v2.29.0" -> "RockPan 2.29.0"）。
+ * 「我的」子页纯状态导航栈：支持工具箱进入、跨子页跳转（如去重/回收站 -> 删除保护设置）与逐级返回。
+ */
+data class ProfileSubPageNavState(
+    val current: ProfileSubPage = ProfileSubPage.NONE,
+    val backStack: List<ProfileSubPage> = emptyList(),
+    val openedFromToolbox: Boolean = false
+) {
+    fun open(page: ProfileSubPage, fromToolbox: Boolean = false): ProfileSubPageNavState {
+        if (page == ProfileSubPage.NONE) {
+            return ProfileSubPageNavState()
+        }
+        val viaToolbox = fromToolbox && page.isToolboxChild
+        return ProfileSubPageNavState(
+            current = page,
+            backStack = if (viaToolbox) listOf(ProfileSubPage.ADVANCED_TOOLBOX) else emptyList(),
+            openedFromToolbox = viaToolbox
+        )
+    }
+
+    fun push(page: ProfileSubPage): ProfileSubPageNavState {
+        if (page == ProfileSubPage.NONE) return ProfileSubPageNavState()
+        if (page == current) return this
+        val nextStack = if (current != ProfileSubPage.NONE) backStack + current else backStack
+        val fromToolbox = openedFromToolbox ||
+            current == ProfileSubPage.ADVANCED_TOOLBOX ||
+            nextStack.contains(ProfileSubPage.ADVANCED_TOOLBOX)
+        return ProfileSubPageNavState(
+            current = page,
+            backStack = nextStack,
+            openedFromToolbox = fromToolbox
+        )
+    }
+
+    fun pop(): ProfileSubPageNavState {
+        if (backStack.isNotEmpty()) {
+            val prev = backStack.last()
+            val remaining = backStack.dropLast(1)
+            val prevFromToolbox = prev.isToolboxChild && remaining.contains(ProfileSubPage.ADVANCED_TOOLBOX)
+            return ProfileSubPageNavState(
+                current = prev,
+                backStack = remaining,
+                openedFromToolbox = prevFromToolbox
+            )
+        }
+        if (openedFromToolbox && current.isToolboxChild) {
+            return ProfileSubPageNavState(
+                current = ProfileSubPage.ADVANCED_TOOLBOX,
+                backStack = emptyList(),
+                openedFromToolbox = false
+            )
+        }
+        return ProfileSubPageNavState()
+    }
+}
+
+/**
+ * 将版本号格式化为简洁消费级副标题（例如 "v2.30.0" -> "RockPan 2.30.0"）。
  */
 fun formatConsumerAppVersion(rawVersion: String): String {
     val clean = rawVersion.trim().removePrefix("v").removePrefix("V")
     return if (clean.isBlank() || clean.equals("dev", ignoreCase = true)) {
-        "RockPan 2.29.0"
+        "RockPan 2.30.0"
     } else {
         "RockPan $clean"
     }

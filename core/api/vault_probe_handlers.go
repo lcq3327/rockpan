@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
@@ -61,6 +64,89 @@ type ProbesSummaryDTO struct {
 	Alerts            []driver.ProbeAccountSnapshot `json:"alerts"`
 	Warnings          []driver.ProbeAccountSnapshot `json:"warnings"`
 	StreamHeal        StreamHealStatsDTO            `json:"stream_heal"`
+}
+
+const (
+	vaultMasterPwdMaxFailures  = 5
+	vaultMasterPwdLockDuration = 60 * time.Second
+)
+
+// masterPasswordRateLimiter 为主密码解锁/校验/修改/关闭提供线程安全共享失败限流。
+type masterPasswordRateLimiter struct {
+	mu          sync.Mutex
+	failures    int
+	lockedUntil time.Time
+	nowFn       func() time.Time
+}
+
+func newMasterPasswordRateLimiter() *masterPasswordRateLimiter {
+	return &masterPasswordRateLimiter{nowFn: time.Now}
+}
+
+func (l *masterPasswordRateLimiter) now() time.Time {
+	if l.nowFn != nil {
+		return l.nowFn()
+	}
+	return time.Now()
+}
+
+func (l *masterPasswordRateLimiter) checkLocked() (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lockedUntil.IsZero() {
+		return false, 0
+	}
+	now := l.now()
+	if now.Before(l.lockedUntil) {
+		return true, l.lockedUntil.Sub(now)
+	}
+	l.failures = 0
+	l.lockedUntil = time.Time{}
+	return false, 0
+}
+
+func (l *masterPasswordRateLimiter) recordFailure() (locked bool, failures int, retryAfter time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if !l.lockedUntil.IsZero() && !now.Before(l.lockedUntil) {
+		l.failures = 0
+		l.lockedUntil = time.Time{}
+	}
+	l.failures++
+	if l.failures >= vaultMasterPwdMaxFailures {
+		l.lockedUntil = now.Add(vaultMasterPwdLockDuration)
+		return true, l.failures, vaultMasterPwdLockDuration
+	}
+	return false, l.failures, 0
+}
+
+func (l *masterPasswordRateLimiter) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.failures = 0
+	l.lockedUntil = time.Time{}
+}
+
+func (s *Server) masterPasswordLimiterLocked() *masterPasswordRateLimiter {
+	if s.vaultPwdLimiter == nil {
+		s.vaultPwdLimiter = newMasterPasswordRateLimiter()
+	}
+	return s.vaultPwdLimiter
+}
+
+func writeVaultMasterPwdRateLimited(w http.ResponseWriter, retryAfter time.Duration, msg string) int {
+	retrySec := int(math.Ceil(retryAfter.Seconds()))
+	if retrySec < 1 {
+		retrySec = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+	writeJSON(w, http.StatusTooManyRequests, map[string]any{
+		"error":           msg,
+		"code":            "rate_limited",
+		"retry_after_sec": retrySec,
+	})
+	return retrySec
 }
 
 func (s *Server) isVaultLocked() bool {
@@ -168,17 +254,31 @@ func (s *Server) handleVaultUnlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	limiter := s.masterPasswordLimiterLocked()
+	if locked, retryAfter := limiter.checkLocked(); locked {
+		retrySec := writeVaultMasterPwdRateLimited(w, retryAfter, fmt.Sprintf("主密码连续错误过多，请 %d 秒后再试", max(1, int(math.Ceil(retryAfter.Seconds())))))
+		s.RecordAuditEvent("", "vault", "vault_unlock", "/", 0, errs.ErrRateLimited, fmt.Sprintf("rate_limited retry_after=%ds", retrySec))
+		return
+	}
+
 	if err := s.cfg.Vault.Unlock(vault.Envelope{
 		HasMasterPwd: vm.HasMasterPwd,
 		WrappedDEK:   vm.WrappedDEK,
 		Nonce:        vm.Nonce,
 		Salt:         vm.Salt,
 	}, string(pwdBytes)); err != nil {
-		s.RecordAuditEvent("", "vault", "vault_unlock", "/", 0, errs.ErrPermission, "wrong_master_password")
+		nowLocked, failCount, retryAfter := limiter.recordFailure()
+		if nowLocked {
+			retrySec := writeVaultMasterPwdRateLimited(w, retryAfter, fmt.Sprintf("主密码连续错误 %d 次，已临时锁定 %d 秒", failCount, max(1, int(math.Ceil(retryAfter.Seconds())))))
+			s.RecordAuditEvent("", "vault", "vault_unlock", "/", 0, errs.ErrRateLimited, fmt.Sprintf("rate_limited failures=%d retry_after=%ds", failCount, retrySec))
+			return
+		}
+		s.RecordAuditEvent("", "vault", "vault_unlock", "/", 0, errs.ErrPermission, fmt.Sprintf("wrong_master_password failures=%d", failCount))
 		writeJSONError(w, http.StatusForbidden, "主密码错误，请重新输入")
 		return
 	}
 
+	limiter.reset()
 	s.RecordAuditEvent("", "vault", "vault_unlock", "/", 0, nil, "unlocked")
 	s.applyMCPStateFromStore(ctx)
 	if s.cfg.OnVaultUnlocked != nil {
@@ -245,6 +345,7 @@ func (s *Server) handleVaultMasterPassword(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	limiter := s.masterPasswordLimiterLocked()
 	var oldArg, newArg string
 	switch action {
 	case "enable":
@@ -271,6 +372,11 @@ func (s *Server) handleVaultMasterPassword(w http.ResponseWriter, r *http.Reques
 			writeJSONError(w, http.StatusBadRequest, "新主密码长度至少为 8 位")
 			return
 		}
+		if locked, retryAfter := limiter.checkLocked(); locked {
+			retrySec := writeVaultMasterPwdRateLimited(w, retryAfter, fmt.Sprintf("主密码验证失败次数过多，请 %d 秒后再试", max(1, int(math.Ceil(retryAfter.Seconds())))))
+			s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, errs.ErrRateLimited, fmt.Sprintf("action=change rate_limited retry_after=%ds", retrySec))
+			return
+		}
 		oldArg = string(curPwd)
 		newArg = string(newPwd)
 	case "verify":
@@ -282,16 +388,28 @@ func (s *Server) handleVaultMasterPassword(w http.ResponseWriter, r *http.Reques
 			writeJSONError(w, http.StatusBadRequest, "请输入当前主密码以验证身份")
 			return
 		}
+		if locked, retryAfter := limiter.checkLocked(); locked {
+			retrySec := writeVaultMasterPwdRateLimited(w, retryAfter, fmt.Sprintf("主密码验证失败次数过多，请 %d 秒后再试", max(1, int(math.Ceil(retryAfter.Seconds())))))
+			s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, errs.ErrRateLimited, fmt.Sprintf("action=verify rate_limited retry_after=%ds", retrySec))
+			return
+		}
 		if err := s.cfg.Vault.VerifyMasterPassword(vault.Envelope{
 			HasMasterPwd: vm.HasMasterPwd,
 			WrappedDEK:   vm.WrappedDEK,
 			Nonce:        vm.Nonce,
 			Salt:         vm.Salt,
 		}, string(curPwd)); err != nil {
-			s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, errs.ErrPermission, "verify_wrong_password")
+			nowLocked, failCount, retryAfter := limiter.recordFailure()
+			if nowLocked {
+				retrySec := writeVaultMasterPwdRateLimited(w, retryAfter, fmt.Sprintf("主密码连续错误 %d 次，已临时锁定 %d 秒", failCount, max(1, int(math.Ceil(retryAfter.Seconds())))))
+				s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, errs.ErrRateLimited, fmt.Sprintf("action=verify rate_limited failures=%d retry_after=%ds", failCount, retrySec))
+				return
+			}
+			s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, errs.ErrPermission, fmt.Sprintf("verify_wrong_password failures=%d", failCount))
 			writeJSONError(w, http.StatusForbidden, "当前主密码验证失败")
 			return
 		}
+		limiter.reset()
 		s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, nil, "action=verify")
 		writeJSON(w, http.StatusOK, s.buildVaultStatus(ctx))
 		return
@@ -302,6 +420,11 @@ func (s *Server) handleVaultMasterPassword(w http.ResponseWriter, r *http.Reques
 		}
 		if len(curPwd) == 0 {
 			writeJSONError(w, http.StatusBadRequest, "关闭主密码保护前必须输入当前主密码")
+			return
+		}
+		if locked, retryAfter := limiter.checkLocked(); locked {
+			retrySec := writeVaultMasterPwdRateLimited(w, retryAfter, fmt.Sprintf("主密码验证失败次数过多，请 %d 秒后再试", max(1, int(math.Ceil(retryAfter.Seconds())))))
+			s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, errs.ErrRateLimited, fmt.Sprintf("action=disable rate_limited retry_after=%ds", retrySec))
 			return
 		}
 		oldArg = string(curPwd)
@@ -320,7 +443,13 @@ func (s *Server) handleVaultMasterPassword(w http.ResponseWriter, r *http.Reques
 	}, oldArg, newArg)
 	if err != nil {
 		if errors.Is(err, vault.ErrWrongMasterPassword) {
-			s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, errs.ErrPermission, "wrong_current_password")
+			nowLocked, failCount, retryAfter := limiter.recordFailure()
+			if nowLocked {
+				retrySec := writeVaultMasterPwdRateLimited(w, retryAfter, fmt.Sprintf("主密码连续错误 %d 次，已临时锁定 %d 秒", failCount, max(1, int(math.Ceil(retryAfter.Seconds())))))
+				s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, errs.ErrRateLimited, fmt.Sprintf("action=%s rate_limited failures=%d retry_after=%ds", action, failCount, retrySec))
+				return
+			}
+			s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, errs.ErrPermission, fmt.Sprintf("wrong_current_password action=%s failures=%d", action, failCount))
 			writeJSONError(w, http.StatusForbidden, "当前主密码验证失败")
 			return
 		}
@@ -338,6 +467,7 @@ func (s *Server) handleVaultMasterPassword(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	limiter.reset()
 	s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, nil, "action="+action)
 	writeJSON(w, http.StatusOK, s.buildVaultStatus(ctx))
 }
