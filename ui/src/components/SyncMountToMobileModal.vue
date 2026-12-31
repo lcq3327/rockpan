@@ -130,6 +130,30 @@ const importFileRef = ref<HTMLInputElement | null>(null)
 let tickTimer: number | null = null
 let cycleTimer: number | null = null
 let pollTimer: number | null = null
+let sendGen = 0
+let sendAbortController: AbortController | null = null
+let pollAbortController: AbortController | null = null
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError'
+}
+
+function invalidateSendRequests(): number {
+  sendGen += 1
+  if (sendAbortController) {
+    sendAbortController.abort()
+    sendAbortController = null
+  }
+  if (pollAbortController) {
+    pollAbortController.abort()
+    pollAbortController = null
+  }
+  return sendGen
+}
+
+function isSendGenerationActive(gen: number): boolean {
+  return gen === sendGen && props.open && activeTab.value === 'send_mobile'
+}
 
 const syncableDrives = computed(() =>
   props.drives.filter((d) => !d.is_temp_share && !d.is_union_pool)
@@ -256,12 +280,20 @@ function stopTimers() {
     window.clearInterval(pollTimer)
     pollTimer = null
   }
+  if (pollAbortController) {
+    pollAbortController.abort()
+    pollAbortController = null
+  }
 }
 
-function startSessionTimers() {
+function startSessionTimers(gen: number) {
   stopTimers()
   nowUnix.value = Math.floor(Date.now() / 1000)
   tickTimer = window.setInterval(() => {
+    if (!isSendGenerationActive(gen)) {
+      stopTimers()
+      return
+    }
     nowUnix.value = Math.floor(Date.now() / 1000)
     if (session.value && nowUnix.value >= session.value.expires_at) {
       if (lanSnapshot.value && lanSnapshot.value.status === 'pending') {
@@ -276,8 +308,23 @@ function startSessionTimers() {
   if (session.value?.mode === 'lan') {
     const sid = session.value.session_id
     pollTimer = window.setInterval(async () => {
+      if (!isSendGenerationActive(gen) || session.value?.session_id !== sid) {
+        if (pollTimer !== null) {
+          window.clearInterval(pollTimer)
+          pollTimer = null
+        }
+        return
+      }
+      if (pollAbortController) {
+        pollAbortController.abort()
+      }
+      const pCtrl = new AbortController()
+      pollAbortController = pCtrl
       try {
-        const snap = await api.getSyncMountSession(sid)
+        const snap = await api.getSyncMountSession(sid, pCtrl.signal)
+        if (!isSendGenerationActive(gen) || session.value?.session_id !== sid) {
+          return
+        }
         lanSnapshot.value = snap
         if (snap.status === 'consumed' || snap.status === 'expired' || snap.status === 'revoked') {
           if (pollTimer !== null) {
@@ -289,7 +336,11 @@ function startSessionTimers() {
           }
         }
       } catch {
-        // 会话结束或已被清理时停止轮询
+        // 会话结束、被取消或已被清理时静默忽略
+      } finally {
+        if (pollAbortController === pCtrl) {
+          pollAbortController = null
+        }
       }
     }, 1500)
   }
@@ -369,6 +420,9 @@ function toggleImportDrive(id: string) {
 async function revokeCurrentSession(silent = true) {
   const sid = session.value?.session_id
   stopTimers()
+  session.value = null
+  lanSnapshot.value = null
+  activeFrameIdx.value = 0
   if (sid) {
     try {
       await api.revokeSyncMountSession(sid)
@@ -379,14 +433,13 @@ async function revokeCurrentSession(silent = true) {
       // 忽略已过期或已销毁会话
     }
   }
-  session.value = null
-  lanSnapshot.value = null
-  activeFrameIdx.value = 0
 }
 
 function switchTab(next: SyncModalTab) {
   if (activeTab.value === next) return
-  if (activeTab.value === 'send_mobile' && session.value) {
+  if (activeTab.value === 'send_mobile') {
+    invalidateSendRequests()
+    busy.value = false
     void revokeCurrentSession(true)
   }
   activeTab.value = next
@@ -397,43 +450,76 @@ async function handleGenerate(overrideMode?: 'lan' | 'offline') {
     emit('notify', 'warn', '请至少选择一个需要同步的网盘')
     return
   }
+  const gen = invalidateSendRequests()
+  const ctrl = new AbortController()
+  sendAbortController = ctrl
   const targetMode = overrideMode || mode.value
   mode.value = targetMode
   busy.value = true
   try {
     if (session.value) {
       await revokeCurrentSession(true)
+      if (!isSendGenerationActive(gen)) {
+        return
+      }
     }
-    const res = await api.createSyncMountSession({
-      drive_ids: selectedIds.value,
-      mode: targetMode,
-      ttl_seconds: ttlSeconds.value,
-      include_crypt: selectedHasCrypt.value,
-      bind_ips: targetMode === 'lan' && selectedBindIPs.value.length > 0 ? selectedBindIPs.value : undefined,
-      extras: { ...extrasSelection.value }
-    })
+    const res = await api.createSyncMountSession(
+      {
+        drive_ids: selectedIds.value,
+        mode: targetMode,
+        ttl_seconds: ttlSeconds.value,
+        include_crypt: selectedHasCrypt.value,
+        bind_ips:
+          targetMode === 'lan' && selectedBindIPs.value.length > 0
+            ? selectedBindIPs.value
+            : undefined,
+        extras: { ...extrasSelection.value }
+      },
+      ctrl.signal
+    )
+    if (!isSendGenerationActive(gen)) {
+      // 请求已落服务端但弹窗关闭/切标签/代际作废，立即补做吊销关闭残留临时端口。
+      if (res?.session_id) {
+        void api.revokeSyncMountSession(res.session_id).catch(() => {})
+      }
+      return
+    }
     session.value = res
     mode.value = res.mode
     lanSnapshot.value = null
     activeFrameIdx.value = 0
     autoCycle.value = true
-    startSessionTimers()
+    startSessionTimers(gen)
   } catch (err) {
+    if (isAbortError(err) || !isSendGenerationActive(gen)) {
+      return
+    }
     emit('notify', 'error', err instanceof Error ? err.message : '生成同步二维码失败')
   } finally {
-    busy.value = false
+    if (sendAbortController === ctrl) {
+      sendAbortController = null
+    }
+    if (gen === sendGen) {
+      busy.value = false
+    }
   }
 }
 
 async function bootstrapOnOpen() {
+  const gen = invalidateSendRequests()
   initSelection()
   resetTvPush()
   resetImport()
   showConfigDrawer.value = false
   mode.value = 'lan'
 
+  const ctrl = new AbortController()
+  sendAbortController = ctrl
   try {
-    const info = await api.getSyncMountLANIPs()
+    const info = await api.getSyncMountLANIPs(ctrl.signal)
+    if (!isSendGenerationActive(gen)) {
+      return
+    }
     lanInterfaces.value = info.interfaces || []
     selectedBindIPs.value = [...(info.recommended_ips || [])]
     if (info.firewall_hint) {
@@ -446,14 +532,21 @@ async function bootstrapOnOpen() {
     if (selectedBindIPs.value.length === 0) {
       mode.value = 'offline'
     }
-  } catch {
+  } catch (err) {
+    if (isAbortError(err) || !isSendGenerationActive(gen)) {
+      return
+    }
     lanInterfaces.value = []
     selectedBindIPs.value = []
     applySmartExtrasDefaults()
+  } finally {
+    if (sendAbortController === ctrl) {
+      sendAbortController = null
+    }
   }
 
   // 打开弹窗后立即自动生成局域网单码（或无私网时自动回退离线码），零多余点击。
-  if (props.open && activeTab.value === 'send_mobile' && selectedIds.value.length > 0) {
+  if (isSendGenerationActive(gen) && selectedIds.value.length > 0) {
     await handleGenerate(mode.value)
   }
 }
@@ -656,6 +749,8 @@ async function handleCopyText(text: string, okMsg: string) {
 }
 
 async function handleClose() {
+  invalidateSendRequests()
+  busy.value = false
   await revokeCurrentSession(true)
   emit('close')
 }
@@ -679,6 +774,8 @@ watch(
       activeTab.value = 'send_mobile'
       void bootstrapOnOpen()
     } else {
+      invalidateSendRequests()
+      busy.value = false
       void revokeCurrentSession(true)
     }
   },
@@ -686,6 +783,8 @@ watch(
 )
 
 onUnmounted(() => {
+  invalidateSendRequests()
+  busy.value = false
   void revokeCurrentSession(true)
 })
 </script>

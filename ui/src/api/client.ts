@@ -1,6 +1,6 @@
 // 统一封装对本机受保护核心桥接层（同源 /api/*）的请求，严禁直连任何外部网盘域名。
 
-export const APP_RELEASE_VERSION = 'v2.28.0'
+export const APP_RELEASE_VERSION = 'v2.29.0'
 
 export interface PreflightItem {
   key: string
@@ -2114,27 +2114,35 @@ export const api = {
     })
   },
 
-  async getSyncMountLANIPs(): Promise<SyncMountLANIPsResponseDTO> {
-    return requestJSON<SyncMountLANIPsResponseDTO>('/api/sync-mount/lan-ips')
+  async getSyncMountLANIPs(signal?: AbortSignal): Promise<SyncMountLANIPsResponseDTO> {
+    return requestJSON<SyncMountLANIPsResponseDTO>('/api/sync-mount/lan-ips', { signal })
   },
 
-  async createSyncMountSession(payload: {
-    drive_ids: string[]
-    mode?: 'offline' | 'lan'
-    ttl_seconds?: number
-    include_crypt?: boolean
-    bind_ips?: string[]
-    extras?: SyncMountExtrasSelectionDTO
-  }): Promise<SyncMountSessionCreateDTO> {
+  async createSyncMountSession(
+    payload: {
+      drive_ids: string[]
+      mode?: 'offline' | 'lan'
+      ttl_seconds?: number
+      include_crypt?: boolean
+      bind_ips?: string[]
+      extras?: SyncMountExtrasSelectionDTO
+    },
+    signal?: AbortSignal
+  ): Promise<SyncMountSessionCreateDTO> {
     return requestJSON<SyncMountSessionCreateDTO>('/api/sync-mount/sessions', {
       method: 'POST',
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal
     })
   },
 
-  async getSyncMountSession(id: string): Promise<SyncMountSessionSnapshotDTO> {
+  async getSyncMountSession(
+    id: string,
+    signal?: AbortSignal
+  ): Promise<SyncMountSessionSnapshotDTO> {
     return requestJSON<SyncMountSessionSnapshotDTO>(
-      `/api/sync-mount/sessions/${encodeURIComponent(id)}`
+      `/api/sync-mount/sessions/${encodeURIComponent(id)}`,
+      { signal }
     )
   },
 

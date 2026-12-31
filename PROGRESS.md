@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：Android 本地挂载中心打磨与局域网 WebDAV 共享集成 / `v2.28.0`
-- 已完成卡片与里程碑：74 张基础与专项卡片 + `v2.6.1`～`v2.28.0` 全端持续迭代（含安卓纯原生 `A0-00`～`A3-08`、桌面端 `D-01`～`D-06` 与 `v2.26.0` 多盘快切/托盘自愈、播放器 `P-01`～`P-02`、电视端 `TV-01`～`TV-05` 与 `v2.25.0`、MCP `v2.20.0`、扫码同步 `v2.21.0`～`v2.22.0`、凭据健康与直链自愈 `v2.24.0`、安卓三通道本地挂载中心 `v2.27.0`～`v2.28.0`，基线 `v2.28.0`）
+- 阶段：桌面↔手机扫码同步双轨升级、Review 闭环与发布 / `v2.29.0`
+- 已完成卡片与里程碑：74 张基础与专项卡片 + `v2.6.1`～`v2.29.0` 全端持续迭代（含安卓纯原生 `A0-00`～`A3-08`、桌面端 `D-01`～`D-06` 与 `v2.26.0` 多盘快切/托盘自愈、播放器 `P-01`～`P-02`、电视端 `TV-01`～`TV-05` 与 `v2.25.0`、MCP `v2.20.0`、扫码同步 `v2.21.0`～`v2.22.0` 与 `v2.29.0` 双轨/喷泉码/`zxing-cpp` 升级、凭据健康与直链自愈 `v2.24.0`、安卓三通道本地挂载中心 `v2.27.0`～`v2.28.0`，基线 `v2.29.0`）
 - 待开发卡片：无（已进入稳定演进态，按需规划下一阶段）
 - 进行中：无
 - 阻塞：无
@@ -110,5 +110,10 @@
 
 ## Phase-1 桌面↔手机扫码双轨升级、关键 Bug 根治、配置扩展与 zxing-cpp 引擎升级 ✅ 2026-12-31
 - 已完成：`core/api/android_pair_handlers.go` 新增结构化网卡排序（`rankPrivateLANInterfaces`/`discoverPrivateLANInterfaces`/`discoverPreferredPrivateLANIPs`）过滤 link-local 并降权虚拟网卡；`core/api/sync_mount_handlers.go` & `server.go` 暴露 `GET /api/sync-mount/lan-ips`、切换缺省为 `lan`（无可用私网自动回退 `offline`）、修复 `handlePreviewLANSyncMount` 按 `sid` 复用暂存与稳定 `clientNonce`（配合 `session.go` `ClaimGraceWindow=300s` 续期）、`applySyncMountBundle` 改为有界并发挂载（并发 4 / 单盘 15s / 总超时 65s）并扩展 5 项可选 `Extras`（全局代理 `proxy:global` / 自建 OAuth `oauth_app:<driver>` / 合并池 / 收藏夹 / 媒体偏好，TV `allowCrypt=false` 拒绝敏感项且明文即用即 `WipeBytes`）；`core/syncmount/{fountain,protocol}.go` 实现紧凑 67B `RPSM2` 信封 + 原始 UTF-8 凭证直压 + 系统性优先 LT 喷泉码 `RPSF2`（块上限 128 编解码双端强校验、300B 源块、`qrcode.Medium` 15% 容错与 `-6` 整数像素 PNG、兼容 `RPSM1`）；前端升级 `DriveWorkspaceView.vue` 主按钮「扫码同步」与 `SyncMountToMobileModal.vue` 打开即出码、独立纯白 16px 静区无圆角裁切 `>=360px` 二维码、网卡/附加配置与分组大字 PIN；Android 侧 `:core` 为 `applySyncMount` 派生 75s 超时客户端，`:app` 接入 `io.github.zxing-cpp:android:2.3.0`（含 3 ABI 原生 `.so` 与 ProGuard 保留、`:tv` 零泄漏）、升级 `QrCameraScannerView.kt`（1080p `ResolutionSelector`、68% 中心零拷贝 Y 平面裁切、点按对焦、捏合/档位变焦、曝光调节、分片触觉进度与失败码暂停防死循环）、`SyncMountHelpers.kt`（与 Go 位级一致 `RPSF2` Peeling 求解器）、`SyncMountScreen.kt` 与 `AddDriveScreen.kt`/`RockPanApp.kt` 首屏扫码卡片入口
-- 未完成：待调度方只读 Code Review 通过后再统一升版发版 `v2.29.0`（当前保持 `v2.28.0` 未升版、未改 `CHANGELOG.md`、未推送）
+- 未完成：Review 发现的 3 项 P1 + 2 项 P2 已在下节闭环并发布 `v2.29.0`
 - 坑：① `io.github.zxing-cpp:android:3.2.2` 上游 AAR 声明 `minCompileSdk=37`、Kotlin `2.4.20` 与传递 `camera-core:1.6.2`（需 AGP `8.6.0+`），与项目 `compileSdk=34 / AGP 8.5.2 / Kotlin 2.0.20` 硬约束冲突，须使用兼容 `compileSdk=34` 且自带 `arm64-v8a`/`armeabi-v7a`/`x86_64` 全原生库的 `2.3.0` 并排除传递 `camera-core` 保持 CameraX `1.3.4` 一致；② RFC 9285 Base45 字符表包含空格字符 `' '`（值 36），解析 `RPSF2`/`RPSM1` 帧时严禁使用 `TrimSpace`/`trim()`，必须仅裁剪 `\r\n` 避免误删载荷末尾空格导致解码失败
+
+## v2.29.0 Phase 1 Code Review 5 项问题闭环与全端发版 ✅ 2026-12-31
+- 已完成：`core/api/{server,drive_entity_handlers,sync_mount_handlers}.go` 新增进程级挂载槽位预留锁（`reserveMountSlot`/`reserveSpecificMountSlot`/`canonicalMountSlot` 兼容 Windows 盘符与 Linux 挂载目录），`applySyncMountBundle` 并发挂载前串行预分配唯一 `Letter` 并以 `select(sem, ctx.Done())` 拦截超时后新任务，`buildSyncMountBundle` 改命名返回值配 `defer bundle.Wipe()` 兜底错误路径擦除，并补 `-race` 单测；桌面 `ui/src/components/SyncMountToMobileModal.vue` & `ui/src/api/client.ts` 为发码与轮询加入递增代际计数、`AbortController` 取消、过期会话服务端补吊销及 `session_id` 匹配校验；Android `SyncMountHelpers.kt`/`QrCameraScannerView.kt`/`SyncMountScreen.kt` 升级 `SyncMountScanPauseState` 按 SID/JTI 双重暂停锁定、收集器单次 `completedFrames` 回调防循环，并增加 `MAX_FOUNTAIN_BLOCK_BYTES=300`、首帧 `blockSize` 一致性校验与 `fountainMaxTrackedFrames(k)` 上限保护（补充单测）；全端升版 `v2.29.0`（`versionCode = 2290`）并更新 `CHANGELOG.md`
+- 未完成：无（已本地全量验证并推送 `main` 与 `v2.29.0` 标签）
+- 坑：① Go 命名返回值配合 `defer bundle.Wipe()` 在错误分支必须 `return bundle, err` 而非 `return syncmount.SyncMountBundle{}, err`，否则匿名零值会在 `defer` 前覆写 `bundle` 导致已解封切片逃逸未被擦除；② Linux `AvailableDriveLetters` 仅返回 2 个默认目录候选，多盘并发挂载需在预留锁内基于 POSIX 前缀派生唯一后缀目录防覆盖；③ 喷泉码/分片收集器完成后若仍对同会话后续帧返回 `completedFrames`，仅靠比对首帧文本无法阻止死循环，必须同时在收集器内标记单次完成回调并按 SID/JTI 锁定失败会话

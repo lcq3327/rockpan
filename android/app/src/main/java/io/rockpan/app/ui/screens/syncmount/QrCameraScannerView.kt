@@ -80,7 +80,7 @@ internal fun QrCameraScannerView(
     chunkProgressText: String?,
     solvedBlocks: Int = 0,
     totalBlocks: Int = 0,
-    pausedFailedQrText: String? = null,
+    scanPauseState: SyncMountScanPauseState = SyncMountScanPauseState.NONE,
     hapticPulseKey: Int = 0,
     onQrDetected: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -91,9 +91,9 @@ internal fun QrCameraScannerView(
     val executor = remember { Executors.newSingleThreadExecutor() }
 
     val latestOnQrDetected by rememberUpdatedState(onQrDetected)
-    val pausedFailedRef = remember { AtomicReference<String?>(null) }
-    LaunchedEffect(pausedFailedQrText) {
-        pausedFailedRef.set(pausedFailedQrText)
+    val pauseStateRef = remember { AtomicReference(SyncMountScanPauseState.NONE) }
+    LaunchedEffect(scanPauseState) {
+        pauseStateRef.set(scanPauseState)
     }
 
     // 每捕获到 1 帧新分片/喷泉液滴时触发轻微触觉反馈。
@@ -237,9 +237,9 @@ internal fun QrCameraScannerView(
 
                             val txt = results.firstOrNull()?.text?.trim('\r', '\n').orEmpty()
                             if (txt.isNotEmpty()) {
-                                val paused = pausedFailedRef.get()
-                                // 修复报错死循环：同一失败码暂停自动重发，直至用户点击「重试」或扫描其他不同二维码。
-                                if (paused != null && txt == paused) {
+                                // 修复报错死循环：按会话 ID（SID/JTI）与精确单码文本双重暂停拦截，
+                                // 直到用户点击「重试」、重置扫描或对准不同会话二维码才放行。
+                                if (pauseStateRef.get().shouldBlock(txt)) {
                                     return@setAnalyzer
                                 }
                                 val now = System.currentTimeMillis()

@@ -3,6 +3,7 @@ package io.rockpan.app.ui.screens.syncmount
 import io.rockpan.app.data.model.SyncMountApplyResponseDto
 
 const val MAX_FOUNTAIN_BLOCKS = 128
+const val MAX_FOUNTAIN_BLOCK_BYTES = 300
 
 private const val BASE45_CHARSET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
 
@@ -187,6 +188,106 @@ fun parseSyncMountFrame(rawText: String): ParsedSyncFrame {
 }
 
 /**
+ * 与 Go 端 core/syncmount/fountain.go 一致的冗余帧数量估算（约 50%，最少 2 帧）。
+ */
+fun fountainRedundancyCount(k: Int): Int {
+    if (k <= 1) return 0
+    return ((k + 1) / 2).coerceAtLeast(2)
+}
+
+/**
+ * 单个喷泉码会话允许追踪的最大唯一帧/待消元液滴上限，防止恶意或损坏帧导致无界内存增长。
+ */
+fun fountainMaxTrackedFrames(k: Int): Int {
+    val clampedK = k.coerceIn(1, MAX_FOUNTAIN_BLOCKS)
+    return (clampedK + fountainRedundancyCount(clampedK) + 16).coerceAtLeast(256)
+}
+
+/**
+ * 从同步二维码文本中提取用于失败暂停与防重复提交锁定的会话标识（SID / JTI）：
+ * - RPSF2:<sid8>:... -> "RPSF2:<SID8>"
+ * - RPSM1:<idx>/<tot>:<jti8>:... -> "RPSM1:<JTI8>"
+ * - rockpan://sync-mount?...sid=<sid>... / jti=<jti>... -> "URI:<ID>"
+ * - 不含会话标识的单码/未知码 -> null（回退精确文本比对）
+ */
+fun extractSyncMountSessionKey(rawText: String): String? {
+    val lineTrimmed = rawText.trim('\r', '\n')
+    if (lineTrimmed.isEmpty()) return null
+    when (val parsed = parseSyncMountFrame(lineTrimmed)) {
+        is ParsedSyncFrame.Fountain -> return "RPSF2:${parsed.sid8.uppercase()}"
+        is ParsedSyncFrame.Chunk -> return "RPSM1:${parsed.jtiShort.uppercase()}"
+        is ParsedSyncFrame.SingleUri -> return extractUriTicketId(parsed.uri)?.let { "URI:$it" }
+        is ParsedSyncFrame.PushTarget -> return extractUriTicketId(parsed.uri)?.let { "URI:$it" }
+        ParsedSyncFrame.Unrecognized -> return null
+    }
+}
+
+private fun extractUriTicketId(uri: String): String? {
+    val qIdx = uri.indexOf('?')
+    if (qIdx < 0 || qIdx + 1 >= uri.length) return null
+    val query = uri.substring(qIdx + 1).substringBefore('#')
+    for (pair in query.split('&')) {
+        val eq = pair.indexOf('=')
+        if (eq <= 0) continue
+        val key = pair.substring(0, eq).trim().lowercase()
+        if (key == "sid" || key == "jti") {
+            val value = pair.substring(eq + 1).trim()
+            if (value.isNotEmpty()) {
+                return value.uppercase()
+            }
+        }
+    }
+    return null
+}
+
+/**
+ * 扫码失败暂停与防循环锁定状态：按会话 ID（SID / JTI）与单码文本双重拦截，
+ * 避免 RPSF2 喷泉码或 RPSM1 多分片失败后扫到同会话其他帧时反复触发提交死循环。
+ */
+data class SyncMountScanPauseState(
+    val blockedSessionKey: String? = null,
+    val blockedRawText: String? = null
+) {
+    val isActive: Boolean
+        get() = !blockedSessionKey.isNullOrBlank() || !blockedRawText.isNullOrBlank()
+
+    fun shouldBlock(rawText: String): Boolean {
+        if (!isActive) return false
+        val lineTrimmed = rawText.trim('\r', '\n')
+        val trimmed = lineTrimmed.trim()
+        if (!blockedRawText.isNullOrBlank() && (lineTrimmed == blockedRawText || trimmed == blockedRawText)) {
+            return true
+        }
+        val incomingKey = extractSyncMountSessionKey(lineTrimmed)
+        if (!blockedSessionKey.isNullOrBlank() && !incomingKey.isNullOrBlank() &&
+            incomingKey.equals(blockedSessionKey, ignoreCase = true)
+        ) {
+            return true
+        }
+        return false
+    }
+
+    companion object {
+        val NONE = SyncMountScanPauseState()
+
+        fun forFailure(
+            rawText: String? = null,
+            frames: List<String>? = null,
+            explicitSessionKey: String? = null
+        ): SyncMountScanPauseState {
+            val sampleText = rawText?.trim('\r', '\n')?.takeIf { it.isNotBlank() }
+                ?: frames?.firstOrNull()?.trim('\r', '\n')?.takeIf { it.isNotBlank() }
+            val sessionKey = explicitSessionKey?.trim()?.takeIf { it.isNotEmpty() }
+                ?: sampleText?.let { extractSyncMountSessionKey(it) }
+            return SyncMountScanPauseState(
+                blockedSessionKey = sessionKey,
+                blockedRawText = sampleText
+            )
+        }
+    }
+}
+
+/**
  * 喷泉码增量接收状态结果。
  */
 data class FountainAddOutcome(
@@ -194,14 +295,16 @@ data class FountainAddOutcome(
     val solvedBlocks: Int,
     val totalBlocks: Int,
     val receivedFrames: Int,
-    val completedFrames: List<String>?
+    val completedFrames: List<String>?,
+    val errorMessage: String? = null,
+    val limitExceeded: Boolean = false
 )
 
 /**
  * Android 端 RPSF2 系统性优先 LT 喷泉码 Peeling/XOR 求解收集器。
  * - 实时追踪已解出源块数与已捕获帧数；
- * - 漏扫任意系统帧时，靠后续冗余液滴即刻完成级联消元并在解完瞬间回调提交；
- * - 检测到新会话 SID 或 K 变更时自动重置。
+ * - 漏扫任意系统帧时，靠后续冗余液滴即刻完成级联消元并在解完瞬间仅回调一次提交；
+ * - 限制单帧块长度与最大追踪帧数，并支持按 SID 锁定失败会话防止反复触发死循环。
  */
 class SyncMountFountainCollector {
     private class PendingDroplet(
@@ -213,7 +316,10 @@ class SyncMountFountainCollector {
         private set
     var expectedBlocks: Int = 0
         private set
+    var blockedSid8: String? = null
+        private set
     private var blockSize: Int = 0
+    private var completionEmitted: Boolean = false
     private val solved = hashMapOf<Int, ByteArray>()
     private val pending = mutableListOf<PendingDroplet>()
     private val seenSeeds = linkedMapOf<Long, String>()
@@ -227,17 +333,78 @@ class SyncMountFountainCollector {
     val isComplete: Boolean
         get() = expectedBlocks > 0 && solved.size == expectedBlocks
 
+    fun blockSession(sid8: String) {
+        val norm = sid8.trim().uppercase()
+        clearBuffersOnly()
+        if (norm.isNotEmpty()) {
+            blockedSid8 = norm
+        }
+    }
+
+    fun blockCurrentSession() {
+        if (activeSid8.isNotEmpty()) {
+            blockSession(activeSid8)
+        }
+    }
+
+    fun clearBlockedSession() {
+        blockedSid8 = null
+        completionEmitted = false
+    }
+
     fun addFrame(frame: ParsedSyncFrame.Fountain): FountainAddOutcome {
         if (frame.k !in 1..MAX_FOUNTAIN_BLOCKS || frame.sid8.length != 8 || frame.data.isEmpty()) {
-            return FountainAddOutcome(false, solvedCount, expectedBlocks, receivedCount, null)
+            return FountainAddOutcome(
+                acceptedNewFrame = false,
+                solvedBlocks = solvedCount,
+                totalBlocks = expectedBlocks,
+                receivedFrames = receivedCount,
+                completedFrames = null,
+                errorMessage = "喷泉码帧参数非法，请点击「重新扫码」重试"
+            )
         }
-        if (activeSid8.isNotEmpty() && (activeSid8 != frame.sid8 || expectedBlocks != frame.k || blockSize != frame.data.size)) {
-            reset()
+        if (frame.data.size > MAX_FOUNTAIN_BLOCK_BYTES) {
+            return FountainAddOutcome(
+                acceptedNewFrame = false,
+                solvedBlocks = solvedCount,
+                totalBlocks = expectedBlocks,
+                receivedFrames = receivedCount,
+                completedFrames = null,
+                errorMessage = "喷泉码单帧长度（${frame.data.size} 字节）超出协议上限（$MAX_FOUNTAIN_BLOCK_BYTES 字节），请点击「重新扫码」重置收集器"
+            )
+        }
+
+        // 失败暂停锁定：同 SID 其余液滴直接忽略；检测到不同 SID 新会话时自动解除锁定。
+        val blocked = blockedSid8
+        if (blocked != null) {
+            if (frame.sid8.equals(blocked, ignoreCase = true)) {
+                return FountainAddOutcome(false, solvedCount, expectedBlocks, receivedCount, null)
+            }
+            blockedSid8 = null
+        }
+
+        if (activeSid8.isNotEmpty() && (activeSid8 != frame.sid8 || expectedBlocks != frame.k)) {
+            clearBuffersOnly()
         }
         if (activeSid8.isEmpty()) {
             activeSid8 = frame.sid8
             expectedBlocks = frame.k
             blockSize = frame.data.size
+            completionEmitted = false
+        } else if (blockSize != frame.data.size) {
+            return FountainAddOutcome(
+                acceptedNewFrame = false,
+                solvedBlocks = solvedCount,
+                totalBlocks = expectedBlocks,
+                receivedFrames = receivedCount,
+                completedFrames = null,
+                errorMessage = "喷泉码分片长度（${frame.data.size} 字节）与首帧（$blockSize 字节）不一致，已忽略异常帧；若持续异常请点击「重新扫码」重置收集器"
+            )
+        }
+
+        // 当前会话一旦完成并回调，后续重复或多余液滴绝不再触发二次 completedFrames 回调。
+        if (completionEmitted) {
+            return FountainAddOutcome(false, solvedCount, expectedBlocks, receivedCount, null)
         }
         if (seenSeeds.containsKey(frame.seed)) {
             return FountainAddOutcome(
@@ -245,9 +412,23 @@ class SyncMountFountainCollector {
                 solvedBlocks = solvedCount,
                 totalBlocks = expectedBlocks,
                 receivedFrames = receivedCount,
-                completedFrames = if (isComplete) seenSeeds.values.toList() else null
+                completedFrames = null
             )
         }
+
+        val maxFrames = fountainMaxTrackedFrames(expectedBlocks)
+        if (seenSeeds.size >= maxFrames || pending.size >= maxFrames) {
+            return FountainAddOutcome(
+                acceptedNewFrame = false,
+                solvedBlocks = solvedCount,
+                totalBlocks = expectedBlocks,
+                receivedFrames = receivedCount,
+                completedFrames = null,
+                errorMessage = "已接收达到上限（$maxFrames 帧）仍未解完当前喷泉码，请点击「重新扫码」重置收集器并刷新发送端二维码",
+                limitExceeded = true
+            )
+        }
+
         seenSeeds[frame.seed] = frame.rawText
 
         val buf = frame.data.copyOf()
@@ -290,12 +471,18 @@ class SyncMountFountainCollector {
             }
         }
 
+        val completed = if (isComplete && !completionEmitted) {
+            completionEmitted = true
+            seenSeeds.values.toList()
+        } else {
+            null
+        }
         return FountainAddOutcome(
             acceptedNewFrame = true,
             solvedBlocks = solvedCount,
             totalBlocks = expectedBlocks,
             receivedFrames = receivedCount,
-            completedFrames = if (isComplete) seenSeeds.values.toList() else null
+            completedFrames = completed
         )
     }
 
@@ -319,13 +506,19 @@ class SyncMountFountainCollector {
         return buf.copyOfRange(4, 4 + origLen)
     }
 
-    fun reset() {
+    private fun clearBuffersOnly() {
         activeSid8 = ""
         expectedBlocks = 0
         blockSize = 0
+        completionEmitted = false
         solved.clear()
         pending.clear()
         seenSeeds.clear()
+    }
+
+    fun reset() {
+        clearBuffersOnly()
+        blockedSid8 = null
     }
 
     private fun xorInPlace(dst: ByteArray, src: ByteArray) {
@@ -395,7 +588,8 @@ fun applyRetryMountOutcome(
 }
 
 /**
- * 历史 RPSM1 线性分片内存收集器：支持乱序扫描、去重，并在检测到新会话 JTI 时自动重置。
+ * 历史 RPSM1 线性分片内存收集器：支持乱序扫描、去重、单次完成回调与失败 JTI 锁定，
+ * 并在检测到新会话 JTI 时自动解除锁定并重置。
  */
 class SyncMountChunkCollector {
     private val collected = linkedMapOf<Int, String>()
@@ -403,6 +597,9 @@ class SyncMountChunkCollector {
         private set
     var activeJti: String = ""
         private set
+    var blockedJti: String? = null
+        private set
+    private var completionEmitted: Boolean = false
 
     val collectedCount: Int
         get() = collected.size
@@ -410,20 +607,51 @@ class SyncMountChunkCollector {
     val isComplete: Boolean
         get() = expectedTotal > 0 && collected.size == expectedTotal
 
+    fun blockSession(jti: String) {
+        val norm = jti.trim().uppercase()
+        clearBuffersOnly()
+        if (norm.isNotEmpty()) {
+            blockedJti = norm
+        }
+    }
+
+    fun blockCurrentSession() {
+        if (activeJti.isNotEmpty()) {
+            blockSession(activeJti)
+        }
+    }
+
+    fun clearBlockedSession() {
+        blockedJti = null
+        completionEmitted = false
+    }
+
     /**
-     * 尝试加入一个分片；返回 Pair(是否为新捕获分片, 收齐后的完整分片列表或 null)。
+     * 尝试加入一个分片；返回 Pair(是否为新捕获分片, 首次收齐后的完整分片列表或 null)。
      */
     fun addChunkWithStatus(chunk: ParsedSyncFrame.Chunk): Pair<Boolean, List<String>?> {
+        val blocked = blockedJti
+        if (blocked != null) {
+            if (chunk.jtiShort.equals(blocked, ignoreCase = true)) {
+                return false to null
+            }
+            blockedJti = null
+        }
         if (activeJti.isNotEmpty() && (activeJti != chunk.jtiShort || expectedTotal != chunk.total)) {
-            reset()
+            clearBuffersOnly()
         }
         if (activeJti.isEmpty()) {
             activeJti = chunk.jtiShort
             expectedTotal = chunk.total
+            completionEmitted = false
+        }
+        if (completionEmitted) {
+            return false to null
         }
         val isNew = !collected.containsKey(chunk.index)
         collected[chunk.index] = chunk.rawText
-        val completed = if (isComplete) {
+        val completed = if (isComplete && !completionEmitted) {
+            completionEmitted = true
             (1..expectedTotal).mapNotNull { collected[it] }
         } else {
             null
@@ -432,14 +660,20 @@ class SyncMountChunkCollector {
     }
 
     /**
-     * 尝试加入一个分片；若分片已收齐返回按 1..total 排序的完整列表，否则返回 null。
+     * 尝试加入一个分片；若分片首次收齐返回按 1..total 排序的完整列表，否则返回 null。
      */
     fun addChunk(chunk: ParsedSyncFrame.Chunk): List<String>? = addChunkWithStatus(chunk).second
 
-    fun reset() {
+    private fun clearBuffersOnly() {
         collected.clear()
         expectedTotal = 0
         activeJti = ""
+        completionEmitted = false
+    }
+
+    fun reset() {
+        clearBuffersOnly()
+        blockedJti = null
     }
 }
 

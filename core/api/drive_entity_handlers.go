@@ -774,25 +774,9 @@ func (s *Server) handleListDrives(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pickDriveLetterForMount(ctx context.Context, requested, configured string) (string, error) {
-	if s := strings.TrimSpace(requested); s != "" {
-		return platform.NormalizeDriveLetter(s)
-	}
-	if s := strings.TrimSpace(configured); s != "" {
-		if norm, err := platform.NormalizeDriveLetter(s); err == nil {
-			return norm, nil
-		}
-	}
-	if s.cfg.Platform == nil {
-		return "", nil
-	}
-	free, err := s.cfg.Platform.AvailableDriveLetters()
-	if err != nil {
-		return "", err
-	}
-	if len(free) == 0 {
-		return "", &apiStatusError{http.StatusConflict, "本机 D:～Z: 盘符已全部占用，请先释放一个盘符"}
-	}
-	return free[0], nil
+	chosen, release, err := s.reserveMountSlot("", requested, configured, nil)
+	release()
+	return chosen, err
 }
 
 // BatchMountResult 描述一键全部挂载/断开的统计结果。
@@ -848,40 +832,11 @@ func (s *Server) BatchMountDrives(ctx context.Context, action string, onlyAutoMo
 		}
 
 		usedLetters := make(map[string]bool)
-		if s.cfg.Platform != nil {
-			for _, am := range s.cfg.Platform.ListActiveMounts() {
-				if norm, nErr := platform.NormalizeDriveLetter(am.Letter); nErr == nil && norm != "" {
-					usedLetters[norm] = true
-				}
-			}
+		type reservedBatchMount struct {
+			mnt         store.Mount
+			releaseSlot func()
 		}
-
-		pickUniqueLetter := func(configured string) (string, error) {
-			if s := strings.TrimSpace(configured); s != "" {
-				if norm, nErr := platform.NormalizeDriveLetter(s); nErr == nil && norm != "" && !usedLetters[norm] {
-					return norm, nil
-				}
-			}
-			if s.cfg.Platform == nil {
-				return "", nil
-			}
-			free, fErr := s.cfg.Platform.AvailableDriveLetters()
-			if fErr != nil {
-				return "", fErr
-			}
-			for _, cand := range free {
-				norm, nErr := platform.NormalizeDriveLetter(cand)
-				if nErr != nil || norm == "" {
-					continue
-				}
-				if !usedLetters[norm] {
-					return norm, nil
-				}
-			}
-			return "", &apiStatusError{http.StatusConflict, "本机 D:～Z: 盘符已全部占用，请先释放一个盘符"}
-		}
-
-		pending := make([]store.Mount, 0, len(accs))
+		pending := make([]reservedBatchMount, 0, len(accs))
 		for _, acc := range accs {
 			if strings.EqualFold(acc.Status, "disabled") {
 				res.Skipped++
@@ -901,24 +856,25 @@ func (s *Server) BatchMountDrives(ctx context.Context, action string, onlyAutoMo
 				res.Skipped++
 				continue
 			}
-			chosen, lErr := pickUniqueLetter(m.Letter)
+			chosen, releaseSlot, lErr := s.reserveMountSlot(m.ID, "", m.Letter, usedLetters)
 			if lErr != nil {
 				res.Failed++
 				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", acc.Label, lErr))
 				continue
 			}
 			if chosen != "" {
-				usedLetters[chosen] = true
+				usedLetters[canonicalMountSlot(chosen)] = true
 			}
 			if m.Letter != chosen {
 				m.Letter = chosen
 				if saveErr := s.cfg.Store.SaveMount(ctx, m); saveErr != nil {
+					releaseSlot()
 					res.Failed++
 					res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", acc.Label, saveErr))
 					continue
 				}
 			}
-			pending = append(pending, m)
+			pending = append(pending, reservedBatchMount{mnt: m, releaseSlot: releaseSlot})
 		}
 
 		if len(pending) > 0 {
@@ -927,36 +883,49 @@ func (s *Server) BatchMountDrives(ctx context.Context, action string, onlyAutoMo
 				mu  sync.Mutex
 				sem = make(chan struct{}, 4)
 			)
-			for _, mnt := range pending {
+			for _, item := range pending {
 				if ctx.Err() != nil {
-					break
+					item.releaseSlot()
+					mu.Lock()
+					res.Failed++
+					res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", item.mnt.VFSPath, ctx.Err()))
+					mu.Unlock()
+					continue
 				}
 				wg.Add(1)
-				go func(m store.Mount) {
+				go func(t reservedBatchMount) {
 					defer wg.Done()
+					defer t.releaseSlot()
+					if ctx.Err() != nil {
+						mu.Lock()
+						res.Failed++
+						res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", t.mnt.VFSPath, ctx.Err()))
+						mu.Unlock()
+						return
+					}
 					select {
 					case sem <- struct{}{}:
 						defer func() { <-sem }()
 					case <-ctx.Done():
 						mu.Lock()
 						res.Failed++
-						res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", m.VFSPath, ctx.Err()))
+						res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", t.mnt.VFSPath, ctx.Err()))
 						mu.Unlock()
 						return
 					}
 					mCtx, mCancel := context.WithTimeout(ctx, 25*time.Second)
 					defer mCancel()
-					if err := s.ActivateMount(mCtx, m); err != nil {
+					if err := s.ActivateMount(mCtx, t.mnt); err != nil {
 						mu.Lock()
 						res.Failed++
-						res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", m.VFSPath, err))
+						res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", t.mnt.VFSPath, err))
 						mu.Unlock()
 						return
 					}
 					mu.Lock()
 					res.Succeeded++
 					mu.Unlock()
-				}(mnt)
+				}(item)
 			}
 			wg.Wait()
 		}
@@ -1129,11 +1098,12 @@ func (s *Server) handleMountDrive(w http.ResponseWriter, r *http.Request, driveI
 		return
 	}
 
-	chosen, lErr := s.pickDriveLetterForMount(ctx, req.Letter, m.Letter)
+	chosen, releaseSlot, lErr := s.reserveMountSlot(m.ID, req.Letter, m.Letter, nil)
 	if lErr != nil {
 		writeAPIStatusError(w, lErr)
 		return
 	}
+	defer releaseSlot()
 	if s.cfg.Platform != nil && chosen == "" {
 		writeJSONError(w, http.StatusConflict, "没有可用的挂载盘符")
 		return

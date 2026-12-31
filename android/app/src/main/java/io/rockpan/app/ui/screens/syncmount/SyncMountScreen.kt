@@ -157,8 +157,9 @@ fun SyncMountScreen(
     var busy by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var lastErrorCode by remember { mutableStateOf<String?>(null) }
-    var pausedFailedQrText by remember { mutableStateOf<String?>(null) }
+    var scanPauseState by remember { mutableStateOf(SyncMountScanPauseState.NONE) }
     var lastAttemptedQrText by remember { mutableStateOf<String?>(null) }
+    var lastAttemptedFrames by remember { mutableStateOf<List<String>?>(null) }
 
     var pendingUri by remember { mutableStateOf<String?>(null) }
     var pendingFrames by remember { mutableStateOf<List<String>?>(null) }
@@ -201,9 +202,30 @@ fun SyncMountScreen(
     var shareAutoCycle by remember { mutableStateOf(true) }
     var shareCycleSpeed by remember { mutableStateOf(SyncMountCycleSpeed.MEDIUM) }
 
-    fun handleApiFailure(err: Throwable, failedRawQr: String? = null) {
-        if (!failedRawQr.isNullOrBlank()) {
-            pausedFailedQrText = failedRawQr
+    fun handleApiFailure(
+        err: Throwable,
+        failedRawQr: String? = null,
+        failedFrames: List<String>? = null
+    ) {
+        if (!failedRawQr.isNullOrBlank() || !failedFrames.isNullOrEmpty()) {
+            scanPauseState = SyncMountScanPauseState.forFailure(
+                rawText = failedRawQr,
+                frames = failedFrames
+            )
+            if (!failedFrames.isNullOrEmpty()) {
+                val firstFrame = failedFrames.firstOrNull().orEmpty()
+                when (val parsedFirst = parseSyncMountFrame(firstFrame)) {
+                    is ParsedSyncFrame.Fountain -> fountainCollector.blockSession(parsedFirst.sid8)
+                    is ParsedSyncFrame.Chunk -> chunkCollector.blockSession(parsedFirst.jtiShort)
+                    else -> {
+                        fountainCollector.blockCurrentSession()
+                        chunkCollector.blockCurrentSession()
+                    }
+                }
+                chunkCollected = 0
+                chunkTotal = 0
+                fountainReceivedFrames = 0
+            }
         }
         if (err is RockPanApiException) {
             lastErrorCode = err.errorCode
@@ -275,6 +297,7 @@ fun SyncMountScreen(
         lastErrorCode = null
         val rawAttempt = qrUri ?: endpoint
         lastAttemptedQrText = rawAttempt
+        lastAttemptedFrames = null
         scope.launch {
             runCatching {
                 val probe = apiClient.probeSyncMountPushTarget(
@@ -283,7 +306,7 @@ fun SyncMountScreen(
                 val drives = apiClient.listDrives().drives.filter { !it.isTempShare && !it.isUnionPool }
                 probe to drives
             }.onSuccess { (probe, drives) ->
-                pausedFailedQrText = null
+                scanPauseState = SyncMountScanPauseState.NONE
                 tvProbe = probe
                 tvTargetUri = qrUri
                 tvTargetEndpoint = endpoint ?: probe.endpoint
@@ -305,9 +328,8 @@ fun SyncMountScreen(
         errorMessage = null
         lastErrorCode = null
         val rawAttempt = uri ?: frames?.firstOrNull()
-        if (!uri.isNullOrBlank()) {
-            lastAttemptedQrText = uri
-        }
+        lastAttemptedQrText = uri
+        lastAttemptedFrames = frames
         scope.launch {
             runCatching {
                 apiClient.previewSyncMount(
@@ -318,7 +340,7 @@ fun SyncMountScreen(
                     )
                 )
             }.onSuccess { res ->
-                pausedFailedQrText = null
+                scanPauseState = SyncMountScanPauseState.NONE
                 pendingUri = uri
                 pendingFrames = frames
                 previewData = res
@@ -337,7 +359,7 @@ fun SyncMountScreen(
                     step = SyncMountStep.PREVIEW
                 }
             }.onFailure { err ->
-                handleApiFailure(err, failedRawQr = rawAttempt)
+                handleApiFailure(err, failedRawQr = rawAttempt, failedFrames = frames)
             }
             busy = false
         }
@@ -347,9 +369,13 @@ fun SyncMountScreen(
         val lineTrimmed = raw.trim('\r', '\n')
         val trimmed = lineTrimmed.trim()
         if (trimmed.isEmpty() || busy || step != SyncMountStep.SCAN) return
-        // 扫描到不同的二维码时自动解除前一次失败码的暂停态。
-        if (pausedFailedQrText != null && lineTrimmed != pausedFailedQrText && trimmed != pausedFailedQrText) {
-            pausedFailedQrText = null
+        // 按会话 ID（SID/JTI）与精确单码双重拦截，防止失败会话其余分片重复触发请求死循环。
+        if (scanPauseState.shouldBlock(lineTrimmed)) return
+        // 检测到不同会话 ID 或不同单码的新二维码时自动解除前一次失败锁定。
+        if (scanPauseState.isActive) {
+            scanPauseState = SyncMountScanPauseState.NONE
+            fountainCollector.clearBlockedSession()
+            chunkCollector.clearBlockedSession()
             errorMessage = null
             lastErrorCode = null
         }
@@ -380,6 +406,18 @@ fun SyncMountScreen(
                 chunkCollected = outcome.solvedBlocks
                 chunkTotal = outcome.totalBlocks
                 fountainReceivedFrames = outcome.receivedFrames
+                if (!outcome.errorMessage.isNullOrBlank()) {
+                    errorMessage = outcome.errorMessage
+                    lastErrorCode = "invalid_qr_format"
+                    if (outcome.limitExceeded) {
+                        fountainCollector.blockCurrentSession()
+                        scanPauseState = SyncMountScanPauseState.forFailure(rawText = lineTrimmed)
+                        chunkCollected = 0
+                        chunkTotal = 0
+                        fountainReceivedFrames = 0
+                    }
+                    return
+                }
                 if (outcome.acceptedNewFrame) {
                     hapticPulseKey += 1
                 }
@@ -401,8 +439,9 @@ fun SyncMountScreen(
                 }
             }
             ParsedSyncFrame.Unrecognized -> {
-                pausedFailedQrText = lineTrimmed
+                scanPauseState = SyncMountScanPauseState.forFailure(rawText = lineTrimmed)
                 lastAttemptedQrText = lineTrimmed
+                lastAttemptedFrames = null
                 lastErrorCode = "invalid_qr_format"
                 errorMessage = formatSyncMountErrorMessage("invalid_qr_format", null)
             }
@@ -415,8 +454,9 @@ fun SyncMountScreen(
         chunkCollected = 0
         chunkTotal = 0
         fountainReceivedFrames = 0
-        pausedFailedQrText = null
+        scanPauseState = SyncMountScanPauseState.NONE
         lastAttemptedQrText = null
+        lastAttemptedFrames = null
         lastErrorCode = null
         pendingUri = null
         pendingFrames = null
@@ -670,15 +710,20 @@ fun SyncMountScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (!lastAttemptedQrText.isNullOrBlank()) {
+                                if (!lastAttemptedQrText.isNullOrBlank() || !lastAttemptedFrames.isNullOrEmpty()) {
                                     OutlinedButton(
                                         onClick = {
-                                            val retryTarget = lastAttemptedQrText
-                                            pausedFailedQrText = null
+                                            val retryUri = lastAttemptedQrText
+                                            val retryFrames = lastAttemptedFrames
+                                            scanPauseState = SyncMountScanPauseState.NONE
+                                            fountainCollector.clearBlockedSession()
+                                            chunkCollector.clearBlockedSession()
                                             errorMessage = null
                                             lastErrorCode = null
-                                            if (!retryTarget.isNullOrBlank()) {
-                                                handleScannedText(retryTarget)
+                                            if (!retryFrames.isNullOrEmpty()) {
+                                                submitPreview(uri = null, frames = retryFrames, pin = null)
+                                            } else if (!retryUri.isNullOrBlank()) {
+                                                handleScannedText(retryUri)
                                             }
                                         },
                                         enabled = !busy
@@ -686,12 +731,18 @@ fun SyncMountScreen(
                                         Text("重试")
                                     }
                                 }
+                                if (chunkTotal > 0 || scanPauseState.isActive) {
+                                    OutlinedButton(
+                                        onClick = { resetToScan() },
+                                        enabled = !busy
+                                    ) {
+                                        Text("重新扫码")
+                                    }
+                                }
                                 if (lastErrorCode == "lan_unreachable") {
                                     Button(
                                         onClick = {
-                                            pausedFailedQrText = null
-                                            errorMessage = null
-                                            lastErrorCode = null
+                                            resetToScan()
                                             onFeedback("请在电脑端点击「切换离线二维码」，然后直接对准新二维码扫描")
                                         },
                                         enabled = !busy
@@ -727,7 +778,7 @@ fun SyncMountScreen(
                                     chunkProgressText = progressTxt,
                                     solvedBlocks = chunkCollected,
                                     totalBlocks = chunkTotal,
-                                    pausedFailedQrText = pausedFailedQrText,
+                                    scanPauseState = scanPauseState,
                                     hapticPulseKey = hapticPulseKey,
                                     onQrDetected = { handleScannedText(it) },
                                     modifier = Modifier

@@ -5,16 +5,23 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/netip"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/fakedriver"
+	"github.com/lcq3327/rockpan/core/gw"
+	"github.com/lcq3327/rockpan/core/platform"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/syncmount"
 	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/vfs"
 )
 
 func TestSyncMountOfflineSingleMultiFrameLANAndSecurity(t *testing.T) {
@@ -672,5 +679,343 @@ func TestSyncMountLANClaimGraceReuseAndExtrasRoundTrip(t *testing.T) {
 	}
 	if rawMP, _ := dstStore.GetPref(ctx, store.PrefMediaPrefs); !strings.Contains(rawMP, "1.5") {
 		t.Fatalf("dst media prefs mismatch: %q", rawMP)
+	}
+}
+
+// raceDetectMountPlatform 模拟高延迟挂载注册窗口，用于 -race 校验并发自动挂载绝不重复分配同一盘符或 Linux 目录。
+type raceDetectMountPlatform struct {
+	mu           sync.Mutex
+	linuxMode    bool
+	mountDelay   time.Duration
+	active       map[string]platform.ActiveMount
+	mountHistory []string
+	duplicateErr string
+}
+
+func (p *raceDetectMountPlatform) PreflightCheck(context.Context) (platform.PreflightReport, error) {
+	return platform.PreflightReport{Ready: true, Backend: platform.BackendWebDAV}, nil
+}
+
+func (p *raceDetectMountPlatform) AvailableDriveLetters() ([]string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.linuxMode {
+		cands := []string{"/home/test/RockPan", "/mnt/rockpan"}
+		var out []string
+		for _, c := range cands {
+			if _, used := p.active[c]; !used {
+				out = append(out, c)
+			}
+		}
+		return out, nil
+	}
+	var out []string
+	for ch := byte('Z'); ch >= 'D'; ch-- {
+		l := string(ch) + ":"
+		if _, used := p.active[l]; !used {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+func (p *raceDetectMountPlatform) Mount(ctx context.Context, req platform.MountRequest) (platform.ActiveMount, error) {
+	if p.mountDelay > 0 {
+		select {
+		case <-time.After(p.mountDelay):
+		case <-ctx.Done():
+			return platform.ActiveMount{}, ctx.Err()
+		}
+	}
+	slot := strings.TrimSpace(req.Letter)
+	if !p.linuxMode {
+		norm, err := platform.NormalizeDriveLetter(slot)
+		if err != nil {
+			return platform.ActiveMount{}, err
+		}
+		slot = norm
+	} else {
+		slot = canonicalMountSlot(slot)
+		if slot == "" || !strings.HasPrefix(slot, "/") {
+			return platform.ActiveMount{}, fmt.Errorf("invalid linux mount target: %q", req.Letter)
+		}
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if prev, dup := p.active[slot]; dup {
+		p.duplicateErr = fmt.Sprintf("duplicate mount slot %s: existing=%s incoming=%s", slot, prev.MountID, req.MountID)
+		return platform.ActiveMount{}, fmt.Errorf("%s", p.duplicateErr)
+	}
+	am := platform.ActiveMount{
+		MountID:    req.MountID,
+		Letter:     slot,
+		MountPoint: slot,
+		Backend:    platform.BackendWebDAV,
+		VFSPath:    req.VFSPath,
+		MountedAt:  time.Now().Unix(),
+	}
+	p.active[slot] = am
+	p.mountHistory = append(p.mountHistory, slot)
+	return am, nil
+}
+
+func (p *raceDetectMountPlatform) Unmount(_ context.Context, letter string) error {
+	p.mu.Lock()
+	delete(p.active, canonicalMountSlot(letter))
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *raceDetectMountPlatform) UnmountAll(context.Context) error {
+	p.mu.Lock()
+	clear(p.active)
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *raceDetectMountPlatform) ListActiveMounts() []platform.ActiveMount {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]platform.ActiveMount, 0, len(p.active))
+	for _, am := range p.active {
+		out = append(out, am)
+	}
+	return out
+}
+
+func TestApplySyncMountBundleConcurrentUniqueSlotsAndContextCancel(t *testing.T) {
+	runCase := func(t *testing.T, linuxMode bool) {
+		ctx := context.Background()
+		tmp := t.TempDir()
+		st, err := store.Open(ctx, filepath.Join(tmp, "sync_race.db"))
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		sealer, err := vault.NewMemorySealer()
+		if err != nil {
+			t.Fatalf("NewMemorySealer: %v", err)
+		}
+		vl := vault.New(sealer)
+		env, err := vl.InitNew("")
+		if err != nil {
+			t.Fatalf("vault.InitNew: %v", err)
+		}
+		if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+			HasMasterPwd: env.HasMasterPwd,
+			WrappedDEK:   env.WrappedDEK,
+			Nonce:        env.Nonce,
+			Salt:         env.Salt,
+		}); err != nil {
+			t.Fatalf("SaveVaultMeta: %v", err)
+		}
+
+		drvMgr, err := driver.NewManager(driver.ManagerConfig{
+			DataDir: tmp,
+			TempDir: tmp,
+			Store:   st,
+			Vault:   vl,
+		})
+		if err != nil {
+			t.Fatalf("driver.NewManager: %v", err)
+		}
+		for i := 1; i <= 6; i++ {
+			id := fmt.Sprintf("acc-conc-%d", i)
+			drvMgr.RegisterCustomDriver(id, fakedriver.New(id, id, nil))
+		}
+
+		vfsInst := vfs.New(vfs.Config{StagingDir: tmp})
+		gwSrv, err := gw.NewServer(gw.Config{VFS: vfsInst, ListenAddr: "127.0.0.1:0"})
+		if err != nil {
+			t.Fatalf("gw.NewServer: %v", err)
+		}
+		if err := gwSrv.Start(); err != nil {
+			t.Fatalf("gw.Start: %v", err)
+		}
+		defer func() { _ = gwSrv.Close(context.Background()) }()
+
+		plat := &raceDetectMountPlatform{
+			linuxMode:  linuxMode,
+			mountDelay: 15 * time.Millisecond,
+			active:     make(map[string]platform.ActiveMount),
+		}
+
+		srv, err := NewServer(Config{
+			ListenAddr: "127.0.0.1:0",
+			Store:      st,
+			Vault:      vl,
+			DriverMgr:  drvMgr,
+			VFS:        vfsInst,
+			Gateway:    gwSrv,
+			Platform:   plat,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		defer func() { _ = srv.Close(context.Background()) }()
+
+		items := make([]syncmount.DriveSyncItem, 0, 6)
+		for i := 1; i <= 6; i++ {
+			items = append(items, syncmount.DriveSyncItem{
+				AccountID:       fmt.Sprintf("acc-conc-%d", i),
+				Driver:          "WebDAV",
+				Label:           fmt.Sprintf("Drive-%d", i),
+				VFSPath:         fmt.Sprintf("/drive-%d", i),
+				AutoMount:       true,
+				CredentialPlain: `{"address":"http://127.0.0.1:9999/"}`,
+			})
+		}
+
+		summary := srv.applySyncMountBundle(ctx, syncmount.SyncMountBundle{
+			SchemaVersion: syncmount.FormatVersion,
+			SessionID:     "sid-conc-test",
+			Drives:        items,
+		}, nil, "overwrite", true, false, nil)
+
+		if summary.SyncedCount != 6 || summary.MountedCount != 6 || summary.FailedMountCount != 0 {
+			t.Fatalf("expected 6 synced & 6 mounted, got %+v", summary)
+		}
+		if plat.duplicateErr != "" {
+			t.Fatalf("detected duplicate mount slot collision: %s", plat.duplicateErr)
+		}
+		active := plat.ListActiveMounts()
+		if len(active) != 6 {
+			t.Fatalf("expected 6 unique active mounts, got %d: %+v", len(active), active)
+		}
+		seenSlots := make(map[string]bool, len(active))
+		for _, am := range active {
+			slot := canonicalMountSlot(am.Letter)
+			if slot == "" || seenSlots[slot] {
+				t.Fatalf("empty or duplicate slot %q in %+v", slot, active)
+			}
+			if linuxMode && !strings.HasPrefix(slot, "/") {
+				t.Fatalf("expected linux mount directory, got %q", slot)
+			}
+			seenSlots[slot] = true
+		}
+
+		// 验证：当 ctx 在阶段 2 等待并发信号量期间超时，排队任务必须立即经 select(<-ctx.Done()) 退出且不再启动新挂载。
+		timeoutPlat := &raceDetectMountPlatform{
+			linuxMode:  linuxMode,
+			mountDelay: 80 * time.Millisecond,
+			active:     make(map[string]platform.ActiveMount),
+		}
+		timeoutSrv, err := NewServer(Config{
+			ListenAddr: "127.0.0.1:0",
+			Store:      st,
+			Vault:      vl,
+			DriverMgr:  drvMgr,
+			VFS:        vfsInst,
+			Gateway:    gwSrv,
+			Platform:   timeoutPlat,
+		})
+		if err != nil {
+			t.Fatalf("NewServer(timeout): %v", err)
+		}
+		defer func() { _ = timeoutSrv.Close(context.Background()) }()
+
+		timeoutItems := make([]syncmount.DriveSyncItem, 0, 8)
+		for i := 1; i <= 8; i++ {
+			id := fmt.Sprintf("acc-sem-to-%d", i)
+			drvMgr.RegisterCustomDriver(id, fakedriver.New(id, id, nil))
+			timeoutItems = append(timeoutItems, syncmount.DriveSyncItem{
+				AccountID:       id,
+				Driver:          "WebDAV",
+				Label:           fmt.Sprintf("TimeoutDrive-%d", i),
+				VFSPath:         fmt.Sprintf("/timeout-drive-%d", i),
+				AutoMount:       true,
+				CredentialPlain: `{"address":"http://127.0.0.1:9999/"}`,
+			})
+		}
+		// 给予充足时间完成阶段 1 SQLite 写入，但在首批 4 个挂载（各 80ms）完成前触发总超时，拦截后续 4 个排队任务。
+		shortCtx, shortCancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer shortCancel()
+		toSum := timeoutSrv.applySyncMountBundle(shortCtx, syncmount.SyncMountBundle{
+			SchemaVersion: syncmount.FormatVersion,
+			SessionID:     "sid-sem-timeout",
+			Drives:        timeoutItems,
+		}, nil, "overwrite", true, false, nil)
+		if toSum.MountedCount != 0 {
+			t.Fatalf("expected 0 completed mounts when overall ctx times out mid-flight, got %+v", toSum)
+		}
+		if toSum.FailedMountCount == 0 {
+			t.Fatalf("expected failed mount records on timeout, got %+v", toSum)
+		}
+		timeoutPlat.mu.Lock()
+		histLen := len(timeoutPlat.mountHistory)
+		timeoutPlat.mu.Unlock()
+		if histLen > syncMountApplyMaxConcurrency {
+			t.Fatalf("expected at most %d mounts started before ctx timeout, got %d", syncMountApplyMaxConcurrency, histLen)
+		}
+	}
+
+	t.Run("windows_drive_letters", func(t *testing.T) { runCase(t, false) })
+	t.Run("linux_mount_directories", func(t *testing.T) { runCase(t, true) })
+}
+
+func TestBuildSyncMountBundleWipesPlaintextOnError(t *testing.T) {
+	ctx := context.Background()
+	sealer, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatalf("NewMemorySealer: %v", err)
+	}
+	srv, st, vl := newTestDeviceServer(t, sealer, "wipe-test-master-pass")
+	defer func() { _ = srv.Close(ctx) }()
+
+	// Drive 1: 普通网盘（成功解封）
+	c1, n1, _ := vl.SealCredential("acc-w1", []byte(`{"cookie":"top-secret-plain-1"}`))
+	_ = st.SaveAccountWithCredential(ctx, store.Account{ID: "acc-w1", Driver: "WebDAV", Label: "Plain1", Status: "ok"}, store.Credential{AccountID: "acc-w1", Cipher: c1, Nonce: n1})
+	_ = st.SaveMount(ctx, store.Mount{ID: "mnt-w1", AccountID: "acc-w1", VFSPath: "/w1"})
+
+	// Drive 2: 加密网盘（未勾选 includeCrypt 时触发错误返回）
+	c2, n2, _ := vl.SealCredential("acc-w2", []byte(`{"cookie":"top-secret-plain-2"}`))
+	_ = st.SaveAccountWithCredential(ctx, store.Account{ID: "acc-w2", Driver: "BaiduNetdisk", Label: "Crypt2", Status: "ok"}, store.Credential{AccountID: "acc-w2", Cipher: c2, Nonce: n2})
+	_ = st.SaveMount(ctx, store.Mount{ID: "mnt-w2", AccountID: "acc-w2", VFSPath: "/w2"})
+	cp, cn, _ := vl.SealCredential("crypt:mnt-w2", []byte("crypt-pass-2"))
+	cEnv, _ := json.Marshal(cryptMountEnvelope{
+		Enabled:   true,
+		CipherB64: base64.RawStdEncoding.EncodeToString(cp),
+		NonceB64:  base64.RawStdEncoding.EncodeToString(cn),
+	})
+	_ = st.SetPref(ctx, prefCryptMountPrefix+"mnt-w2", string(cEnv))
+
+	// 同时写入损坏的 OAuth 密文以测试 extras 解封报错路径擦除
+	pC, pN, _ := vl.SealCredential(VaultProxyGlobalAAD, []byte("proxy-secret-pass"))
+	_ = srv.saveProxyEnvelope(ctx, driver.NetworkProxyEnvelope{
+		Enabled:           true,
+		Type:              "http",
+		Host:              "127.0.0.1",
+		Port:              7890,
+		AuthPassCipherB64: base64.RawStdEncoding.EncodeToString(pC),
+		AuthPassNonceB64:  base64.RawStdEncoding.EncodeToString(pN),
+	})
+	badOAuth, _ := json.Marshal(oauthAppPrefEnvelope{
+		Driver:    "BaiduNetdisk",
+		CipherB64: base64.RawStdEncoding.EncodeToString([]byte("corrupted-cipher")),
+		NonceB64:  base64.RawStdEncoding.EncodeToString([]byte("123456789012")),
+	})
+	_ = st.SetPref(ctx, PrefOAuthAppPrefix+"BaiduNetdisk", string(badOAuth))
+
+	// 场景 A：Drive 1 已解封后 Drive 2 触发错误 -> 返回空 bundle 且不泄露任何明文
+	b1, err := srv.buildSyncMountBundle(ctx, []string{"acc-w1", "acc-w2"}, false, "sid-err-1", nil)
+	if err == nil {
+		t.Fatal("expected error when crypt drive included without includeCrypt")
+	}
+	if len(b1.Drives) != 0 || b1.Extras != nil || b1.SessionID != "" {
+		t.Fatalf("expected wiped empty bundle on drive error, got %+v", b1)
+	}
+
+	// 场景 B：Drive 1 与 GlobalProxy 已解封后 OAuthApps 解封报错 -> 返回空 bundle 且全部已解封明文被擦除
+	b2, err := srv.buildSyncMountBundle(ctx, []string{"acc-w1"}, false, "sid-err-2", &SyncMountExtrasSelection{
+		GlobalProxy: true,
+		OAuthApps:   true,
+	})
+	if err == nil {
+		t.Fatal("expected error when OAuth ciphertext is corrupted")
+	}
+	if len(b2.Drives) != 0 || b2.Extras != nil || b2.SessionID != "" {
+		t.Fatalf("expected wiped empty bundle on extras error, got %+v", b2)
 	}
 }

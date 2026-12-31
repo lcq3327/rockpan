@@ -499,17 +499,25 @@ func (s *Server) handleListSyncMountLANIPs(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, includeCrypt bool, sid string, extrasSel *SyncMountExtrasSelection) (syncmount.SyncMountBundle, error) {
+func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, includeCrypt bool, sid string, extrasSel *SyncMountExtrasSelection) (bundle syncmount.SyncMountBundle, err error) {
+	// 任意错误返回路径均立即擦除此前已解封的账号凭证、Crypt 口令、全局代理口令与 OAuth Secret，避免明文残留内存。
+	defer func() {
+		if err != nil {
+			bundle.Wipe()
+			bundle = syncmount.SyncMountBundle{}
+		}
+	}()
+
 	if s.cfg.Store == nil || s.cfg.Vault == nil {
-		return syncmount.SyncMountBundle{}, errors.New("存储或保险箱尚未初始化")
+		return bundle, errors.New("存储或保险箱尚未初始化")
 	}
 	if s.isVaultLocked() {
-		return syncmount.SyncMountBundle{}, errors.New("vault_locked")
+		return bundle, errors.New("vault_locked")
 	}
 
-	mounts, err := s.cfg.Store.ListMounts(ctx)
-	if err != nil {
-		return syncmount.SyncMountBundle{}, err
+	mounts, listErr := s.cfg.Store.ListMounts(ctx)
+	if listErr != nil {
+		return bundle, listErr
 	}
 	mountByAcc := make(map[string]store.Mount, len(mounts))
 	for _, m := range mounts {
@@ -517,7 +525,7 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 	}
 
 	seen := make(map[string]bool)
-	items := make([]syncmount.DriveSyncItem, 0, len(driveIDs))
+	bundle.Drives = make([]syncmount.DriveSyncItem, 0, len(driveIDs))
 	for _, rawID := range driveIDs {
 		accID := strings.TrimSpace(rawID)
 		if accID == "" || seen[accID] {
@@ -531,11 +539,12 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 		}
 		cred, cErr := s.cfg.Store.GetCredential(ctx, accID)
 		if cErr != nil {
-			return syncmount.SyncMountBundle{}, fmt.Errorf("读取账号 %s 凭据失败: %w", acc.Label, cErr)
+			return bundle, fmt.Errorf("读取账号 %s 凭据失败: %w", acc.Label, cErr)
 		}
 		plainCred, oErr := s.cfg.Vault.OpenCredential(accID, cred.Cipher, cred.Nonce)
 		if oErr != nil {
-			return syncmount.SyncMountBundle{}, fmt.Errorf("解封账号 %s 凭据失败: %w", acc.Label, oErr)
+			vault.WipeBytes(plainCred)
+			return bundle, fmt.Errorf("解封账号 %s 凭据失败: %w", acc.Label, oErr)
 		}
 		// 新版优先保留原始 UTF-8 JSON 字符串直接压缩，消除压缩前 Base64 33% 膨胀。
 		var credPlain, credB64 string
@@ -575,7 +584,9 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 		if mnt.ID != "" {
 			if env, ok := s.loadCryptMountEnvelope(ctx, mnt.ID); ok && env.Enabled {
 				if !includeCrypt {
-					return syncmount.SyncMountBundle{}, fmt.Errorf("网盘「%s」已开启透明加密，如需同步请显式确认勾选加密盘", acc.Label)
+					item.CredentialPlain = ""
+					item.CredentialPlainB64 = ""
+					return bundle, fmt.Errorf("网盘「%s」已开启透明加密，如需同步请显式确认勾选加密盘", acc.Label)
 				}
 				var passPlainStr, passB64 string
 				if env.CipherB64 != "" && env.NonceB64 != "" {
@@ -584,7 +595,10 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 					if cbErr == nil && nbErr == nil {
 						passPlain, pErr := s.cfg.Vault.OpenCredential("crypt:"+mnt.ID, cBlob, nBlob)
 						if pErr != nil {
-							return syncmount.SyncMountBundle{}, fmt.Errorf("解封加密盘「%s」口令失败: %w", acc.Label, pErr)
+							vault.WipeBytes(passPlain)
+							item.CredentialPlain = ""
+							item.CredentialPlainB64 = ""
+							return bundle, fmt.Errorf("解封加密盘「%s」口令失败: %w", acc.Label, pErr)
 						}
 						if utf8.Valid(passPlain) {
 							passPlainStr = string(passPlain)
@@ -605,15 +619,15 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 			}
 		}
 
-		items = append(items, item)
+		bundle.Drives = append(bundle.Drives, item)
 	}
-	if len(items) == 0 {
-		return syncmount.SyncMountBundle{}, errors.New("未找到可同步的有效网盘")
+	if len(bundle.Drives) == 0 {
+		return bundle, errors.New("未找到可同步的有效网盘")
 	}
 
-	var extras *syncmount.SyncExtrasBundle
 	if extrasSel.anySelected() {
 		ext := &syncmount.SyncExtrasBundle{}
+		bundle.Extras = ext
 		hasExtra := false
 
 		if extrasSel.GlobalProxy {
@@ -625,7 +639,8 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 					if cErr == nil && nErr == nil {
 						plain, oErr := s.cfg.Vault.OpenCredential(VaultProxyGlobalAAD, cBlob, nBlob)
 						if oErr != nil {
-							return syncmount.SyncMountBundle{}, fmt.Errorf("解封全局代理认证口令失败: %w", oErr)
+							vault.WipeBytes(plain)
+							return bundle, fmt.Errorf("解封全局代理认证口令失败: %w", oErr)
 						}
 						passPlain = string(plain)
 						vault.WipeBytes(plain)
@@ -663,12 +678,14 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 				aad := VaultOAuthAppAADPrefix + drvName
 				plain, oErr := s.cfg.Vault.OpenCredential(aad, cBlob, nBlob)
 				if oErr != nil {
-					return syncmount.SyncMountBundle{}, fmt.Errorf("解封自建 OAuth 凭据 (%s) 失败: %w", drvName, oErr)
+					vault.WipeBytes(plain)
+					return bundle, fmt.Errorf("解封自建 OAuth 凭据 (%s) 失败: %w", drvName, oErr)
 				}
 				var sealed oauthAppSealedPayload
 				uErr := json.Unmarshal(plain, &sealed)
 				vault.WipeBytes(plain)
 				if uErr != nil || strings.TrimSpace(sealed.ClientID) == "" || strings.TrimSpace(sealed.ClientSecret) == "" {
+					sealed = oauthAppSealedPayload{}
 					continue
 				}
 				ext.OAuthApps = append(ext.OAuthApps, syncmount.SyncOAuthAppItem{
@@ -676,6 +693,7 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 					ClientID:     sealed.ClientID,
 					ClientSecret: sealed.ClientSecret,
 				})
+				sealed = oauthAppSealedPayload{}
 				hasExtra = true
 			}
 		}
@@ -707,8 +725,8 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 			}
 		}
 
-		if hasExtra {
-			extras = ext
+		if !hasExtra {
+			bundle.Extras = nil
 		}
 	}
 
@@ -716,15 +734,11 @@ func (s *Server) buildSyncMountBundle(ctx context.Context, driveIDs []string, in
 	if hostName == "" {
 		hostName = "RockPan"
 	}
-	sourceLabel := fmt.Sprintf("%s (%s)", hostName, runtime.GOOS)
-	return syncmount.SyncMountBundle{
-		SchemaVersion: syncmount.FormatVersion,
-		SessionID:     sid,
-		ExportedAt:    time.Now().Unix(),
-		SourceDevice:  sourceLabel,
-		Drives:        items,
-		Extras:        extras,
-	}, nil
+	bundle.SchemaVersion = syncmount.FormatVersion
+	bundle.SessionID = sid
+	bundle.ExportedAt = time.Now().Unix()
+	bundle.SourceDevice = fmt.Sprintf("%s (%s)", hostName, runtime.GOOS)
+	return bundle, nil
 }
 
 func (s *Server) handleCreateSyncMountSession(w http.ResponseWriter, r *http.Request) {
@@ -1577,11 +1591,12 @@ func (s *Server) applySyncMountBundle(
 	extrasApplied := s.applySyncMountExtras(ctx, bundle.Extras, selectedExtras, policy, allowCrypt)
 
 	type pendingMountTask struct {
-		resultIdx int
-		accountID string
-		label     string
-		vfsPath   string
-		mnt       store.Mount
+		resultIdx   int
+		accountID   string
+		label       string
+		vfsPath     string
+		mnt         store.Mount
+		releaseSlot func()
 	}
 
 	results := make([]SyncMountApplyDriveResultDTO, 0, len(bundle.Drives))
@@ -1778,17 +1793,91 @@ func (s *Server) applySyncMountBundle(
 		})
 	}
 
-	// 阶段 2：有界并发挂载（上限 4，单盘超时 15s），避免多盘慢网串行累积导致 30s 超时错配。
+	// 阶段 2：先串行预分配并占用唯一盘符/挂载点，再有界并发挂载（上限 4，单盘超时 15s），
+	// 避免并发 ActivateMount 拿到同一空闲盘符/Linux 挂载目录并互相断开覆盖。
 	if len(pendingMounts) > 0 {
+		needPlatformSlot := s.cfg.Platform != nil && s.cfg.Gateway != nil && !(s.webConsole != nil && s.webConsole.headless)
+		usedSlots := make(map[string]bool, len(pendingMounts))
+		readyTasks := make([]pendingMountTask, 0, len(pendingMounts))
+
+		for _, task := range pendingMounts {
+			if needPlatformSlot {
+				if strings.TrimSpace(task.mnt.Letter) == "" {
+					chosen, releaseSlot, lErr := s.reserveMountSlot(task.mnt.ID, "", "", usedSlots)
+					if lErr != nil {
+						failedMountCount++
+						results[task.resultIdx] = SyncMountApplyDriveResultDTO{
+							AccountID:  task.accountID,
+							Label:      task.label,
+							VFSPath:    task.vfsPath,
+							Status:     "synced_pending",
+							MountError: lErr.Error(),
+							Message:    "凭证已安全同步，但未能分配空闲盘符或挂载目录，请释放后重试挂载",
+						}
+						continue
+					}
+					if chosen != "" {
+						usedSlots[canonicalMountSlot(chosen)] = true
+						task.mnt.Letter = chosen
+						task.releaseSlot = releaseSlot
+						if saveErr := s.cfg.Store.SaveMount(ctx, task.mnt); saveErr != nil {
+							releaseSlot()
+							failedMountCount++
+							results[task.resultIdx] = SyncMountApplyDriveResultDTO{
+								AccountID:  task.accountID,
+								Label:      task.label,
+								VFSPath:    task.vfsPath,
+								Status:     "synced_pending",
+								MountError: saveErr.Error(),
+								Message:    "凭证已安全同步，但保存预分配盘符失败，请稍后重试挂载",
+							}
+							continue
+						}
+					} else {
+						releaseSlot()
+					}
+				} else {
+					usedSlots[canonicalMountSlot(task.mnt.Letter)] = true
+					task.releaseSlot = s.reserveSpecificMountSlot(task.mnt.ID, task.mnt.Letter)
+				}
+			}
+			readyTasks = append(readyTasks, task)
+		}
+
 		sem := make(chan struct{}, syncMountApplyMaxConcurrency)
 		var wg sync.WaitGroup
 		var mu sync.Mutex
-		for _, task := range pendingMounts {
+		for _, task := range readyTasks {
 			wg.Add(1)
 			go func(t pendingMountTask) {
 				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
+				if t.releaseSlot != nil {
+					defer t.releaseSlot()
+				}
+				recordTimeout := func(cErr error) {
+					mu.Lock()
+					failedMountCount++
+					results[t.resultIdx] = SyncMountApplyDriveResultDTO{
+						AccountID:  t.accountID,
+						Label:      t.label,
+						VFSPath:    t.vfsPath,
+						Status:     "synced_pending",
+						MountError: cErr.Error(),
+						Message:    "同步挂载整体超时，请稍后手动重试挂载",
+					}
+					mu.Unlock()
+				}
+				if cErr := ctx.Err(); cErr != nil {
+					recordTimeout(cErr)
+					return
+				}
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					recordTimeout(ctx.Err())
+					return
+				}
 
 				mCtx, mCancel := context.WithTimeout(ctx, syncMountApplyDriveTimeout)
 				actErr := s.ActivateMount(mCtx, t.mnt)

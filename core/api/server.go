@@ -16,7 +16,9 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	stdpath "path"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -151,6 +153,9 @@ type Server struct {
 	syncMountMu         sync.Mutex
 	syncMountMgr        *syncmount.SessionManager
 	syncMountStage      *syncMountStagingStore
+	mountAllocMu        sync.Mutex
+	reservedMountSlots  map[string]map[uint64]string
+	mountAllocSeq       uint64
 	httpSrv             *http.Server
 	ln                  net.Listener
 }
@@ -1653,6 +1658,199 @@ func (s *Server) handleToggleMount(w http.ResponseWriter, r *http.Request, mntID
 	writeJSON(w, http.StatusOK, map[string]any{"active": false, "letter": m.Letter})
 }
 
+// canonicalMountSlot 将 Windows/Android 盘符（如 "z:"）或 Linux 绝对挂载目录规范为统一去重键。
+func canonicalMountSlot(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		s := strings.ReplaceAll(trimmed, "\\", "/")
+		return stdpath.Clean("/" + strings.TrimPrefix(s, "/"))
+	}
+	if norm, err := platform.NormalizeDriveLetter(trimmed); err == nil && norm != "" {
+		return norm
+	}
+	return trimmed
+}
+
+func normalizeMountTargetForAlloc(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		return canonicalMountSlot(trimmed), nil
+	}
+	return platform.NormalizeDriveLetter(trimmed)
+}
+
+func (s *Server) addMountSlotReservationLocked(canon, mountID string) func() {
+	if canon == "" {
+		return func() {}
+	}
+	if s.reservedMountSlots == nil {
+		s.reservedMountSlots = make(map[string]map[uint64]string)
+	}
+	s.mountAllocSeq++
+	token := s.mountAllocSeq
+	owners := s.reservedMountSlots[canon]
+	if owners == nil {
+		owners = make(map[uint64]string)
+		s.reservedMountSlots[canon] = owners
+	}
+	owners[token] = mountID
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mountAllocMu.Lock()
+			defer s.mountAllocMu.Unlock()
+			if m := s.reservedMountSlots[canon]; m != nil {
+				delete(m, token)
+				if len(m) == 0 {
+					delete(s.reservedMountSlots, canon)
+				}
+			}
+		})
+	}
+}
+
+func (s *Server) isMountSlotReservedByOtherLocked(canon, mountID string) bool {
+	if canon == "" {
+		return false
+	}
+	owners := s.reservedMountSlots[canon]
+	if len(owners) == 0 {
+		return false
+	}
+	if mountID == "" {
+		return true
+	}
+	for _, owner := range owners {
+		if owner != mountID {
+			return true
+		}
+	}
+	return false
+}
+
+// reserveSpecificMountSlot 在进程级预留一个已选定的盘符或 Linux 挂载目录，覆盖分配到平台登记的竞态窗口。
+func (s *Server) reserveSpecificMountSlot(mountID, target string) func() {
+	canon := canonicalMountSlot(target)
+	if canon == "" {
+		return func() {}
+	}
+	s.mountAllocMu.Lock()
+	defer s.mountAllocMu.Unlock()
+	return s.addMountSlotReservationLocked(canon, mountID)
+}
+
+// reserveMountSlot 在进程级互斥锁保护下为挂载分配唯一盘符或 Linux 挂载目录并立即登记预留，
+// 防止并发自动挂载或批量挂载拿到同一空闲槽位而互相断开覆盖。
+func (s *Server) reserveMountSlot(mountID, requested, configured string, extraUsed map[string]bool) (string, func(), error) {
+	s.mountAllocMu.Lock()
+	defer s.mountAllocMu.Unlock()
+
+	used := make(map[string]bool, len(extraUsed)+8)
+	for raw, ok := range extraUsed {
+		if !ok {
+			continue
+		}
+		if c := canonicalMountSlot(raw); c != "" {
+			used[c] = true
+		}
+	}
+	var linuxBaseHint string
+	if s.cfg.Platform != nil {
+		for _, am := range s.cfg.Platform.ListActiveMounts() {
+			cLetter := canonicalMountSlot(am.Letter)
+			cMP := canonicalMountSlot(am.MountPoint)
+			if linuxBaseHint == "" {
+				if strings.HasPrefix(cMP, "/") {
+					linuxBaseHint = cMP
+				} else if strings.HasPrefix(cLetter, "/") {
+					linuxBaseHint = cLetter
+				}
+			}
+			if mountID != "" && am.MountID == mountID {
+				continue
+			}
+			if cLetter != "" {
+				used[cLetter] = true
+			}
+			if cMP != "" {
+				used[cMP] = true
+			}
+		}
+	}
+
+	isTaken := func(canon string) bool {
+		if canon == "" {
+			return true
+		}
+		return used[canon] || s.isMountSlotReservedByOtherLocked(canon, mountID)
+	}
+
+	// 1. 显式指定盘符/路径时严格校验并预留。
+	if strings.TrimSpace(requested) != "" {
+		norm, err := normalizeMountTargetForAlloc(requested)
+		if err != nil {
+			return "", func() {}, err
+		}
+		return norm, s.addMountSlotReservationLocked(norm, mountID), nil
+	}
+
+	// 2. 已有历史配置盘符/路径且当前未被其他挂载占用时优先复用。
+	if strings.TrimSpace(configured) != "" {
+		if norm, err := normalizeMountTargetForAlloc(configured); err == nil && norm != "" && !isTaken(norm) {
+			return norm, s.addMountSlotReservationLocked(norm, mountID), nil
+		}
+	}
+
+	if s.cfg.Platform == nil {
+		return "", func() {}, nil
+	}
+
+	free, err := s.cfg.Platform.AvailableDriveLetters()
+	if err != nil {
+		return "", func() {}, err
+	}
+	for _, cand := range free {
+		norm, nErr := normalizeMountTargetForAlloc(cand)
+		if nErr != nil || norm == "" {
+			continue
+		}
+		if linuxBaseHint == "" && strings.HasPrefix(norm, "/") {
+			linuxBaseHint = norm
+		}
+		if !isTaken(norm) {
+			return norm, s.addMountSlotReservationLocked(norm, mountID), nil
+		}
+	}
+
+	// 3. Linux 挂载目录场景下若默认候选目录已被占用，按唯一后缀派生子挂载目录，避免冲突覆盖。
+	if linuxBaseHint != "" {
+		base := strings.TrimRight(linuxBaseHint, "/")
+		if base != "" {
+			if slug := sanitizeMountSlug(mountID); slug != "" {
+				cand := canonicalMountSlot(base + "-" + slug)
+				if !isTaken(cand) {
+					return cand, s.addMountSlotReservationLocked(cand, mountID), nil
+				}
+			}
+			for idx := 2; idx <= 128; idx++ {
+				cand := canonicalMountSlot(base + "-" + strconv.Itoa(idx))
+				if !isTaken(cand) {
+					return cand, s.addMountSlotReservationLocked(cand, mountID), nil
+				}
+			}
+		}
+	}
+
+	return "", func() {}, &apiStatusError{http.StatusConflict, "本机 D:～Z: 盘符已全部占用，请先释放一个盘符"}
+}
+
 // ActivateMount 打开受保护的网盘驱动（含天翼主备自动降级包装），挂入 VFS 并映射系统盘符。
 func (s *Server) ActivateMount(ctx context.Context, m store.Mount) error {
 	acc, err := s.cfg.Store.GetAccount(ctx, m.AccountID)
@@ -1683,14 +1881,21 @@ func (s *Server) ActivateMount(ctx context.Context, m store.Mount) error {
 	if s.cfg.Platform == nil || s.cfg.Gateway == nil {
 		return nil
 	}
+	var releaseSlot func()
 	if m.AutoMount && strings.TrimSpace(m.Letter) == "" && !(s.webConsole != nil && s.webConsole.headless) {
-		if chosen, lErr := s.pickDriveLetterForMount(ctx, "", ""); lErr == nil && chosen != "" {
+		if chosen, release, lErr := s.reserveMountSlot(m.ID, "", "", nil); lErr == nil && chosen != "" {
+			releaseSlot = release
 			m.Letter = chosen
 			if s.cfg.Store != nil {
 				_ = s.cfg.Store.SaveMount(ctx, m)
 			}
 			_ = s.cfg.VFS.Mount(m, drv)
 		}
+	} else if strings.TrimSpace(m.Letter) != "" {
+		releaseSlot = s.reserveSpecificMountSlot(m.ID, m.Letter)
+	}
+	if releaseSlot != nil {
+		defer releaseSlot()
 	}
 	if strings.TrimSpace(m.Letter) == "" {
 		return nil
