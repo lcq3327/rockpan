@@ -1369,14 +1369,42 @@ func ensureObjPath(o rockpanfacade.Obj, fullPath string) rockpanfacade.Obj {
 
 func toEntry(o rockpanfacade.Obj, cleanP string) Entry {
 	return Entry{
-		ID:      o.GetID(),
-		Path:    cleanP,
-		Name:    o.GetName(),
-		Size:    o.GetSize(),
-		ModTime: o.ModTime(),
-		IsDir:   o.IsDir(),
-		Hash:    extractNativeHash(o),
+		ID:       o.GetID(),
+		Path:     cleanP,
+		Name:     o.GetName(),
+		Size:     o.GetSize(),
+		ModTime:  o.ModTime(),
+		IsDir:    o.IsDir(),
+		Hash:     extractNativeHash(o),
+		ThumbURL: extractNativeThumb(o),
 	}
+}
+
+// extractNativeThumb 通过结构化类型断言读取上游对象的 Thumb() 并支持递归解包，不依赖上游私有包导入。
+func extractNativeThumb(o rockpanfacade.Obj) string {
+	if o == nil || o.IsDir() {
+		return ""
+	}
+	type thumbGetter interface{ Thumb() string }
+	type objUnwrapper interface{ Unwrap() rockpanfacade.Obj }
+	cur := o
+	for depth := 0; cur != nil && depth < 8; depth++ {
+		if tg, ok := cur.(thumbGetter); ok {
+			if u := strings.TrimSpace(tg.Thumb()); u != "" {
+				return u
+			}
+		}
+		uw, ok := cur.(objUnwrapper)
+		if !ok {
+			break
+		}
+		next := uw.Unwrap()
+		if next == nil || next == cur {
+			break
+		}
+		cur = next
+	}
+	return ""
 }
 
 // extractNativeHash 优先提取上游网盘返回的强摘要（SHA256 > SHA1 > MD5），避免无谓回退弱 ETag。

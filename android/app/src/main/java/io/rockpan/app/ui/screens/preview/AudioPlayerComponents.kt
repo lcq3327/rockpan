@@ -1,5 +1,6 @@
 package io.rockpan.app.ui.screens.preview
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -52,10 +53,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.rockpan.app.data.model.DriveFileEntryDto
 import io.rockpan.app.ui.theme.TabularNumberStyle
+import io.rockpan.app.ui.theme.semanticColors
 import io.rockpan.app.utils.formatMiddleEllipsis
 
 /**
- * 停靠于底部导航栏上方的迷你音频播放条。
+ * 停靠于底部导航栏上方的轻盈迷你音频播放条（也可通过 UnifiedBottomAccessoryBar 统一托管）。
  */
 @Composable
 fun AudioMiniBar(
@@ -67,6 +69,7 @@ fun AudioMiniBar(
     modifier: Modifier = Modifier
 ) {
     val track = state.currentTrack ?: return
+    val semantic = MaterialTheme.semanticColors
     val progress = if (state.durationMs > 0L) {
         (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
     } else {
@@ -75,33 +78,33 @@ fun AudioMiniBar(
 
     Surface(
         onClick = onExpand,
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        tonalElevation = 4.dp,
-        shadowElevation = 6.dp,
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        shadowElevation = 2.dp,
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .padding(horizontal = 12.dp, vertical = 4.dp)
     ) {
         Column {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 6.dp),
+                    .padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(34.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
+                        .background(semantic.audioContainer),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.MusicNote,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
+                        tint = semantic.audio,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
                 Spacer(modifier = Modifier.width(10.dp))
@@ -109,35 +112,38 @@ fun AudioMiniBar(
                     Text(
                         text = formatMiddleEllipsis(track.name, 26),
                         style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = state.errorMessage ?: "${formatMediaDuration(state.positionMs)} / ${formatMediaDuration(state.durationMs)}",
-                        style = MaterialTheme.typography.labelSmall.merge(TabularNumberStyle),
+                        style = MaterialTheme.typography.bodySmall.merge(TabularNumberStyle),
                         color = if (state.errorMessage != null) {
                             MaterialTheme.colorScheme.error
                         } else {
-                            MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
+                            MaterialTheme.colorScheme.onSurfaceVariant
                         },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
                 if (state.isBuffering) {
-                    CircularProgressIndicator(
-                        strokeWidth = 2.dp,
-                        modifier = Modifier
-                            .padding(horizontal = 10.dp)
-                            .size(22.dp)
-                    )
+                    Box(
+                        modifier = Modifier.size(48.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 } else {
                     IconButton(onClick = onTogglePlayPause) {
                         Icon(
                             imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                             contentDescription = if (state.isPlaying) "暂停" else "播放",
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                            tint = MaterialTheme.colorScheme.onSurface
                         )
                     }
                 }
@@ -149,9 +155,9 @@ fun AudioMiniBar(
                         imageVector = Icons.Outlined.SkipNext,
                         contentDescription = "下一首",
                         tint = if (state.hasNext) {
-                            MaterialTheme.colorScheme.onSecondaryContainer
+                            MaterialTheme.colorScheme.onSurface
                         } else {
-                            MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.35f)
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
                         }
                     )
                 }
@@ -159,15 +165,17 @@ fun AudioMiniBar(
                     Icon(
                         imageVector = Icons.Outlined.Close,
                         contentDescription = "停止并关闭音频条",
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
             LinearProgressIndicator(
                 progress = { progress },
+                color = semantic.audio,
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(2.5.dp)
+                    .height(2.dp)
             )
         }
     }

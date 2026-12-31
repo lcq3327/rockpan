@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -97,11 +98,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.XferTaskItemDto
+import io.rockpan.app.ui.components.InfoHelpButton
 import io.rockpan.app.ui.components.RockPanEmptyView
 import io.rockpan.app.ui.components.RockPanErrorView
 import io.rockpan.app.ui.components.RockPanLoadingView
+import io.rockpan.app.ui.components.RockPanSurfaceCard
 import io.rockpan.app.ui.theme.TabularNumberStyle
 import io.rockpan.app.ui.theme.resolveDriveBrand
+import io.rockpan.app.ui.theme.semanticColors
 import io.rockpan.app.utils.formatByteSize
 import io.rockpan.app.utils.formatMiddleEllipsis
 import io.rockpan.app.utils.formatRelativeTime
@@ -404,6 +408,7 @@ private fun TransferQueueContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TransferSummaryCard(
     state: TransfersUiState,
@@ -412,15 +417,12 @@ private fun TransferSummaryCard(
     onClearDone: () -> Unit
 ) {
     val activeCount = state.summary.activeDownloads + state.summary.activeUploads
-    Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-    ) {
+    RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -456,7 +458,7 @@ private fun TransferSummaryCard(
                         )
                     }
                 }
-                Row {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     if (state.doneCount > 0) {
                         IconButton(onClick = onClearDone) {
                             Icon(Icons.Outlined.CleaningServices, contentDescription = "清理已完成任务")
@@ -468,36 +470,34 @@ private fun TransferSummaryCard(
                 }
             }
 
-            // 速度倍率档位
+            // 速率档位改用轻盈胶囊芯片，彻底消除与顶层切换的双层 SegmentedButton 堆叠
             val tiers = listOf("eco" to "节能", "normal" to "均衡", "turbo" to "极速")
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                tiers.forEachIndexed { idx, (key, label) ->
-                    SegmentedButton(
-                        shape = SegmentedButtonDefaults.itemShape(idx, tiers.size),
-                        selected = state.speedTier.equals(key, ignoreCase = true),
-                        onClick = { onSelectTier(key) }
-                    ) {
-                        Text(label)
-                    }
-                }
-            }
-
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = "活跃 $activeCount 任务 · 分片并发 ${state.activeChunkWorkers}",
-                    style = MaterialTheme.typography.labelSmall.merge(TabularNumberStyle),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    tiers.forEach { (key, label) ->
+                        FilterChip(
+                            selected = state.speedTier.equals(key, ignoreCase = true),
+                            onClick = { onSelectTier(key) },
+                            label = { Text(label) }
+                        )
+                    }
+                }
                 Text(
                     text = if (state.networkPolicy.wifiOnly) "仅 Wi-Fi" else "不限网络",
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelMedium,
                     color = if (state.networkPolicy.wifiOnly) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+
+            Text(
+                text = "活跃 $activeCount 任务 · 分片并发 ${state.activeChunkWorkers}",
+                style = MaterialTheme.typography.labelSmall.merge(TabularNumberStyle),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -528,17 +528,17 @@ private fun TransferTaskCard(
         else -> MaterialTheme.colorScheme.tertiary
     }
 
-    Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-    ) {
+    RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
+                .padding(start = 14.dp, end = 6.dp, top = 14.dp, bottom = 6.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(end = 8.dp)
+            ) {
                 Box(
                     modifier = Modifier
                         .size(36.dp)
@@ -633,25 +633,25 @@ private fun TransferTaskCard(
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (isRunning || isQueued) {
-                        IconButton(onClick = onPause, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Outlined.Pause, contentDescription = "暂停", modifier = Modifier.size(18.dp))
+                        IconButton(onClick = onPause) {
+                            Icon(Icons.Outlined.Pause, contentDescription = "暂停", modifier = Modifier.size(20.dp))
                         }
                     } else if (isPaused || isFailed) {
-                        IconButton(onClick = onResume, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Outlined.PlayArrow, contentDescription = "恢复", modifier = Modifier.size(18.dp))
+                        IconButton(onClick = onResume) {
+                            Icon(Icons.Outlined.PlayArrow, contentDescription = "恢复", modifier = Modifier.size(20.dp))
                         }
                     }
                     if (!isDone) {
-                        IconButton(onClick = onSetLimit, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Outlined.Speed, contentDescription = "单任务限速", modifier = Modifier.size(18.dp))
+                        IconButton(onClick = onSetLimit) {
+                            Icon(Icons.Outlined.Speed, contentDescription = "单任务限速", modifier = Modifier.size(20.dp))
                         }
                     }
-                    IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                    IconButton(onClick = onDelete) {
                         Icon(
                             Icons.Outlined.DeleteOutline,
                             contentDescription = "删除任务",
                             tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -933,32 +933,44 @@ private fun PhotoBackupContent(
 
         // 高级同步与备份入口 (A3-02/A3-03)
         item(key = "advanced_sync_backup_card") {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("高级备份与双向同步", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        "需要定时单向备份（本机/云盘）或三方双向同步冲突裁决时，可直达对应管理页。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("高级备份与同步", style = MaterialTheme.typography.titleSmall)
+                        InfoHelpButton(
+                            title = "高级备份与同步说明",
+                            summary = "除手机相册自动备份外，还支持定时单向备份与双向冲突同步。",
+                            bullets = listOf(
+                                "单向增量备份：支持本机→云盘与云盘→云盘校验备份。",
+                                "受控双向同步：三方基线比对，冲突默认保留双方副本。"
+                            )
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = onOpenOneWayBackup,
-                            modifier = Modifier.weight(1f)
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
                         ) {
                             Text("单向增量备份", maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = onOpenTwoWaySync,
-                            modifier = Modifier.weight(1f)
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
                         ) {
                             Text("受控双向同步", maxLines = 1)
                         }
@@ -970,10 +982,7 @@ private fun PhotoBackupContent(
         // 状态与立即备份卡
         item(key = "photo_status_card") {
             val cfg = state.photoConfig
-            Card(
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -985,19 +994,19 @@ private fun PhotoBackupContent(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                             Icon(
                                 imageVector = if (cfg?.enabled == true) Icons.Outlined.CheckCircle else Icons.Outlined.Backup,
                                 contentDescription = null,
-                                tint = if (cfg?.enabled == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                tint = if (cfg?.enabled == true) MaterialTheme.semanticColors.success else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Column {
-                                Text("自动相册增量备份", style = MaterialTheme.typography.titleMedium)
+                                Text("自动相册备份", style = MaterialTheme.typography.titleMedium)
                                 val lastText = if (cfg != null && cfg.lastScanAt > 0L) {
-                                    "上次扫描：${formatRelativeTime(cfg.lastScanAt)} · 上传 ${cfg.uploadedCount} / 跳过 ${cfg.skippedCount}"
+                                    "上次：${formatRelativeTime(cfg.lastScanAt)} · 上传 ${cfg.uploadedCount} / 跳过 ${cfg.skippedCount}"
                                 } else {
-                                    "尚未执行过相册扫描"
+                                    "尚未扫描"
                                 }
                                 Text(
                                     lastText,
@@ -1014,7 +1023,7 @@ private fun PhotoBackupContent(
 
                     if (!cfg?.lastErr.isNullOrBlank()) {
                         Text(
-                            text = "最近提示：${cfg?.lastErr}",
+                            text = cfg?.lastErr.orEmpty(),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -1023,7 +1032,10 @@ private fun PhotoBackupContent(
                     Button(
                         onClick = { viewModel.runPhotoBackupNow() },
                         enabled = !state.isRunningPhoto && cfg != null,
-                        modifier = Modifier.fillMaxWidth()
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                     ) {
                         if (state.isRunningPhoto) {
                             CircularProgressIndicator(
@@ -1032,9 +1044,9 @@ private fun PhotoBackupContent(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("正在增量扫描备份...")
+                            Text("正在增量备份...")
                         } else {
-                            Text(if (cfg == null) "请先保存下方备份配置" else "立即增量备份一次")
+                            Text(if (cfg == null) "请先保存配置" else "立即增量备份")
                         }
                     }
                 }
@@ -1043,10 +1055,7 @@ private fun PhotoBackupContent(
 
         // 目标网盘与目录卡
         item(key = "photo_target_card") {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1056,11 +1065,11 @@ private fun PhotoBackupContent(
                     Text("备份目标", style = MaterialTheme.typography.titleSmall)
                     if (eligibleDrives.isEmpty()) {
                         Text(
-                            "暂无可写的云端网盘（合并池、临时分享与只读盘不支持作为相册备份目标）。",
+                            "暂无可写云端网盘，请先添加可写网盘。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        OutlinedButton(onClick = onOpenAddDrive) {
+                        OutlinedButton(onClick = onOpenAddDrive, shape = MaterialTheme.shapes.small) {
                             Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("添加网盘")
@@ -1111,7 +1120,7 @@ private fun PhotoBackupContent(
                         OutlinedTextField(
                             value = state.editTargetDir,
                             onValueChange = { v -> viewModel.updatePhotoForm { it.copy(editTargetDir = v) } },
-                            label = { Text("云端目标目录") },
+                            label = { Text("云端目录") },
                             placeholder = { Text("/手机相册备份") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
@@ -1123,17 +1132,14 @@ private fun PhotoBackupContent(
 
         // 本地相册目录选择卡
         item(key = "photo_dirs_card") {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("手机本地扫描目录", style = MaterialTheme.typography.titleSmall)
+                    Text("本地扫描目录", style = MaterialTheme.typography.titleSmall)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -1156,17 +1162,21 @@ private fun PhotoBackupContent(
                         OutlinedTextField(
                             value = state.customDirInput,
                             onValueChange = { v -> viewModel.updatePhotoForm { it.copy(customDirInput = v) } },
-                            label = { Text("自定义本地目录") },
+                            label = { Text("自定义目录") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
-                        OutlinedButton(onClick = { viewModel.addCustomSourceDir() }) {
+                        OutlinedButton(
+                            onClick = { viewModel.addCustomSourceDir() },
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
                             Text("添加")
                         }
                     }
 
                     if (state.editSourceDirs.isNotEmpty()) {
-                        HorizontalDivider()
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         state.editSourceDirs.forEach { path ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1175,7 +1185,7 @@ private fun PhotoBackupContent(
                                 Icon(
                                     Icons.Outlined.Folder,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
+                                    tint = MaterialTheme.semanticColors.folder,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -1186,8 +1196,8 @@ private fun PhotoBackupContent(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
-                                IconButton(onClick = { viewModel.removeSourceDir(path) }, modifier = Modifier.size(32.dp)) {
-                                    Icon(Icons.Outlined.Close, contentDescription = "移除目录", modifier = Modifier.size(16.dp))
+                                IconButton(onClick = { viewModel.removeSourceDir(path) }) {
+                                    Icon(Icons.Outlined.Close, contentDescription = "移除目录", modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
@@ -1196,19 +1206,16 @@ private fun PhotoBackupContent(
             }
         }
 
-        // 策略与保存按钮卡
+        // 策略与保存按钮卡（使用简洁胶囊 FilterChip，避免多层 SegmentedButton 堆叠）
         item(key = "photo_policy_card") {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("省电与网络策略", style = MaterialTheme.typography.titleSmall)
+                    Text("网络与电量策略", style = MaterialTheme.typography.titleSmall)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1232,31 +1239,25 @@ private fun PhotoBackupContent(
                         )
                     }
 
-                    Text("最低电量阈值", style = MaterialTheme.typography.labelLarge)
-                    val batteryOptions = listOf(10, 20, 30, 50)
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        batteryOptions.forEachIndexed { idx, pct ->
-                            SegmentedButton(
-                                shape = SegmentedButtonDefaults.itemShape(idx, batteryOptions.size),
+                    Text("最低电量", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(10, 20, 30, 50).forEach { pct ->
+                            FilterChip(
                                 selected = state.editBatteryMinPct == pct,
-                                onClick = { viewModel.updatePhotoForm { it.copy(editBatteryMinPct = pct) } }
-                            ) {
-                                Text("$pct%")
-                            }
+                                onClick = { viewModel.updatePhotoForm { it.copy(editBatteryMinPct = pct) } },
+                                label = { Text("$pct%", style = TabularNumberStyle) }
+                            )
                         }
                     }
 
-                    Text("后台定时扫描周期", style = MaterialTheme.typography.labelLarge)
-                    val intervalOptions = listOf(15 to "15m", 30 to "30m", 60 to "1h", 180 to "3h")
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        intervalOptions.forEachIndexed { idx, (min, label) ->
-                            SegmentedButton(
-                                shape = SegmentedButtonDefaults.itemShape(idx, intervalOptions.size),
+                    Text("后台扫描周期", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(15 to "15 分钟", 30 to "30 分钟", 60 to "1 小时", 180 to "3 小时").forEach { (min, label) ->
+                            FilterChip(
                                 selected = state.editIntervalMin == min,
-                                onClick = { viewModel.updatePhotoForm { it.copy(editIntervalMin = min) } }
-                            ) {
-                                Text(label)
-                            }
+                                onClick = { viewModel.updatePhotoForm { it.copy(editIntervalMin = min) } },
+                                label = { Text(label, style = TabularNumberStyle) }
+                            )
                         }
                     }
 
@@ -1264,7 +1265,10 @@ private fun PhotoBackupContent(
                     Button(
                         onClick = { viewModel.savePhotoBackupConfig(context) },
                         enabled = !state.isSavingPhoto && eligibleDrives.isNotEmpty(),
-                        modifier = Modifier.fillMaxWidth()
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                     ) {
                         if (state.isSavingPhoto) {
                             CircularProgressIndicator(
@@ -1274,7 +1278,7 @@ private fun PhotoBackupContent(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                         }
-                        Text(if (state.editEnabled) "保存并同步后台定时任务" else "保存备份配置")
+                        Text(if (state.editEnabled) "保存并启用定时任务" else "保存配置")
                     }
                 }
             }

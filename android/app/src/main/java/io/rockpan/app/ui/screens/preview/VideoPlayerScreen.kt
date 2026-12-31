@@ -14,6 +14,7 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -853,20 +854,23 @@ fun VideoPlayerScreen(
             modifier = Modifier.fillMaxSize()
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                // 顶部栏
-                Row(
+                // 顶部通透悬浮控制条
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = Color(0xFF0E121A).copy(alpha = 0.70f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent)
-                            )
-                        )
                         .statusBarsPadding()
-                        .padding(horizontal = 4.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                     IconButton(onClick = {
                         persistProgress(currentEntry, exoPlayer.currentPosition, exoPlayer.duration)
                         onClose()
@@ -1073,6 +1077,7 @@ fun VideoPlayerScreen(
                     IconButton(onClick = { onOpenExternal(currentEntry) }) {
                         Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = "外部播放器", tint = Color.White)
                     }
+                    }
                 }
 
                 // 中央播放控制按钮
@@ -1125,19 +1130,22 @@ fun VideoPlayerScreen(
                     }
                 }
 
-                // 底部进度条与切集
-                Column(
+                // 底部通透悬浮进度条与切集控制面板
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = Color(0xFF0E121A).copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.8f))
-                            )
-                        )
                         .navigationBarsPadding()
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
                     val activePos = if (sliderDragging) sliderPreviewMs else positionMs
                     val maxDur = durationMs.coerceAtLeast(1L)
                     Row(
@@ -1230,6 +1238,7 @@ fun VideoPlayerScreen(
                                 )
                             }
                         }
+                    }
                     }
                 }
             }

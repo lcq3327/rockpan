@@ -29,6 +29,7 @@ import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.BatteryChargingFull
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CleaningServices
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.History
@@ -105,13 +107,18 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.rockpan.app.data.api.RockPanApiClient
+import io.rockpan.app.data.auth.BiometricVaultHelper
+import io.rockpan.app.data.auth.findFragmentActivity
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.PreflightResponseDto
 import io.rockpan.app.data.model.VaultStatusDto
 import io.rockpan.app.data.prefs.ThemeMode
 import io.rockpan.app.data.prefs.UiPreferences
 import io.rockpan.app.data.system.AndroidKeepAliveHelper
+import io.rockpan.app.ui.components.InfoHelpButton
 import io.rockpan.app.ui.components.RockPanEmptyView
+import io.rockpan.app.ui.components.RockPanSurfaceCard
+import io.rockpan.app.ui.components.SemanticIconBadge
 import io.rockpan.app.ui.screens.mount.LocalMountCenterScreen
 import io.rockpan.app.ui.screens.sync.FolderDiffScreen
 import io.rockpan.app.ui.screens.sync.OneWayBackupScreen
@@ -123,6 +130,7 @@ import io.rockpan.app.ui.screens.tools.MigrationBackupScreen
 import io.rockpan.app.ui.screens.tools.UnionPoolsScreen
 import io.rockpan.app.ui.screens.trash.TrashCenterScreen
 import io.rockpan.app.ui.theme.TabularNumberStyle
+import io.rockpan.app.ui.theme.semanticColors
 import io.rockpan.app.utils.formatByteSize
 import io.rockpan.app.utils.formatMiddleEllipsis
 import io.rockpan.app.utils.formatRelativeTime
@@ -176,12 +184,12 @@ fun ProfileScreen(
     }
 
     BackHandler(enabled = !isWideLayout && state.subPage != ProfileSubPage.NONE) {
-        viewModel.openSubPage(ProfileSubPage.NONE)
+        viewModel.navigateBackSubPage()
     }
 
     if (isWideLayout) {
         val detailPage = if (state.subPage == ProfileSubPage.NONE) {
-            ProfileSubPage.SHARE_PARSER
+            ProfileSubPage.LOCAL_MOUNT
         } else {
             state.subPage
         }
@@ -194,7 +202,7 @@ fun ProfileScreen(
                 plainCacheBytes = plainCacheBytes,
                 cryptCacheBytes = cryptCacheBytes,
                 batteryIgnored = batteryIgnored,
-                onOpenSubPage = { viewModel.openSubPage(it) },
+                onOpenSubPage = { viewModel.openSubPage(it, fromToolbox = false) },
                 onOpenMasterPassword = { viewModel.setShowMasterPasswordSheet(true) },
                 onThemeModeChange = onThemeModeChange,
                 onDynamicColorChange = onDynamicColorChange,
@@ -205,12 +213,21 @@ fun ProfileScreen(
                 onShowHint = onShowHint,
                 modifier = Modifier.width(360.dp)
             )
-            VerticalDivider()
+            VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             when (detailPage) {
+                ProfileSubPage.ADVANCED_TOOLBOX -> AdvancedToolboxSubScreen(
+                    state = state,
+                    batteryIgnored = batteryIgnored,
+                    onOpenTool = { viewModel.openSubPage(it, fromToolbox = true) },
+                    onBack = { viewModel.navigateBackSubPage() },
+                    showBackButton = false,
+                    modifier = Modifier.weight(1f)
+                )
+
                 ProfileSubPage.OFFLINE_CACHE -> OfflineCacheSubScreen(
                     state = state,
                     viewModel = viewModel,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     showBackButton = false,
                     modifier = Modifier.weight(1f)
                 )
@@ -220,16 +237,16 @@ fun ProfileScreen(
                     batteryIgnored = batteryIgnored,
                     notifAllowed = notifAllowed,
                     viewModel = viewModel,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onShowHint = onShowHint,
-                    showBackButton = false,
+                    showBackButton = state.openedFromToolbox,
                     modifier = Modifier.weight(1f)
                 )
 
                 ProfileSubPage.TRASH_CENTER -> TrashCenterScreen(
                     drives = drives,
                     apiClient = apiClient,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onOpenDeleteSettings = { viewModel.openSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
                     onVaultLocked = onCoreVaultLocked,
                     onDataMutated = onDrivesMutated,
@@ -241,9 +258,9 @@ fun ProfileScreen(
                 ProfileSubPage.LAN_PAIRING -> LanPairingSubScreen(
                     state = state,
                     viewModel = viewModel,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onShowHint = onShowHint,
-                    showBackButton = false,
+                    showBackButton = state.openedFromToolbox,
                     modifier = Modifier.weight(1f)
                 )
 
@@ -251,7 +268,7 @@ fun ProfileScreen(
                     apiClient = apiClient,
                     initialUri = pendingSyncMountUri,
                     onConsumeInitialUri = onConsumePendingSyncMountUri,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onVaultLocked = onCoreVaultLocked,
                     onDrivesSynced = {
                         viewModel.refreshOverview()
@@ -264,7 +281,7 @@ fun ProfileScreen(
 
                 ProfileSubPage.LOCAL_MOUNT -> LocalMountCenterScreen(
                     apiClient = apiClient,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onOpenSystemFiles = onOpenSystemFiles,
                     onVaultLocked = onCoreVaultLocked,
                     onDrivesMutated = {
@@ -280,16 +297,16 @@ fun ProfileScreen(
                     state = state,
                     drives = drives,
                     viewModel = viewModel,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
-                    showBackButton = false,
+                    onBack = { viewModel.navigateBackSubPage() },
+                    showBackButton = state.openedFromToolbox,
                     modifier = Modifier.weight(1f)
                 )
 
                 ProfileSubPage.OP_LOGS -> OpLogsSubScreen(
                     state = state,
                     viewModel = viewModel,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
-                    showBackButton = false,
+                    onBack = { viewModel.navigateBackSubPage() },
+                    showBackButton = state.openedFromToolbox,
                     modifier = Modifier.weight(1f)
                 )
 
@@ -298,92 +315,92 @@ fun ProfileScreen(
                     apiClient = apiClient,
                     initialLeftCloud = state.initialDiffCloudTarget,
                     onConsumeInitialTarget = { viewModel.consumeInitialDiffTarget() },
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onVaultLocked = onCoreVaultLocked,
                     onTransfersQueued = onDrivesMutated,
                     onFeedback = onShowHint,
-                    showBackButton = false,
+                    showBackButton = state.openedFromToolbox,
                     modifier = Modifier.weight(1f)
                 )
 
                 ProfileSubPage.TWO_WAY_SYNC -> TwoWaySyncScreen(
                     drives = drives,
                     apiClient = apiClient,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onVaultLocked = onCoreVaultLocked,
                     onDataMutated = {
                         viewModel.refreshOverview()
                         onDrivesMutated()
                     },
                     onFeedback = onShowHint,
-                    showBackButton = false,
+                    showBackButton = state.openedFromToolbox,
                     modifier = Modifier.weight(1f)
                 )
 
                 ProfileSubPage.ONE_WAY_BACKUP -> OneWayBackupScreen(
                     drives = drives,
                     apiClient = apiClient,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onVaultLocked = onCoreVaultLocked,
                     onDataMutated = {
                         viewModel.refreshOverview()
                         onDrivesMutated()
                     },
                     onFeedback = onShowHint,
-                    showBackButton = false,
+                    showBackButton = state.openedFromToolbox,
                     modifier = Modifier.weight(1f)
                 )
 
                 ProfileSubPage.DEDUPE_CLEANUP -> DedupeCleanupScreen(
                     drives = drives,
                     apiClient = apiClient,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onOpenDeleteSettings = { viewModel.openSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
                     onVaultLocked = onCoreVaultLocked,
                     onDataMutated = onDrivesMutated,
                     onFeedback = onShowHint,
-                    showBackButton = false,
+                    showBackButton = state.openedFromToolbox,
                     modifier = Modifier.weight(1f)
                 )
 
                 ProfileSubPage.AUTO_RULES -> AutoRulesScreen(
                     drives = drives,
                     apiClient = apiClient,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onVaultLocked = onCoreVaultLocked,
                     onDataMutated = {
                         viewModel.refreshOverview()
                         onDrivesMutated()
                     },
                     onFeedback = onShowHint,
-                    showBackButton = false,
+                    showBackButton = state.openedFromToolbox,
                     modifier = Modifier.weight(1f)
                 )
 
                 ProfileSubPage.UNION_POOLS -> UnionPoolsScreen(
                     drives = drives,
                     apiClient = apiClient,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onVaultLocked = onCoreVaultLocked,
                     onDataMutated = {
                         viewModel.refreshOverview()
                         onDrivesMutated()
                     },
                     onFeedback = onShowHint,
-                    showBackButton = false,
+                    showBackButton = state.openedFromToolbox,
                     modifier = Modifier.weight(1f)
                 )
 
                 ProfileSubPage.MIGRATION_BACKUP -> MigrationBackupScreen(
                     apiClient = apiClient,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onVaultLocked = onCoreVaultLocked,
                     onDrivesMutated = {
                         viewModel.refreshOverview()
                         onDrivesMutated()
                     },
                     onFeedback = onShowHint,
-                    showBackButton = false,
+                    showBackButton = state.openedFromToolbox,
                     modifier = Modifier.weight(1f)
                 )
 
@@ -391,7 +408,7 @@ fun ProfileScreen(
                     state = state,
                     drives = drives,
                     viewModel = viewModel,
-                    onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                    onBack = { viewModel.navigateBackSubPage() },
                     onOpenTempShareDrive = onOpenTempShareDrive,
                     onShowHint = onShowHint,
                     showBackButton = false,
@@ -409,7 +426,7 @@ fun ProfileScreen(
                 plainCacheBytes = plainCacheBytes,
                 cryptCacheBytes = cryptCacheBytes,
                 batteryIgnored = batteryIgnored,
-                onOpenSubPage = { viewModel.openSubPage(it) },
+                onOpenSubPage = { viewModel.openSubPage(it, fromToolbox = false) },
                 onOpenMasterPassword = { viewModel.setShowMasterPasswordSheet(true) },
                 onThemeModeChange = onThemeModeChange,
                 onDynamicColorChange = onDynamicColorChange,
@@ -421,11 +438,19 @@ fun ProfileScreen(
                 modifier = modifier
             )
 
+            ProfileSubPage.ADVANCED_TOOLBOX -> AdvancedToolboxSubScreen(
+                state = state,
+                batteryIgnored = batteryIgnored,
+                onOpenTool = { viewModel.openSubPage(it, fromToolbox = true) },
+                onBack = { viewModel.navigateBackSubPage() },
+                modifier = modifier
+            )
+
             ProfileSubPage.SHARE_PARSER -> ShareParserSubScreen(
                 state = state,
                 drives = drives,
                 viewModel = viewModel,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onOpenTempShareDrive = onOpenTempShareDrive,
                 onShowHint = onShowHint,
                 modifier = modifier
@@ -434,7 +459,7 @@ fun ProfileScreen(
             ProfileSubPage.OFFLINE_CACHE -> OfflineCacheSubScreen(
                 state = state,
                 viewModel = viewModel,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 modifier = modifier
             )
 
@@ -443,7 +468,7 @@ fun ProfileScreen(
                 batteryIgnored = batteryIgnored,
                 notifAllowed = notifAllowed,
                 viewModel = viewModel,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onShowHint = onShowHint,
                 modifier = modifier
             )
@@ -451,7 +476,7 @@ fun ProfileScreen(
             ProfileSubPage.TRASH_CENTER -> TrashCenterScreen(
                 drives = drives,
                 apiClient = apiClient,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onOpenDeleteSettings = { viewModel.openSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
                 onVaultLocked = onCoreVaultLocked,
                 onDataMutated = onDrivesMutated,
@@ -462,7 +487,7 @@ fun ProfileScreen(
             ProfileSubPage.LAN_PAIRING -> LanPairingSubScreen(
                 state = state,
                 viewModel = viewModel,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onShowHint = onShowHint,
                 modifier = modifier
             )
@@ -471,7 +496,7 @@ fun ProfileScreen(
                 apiClient = apiClient,
                 initialUri = pendingSyncMountUri,
                 onConsumeInitialUri = onConsumePendingSyncMountUri,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onVaultLocked = onCoreVaultLocked,
                 onDrivesSynced = {
                     viewModel.refreshOverview()
@@ -483,7 +508,7 @@ fun ProfileScreen(
 
             ProfileSubPage.LOCAL_MOUNT -> LocalMountCenterScreen(
                 apiClient = apiClient,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onOpenSystemFiles = onOpenSystemFiles,
                 onVaultLocked = onCoreVaultLocked,
                 onDrivesMutated = {
@@ -498,14 +523,14 @@ fun ProfileScreen(
                 state = state,
                 drives = drives,
                 viewModel = viewModel,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 modifier = modifier
             )
 
             ProfileSubPage.OP_LOGS -> OpLogsSubScreen(
                 state = state,
                 viewModel = viewModel,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 modifier = modifier
             )
 
@@ -514,7 +539,7 @@ fun ProfileScreen(
                 apiClient = apiClient,
                 initialLeftCloud = state.initialDiffCloudTarget,
                 onConsumeInitialTarget = { viewModel.consumeInitialDiffTarget() },
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onVaultLocked = onCoreVaultLocked,
                 onTransfersQueued = onDrivesMutated,
                 onFeedback = onShowHint,
@@ -524,7 +549,7 @@ fun ProfileScreen(
             ProfileSubPage.TWO_WAY_SYNC -> TwoWaySyncScreen(
                 drives = drives,
                 apiClient = apiClient,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onVaultLocked = onCoreVaultLocked,
                 onDataMutated = {
                     viewModel.refreshOverview()
@@ -537,7 +562,7 @@ fun ProfileScreen(
             ProfileSubPage.ONE_WAY_BACKUP -> OneWayBackupScreen(
                 drives = drives,
                 apiClient = apiClient,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onVaultLocked = onCoreVaultLocked,
                 onDataMutated = {
                     viewModel.refreshOverview()
@@ -550,7 +575,7 @@ fun ProfileScreen(
             ProfileSubPage.DEDUPE_CLEANUP -> DedupeCleanupScreen(
                 drives = drives,
                 apiClient = apiClient,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onOpenDeleteSettings = { viewModel.openSubPage(ProfileSubPage.PROXY_AND_DRIVES) },
                 onVaultLocked = onCoreVaultLocked,
                 onDataMutated = onDrivesMutated,
@@ -561,7 +586,7 @@ fun ProfileScreen(
             ProfileSubPage.AUTO_RULES -> AutoRulesScreen(
                 drives = drives,
                 apiClient = apiClient,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onVaultLocked = onCoreVaultLocked,
                 onDataMutated = {
                     viewModel.refreshOverview()
@@ -574,7 +599,7 @@ fun ProfileScreen(
             ProfileSubPage.UNION_POOLS -> UnionPoolsScreen(
                 drives = drives,
                 apiClient = apiClient,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onVaultLocked = onCoreVaultLocked,
                 onDataMutated = {
                     viewModel.refreshOverview()
@@ -586,7 +611,7 @@ fun ProfileScreen(
 
             ProfileSubPage.MIGRATION_BACKUP -> MigrationBackupScreen(
                 apiClient = apiClient,
-                onBack = { viewModel.openSubPage(ProfileSubPage.NONE) },
+                onBack = { viewModel.navigateBackSubPage() },
                 onVaultLocked = onCoreVaultLocked,
                 onDrivesMutated = {
                     viewModel.refreshOverview()
@@ -605,8 +630,18 @@ fun ProfileScreen(
             errorMessage = state.masterPasswordError,
             onDismiss = { viewModel.setShowMasterPasswordSheet(false) },
             onSubmit = { action, cur, next, confirm ->
-                viewModel.submitMasterPassword(action, cur, next, confirm)
+                viewModel.submitMasterPassword(
+                    action = action,
+                    currentPwd = cur,
+                    newPwd = next,
+                    confirmPwd = confirm,
+                    onPasswordInvalidated = { BiometricVaultHelper.clear(context) }
+                )
             },
+            onVerifyPasswordForBiometric = { pwd, onVerified, onError ->
+                viewModel.verifyMasterPasswordForBiometric(pwd, onVerified, onError)
+            },
+            onShowHint = onShowHint,
             onLockVault = {
                 viewModel.setShowMasterPasswordSheet(false)
                 onLockVault()
@@ -636,6 +671,16 @@ fun ProfileScreen(
 }
 
 @Composable
+private fun ProfileSectionHeader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 4.dp, top = 4.dp, bottom = 2.dp)
+    )
+}
+
+@Composable
 private fun ProfileMainContent(
     state: ProfileUiState,
     vaultStatus: VaultStatusDto,
@@ -656,45 +701,37 @@ private fun ProfileMainContent(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val appVer = preflight?.appVersion?.takeIf { it.isNotBlank() } ?: vaultStatus.appVersion.ifBlank { "dev" }
+    val semantic = MaterialTheme.semanticColors
+    val appVer = preflight?.appVersion?.takeIf { it.isNotBlank() } ?: vaultStatus.appVersion.ifBlank { "2.29.0" }
+    val versionSubtitle = formatConsumerAppVersion(appVer)
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // 顶部状态总览卡
-        item {
-            Card(
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
+        item(key = "profile_header") {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.size(52.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Outlined.Shield,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(28.dp)
-                            )
-                        }
-                    }
+                    SemanticIconBadge(
+                        icon = Icons.Outlined.Shield,
+                        tint = MaterialTheme.colorScheme.primary,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        sizeDp = 50,
+                        iconSizeDp = 26
+                    )
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text("RockPan", style = MaterialTheme.typography.titleLarge)
                         Text(
-                            text = "纯原生 Compose ($appVer) · Go JNI 内核",
-                            style = MaterialTheme.typography.bodySmall,
+                            text = versionSubtitle,
+                            style = MaterialTheme.typography.bodySmall.merge(TabularNumberStyle),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(modifier = Modifier.height(6.dp))
@@ -702,16 +739,16 @@ private fun ProfileMainContent(
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
                                 color = if (vaultStatus.hasMasterPassword) {
-                                    MaterialTheme.colorScheme.primaryContainer
+                                    semantic.successContainer
                                 } else {
-                                    MaterialTheme.colorScheme.surfaceVariant
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
                                 }
                             ) {
                                 Text(
-                                    text = if (vaultStatus.hasMasterPassword) "主密码已开启" else "仅本机加密",
+                                    text = if (vaultStatus.hasMasterPassword) "保险箱已保护" else "本机加密",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (vaultStatus.hasMasterPassword) {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                        semantic.onSuccessContainer
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
                                     },
@@ -721,374 +758,299 @@ private fun ProfileMainContent(
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
                                 color = if (batteryIgnored) {
-                                    MaterialTheme.colorScheme.secondaryContainer
+                                    semantic.infoContainer
                                 } else {
-                                    MaterialTheme.colorScheme.tertiaryContainer
+                                    semantic.warningContainer
                                 }
                             ) {
                                 Text(
-                                    text = if (batteryIgnored) "后台无限制" else "电池受限",
+                                    text = if (batteryIgnored) "后台保活已开" else "后台受限",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (batteryIgnored) {
-                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                        semantic.onInfoContainer
                                     } else {
-                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                        semantic.onWarningContainer
                                     },
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
                             }
                         }
                     }
+                    if (vaultStatus.hasMasterPassword) {
+                        IconButton(onClick = onLockVault) {
+                            Icon(
+                                imageVector = Icons.Outlined.Lock,
+                                contentDescription = "立即锁定保险箱",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        // 功能中心卡片
-        item {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
+        // 分组 1：常用功能
+        item(key = "section_daily_header") {
+            ProfileSectionHeader("常用功能")
+        }
+        item(key = "section_daily_card") {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
                 Column {
                     ListItem(
                         headlineContent = { Text("本地挂载中心") },
-                        supportingContent = { Text("免 Root SAF / 固定 WebDAV 与 Root FUSE 真本地磁盘") },
-                        leadingContent = { Icon(Icons.Outlined.Storage, contentDescription = null) },
+                        supportingContent = { Text("系统文件 / 本机 WebDAV / 局域网与 Root 挂载") },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.Storage,
+                                tint = semantic.success,
+                                containerColor = semantic.successContainer
+                            )
+                        },
                         trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
                         modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.LOCAL_MOUNT) }
                     )
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("分享链接免转存解析") },
-                        supportingContent = {
-                            val sub = if (state.tempMounts.isNotEmpty()) {
-                                "已挂载 ${state.tempMounts.size} 个临时分享 · 支持夸克 / UC"
-                            } else {
-                                "支持解析、转存、提取直链或 7 天临时挂载"
-                            }
-                            Text(sub)
-                        },
-                        leadingContent = { Icon(Icons.Outlined.Link, contentDescription = null) },
-                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.SHARE_PARSER) }
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
                     )
-                    HorizontalDivider()
                     ListItem(
-                        headlineContent = { Text("星标离线缓存") },
+                        headlineContent = { Text("离线缓存") },
                         supportingContent = {
                             Text(
                                 "${state.offlineItems.size} 项 · ${formatByteSize(state.offlineUsedBytes)} / ${formatByteSize(state.offlineCapBytes)}",
                                 style = MaterialTheme.typography.bodySmall.merge(TabularNumberStyle)
                             )
                         },
-                        leadingContent = { Icon(Icons.Outlined.OfflinePin, contentDescription = null) },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.OfflinePin,
+                                tint = semantic.info,
+                                containerColor = semantic.infoContainer
+                            )
+                        },
                         trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
                         modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.OFFLINE_CACHE) }
                     )
-                    HorizontalDivider()
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
                     ListItem(
-                        headlineContent = { Text("保险箱与主密码保护") },
+                        headlineContent = { Text("分享解析") },
                         supportingContent = {
                             Text(
-                                if (vaultStatus.hasMasterPassword) {
-                                    "已启用双因子主密码，点击修改、关闭或立即锁定"
+                                if (state.tempMounts.isNotEmpty()) {
+                                    "已挂载 ${state.tempMounts.size} 个临时分享"
                                 } else {
-                                    "建议设置至少 8 位主密码保护本机网盘凭据"
+                                    "夸克 / UC 链接免转存、提直链与 7 天临时挂载"
                                 }
                             )
                         },
-                        leadingContent = { Icon(Icons.Outlined.Security, contentDescription = null) },
-                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable(onClick = onOpenMasterPassword)
-                    )
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("ROM 后台保活引导") },
-                        supportingContent = {
-                            val vendor = state.matchedRomGuide?.displayName?.ifBlank { "当前机型" } ?: "当前机型"
-                            Text("$vendor · ${if (batteryIgnored) "已加入白名单" else "建议优化防止断流"}")
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.Link,
+                                tint = semantic.video,
+                                containerColor = semantic.videoContainer
+                            )
                         },
-                        leadingContent = { Icon(Icons.Outlined.BatteryChargingFull, contentDescription = null) },
                         trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.ROM_KEEPALIVE) }
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.SHARE_PARSER) }
                     )
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("防误删回收站") },
-                        supportingContent = { Text("VFS 软删与网盘原生双轨恢复，受删除保护门控") },
-                        leadingContent = { Icon(Icons.Outlined.DeleteOutline, contentDescription = null) },
-                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.TRASH_CENTER) }
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
                     )
-                    HorizontalDivider()
                     ListItem(
                         headlineContent = { Text("多端扫码同步") },
-                        supportingContent = { Text("桌面 / 手机 / 电视多端加密互传与自动挂载") },
-                        leadingContent = { Icon(Icons.Outlined.QrCodeScanner, contentDescription = null) },
+                        supportingContent = { Text("桌面 / 手机 / 电视加密互传与一键挂载") },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.QrCodeScanner,
+                                tint = MaterialTheme.colorScheme.primary,
+                                containerColor = MaterialTheme.colorScheme.primaryContainer
+                            )
+                        },
                         trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
                         modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.SYNC_MOUNT) }
                     )
-                    HorizontalDivider()
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
                     ListItem(
-                        headlineContent = { Text("局域网跨端配对") },
-                        supportingContent = {
-                            Text(
-                                if (state.pairedPeers.isNotEmpty()) "已配对 ${state.pairedPeers.size} 台设备 · 支持扫码直达"
-                                else "与桌面端互连挂载（rockpan://pair）"
+                        headlineContent = { Text("回收站") },
+                        supportingContent = { Text("恢复误删文件与管理回收站记录") },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.DeleteOutline,
+                                tint = semantic.archive,
+                                containerColor = semantic.archiveContainer
                             )
                         },
-                        leadingContent = { Icon(Icons.Outlined.Devices, contentDescription = null) },
                         trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.LAN_PAIRING) }
-                    )
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("代理路由与单盘设置") },
-                        supportingContent = {
-                            val pxText = if (state.globalProxy?.enabled == true) "全局代理已启用" else "当前直连"
-                            Text("$pxText · 场景预设与删除保护开关")
-                        },
-                        leadingContent = { Icon(Icons.Outlined.Tune, contentDescription = null) },
-                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.PROXY_AND_DRIVES) }
-                    )
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("操作日志与失败重试") },
-                        supportingContent = { Text("查看复制、移动、删除、解压记录并一键重试") },
-                        leadingContent = { Icon(Icons.Outlined.History, contentDescription = null) },
-                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.OP_LOGS) }
+                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.TRASH_CENTER) }
                     )
                 }
             }
         }
 
-        // 同步、对比与备份 (A3-01~A3-03)
-        item {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
+        // 分组 2：保险箱与外观
+        item(key = "section_security_header") {
+            ProfileSectionHeader("保险箱与外观")
+        }
+        item(key = "section_security_card") {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
                 Column {
                     ListItem(
-                        headlineContent = { Text("目录差异对比") },
-                        supportingContent = { Text("云端↔云端 / 本机↔云端对比差异并正向补齐") },
-                        leadingContent = { Icon(Icons.AutoMirrored.Outlined.CompareArrows, contentDescription = null) },
-                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.FOLDER_DIFF) }
-                    )
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("受控双向同步") },
+                        headlineContent = { Text("保险箱与安全解锁") },
                         supportingContent = {
                             Text(
-                                if (state.syncPairsCount > 0) "已配置 ${state.syncPairsCount} 条规则 · 支持试运行与冲突裁决"
-                                else "三方基线双向同步，默认冲突保留双方副本"
+                                if (vaultStatus.hasMasterPassword) {
+                                    "已开启主密码 · 支持生物识别解锁与立即锁定"
+                                } else {
+                                    "设置主密码并启用指纹 / 面容解锁"
+                                }
                             )
                         },
-                        leadingContent = { Icon(Icons.Outlined.Sync, contentDescription = null) },
-                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.TWO_WAY_SYNC) }
-                    )
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("单向增量备份") },
-                        supportingContent = {
-                            Text(
-                                if (state.backupJobsCount > 0) "已配置 ${state.backupJobsCount} 条任务 · 支持忽略预览与摘要校验"
-                                else "支持本机→云盘与云盘→云盘零下载增量备份"
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.Security,
+                                tint = semantic.code,
+                                containerColor = semantic.codeContainer
                             )
                         },
-                        leadingContent = { Icon(Icons.Outlined.Backup, contentDescription = null) },
                         trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.ONE_WAY_BACKUP) }
+                        modifier = Modifier.clickable(onClick = onOpenMasterPassword)
                     )
-                }
-            }
-        }
-
-        // 高级整理与迁移工具 (A3-04~A3-08)
-        item {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column {
-                    ListItem(
-                        headlineContent = { Text("去重与空目录清理") },
-                        supportingContent = { Text("跨盘零下载重复文件查重与穿透缓存实盘空目录清理") },
-                        leadingContent = { Icon(Icons.Outlined.CleaningServices, contentDescription = null) },
-                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.DEDUPE_CLEANUP) }
-                    )
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("自动化整理规则") },
-                        supportingContent = {
-                            Text(
-                                if (state.autoRulesCount > 0) "已配置 ${state.autoRulesCount} 条规则 · 支持预演与立即执行"
-                                else "按扩展名、正则、体积与文件年龄自动归档"
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text("外观主题", style = MaterialTheme.typography.titleSmall)
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            val options = listOf(
+                                ThemeMode.SYSTEM to "跟随系统",
+                                ThemeMode.LIGHT to "浅色",
+                                ThemeMode.DARK to "深色"
                             )
-                        },
-                        leadingContent = { Icon(Icons.Outlined.AutoFixHigh, contentDescription = null) },
-                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.AUTO_RULES) }
-                    )
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("多盘合并池编排") },
-                        supportingContent = {
-                            Text(
-                                if (state.unionPoolsCount > 0) "已创建 ${state.unionPoolsCount} 个合并池 · 支持多盘聚合读写"
-                                else "聚合多个非加密网盘容量并配置读写分配策略"
-                            )
-                        },
-                        leadingContent = { Icon(Icons.Outlined.Layers, contentDescription = null) },
-                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.UNION_POOLS) }
-                    )
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("加密配置迁移 (.rpbak)") },
-                        supportingContent = { Text("Argon2id 强加密导出与导入全部账号、规则及凭据") },
-                        leadingContent = { Icon(Icons.Outlined.Archive, contentDescription = null) },
-                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-                        modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.MIGRATION_BACKUP) }
-                    )
-                }
-            }
-        }
-
-        // 外观与主题
-        item {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("外观与主题", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(12.dp))
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        val options = listOf(
-                            ThemeMode.SYSTEM to "跟随系统",
-                            ThemeMode.LIGHT to "浅色",
-                            ThemeMode.DARK to "深色"
-                        )
-                        options.forEachIndexed { index, (mode, label) ->
-                            SegmentedButton(
-                                shape = SegmentedButtonDefaults.itemShape(
-                                    index = index,
-                                    count = options.size
-                                ),
-                                onClick = { onThemeModeChange(mode) },
-                                selected = uiPrefs.themeMode == mode
-                            ) {
-                                Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            options.forEachIndexed { index, (mode, label) ->
+                                SegmentedButton(
+                                    shape = SegmentedButtonDefaults.itemShape(
+                                        index = index,
+                                        count = options.size
+                                    ),
+                                    onClick = { onThemeModeChange(mode) },
+                                    selected = uiPrefs.themeMode == mode
+                                ) {
+                                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                         }
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("动态取色（Android 12+）", style = MaterialTheme.typography.bodyLarge)
-                                Text(
-                                    "关闭时默认使用 RockPan 品牌蓝",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("跟随壁纸动态取色", style = MaterialTheme.typography.bodyMedium)
+                                Switch(
+                                    checked = uiPrefs.dynamicColorEnabled,
+                                    onCheckedChange = onDynamicColorChange
                                 )
                             }
-                            Switch(
-                                checked = uiPrefs.dynamicColorEnabled,
-                                onCheckedChange = onDynamicColorChange
-                            )
                         }
                     }
-                }
-            }
-        }
-
-        // 系统挂载与缓存
-        item {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     ListItem(
-                        headlineContent = { Text("系统文件挂载（SAF）") },
-                        supportingContent = { Text("打开系统文件管理器直接读写全部网盘") },
-                        leadingContent = { Icon(Icons.Outlined.FolderOpen, contentDescription = null) }
-                    )
-                    Row(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
-                        OutlinedButton(onClick = onOpenSystemFiles) {
-                            Text("打开系统文件")
-                        }
-                    }
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("缩略图与文档预览缓存") },
+                        headlineContent = { Text("预览与缩略图缓存") },
                         supportingContent = {
                             Text(
-                                "普通 ${formatByteSize(plainCacheBytes)} · 加密区 ${formatByteSize(cryptCacheBytes)}",
-                                style = MaterialTheme.typography.bodyMedium.merge(TabularNumberStyle)
+                                "普通 ${formatByteSize(plainCacheBytes)} · 私密 ${formatByteSize(cryptCacheBytes)}",
+                                style = MaterialTheme.typography.bodySmall.merge(TabularNumberStyle)
                             )
                         },
-                        leadingContent = { Icon(Icons.Outlined.CleaningServices, contentDescription = null) }
-                    )
-                    Row(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
-                        OutlinedButton(onClick = onClearAllCache) {
-                            Text("清空全部缓存")
-                        }
-                    }
-                    if (vaultStatus.hasMasterPassword) {
-                        HorizontalDivider()
-                        ListItem(
-                            headlineContent = { Text("锁定保险箱") },
-                            supportingContent = { Text("锁定时自动清空加密区缩略图与临时 PDF 缓存") },
-                            leadingContent = { Icon(Icons.Outlined.Lock, contentDescription = null) }
-                        )
-                        Row(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
-                            Button(onClick = onLockVault) {
-                                Text("立即锁定")
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.CleaningServices,
+                                tint = semantic.other,
+                                containerColor = semantic.otherContainer
+                            )
+                        },
+                        trailingContent = {
+                            TextButton(onClick = onClearAllCache) {
+                                Text("清空")
                             }
                         }
-                    }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    ListItem(
+                        headlineContent = { Text("系统文件管理器 (SAF)") },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.FolderOpen,
+                                tint = semantic.folder,
+                                containerColor = semantic.folderContainer
+                            )
+                        },
+                        trailingContent = {
+                            TextButton(onClick = onOpenSystemFiles) {
+                                Text("打开")
+                            }
+                        }
+                    )
                 }
             }
         }
 
-        // 关于与版本更新 (A2-04)
-        item {
+        // 分组 3：高级工具箱与关于
+        item(key = "section_advanced_header") {
+            ProfileSectionHeader("进阶与关于")
+        }
+        item(key = "section_toolbox_entry") {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
+                ListItem(
+                    headlineContent = { Text("高级工具箱") },
+                    supportingContent = { Text("目录对比、同步备份、去重整理、合并池、配置迁移与网络运维") },
+                    leadingContent = {
+                        SemanticIconBadge(
+                            icon = Icons.Outlined.Build,
+                            tint = semantic.document,
+                            containerColor = semantic.documentContainer
+                        )
+                    },
+                    trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                    modifier = Modifier.clickable { onOpenSubPage(ProfileSubPage.ADVANCED_TOOLBOX) }
+                )
+            }
+        }
+
+        // 关于与版本更新
+        item(key = "section_about_update") {
             val upd = state.updateCheckResult
             val lastVer = upd?.latestVersion?.ifBlank { state.updateSettings?.lastLatestVersion.orEmpty() }.orEmpty()
             val releaseUrl = upd?.releaseUrl?.ifBlank { state.updateSettings?.lastReleaseUrl.orEmpty() }.orEmpty()
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Outlined.SystemUpdate,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
+                        SemanticIconBadge(
+                            icon = Icons.Outlined.SystemUpdate,
+                            tint = MaterialTheme.colorScheme.primary,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer
                         )
-                        Spacer(modifier = Modifier.width(10.dp))
+                        Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text("关于与版本更新", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = "当前版本：$appVer" +
-                                    if (lastVer.isNotBlank() && upd?.hasUpdate == true) " · 发现新版 $lastVer" else "",
-                                style = MaterialTheme.typography.bodySmall,
+                                text = versionSubtitle +
+                                    if (lastVer.isNotBlank() && upd?.hasUpdate == true) " · 新版 $lastVer" else "",
+                                style = MaterialTheme.typography.bodySmall.merge(TabularNumberStyle),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -1101,13 +1063,13 @@ private fun ProfileMainContent(
                         )
                     } else if (upd != null) {
                         Text(
-                            text = upd.message.ifBlank { if (upd.hasUpdate) "发现可用新版本 $lastVer" else "当前已是最新版本" },
+                            text = upd.message.ifBlank { if (upd.hasUpdate) "发现新版本 $lastVer" else "当前已是最新版本" },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         if (upd.hasUpdate && upd.releaseNotes.isNotBlank()) {
                             Surface(
-                                shape = RoundedCornerShape(10.dp),
+                                shape = MaterialTheme.shapes.small,
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -1124,7 +1086,8 @@ private fun ProfileMainContent(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             enabled = !state.isCheckingUpdate,
-                            onClick = onCheckUpdate
+                            onClick = onCheckUpdate,
+                            shape = MaterialTheme.shapes.small
                         ) {
                             if (state.isCheckingUpdate) {
                                 CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
@@ -1133,16 +1096,290 @@ private fun ProfileMainContent(
                             Text("检查新版本")
                         }
                         if (upd?.hasUpdate == true && isSafeHttpsUpdateUrl(releaseUrl)) {
-                            Button(onClick = {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl))
-                                if (runCatching { context.startActivity(intent) }.isFailure) {
-                                    onShowHint("无法打开系统浏览器，请手动访问 GitHub Releases")
-                                }
-                            }) {
+                            Button(
+                                onClick = {
+                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl))
+                                    if (runCatching { context.startActivity(intent) }.isFailure) {
+                                        onShowHint("无法打开系统浏览器，请手动访问 GitHub Releases")
+                                    }
+                                },
+                                shape = MaterialTheme.shapes.small
+                            ) {
                                 Text("前往下载")
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 高级工具箱子页：统一收纳 11 项专业运维、同步、清理与迁移工具，保持「我的」主页清爽轻盈。
+ */
+@Composable
+private fun AdvancedToolboxSubScreen(
+    state: ProfileUiState,
+    batteryIgnored: Boolean,
+    onOpenTool: (ProfileSubPage) -> Unit,
+    onBack: () -> Unit,
+    showBackButton: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    val semantic = MaterialTheme.semanticColors
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item(key = "toolbox_topbar") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (showBackButton) {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                    }
+                }
+                Text("高级工具箱", style = MaterialTheme.typography.titleLarge)
+            }
+        }
+
+        // 1. 同步与备份
+        item(key = "toolbox_sync_header") {
+            ProfileSectionHeader("同步与备份")
+        }
+        item(key = "toolbox_sync_card") {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
+                Column {
+                    ListItem(
+                        headlineContent = { Text("目录差异对比") },
+                        supportingContent = { Text("云端 / 本机目录递归比对与补齐") },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.AutoMirrored.Outlined.CompareArrows,
+                                tint = semantic.info,
+                                containerColor = semantic.infoContainer
+                            )
+                        },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenTool(ProfileSubPage.FOLDER_DIFF) }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    ListItem(
+                        headlineContent = { Text("双向同步") },
+                        supportingContent = {
+                            Text(
+                                if (state.syncPairsCount > 0) "已配置 ${state.syncPairsCount} 条规则"
+                                else "三方基线双向同步与冲突裁决"
+                            )
+                        },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.Sync,
+                                tint = semantic.success,
+                                containerColor = semantic.successContainer
+                            )
+                        },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenTool(ProfileSubPage.TWO_WAY_SYNC) }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    ListItem(
+                        headlineContent = { Text("单向增量备份") },
+                        supportingContent = {
+                            Text(
+                                if (state.backupJobsCount > 0) "已配置 ${state.backupJobsCount} 条任务"
+                                else "本机 / 云盘增量备份与摘要校验"
+                            )
+                        },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.Backup,
+                                tint = semantic.document,
+                                containerColor = semantic.documentContainer
+                            )
+                        },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenTool(ProfileSubPage.ONE_WAY_BACKUP) }
+                    )
+                }
+            }
+        }
+
+        // 2. 整理与编排
+        item(key = "toolbox_org_header") {
+            ProfileSectionHeader("整理与编排")
+        }
+        item(key = "toolbox_org_card") {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
+                Column {
+                    ListItem(
+                        headlineContent = { Text("跨盘去重与空目录") },
+                        supportingContent = { Text("重复文件查重与实盘空目录清理") },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.CleaningServices,
+                                tint = semantic.archive,
+                                containerColor = semantic.archiveContainer
+                            )
+                        },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenTool(ProfileSubPage.DEDUPE_CLEANUP) }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    ListItem(
+                        headlineContent = { Text("自动整理规则") },
+                        supportingContent = {
+                            Text(
+                                if (state.autoRulesCount > 0) "已配置 ${state.autoRulesCount} 条规则"
+                                else "按扩展名、正则与体积自动归档"
+                            )
+                        },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.AutoFixHigh,
+                                tint = semantic.video,
+                                containerColor = semantic.videoContainer
+                            )
+                        },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenTool(ProfileSubPage.AUTO_RULES) }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    ListItem(
+                        headlineContent = { Text("合并池编排") },
+                        supportingContent = {
+                            Text(
+                                if (state.unionPoolsCount > 0) "已创建 ${state.unionPoolsCount} 个合并池"
+                                else "聚合多盘容量与读写分配策略"
+                            )
+                        },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.Layers,
+                                tint = MaterialTheme.colorScheme.primary,
+                                containerColor = MaterialTheme.colorScheme.primaryContainer
+                            )
+                        },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenTool(ProfileSubPage.UNION_POOLS) }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    ListItem(
+                        headlineContent = { Text("配置迁移 (.rpbak)") },
+                        supportingContent = { Text("强加密导出与导入全部账号与规则") },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.Archive,
+                                tint = semantic.folder,
+                                containerColor = semantic.folderContainer
+                            )
+                        },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenTool(ProfileSubPage.MIGRATION_BACKUP) }
+                    )
+                }
+            }
+        }
+
+        // 3. 网络与运维
+        item(key = "toolbox_ops_header") {
+            ProfileSectionHeader("网络与运维")
+        }
+        item(key = "toolbox_ops_card") {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
+                Column {
+                    ListItem(
+                        headlineContent = { Text("局域网配对") },
+                        supportingContent = {
+                            Text(
+                                if (state.pairedPeers.isNotEmpty()) "已配对 ${state.pairedPeers.size} 台设备"
+                                else "与桌面端互连挂载"
+                            )
+                        },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.Devices,
+                                tint = semantic.image,
+                                containerColor = semantic.imageContainer
+                            )
+                        },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenTool(ProfileSubPage.LAN_PAIRING) }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    ListItem(
+                        headlineContent = { Text("代理与网盘高级设置") },
+                        supportingContent = {
+                            val pxText = if (state.globalProxy?.enabled == true) "全局代理已启用" else "当前直连"
+                            Text("$pxText · 场景预设与删除保护")
+                        },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.Tune,
+                                tint = semantic.other,
+                                containerColor = semantic.otherContainer
+                            )
+                        },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenTool(ProfileSubPage.PROXY_AND_DRIVES) }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    ListItem(
+                        headlineContent = { Text("操作日志") },
+                        supportingContent = { Text("查看传输、文件操作记录与失败重试") },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.History,
+                                tint = semantic.code,
+                                containerColor = semantic.codeContainer
+                            )
+                        },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenTool(ProfileSubPage.OP_LOGS) }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 64.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    ListItem(
+                        headlineContent = { Text("保活引导") },
+                        supportingContent = {
+                            val vendor = state.matchedRomGuide?.displayName?.ifBlank { "当前机型" } ?: "当前机型"
+                            Text("$vendor · ${if (batteryIgnored) "已加入白名单" else "建议优化防止断流"}")
+                        },
+                        leadingContent = {
+                            SemanticIconBadge(
+                                icon = Icons.Outlined.BatteryChargingFull,
+                                tint = semantic.warning,
+                                containerColor = semantic.warningContainer
+                            )
+                        },
+                        trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { onOpenTool(ProfileSubPage.ROM_KEEPALIVE) }
+                    )
                 }
             }
         }
@@ -1516,10 +1753,7 @@ private fun OfflineCacheSubScreen(
         }
 
         item {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
+            RockPanSurfaceCard(shape = MaterialTheme.shapes.large) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1529,7 +1763,16 @@ private fun OfflineCacheSubScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("离线存储空间（LRU 上限）", style = MaterialTheme.typography.titleSmall)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("离线存储空间", style = MaterialTheme.typography.titleSmall)
+                            InfoHelpButton(
+                                title = "离线缓存说明",
+                                summary = "超过上限时按最近最少使用（LRU）策略自动清理旧缓存。",
+                                bullets = listOf(
+                                    "遵循隐私隔离规范：加密区目录禁止明文离线落盘，仅缓存非加密常用文件。"
+                                )
+                            )
+                        }
                         Text(
                             "${formatByteSize(state.offlineUsedBytes)} / ${formatByteSize(state.offlineCapBytes)}",
                             style = MaterialTheme.typography.labelLarge.merge(TabularNumberStyle),
@@ -1542,14 +1785,10 @@ private fun OfflineCacheSubScreen(
                             .fillMaxWidth()
                             .height(6.dp)
                     )
-                    Text(
-                        "遵循安全红线 D-020：加密作用域目录禁止明文离线落盘，仅允许缓存非加密常用文件。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                     Button(
                         onClick = { viewModel.syncAllOfflineCache() },
                         enabled = !state.isSyncingOffline && state.offlineItems.isNotEmpty(),
+                        shape = MaterialTheme.shapes.small,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         if (state.isSyncingOffline) {
@@ -1838,8 +2077,12 @@ private fun MasterPasswordSheet(
     errorMessage: String?,
     onDismiss: () -> Unit,
     onSubmit: (action: String, currentPwd: String, newPwd: String, confirmPwd: String) -> Unit,
+    onVerifyPasswordForBiometric: (currentPwd: String, onVerified: () -> Unit, onError: (String) -> Unit) -> Unit,
+    onShowHint: (String) -> Unit,
     onLockVault: () -> Unit
 ) {
+    val context = LocalContext.current
+    val semantic = MaterialTheme.semanticColors
     var action by remember(hasMasterPassword) {
         mutableStateOf(if (hasMasterPassword) "change" else "enable")
     }
@@ -1847,6 +2090,15 @@ private fun MasterPasswordSheet(
     var newPwd by remember { mutableStateOf("") }
     var confirmPwd by remember { mutableStateOf("") }
     var pwdVisible by remember { mutableStateOf(false) }
+
+    val biometricAvailable = remember(context) { BiometricVaultHelper.isBiometricAvailable(context) }
+    var biometricEnabled by remember(context, hasMasterPassword) {
+        mutableStateOf(hasMasterPassword && BiometricVaultHelper.isEnabled(context))
+    }
+    var showBiometricEnrollDialog by remember { mutableStateOf(false) }
+    var bioVerifyPwd by remember { mutableStateOf("") }
+    var bioVerifyError by remember { mutableStateOf<String?>(null) }
+    var bioVerifying by remember { mutableStateOf(false) }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -1856,9 +2108,67 @@ private fun MasterPasswordSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("保险箱与主密码保护", style = MaterialTheme.typography.titleLarge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("保险箱与安全解锁", style = MaterialTheme.typography.titleLarge)
+                InfoHelpButton(
+                    title = "保险箱加密原理",
+                    summary = "开启主密码后，重启应用或手动锁定时须验证主密码解封本机网盘凭据。",
+                    bullets = listOf(
+                        "主密码通过 Argon2id 与 AES-256-GCM 保护本机密钥，修改主密码 O(1) 重封装。",
+                        "生物识别解锁使用 AndroidKeyStore 硬件绑定密钥封存密文于私有免备份目录，绝不明文保存主密码。"
+                    )
+                )
+            }
 
             if (hasMasterPassword) {
+                // 指纹 / 面容解锁开关
+                RockPanSurfaceCard(shape = MaterialTheme.shapes.medium) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SemanticIconBadge(
+                            icon = Icons.Outlined.Fingerprint,
+                            tint = semantic.code,
+                            containerColor = semantic.codeContainer
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("指纹 / 面容解锁", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = when {
+                                    !biometricAvailable -> "当前设备未录入或不支持强生物识别"
+                                    biometricEnabled -> "已开启硬件密钥绑定保护"
+                                    else -> "验证主密码后即可一键解锁"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = biometricEnabled,
+                            enabled = biometricAvailable && !isSaving && !bioVerifying,
+                            onCheckedChange = { wantEnable ->
+                                if (!wantEnable) {
+                                    BiometricVaultHelper.clear(context)
+                                    biometricEnabled = false
+                                    onShowHint("已关闭生物识别解锁并清除硬件密钥")
+                                } else {
+                                    bioVerifyPwd = ""
+                                    bioVerifyError = null
+                                    showBiometricEnrollDialog = true
+                                }
+                            }
+                        )
+                    }
+                }
+
                 val options = listOf("change" to "修改主密码", "disable" to "关闭保护")
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     options.forEachIndexed { idx, (key, label) ->
@@ -1873,7 +2183,7 @@ private fun MasterPasswordSheet(
                 }
             } else {
                 Text(
-                    "开启后重启 App 或手动锁定时须输入主密码方可解封网盘凭据；采用 Argon2id + AES-256-GCM O(1) 信封重封装。",
+                    "设置至少 8 位主密码后，即可保护本机网盘凭据并启用指纹 / 面容解锁。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1924,6 +2234,7 @@ private fun MasterPasswordSheet(
             Button(
                 onClick = { onSubmit(action, currentPwd, newPwd, confirmPwd) },
                 enabled = !isSaving,
+                shape = MaterialTheme.shapes.small,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 if (isSaving) {
@@ -1946,6 +2257,7 @@ private fun MasterPasswordSheet(
             if (hasMasterPassword) {
                 OutlinedButton(
                     onClick = onLockVault,
+                    shape = MaterialTheme.shapes.small,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Outlined.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1954,5 +2266,96 @@ private fun MasterPasswordSheet(
                 }
             }
         }
+    }
+
+    if (showBiometricEnrollDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!bioVerifying) {
+                    bioVerifyPwd = ""
+                    showBiometricEnrollDialog = false
+                }
+            },
+            title = { Text("验证主密码以开启生物识别") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "请先输入当前主密码，验证通过后将通过系统指纹 / 面容硬件加密封存。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = bioVerifyPwd,
+                        onValueChange = { bioVerifyPwd = it; bioVerifyError = null },
+                        label = { Text("当前主密码") },
+                        singleLine = true,
+                        enabled = !bioVerifying,
+                        isError = !bioVerifyError.isNullOrBlank(),
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (!bioVerifyError.isNullOrBlank()) {
+                        Text(
+                            text = bioVerifyError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !bioVerifying && bioVerifyPwd.isNotEmpty(),
+                    onClick = {
+                        val activity = context.findFragmentActivity()
+                        if (activity == null) {
+                            bioVerifyError = "当前页面无法发起生物识别认证"
+                            return@Button
+                        }
+                        val pwdCopy = bioVerifyPwd
+                        bioVerifying = true
+                        bioVerifyError = null
+                        onVerifyPasswordForBiometric(
+                            pwdCopy,
+                            {
+                                val pwdBytes = pwdCopy.toByteArray(Charsets.UTF_8)
+                                bioVerifyPwd = ""
+                                BiometricVaultHelper.enroll(
+                                    activity = activity,
+                                    masterPasswordBytes = pwdBytes,
+                                    onSuccess = {
+                                        bioVerifying = false
+                                        biometricEnabled = true
+                                        showBiometricEnrollDialog = false
+                                        onShowHint("已开启指纹 / 面容解锁")
+                                    },
+                                    onError = { errMsg ->
+                                        bioVerifying = false
+                                        bioVerifyError = errMsg
+                                    }
+                                )
+                            },
+                            { errMsg ->
+                                bioVerifying = false
+                                bioVerifyError = errMsg
+                            }
+                        )
+                    }
+                ) {
+                    Text(if (bioVerifying) "验证中..." else "验证并启用")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !bioVerifying,
+                    onClick = {
+                        bioVerifyPwd = ""
+                        showBiometricEnrollDialog = false
+                    }
+                ) {
+                    Text("取消")
+                }
+            }
+        )
     }
 }

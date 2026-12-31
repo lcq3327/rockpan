@@ -851,13 +851,14 @@ func (v *VFS) listDirPlaceholders(mp, cloudDir string) map[string]zeroBytePlaceh
 func toVFSEntry(cleanVFSPath string, raw driver.Entry) driver.Entry {
 	winName := ToWindowsName(raw.Name)
 	return driver.Entry{
-		ID:      raw.ID,
-		Path:    cleanVFSPath,
-		Name:    winName,
-		Size:    raw.Size,
-		ModTime: raw.ModTime,
-		IsDir:   raw.IsDir,
-		Hash:    raw.Hash,
+		ID:       raw.ID,
+		Path:     cleanVFSPath,
+		Name:     winName,
+		Size:     raw.Size,
+		ModTime:  raw.ModTime,
+		IsDir:    raw.IsDir,
+		Hash:     raw.Hash,
+		ThumbURL: raw.ThumbURL,
 	}
 }
 

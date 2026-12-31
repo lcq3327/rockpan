@@ -1,6 +1,8 @@
 package io.rockpan.app
 
 import io.rockpan.app.data.model.DriveEntityDto
+import io.rockpan.app.ui.screens.profile.ProfileSubPage
+import io.rockpan.app.ui.screens.profile.formatConsumerAppVersion
 import io.rockpan.app.ui.screens.profile.formatTempMountRemainingDays
 import io.rockpan.app.ui.screens.profile.matchingShareAccounts
 import io.rockpan.app.ui.screens.profile.offlineCacheDisplayName
@@ -8,8 +10,10 @@ import io.rockpan.app.ui.screens.profile.offlineCacheStatusLabel
 import io.rockpan.app.ui.screens.profile.offlineCacheUsageRatio
 import io.rockpan.app.ui.screens.profile.validateMasterPasswordInput
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProfileHelpersTest {
@@ -57,5 +61,29 @@ class ProfileHelpersTest {
         assertEquals("已过期", formatTempMountRemainingDays(now - 10L, now))
         assertEquals("不足 1 天", formatTempMountRemainingDays(now + 3600L, now))
         assertEquals("剩余 6 天", formatTempMountRemainingDays(now + 6L * 86_400L + 60L, now))
+    }
+
+    @Test
+    fun `formats consumer version subtitle and classifies toolbox children`() {
+        assertEquals("RockPan 2.29.0", formatConsumerAppVersion("v2.29.0"))
+        assertEquals("RockPan 2.29.0", formatConsumerAppVersion("2.29.0"))
+        assertEquals("RockPan 2.29.0", formatConsumerAppVersion("dev"))
+
+        assertTrue(ProfileSubPage.FOLDER_DIFF.isToolboxChild)
+        assertTrue(ProfileSubPage.TWO_WAY_SYNC.isToolboxChild)
+        assertTrue(ProfileSubPage.ONE_WAY_BACKUP.isToolboxChild)
+        assertTrue(ProfileSubPage.DEDUPE_CLEANUP.isToolboxChild)
+        assertTrue(ProfileSubPage.AUTO_RULES.isToolboxChild)
+        assertTrue(ProfileSubPage.UNION_POOLS.isToolboxChild)
+        assertTrue(ProfileSubPage.MIGRATION_BACKUP.isToolboxChild)
+        assertTrue(ProfileSubPage.LAN_PAIRING.isToolboxChild)
+        assertTrue(ProfileSubPage.PROXY_AND_DRIVES.isToolboxChild)
+        assertTrue(ProfileSubPage.OP_LOGS.isToolboxChild)
+        assertTrue(ProfileSubPage.ROM_KEEPALIVE.isToolboxChild)
+
+        assertFalse(ProfileSubPage.NONE.isToolboxChild)
+        assertFalse(ProfileSubPage.ADVANCED_TOOLBOX.isToolboxChild)
+        assertFalse(ProfileSubPage.LOCAL_MOUNT.isToolboxChild)
+        assertFalse(ProfileSubPage.OFFLINE_CACHE.isToolboxChild)
     }
 }

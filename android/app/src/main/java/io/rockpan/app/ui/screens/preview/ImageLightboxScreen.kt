@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
@@ -175,26 +177,26 @@ fun ImageLightboxScreen(
             )
         }
 
-        // 顶部浮层操作栏
+        // 顶部通透悬浮操作栏
         AnimatedVisibility(
             visible = chromeVisible,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.align(Alignment.TopCenter)
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent)
-                        )
-                    )
-                    .statusBarsPadding()
-                    .padding(horizontal = 4.dp, vertical = 6.dp)
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = Color(0xFF10141C).copy(alpha = 0.68f),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = onClose) {
@@ -207,8 +209,8 @@ fun ImageLightboxScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = formatMiddleEllipsis(currentEntry.name, 26),
-                                style = MaterialTheme.typography.titleMedium,
+                                text = formatMiddleEllipsis(currentEntry.name, 24),
+                                style = MaterialTheme.typography.titleSmall,
                                 color = Color.White,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -220,13 +222,13 @@ fun ImageLightboxScreen(
                                     imageVector = Icons.Outlined.Lock,
                                     contentDescription = "加密作用域",
                                     tint = Color(0xFFFFD166),
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
                             }
                         }
                         Text(
                             text = "${pagerState.currentPage + 1} / ${images.size}",
-                            style = MaterialTheme.typography.labelMedium.merge(TabularNumberStyle),
+                            style = MaterialTheme.typography.labelSmall.merge(TabularNumberStyle),
                             color = Color.White.copy(alpha = 0.78f)
                         )
                     }
@@ -255,27 +257,24 @@ fun ImageLightboxScreen(
             }
         }
 
-        // 底部文件信息栏
+        // 底部通透悬浮文件信息胶囊
         AnimatedVisibility(
             visible = chromeVisible,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.align(Alignment.BottomCenter)
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
-                        )
-                    )
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 14.dp)
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xFF10141C).copy(alpha = 0.68f),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
@@ -287,18 +286,18 @@ fun ImageLightboxScreen(
                             }
                         },
                         style = MaterialTheme.typography.labelMedium.merge(TabularNumberStyle),
-                        color = Color.White.copy(alpha = 0.85f)
+                        color = Color.White.copy(alpha = 0.9f)
                     )
                     if (currentEntry.inCryptScope) {
                         Surface(
                             color = Color.White.copy(alpha = 0.16f),
-                            shape = MaterialTheme.shapes.small
+                            shape = RoundedCornerShape(999.dp)
                         ) {
                             Text(
-                                text = "私密缓存隔离",
+                                text = "私密隔离",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                             )
                         }
                     }

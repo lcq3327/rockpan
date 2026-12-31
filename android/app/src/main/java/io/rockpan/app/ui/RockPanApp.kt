@@ -3,6 +3,7 @@ package io.rockpan.app.ui
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -54,13 +56,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.rockpan.app.data.api.RockPanApiClient
+import io.rockpan.app.data.auth.BiometricVaultHelper
+import io.rockpan.app.data.auth.findFragmentActivity
 import io.rockpan.app.data.cache.ThumbnailCacheManager
 import io.rockpan.app.data.mount.AndroidFuseMountHelpers
 import io.rockpan.app.data.mount.AndroidFuseMountManager
@@ -69,9 +75,9 @@ import io.rockpan.app.data.model.VaultStatusDto
 import io.rockpan.app.data.prefs.AppPreferences
 import io.rockpan.app.data.prefs.ThemeMode
 import io.rockpan.app.data.prefs.UiPreferences
-import io.rockpan.app.ui.components.MountStatusMiniBar
 import io.rockpan.app.ui.components.RockPanErrorView
 import io.rockpan.app.ui.components.RockPanLoadingView
+import io.rockpan.app.ui.components.UnifiedBottomAccessoryBar
 import io.rockpan.app.ui.screens.VaultUnlockScreen
 import io.rockpan.app.ui.screens.adddrive.AddDriveScreen
 import io.rockpan.app.ui.screens.album.AlbumTimelineScreen
@@ -82,7 +88,6 @@ import io.rockpan.app.ui.screens.files.FilesScreen
 import io.rockpan.app.ui.screens.files.GlobalSearchViewModel
 import io.rockpan.app.ui.screens.home.HomeScreen
 import io.rockpan.app.ui.screens.home.HomeViewModel
-import io.rockpan.app.ui.screens.preview.AudioMiniBar
 import io.rockpan.app.ui.screens.preview.AudioPlayerController
 import io.rockpan.app.ui.screens.preview.AudioPlayerSheet
 import io.rockpan.app.ui.screens.preview.DocumentPreviewScreen
@@ -203,13 +208,72 @@ fun RockPanApp(
             }
 
             is CoreBootState.VaultLocked -> {
+                val context = LocalContext.current
                 val scope = rememberCoroutineScope()
                 var submitting by remember { mutableStateOf(false) }
                 var unlockError by remember { mutableStateOf<String?>(null) }
+                var biometricReady by remember(context) {
+                    mutableStateOf(
+                        BiometricVaultHelper.isEnabled(context) &&
+                            BiometricVaultHelper.isBiometricAvailable(context)
+                    )
+                }
+
+                val triggerBiometric: () -> Unit = {
+                    val activity = context.findFragmentActivity()
+                    if (activity == null) {
+                        biometricReady = false
+                        unlockError = "当前界面不支持生物识别，请输入主密码"
+                    } else {
+                        unlockError = null
+                        BiometricVaultHelper.authenticateAndDecrypt(
+                            activity = activity,
+                            onDecrypted = { plainBytes ->
+                                scope.launch {
+                                    submitting = true
+                                    unlockError = null
+                                    try {
+                                        val pwd = plainBytes.toString(Charsets.UTF_8)
+                                        val status = state.apiClient.unlockVault(pwd)
+                                        if (status.unlocked && !status.locked) {
+                                            onVaultUnlocked(status)
+                                        } else {
+                                            BiometricVaultHelper.clear(context)
+                                            biometricReady = false
+                                            unlockError = "生物识别凭据已过期，请使用主密码解锁"
+                                        }
+                                    } catch (err: Exception) {
+                                        BiometricVaultHelper.clear(context)
+                                        biometricReady = false
+                                        unlockError = err.message ?: "生物识别解锁失败，请输入主密码"
+                                    } finally {
+                                        BiometricVaultHelper.wipeBytes(plainBytes)
+                                        submitting = false
+                                    }
+                                }
+                            },
+                            onInvalidated = { msg ->
+                                biometricReady = false
+                                unlockError = msg
+                            },
+                            onError = { msg ->
+                                unlockError = msg
+                            }
+                        )
+                    }
+                }
+
+                LaunchedEffect(biometricReady) {
+                    if (biometricReady && !submitting) {
+                        triggerBiometric()
+                    }
+                }
 
                 VaultUnlockScreen(
                     isSubmitting = submitting,
                     errorMessage = unlockError,
+                    biometricEnabled = biometricReady,
+                    onBiometricUnlock = if (biometricReady) triggerBiometric else null,
                     onUnlock = { password ->
                         scope.launch {
                             submitting = true
@@ -433,6 +497,10 @@ private fun RockPanReadyShell(
     val activeTransfersCount = homeState.summary.activeTransfersCount
     val isInLocalMountPage = activeTab == AppTab.PROFILE && profileState.subPage == ProfileSubPage.LOCAL_MOUNT
     val isOverlayVisible = activeOverlay != null || showAddDriveWizard
+    // 手机端进入「我的」任意二级子页时隐藏外层顶栏，彻底根治双顶栏叠罗汉
+    val showOuterTopBar = useRail || activeTab != AppTab.PROFILE || profileState.subPage == ProfileSubPage.NONE
+    val topBarScrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+    val saveableStateHolder = rememberSaveableStateHolder()
     val mountBarModel = AndroidFuseMountHelpers.buildMountBarVisualModel(
         snapshot = mountSummary,
         isInLocalMountPage = isInLocalMountPage,
@@ -461,207 +529,239 @@ private fun RockPanReadyShell(
     }
 
     val tabContent: @Composable (Modifier) -> Unit = { contentModifier ->
-        when (activeTab) {
-            AppTab.HOME -> HomeScreen(
-                state = homeState,
-                isWideLayout = useRail,
-                onRefresh = { homeViewModel.loadDashboard(isRefresh = true) },
-                onOpenDrive = { driveId, path ->
-                    filesViewModel.setSearchOpen(false)
-                    filesViewModel.openDirectory(driveId, path)
-                    activeTab = AppTab.FILES
-                },
-                onToggleMount = { drive -> homeViewModel.toggleDriveMount(drive) },
-                onRunProbe = { homeViewModel.runHealthProbe() },
-                onOpenSearch = openGlobalSearch,
-                onOpenAlbum = {
-                    activeOverlay = ActivePreviewOverlay.AlbumTimeline(
-                        initialDriveId = filesState.currentDriveId,
-                        initialDir = "/"
-                    )
-                },
-                onOpenTrash = {
-                    activeTab = AppTab.PROFILE
-                    profileViewModel.openSubPage(ProfileSubPage.TRASH_CENTER)
-                },
-                onOpenAddDrive = { showAddDriveWizard = true },
-                onOpenTransfers = { activeTab = AppTab.TRANSFERS },
-                onOpenSystemFiles = onOpenSystemFiles,
-                onOpenLocalMount = {
-                    activeTab = AppTab.PROFILE
-                    profileViewModel.openSubPage(ProfileSubPage.LOCAL_MOUNT)
-                },
-                modifier = contentModifier
-            )
-
-            AppTab.FILES -> FilesScreen(
-                apiClient = apiClient,
-                drives = homeState.drives,
-                filesState = filesState,
-                searchState = searchState,
-                thumbnailCacheManager = thumbnailCacheManager,
-                isExpandedWidth = isExpandedWidth,
-                viewModel = filesViewModel,
-                searchViewModel = searchViewModel,
-                onOpenSystemFiles = onOpenSystemFiles,
-                onOpenAddDrive = { showAddDriveWizard = true },
-                onPinOfflineCache = { driveId, entry ->
-                    val targetAccount = entry.sourceDriveId.ifBlank { driveId }
-                    val targetRelPath = entry.sourcePath.ifBlank { entry.path }
-                    profileViewModel.pinOfflineCacheFile(targetAccount, targetRelPath)
-                },
-                onOpenAlbum = { driveId, dir ->
-                    activeOverlay = ActivePreviewOverlay.AlbumTimeline(initialDriveId = driveId, initialDir = dir)
-                },
-                onOpenFolderDiff = { driveId, dir ->
-                    activeTab = AppTab.PROFILE
-                    profileViewModel.openFolderDiffWithCloud(driveId, dir)
-                },
-                onOpenArchive = { driveId, entry ->
-                    activeOverlay = ActivePreviewOverlay.ArchiveBrowser(driveId = driveId, entry = entry)
-                },
-                onDlnaCast = { driveId, entry ->
-                    dlnaCastTarget = driveId to entry
-                },
-                onOpenPreview = { driveId, entry, allEntries ->
-                    when (val kind = classifyPreviewKind(entry.name, entry.category)) {
-                        PreviewKind.IMAGE -> {
-                            val images = allEntries
-                                .filter { !it.isDir && classifyPreviewKind(it.name, it.category) == PreviewKind.IMAGE }
-                                .ifEmpty { listOf(entry) }
-                            val idx = images.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
-                            activeOverlay = ActivePreviewOverlay.ImageLightbox(driveId, images, idx)
-                        }
-
-                        PreviewKind.VIDEO -> {
-                            audioController.stopAndClear()
-                            val videos = allEntries
-                                .filter { !it.isDir && classifyPreviewKind(it.name, it.category) == PreviewKind.VIDEO }
-                                .ifEmpty { listOf(entry) }
-                            val idx = videos.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
-                            activeOverlay = ActivePreviewOverlay.VideoPlayer(driveId, videos, idx)
-                        }
-
-                        PreviewKind.AUDIO -> {
-                            val tracks = allEntries
-                                .filter { !it.isDir && classifyPreviewKind(it.name, it.category) == PreviewKind.AUDIO }
-                                .ifEmpty { listOf(entry) }
-                            val idx = tracks.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
-                            audioController.playQueue(driveId, tracks, idx)
-                        }
-
-                        PreviewKind.PDF, PreviewKind.MARKDOWN, PreviewKind.TEXT -> {
-                            activeOverlay = ActivePreviewOverlay.DocumentPreview(
-                                driveId = driveId,
-                                entry = entry,
-                                kind = kind,
-                                readOnly = filesState.readOnly
+        AnimatedContent(
+            targetState = activeTab,
+            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+            label = "main_tab_transition",
+            modifier = contentModifier
+        ) { targetTab ->
+            saveableStateHolder.SaveableStateProvider(key = targetTab.route) {
+                when (targetTab) {
+                    AppTab.HOME -> HomeScreen(
+                        state = homeState,
+                        isWideLayout = useRail,
+                        onRefresh = { homeViewModel.loadDashboard(isRefresh = true) },
+                        onOpenDrive = { driveId, path ->
+                            filesViewModel.setSearchOpen(false)
+                            filesViewModel.openDirectory(driveId, path)
+                            activeTab = AppTab.FILES
+                        },
+                        onToggleMount = { drive -> homeViewModel.toggleDriveMount(drive) },
+                        onRunProbe = { homeViewModel.runHealthProbe() },
+                        onOpenSearch = openGlobalSearch,
+                        onOpenAlbum = {
+                            activeOverlay = ActivePreviewOverlay.AlbumTimeline(
+                                initialDriveId = filesState.currentDriveId,
+                                initialDir = "/"
                             )
-                        }
+                        },
+                        onOpenOfflineCache = {
+                            activeTab = AppTab.PROFILE
+                            profileViewModel.openSubPage(ProfileSubPage.OFFLINE_CACHE)
+                        },
+                        onOpenTrash = {
+                            activeTab = AppTab.PROFILE
+                            profileViewModel.openSubPage(ProfileSubPage.TRASH_CENTER)
+                        },
+                        onOpenAddDrive = { showAddDriveWizard = true },
+                        onOpenTransfers = { activeTab = AppTab.TRANSFERS },
+                        onOpenSystemFiles = onOpenSystemFiles,
+                        onOpenLocalMount = {
+                            activeTab = AppTab.PROFILE
+                            profileViewModel.openSubPage(ProfileSubPage.LOCAL_MOUNT)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
 
-                        PreviewKind.UNSUPPORTED -> {
-                            filesViewModel.showActionSheet(entry)
-                        }
-                    }
-                },
-                modifier = contentModifier
-            )
+                    AppTab.FILES -> FilesScreen(
+                        apiClient = apiClient,
+                        drives = homeState.drives,
+                        filesState = filesState,
+                        searchState = searchState,
+                        thumbnailCacheManager = thumbnailCacheManager,
+                        isExpandedWidth = isExpandedWidth,
+                        viewModel = filesViewModel,
+                        searchViewModel = searchViewModel,
+                        onOpenSystemFiles = onOpenSystemFiles,
+                        onOpenAddDrive = { showAddDriveWizard = true },
+                        onPinOfflineCache = { driveId, entry ->
+                            val targetAccount = entry.sourceDriveId.ifBlank { driveId }
+                            val targetRelPath = entry.sourcePath.ifBlank { entry.path }
+                            profileViewModel.pinOfflineCacheFile(targetAccount, targetRelPath)
+                        },
+                        onOpenAlbum = { driveId, dir ->
+                            activeOverlay = ActivePreviewOverlay.AlbumTimeline(initialDriveId = driveId, initialDir = dir)
+                        },
+                        onOpenFolderDiff = { driveId, dir ->
+                            activeTab = AppTab.PROFILE
+                            profileViewModel.openFolderDiffWithCloud(driveId, dir)
+                        },
+                        onOpenArchive = { driveId, entry ->
+                            activeOverlay = ActivePreviewOverlay.ArchiveBrowser(driveId = driveId, entry = entry)
+                        },
+                        onDlnaCast = { driveId, entry ->
+                            dlnaCastTarget = driveId to entry
+                        },
+                        onOpenPreview = { driveId, entry, allEntries ->
+                            when (val kind = classifyPreviewKind(entry.name, entry.category)) {
+                                PreviewKind.IMAGE -> {
+                                    val images = allEntries
+                                        .filter { !it.isDir && classifyPreviewKind(it.name, it.category) == PreviewKind.IMAGE }
+                                        .ifEmpty { listOf(entry) }
+                                    val idx = images.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
+                                    activeOverlay = ActivePreviewOverlay.ImageLightbox(driveId, images, idx)
+                                }
 
-            AppTab.TRANSFERS -> TransfersScreen(
-                state = transfersState,
-                drives = homeState.drives,
-                viewModel = transfersViewModel,
-                onOpenAddDrive = { showAddDriveWizard = true },
-                onOpenOneWayBackup = {
-                    activeTab = AppTab.PROFILE
-                    profileViewModel.openSubPage(ProfileSubPage.ONE_WAY_BACKUP)
-                },
-                onOpenTwoWaySync = {
-                    activeTab = AppTab.PROFILE
-                    profileViewModel.openSubPage(ProfileSubPage.TWO_WAY_SYNC)
-                },
-                isWideLayout = isExpandedWidth,
-                modifier = contentModifier
-            )
+                                PreviewKind.VIDEO -> {
+                                    audioController.stopAndClear()
+                                    val videos = allEntries
+                                        .filter { !it.isDir && classifyPreviewKind(it.name, it.category) == PreviewKind.VIDEO }
+                                        .ifEmpty { listOf(entry) }
+                                    val idx = videos.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
+                                    activeOverlay = ActivePreviewOverlay.VideoPlayer(driveId, videos, idx)
+                                }
 
-            AppTab.PROFILE -> ProfileScreen(
-                apiClient = apiClient,
-                state = profileState,
-                vaultStatus = vaultStatus,
-                preflight = homeState.preflight,
-                drives = homeState.drives,
-                uiPrefs = uiPrefs,
-                plainCacheBytes = cacheSizes.first,
-                cryptCacheBytes = cacheSizes.second,
-                viewModel = profileViewModel,
-                onThemeModeChange = onThemeModeChange,
-                onDynamicColorChange = onDynamicColorChange,
-                onOpenSystemFiles = onOpenSystemFiles,
-                onOpenTempShareDrive = { shareDriveId ->
-                    profileViewModel.openSubPage(ProfileSubPage.NONE)
-                    filesViewModel.setSearchOpen(false)
-                    filesViewModel.openDirectory(shareDriveId, "/")
-                    activeTab = AppTab.FILES
-                },
-                onClearAllCache = {
-                    thumbnailCacheManager.clearAllCaches()
-                    cacheSizes = thumbnailCacheManager.cacheSizeBytes()
-                    showHint("已清空全部缩略图与临时预览缓存")
-                },
-                onLockVault = lockNow,
-                onCoreVaultLocked = handleVaultLocked,
-                onDrivesMutated = {
-                    homeViewModel.loadDashboard(isRefresh = true)
-                    transfersViewModel.refreshQueueOnly()
-                },
-                onShowHint = showHint,
-                pendingSyncMountUri = pendingSyncMountUri,
-                onConsumePendingSyncMountUri = onConsumePendingSyncMountUri,
-                isWideLayout = isExpandedWidth,
-                modifier = contentModifier
-            )
+                                PreviewKind.AUDIO -> {
+                                    val tracks = allEntries
+                                        .filter { !it.isDir && classifyPreviewKind(it.name, it.category) == PreviewKind.AUDIO }
+                                        .ifEmpty { listOf(entry) }
+                                    val idx = tracks.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
+                                    audioController.playQueue(driveId, tracks, idx)
+                                }
+
+                                PreviewKind.PDF, PreviewKind.MARKDOWN, PreviewKind.TEXT -> {
+                                    activeOverlay = ActivePreviewOverlay.DocumentPreview(
+                                        driveId = driveId,
+                                        entry = entry,
+                                        kind = kind,
+                                        readOnly = filesState.readOnly
+                                    )
+                                }
+
+                                PreviewKind.UNSUPPORTED -> {
+                                    filesViewModel.showActionSheet(entry)
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    AppTab.TRANSFERS -> TransfersScreen(
+                        state = transfersState,
+                        drives = homeState.drives,
+                        viewModel = transfersViewModel,
+                        onOpenAddDrive = { showAddDriveWizard = true },
+                        onOpenOneWayBackup = {
+                            activeTab = AppTab.PROFILE
+                            profileViewModel.openSubPage(ProfileSubPage.ONE_WAY_BACKUP)
+                        },
+                        onOpenTwoWaySync = {
+                            activeTab = AppTab.PROFILE
+                            profileViewModel.openSubPage(ProfileSubPage.TWO_WAY_SYNC)
+                        },
+                        isWideLayout = isExpandedWidth,
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    AppTab.PROFILE -> ProfileScreen(
+                        apiClient = apiClient,
+                        state = profileState,
+                        vaultStatus = vaultStatus,
+                        preflight = homeState.preflight,
+                        drives = homeState.drives,
+                        uiPrefs = uiPrefs,
+                        plainCacheBytes = cacheSizes.first,
+                        cryptCacheBytes = cacheSizes.second,
+                        viewModel = profileViewModel,
+                        onThemeModeChange = onThemeModeChange,
+                        onDynamicColorChange = onDynamicColorChange,
+                        onOpenSystemFiles = onOpenSystemFiles,
+                        onOpenTempShareDrive = { shareDriveId ->
+                            profileViewModel.openSubPage(ProfileSubPage.NONE)
+                            filesViewModel.setSearchOpen(false)
+                            filesViewModel.openDirectory(shareDriveId, "/")
+                            activeTab = AppTab.FILES
+                        },
+                        onClearAllCache = {
+                            thumbnailCacheManager.clearAllCaches()
+                            cacheSizes = thumbnailCacheManager.cacheSizeBytes()
+                            showHint("已清空全部缩略图与临时预览缓存")
+                        },
+                        onLockVault = lockNow,
+                        onCoreVaultLocked = handleVaultLocked,
+                        onDrivesMutated = {
+                            homeViewModel.loadDashboard(isRefresh = true)
+                            transfersViewModel.refreshQueueOnly()
+                        },
+                        onShowHint = showHint,
+                        pendingSyncMountUri = pendingSyncMountUri,
+                        onConsumePendingSyncMountUri = onConsumePendingSyncMountUri,
+                        isWideLayout = isExpandedWidth,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
         }
     }
 
     val topBar: @Composable () -> Unit = {
-        TopAppBar(
-            title = {
-                Text(if (activeTab == AppTab.HOME) "RockPan" else activeTab.label)
-            },
-            actions = {
-                if (activeTab == AppTab.HOME) {
-                    IconButton(onClick = {
-                        activeTab = AppTab.PROFILE
-                        profileViewModel.openSubPage(ProfileSubPage.SYNC_MOUNT)
-                    }) {
-                        Icon(Icons.Outlined.QrCodeScanner, contentDescription = "扫码同步网盘")
-                    }
-                    IconButton(onClick = openGlobalSearch) {
-                        Icon(Icons.Outlined.Search, contentDescription = "跨盘搜索")
-                    }
-                    if (vaultStatus.hasMasterPassword) {
-                        IconButton(onClick = lockNow) {
-                            Icon(Icons.Outlined.Lock, contentDescription = "锁定保险箱")
+        if (showOuterTopBar) {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = if (activeTab == AppTab.HOME) "RockPan" else activeTab.label,
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                },
+                actions = {
+                    if (activeTab == AppTab.HOME) {
+                        IconButton(onClick = {
+                            activeTab = AppTab.PROFILE
+                            profileViewModel.openSubPage(ProfileSubPage.SYNC_MOUNT)
+                        }) {
+                            Icon(Icons.Outlined.QrCodeScanner, contentDescription = "扫码同步网盘")
                         }
-                    }
-                }
-                IconButton(onClick = {
-                    when (activeTab) {
-                        AppTab.FILES -> filesViewModel.refresh()
-                        AppTab.TRANSFERS -> transfersViewModel.refreshAll(isRefresh = true)
-                        AppTab.PROFILE -> {
+                        IconButton(onClick = openGlobalSearch) {
+                            Icon(Icons.Outlined.Search, contentDescription = "跨盘搜索")
+                        }
+                        if (vaultStatus.hasMasterPassword) {
+                            IconButton(onClick = lockNow) {
+                                Icon(Icons.Outlined.Lock, contentDescription = "锁定保险箱")
+                            }
+                        }
+                    } else if (activeTab == AppTab.PROFILE && profileState.subPage == ProfileSubPage.NONE) {
+                        // 首页 / 文件 / 传输均已有下拉刷新，仅在「我的」概览保留轻量化刷新入口
+                        IconButton(onClick = {
                             cacheSizes = thumbnailCacheManager.cacheSizeBytes()
                             profileViewModel.refreshOverview()
+                        }) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = "刷新状态")
                         }
-                        else -> homeViewModel.loadDashboard(isRefresh = true)
                     }
-                }) {
-                    Icon(Icons.Outlined.Refresh, contentDescription = "刷新状态")
-                }
-            },
-            colors = TopAppBarDefaults.topAppBarColors(
-                containerColor = MaterialTheme.colorScheme.background
+                },
+                scrollBehavior = topBarScrollBehavior,
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                )
             )
+        }
+    }
+
+    val bottomAccessoryBar: @Composable () -> Unit = {
+        UnifiedBottomAccessoryBar(
+            mountModel = mountBarModel,
+            audioState = audioState,
+            showAudio = activeOverlay !is ActivePreviewOverlay.VideoPlayer,
+            onOpenLocalMount = {
+                activeTab = AppTab.PROFILE
+                profileViewModel.openSubPage(ProfileSubPage.LOCAL_MOUNT)
+            },
+            onDismissMount = { mountBarModel?.let { dismissedMountBarSig = it.signature } },
+            onExpandAudio = { audioController.setSheetExpanded(true) },
+            onToggleAudioPlayPause = { audioController.togglePlayPause() },
+            onSkipAudioNext = { audioController.skipNext() },
+            onCloseAudio = { audioController.stopAndClear() }
         )
     }
 
@@ -705,64 +805,28 @@ private fun RockPanReadyShell(
                     }
                 }
                 Scaffold(
+                    modifier = Modifier.nestedScroll(topBarScrollBehavior.nestedScrollConnection),
                     contentWindowInsets = WindowInsets.safeDrawing,
                     topBar = topBar,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
-                    bottomBar = {
-                        Column {
-                            if (mountBarModel != null) {
-                                MountStatusMiniBar(
-                                    model = mountBarModel,
-                                    onOpenLocalMount = {
-                                        activeTab = AppTab.PROFILE
-                                        profileViewModel.openSubPage(ProfileSubPage.LOCAL_MOUNT)
-                                    },
-                                    onDismiss = { dismissedMountBarSig = mountBarModel.signature }
-                                )
-                            }
-                            if (audioState.hasActiveTrack && activeOverlay !is ActivePreviewOverlay.VideoPlayer) {
-                                AudioMiniBar(
-                                    state = audioState,
-                                    onExpand = { audioController.setSheetExpanded(true) },
-                                    onTogglePlayPause = { audioController.togglePlayPause() },
-                                    onSkipNext = { audioController.skipNext() },
-                                    onClose = { audioController.stopAndClear() }
-                                )
-                            }
-                        }
-                    }
+                    bottomBar = bottomAccessoryBar
                 ) { innerPadding ->
                     tabContent(Modifier.padding(innerPadding))
                 }
             }
         } else {
             Scaffold(
+                modifier = Modifier.nestedScroll(topBarScrollBehavior.nestedScrollConnection),
                 contentWindowInsets = WindowInsets.safeDrawing,
                 topBar = topBar,
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 bottomBar = {
                     Column {
-                        if (mountBarModel != null) {
-                            MountStatusMiniBar(
-                                model = mountBarModel,
-                                onOpenLocalMount = {
-                                    activeTab = AppTab.PROFILE
-                                    profileViewModel.openSubPage(ProfileSubPage.LOCAL_MOUNT)
-                                },
-                                onDismiss = { dismissedMountBarSig = mountBarModel.signature }
-                            )
-                        }
-                        if (audioState.hasActiveTrack && activeOverlay !is ActivePreviewOverlay.VideoPlayer) {
-                            AudioMiniBar(
-                                state = audioState,
-                                onExpand = { audioController.setSheetExpanded(true) },
-                                onTogglePlayPause = { audioController.togglePlayPause() },
-                                onSkipNext = { audioController.skipNext() },
-                                onClose = { audioController.stopAndClear() }
-                            )
-                        }
+                        bottomAccessoryBar()
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         NavigationBar(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainer
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            tonalElevation = 0.dp
                         ) {
                             AppTab.entries.forEach { tab ->
                                 val selected = activeTab == tab

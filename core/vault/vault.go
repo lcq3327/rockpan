@@ -123,6 +123,16 @@ func (v *Vault) ChangeMasterPassword(env Envelope, oldPassword, newPassword stri
 	return v.wrapDEK(dek, newPassword)
 }
 
+// VerifyMasterPassword 验证主密码能否解封当前信封，校验完成后立刻擦除临时 DEK 副本。
+func (v *Vault) VerifyMasterPassword(env Envelope, masterPassword string) error {
+	dek, err := v.unwrapDEK(env, masterPassword)
+	if err != nil {
+		return err
+	}
+	WipeBytes(dek)
+	return nil
+}
+
 // SealCredential 使用 AES-256-GCM 加密单条账号凭据，AAD 强制绑定 account_id。
 func (v *Vault) SealCredential(accountID string, plaintext []byte) (cipherBlob, nonce []byte, err error) {
 	if accountID == "" {

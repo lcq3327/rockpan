@@ -6,6 +6,7 @@ import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -44,6 +45,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -55,6 +57,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -266,71 +269,77 @@ private fun TextMarkdownPreviewScreen(
         contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(onClick = onClose) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                title = {
-                    Column {
-                        Text(
-                            text = formatMiddleEllipsis(entry.name, 22),
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (hasUnsavedChanges) {
+            Column {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
+                    ),
+                    navigationIcon = {
+                        IconButton(onClick = onClose) {
+                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                        }
+                    },
+                    title = {
+                        Column {
                             Text(
-                                text = "有未保存修改",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
+                                text = formatMiddleEllipsis(entry.name, 22),
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                        }
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = { fontSizeSp = (fontSizeSp - 2f).coerceAtLeast(12f) }
-                    ) {
-                        Icon(Icons.Outlined.TextDecrease, contentDescription = "缩小字号")
-                    }
-                    IconButton(
-                        onClick = { fontSizeSp = (fontSizeSp + 2f).coerceAtMost(22f) }
-                    ) {
-                        Icon(Icons.Outlined.TextIncrease, contentDescription = "放大字号")
-                    }
-                    if (isMarkdown && !isEditMode) {
-                        IconButton(onClick = { renderMarkdown = !renderMarkdown }) {
-                            Icon(
-                                imageVector = Icons.Outlined.Visibility,
-                                contentDescription = if (renderMarkdown) "切换源码" else "切换排版",
-                                tint = if (renderMarkdown) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                    }
-                    if (!readOnly && errorMessage == null && !isLoading) {
-                        if (isEditMode) {
-                            IconButton(
-                                onClick = { performSave(force = false) },
-                                enabled = !isSaving
-                            ) {
-                                Icon(Icons.Outlined.Save, contentDescription = "保存")
-                            }
-                        } else {
-                            IconButton(onClick = { isEditMode = true }) {
-                                Icon(Icons.Outlined.Edit, contentDescription = "编辑")
+                            if (hasUnsavedChanges) {
+                                Text(
+                                    text = "有未保存修改",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
                             }
                         }
+                    },
+                    actions = {
+                        IconButton(
+                            onClick = { fontSizeSp = (fontSizeSp - 2f).coerceAtLeast(12f) }
+                        ) {
+                            Icon(Icons.Outlined.TextDecrease, contentDescription = "缩小字号")
+                        }
+                        IconButton(
+                            onClick = { fontSizeSp = (fontSizeSp + 2f).coerceAtMost(22f) }
+                        ) {
+                            Icon(Icons.Outlined.TextIncrease, contentDescription = "放大字号")
+                        }
+                        if (isMarkdown && !isEditMode) {
+                            IconButton(onClick = { renderMarkdown = !renderMarkdown }) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Visibility,
+                                    contentDescription = if (renderMarkdown) "切换源码" else "切换排版",
+                                    tint = if (renderMarkdown) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                        if (!readOnly && errorMessage == null && !isLoading) {
+                            if (isEditMode) {
+                                IconButton(
+                                    onClick = { performSave(force = false) },
+                                    enabled = !isSaving
+                                ) {
+                                    Icon(Icons.Outlined.Save, contentDescription = "保存")
+                                }
+                            } else {
+                                IconButton(onClick = { isEditMode = true }) {
+                                    Icon(Icons.Outlined.Edit, contentDescription = "编辑")
+                                }
+                            }
+                        }
+                        IconButton(onClick = { onDownload(entry) }) {
+                            Icon(Icons.Outlined.Download, contentDescription = "下载")
+                        }
+                        IconButton(onClick = { onOpenExternal(entry) }) {
+                            Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = "外部应用打开")
+                        }
                     }
-                    IconButton(onClick = { onDownload(entry) }) {
-                        Icon(Icons.Outlined.Download, contentDescription = "下载")
-                    }
-                    IconButton(onClick = { onOpenExternal(entry) }) {
-                        Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = "外部应用打开")
-                    }
-                }
-            )
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
         }
     ) { innerPadding ->
         Box(
@@ -729,56 +738,44 @@ private fun PdfPreviewScreen(
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(onClick = onClose) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                title = {
-                    Column {
-                        Text(
-                            text = formatMiddleEllipsis(entry.name, 20),
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (pageCount > 0) {
+            Column {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
+                    ),
+                    navigationIcon = {
+                        IconButton(onClick = onClose) {
+                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                        }
+                    },
+                    title = {
+                        Column {
                             Text(
-                                text = "第 $currentPage / $pageCount 页 · ${zoomLevel}x",
-                                style = MaterialTheme.typography.labelSmall.merge(TabularNumberStyle),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                text = formatMiddleEllipsis(entry.name, 20),
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
+                            if (pageCount > 0) {
+                                Text(
+                                    text = "第 $currentPage / $pageCount 页 · ${zoomLevel}x",
+                                    style = MaterialTheme.typography.labelSmall.merge(TabularNumberStyle),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = { onDownload(entry) }) {
+                            Icon(Icons.Outlined.Download, contentDescription = "下载 PDF")
+                        }
+                        IconButton(onClick = { onOpenExternal(entry) }) {
+                            Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = "外部应用打开")
                         }
                     }
-                },
-                actions = {
-                    IconButton(onClick = {
-                        zoomLevel = when {
-                            zoomLevel >= 2f -> 1.5f
-                            zoomLevel >= 1.5f -> 1f
-                            else -> 1f
-                        }
-                    }, enabled = zoomLevel > 1f) {
-                        Icon(Icons.Outlined.ZoomOut, contentDescription = "缩小")
-                    }
-                    IconButton(onClick = {
-                        zoomLevel = when {
-                            zoomLevel <= 1f -> 1.5f
-                            zoomLevel <= 1.5f -> 2f
-                            else -> 2f
-                        }
-                    }, enabled = zoomLevel < 2f) {
-                        Icon(Icons.Outlined.ZoomIn, contentDescription = "放大")
-                    }
-                    IconButton(onClick = { onDownload(entry) }) {
-                        Icon(Icons.Outlined.Download, contentDescription = "下载 PDF")
-                    }
-                    IconButton(onClick = { onOpenExternal(entry) }) {
-                        Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = "外部应用打开")
-                    }
-                }
-            )
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
         }
     ) { innerPadding ->
         Box(
@@ -849,6 +846,52 @@ private fun PdfPreviewScreen(
                                 pageIndex = pageIdx,
                                 targetWidthPx = targetPageWidthPx
                             )
+                        }
+                    }
+                    // 底部通透悬浮页码与缩放胶囊
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        shadowElevation = 3.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 16.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    zoomLevel = when {
+                                        zoomLevel >= 2f -> 1.5f
+                                        zoomLevel >= 1.5f -> 1f
+                                        else -> 1f
+                                    }
+                                },
+                                enabled = zoomLevel > 1f
+                            ) {
+                                Icon(Icons.Outlined.ZoomOut, contentDescription = "缩小")
+                            }
+                            Text(
+                                text = "$currentPage / $pageCount · ${zoomLevel}x",
+                                style = MaterialTheme.typography.labelMedium.merge(TabularNumberStyle),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 8.dp)
+                            )
+                            IconButton(
+                                onClick = {
+                                    zoomLevel = when {
+                                        zoomLevel <= 1f -> 1.5f
+                                        zoomLevel <= 1.5f -> 2f
+                                        else -> 2f
+                                    }
+                                },
+                                enabled = zoomLevel < 2f
+                            ) {
+                                Icon(Icons.Outlined.ZoomIn, contentDescription = "放大")
+                            }
                         }
                     }
                 }

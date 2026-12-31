@@ -273,6 +273,28 @@ func (s *Server) handleVaultMasterPassword(w http.ResponseWriter, r *http.Reques
 		}
 		oldArg = string(curPwd)
 		newArg = string(newPwd)
+	case "verify":
+		if !vm.HasMasterPwd {
+			writeJSONError(w, http.StatusBadRequest, "尚未开启主密码保护")
+			return
+		}
+		if len(curPwd) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "请输入当前主密码以验证身份")
+			return
+		}
+		if err := s.cfg.Vault.VerifyMasterPassword(vault.Envelope{
+			HasMasterPwd: vm.HasMasterPwd,
+			WrappedDEK:   vm.WrappedDEK,
+			Nonce:        vm.Nonce,
+			Salt:         vm.Salt,
+		}, string(curPwd)); err != nil {
+			s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, errs.ErrPermission, "verify_wrong_password")
+			writeJSONError(w, http.StatusForbidden, "当前主密码验证失败")
+			return
+		}
+		s.RecordAuditEvent("", "vault", "vault_master_password", "/", 0, nil, "action=verify")
+		writeJSON(w, http.StatusOK, s.buildVaultStatus(ctx))
+		return
 	case "disable":
 		if !vm.HasMasterPwd {
 			writeJSON(w, http.StatusOK, s.buildVaultStatus(ctx))

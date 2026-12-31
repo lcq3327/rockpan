@@ -39,6 +39,7 @@ import kotlinx.coroutines.launch
 
 data class ProfileUiState(
     val subPage: ProfileSubPage = ProfileSubPage.NONE,
+    val openedFromToolbox: Boolean = false,
     val feedbackMessage: String? = null,
     // 离线缓存
     val offlineCapBytes: Long = 512L * 1024L * 1024L,
@@ -179,8 +180,13 @@ class ProfileViewModel(
         }
     }
 
-    fun openSubPage(page: ProfileSubPage) {
-        _state.update { it.copy(subPage = page) }
+    fun openSubPage(page: ProfileSubPage, fromToolbox: Boolean = false) {
+        _state.update {
+            it.copy(
+                subPage = page,
+                openedFromToolbox = fromToolbox && page.isToolboxChild
+            )
+        }
         when (page) {
             ProfileSubPage.OFFLINE_CACHE -> refreshOfflineCache()
             ProfileSubPage.SHARE_PARSER -> refreshShareSettings()
@@ -188,6 +194,7 @@ class ProfileViewModel(
             ProfileSubPage.LAN_PAIRING -> refreshPairing()
             ProfileSubPage.PROXY_AND_DRIVES -> refreshProxyAndVfsSettings()
             ProfileSubPage.OP_LOGS -> refreshOpLogs(_state.value.opLogsStatusFilter)
+            ProfileSubPage.ADVANCED_TOOLBOX,
             ProfileSubPage.TRASH_CENTER,
             ProfileSubPage.FOLDER_DIFF,
             ProfileSubPage.TWO_WAY_SYNC,
@@ -199,6 +206,15 @@ class ProfileViewModel(
             ProfileSubPage.SYNC_MOUNT,
             ProfileSubPage.LOCAL_MOUNT,
             ProfileSubPage.NONE -> Unit
+        }
+    }
+
+    fun navigateBackSubPage() {
+        val st = _state.value
+        if (st.openedFromToolbox && st.subPage.isToolboxChild) {
+            openSubPage(ProfileSubPage.ADVANCED_TOOLBOX, fromToolbox = false)
+        } else {
+            openSubPage(ProfileSubPage.NONE, fromToolbox = false)
         }
     }
 
@@ -223,6 +239,7 @@ class ProfileViewModel(
         _state.update {
             it.copy(
                 subPage = ProfileSubPage.NONE,
+                openedFromToolbox = false,
                 showMasterPasswordSheet = false,
                 showDirectLinkRiskDialog = false,
                 pendingDirectLinkNode = null,
@@ -684,7 +701,8 @@ class ProfileViewModel(
         action: String,
         currentPwd: String,
         newPwd: String,
-        confirmPwd: String
+        confirmPwd: String,
+        onPasswordInvalidated: () -> Unit = {}
     ) {
         val errMsg = validateMasterPasswordInput(action, currentPwd, newPwd, confirmPwd)
         if (errMsg != null) {
@@ -701,10 +719,13 @@ class ProfileViewModel(
                         newPassword = newPwd
                     )
                 )
+                if (action.equals("change", ignoreCase = true) || action.equals("disable", ignoreCase = true)) {
+                    onPasswordInvalidated()
+                }
                 onVaultStatusUpdated(status)
                 val tip = when (action) {
                     "enable" -> "已开启保险箱主密码保护"
-                    "change" -> "主密码已更新"
+                    "change" -> "主密码已更新（如曾启用生物识别请重新开启）"
                     else -> "已关闭主密码保护"
                 }
                 _state.update {
@@ -722,6 +743,34 @@ class ProfileViewModel(
                 _state.update {
                     it.copy(isSavingMasterPassword = false, masterPasswordError = err.message ?: "更新主密码失败")
                 }
+            }
+        }
+    }
+
+    fun verifyMasterPasswordForBiometric(
+        currentPwd: String,
+        onVerified: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (currentPwd.isEmpty()) {
+            onError("请输入当前主密码以开启生物识别解锁")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                apiClient.updateVaultMasterPassword(
+                    VaultMasterPasswordRequest(
+                        action = "verify",
+                        currentPassword = currentPwd,
+                        newPassword = ""
+                    )
+                )
+                onVerified()
+            } catch (err: RockPanApiException) {
+                if (handleVaultLock(err)) return@launch
+                onError(err.message)
+            } catch (err: Exception) {
+                onError(err.message ?: "主密码验证失败")
             }
         }
     }

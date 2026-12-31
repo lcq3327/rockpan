@@ -11,7 +11,6 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
 import android.util.Rational
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -21,6 +20,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import io.rockpan.app.core.CoreBridge
 import io.rockpan.app.data.api.RockPanApiClient
@@ -44,7 +44,7 @@ import kotlinx.coroutines.withContext
  * RockPan 安卓纯原生 Jetpack Compose + Material 3 主入口（见 D-024）。
  * 已完全移除主界面 WebView，仅保留 LoginWebViewActivity 用于第三方网盘官方网页授权登录。
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private lateinit var appPreferences: AppPreferences
     private lateinit var thumbnailCacheManager: ThumbnailCacheManager

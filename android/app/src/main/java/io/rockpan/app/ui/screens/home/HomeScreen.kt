@@ -1,5 +1,6 @@
 package io.rockpan.app.ui.screens.home
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -22,20 +23,16 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AddCircleOutline
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.OfflinePin
 import androidx.compose.material.icons.outlined.PhotoLibrary
-import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -66,12 +63,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.QuickAccessItemDto
+import io.rockpan.app.ui.components.InfoHelpButton
 import io.rockpan.app.ui.components.RockPanErrorView
 import io.rockpan.app.ui.components.RockPanLoadingView
+import io.rockpan.app.ui.components.RockPanSurfaceCard
+import io.rockpan.app.ui.components.SemanticIconBadge
 import io.rockpan.app.ui.theme.OtherQuotaSegmentColor
 import io.rockpan.app.ui.theme.TabularNumberStyle
+import io.rockpan.app.ui.theme.resolveCategoryColors
 import io.rockpan.app.ui.theme.resolveCategoryIcon
 import io.rockpan.app.ui.theme.resolveDriveBrand
+import io.rockpan.app.ui.theme.semanticColors
 import io.rockpan.app.utils.formatByteSize
 import io.rockpan.app.utils.formatMiddleEllipsis
 import io.rockpan.app.utils.formatRelativeTime
@@ -88,6 +90,7 @@ fun HomeScreen(
     onRunProbe: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenAlbum: () -> Unit = {},
+    onOpenOfflineCache: () -> Unit = {},
     onOpenTrash: () -> Unit = {},
     onOpenAddDrive: () -> Unit,
     onOpenTransfers: () -> Unit,
@@ -118,7 +121,7 @@ fun HomeScreen(
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item(key = "hero_capacity") {
@@ -130,17 +133,13 @@ fun HomeScreen(
                 )
             }
 
+            // 严格固定 4 格高频入口：本地挂载 / 云端相册 / 离线缓存 / 回收站
             item(key = "quick_actions") {
-                QuickActionsStrip(
-                    isWideLayout = isWideLayout,
-                    activeTransfersCount = state.summary.activeTransfersCount,
-                    onOpenSearch = onOpenSearch,
+                QuickActionsFourGrid(
+                    onOpenLocalMount = onOpenLocalMount,
                     onOpenAlbum = onOpenAlbum,
-                    onOpenTrash = onOpenTrash,
-                    onOpenAddDrive = onOpenAddDrive,
-                    onOpenTransfers = onOpenTransfers,
-                    onOpenSystemFiles = onOpenSystemFiles,
-                    onOpenLocalMount = onOpenLocalMount
+                    onOpenOfflineCache = onOpenOfflineCache,
+                    onOpenTrash = onOpenTrash
                 )
             }
 
@@ -189,11 +188,20 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "我的网盘与合并池",
+                        text = "我的网盘",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onBackground
                     )
-                    TextButton(onClick = onOpenAddDrive) {
+                    TextButton(
+                        onClick = onOpenAddDrive,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Add,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text("添加网盘")
                     }
                 }
@@ -264,7 +272,7 @@ fun HomeScreen(
             }
 
             item(key = "bottom_spacer") {
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(12.dp))
             }
         }
     }
@@ -278,28 +286,39 @@ private fun HeroCapacityCard(
     offlineUsedBytes: Long,
     hasAnyDrive: Boolean
 ) {
-    Card(
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer
-        ),
+    RockPanSurfaceCard(
+        shape = MaterialTheme.shapes.large,
+        containerColor = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(20.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = "聚合云端总空间",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "聚合云端空间",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (summary.unreportedQuotaDrives > 0) {
+                        InfoHelpButton(
+                            title = "容量统计说明",
+                            summary = "合并池与临时分享不重复计入总容量。",
+                            bullets = listOf(
+                                "另有 ${summary.unreportedQuotaDrives} 个网盘未上报配额，暂未计入总空间。",
+                                "下拉页面可刷新各网盘最新配额。"
+                            ),
+                            contentDescription = "容量统计说明"
+                        )
+                    }
+                }
                 if (summary.totalQuotaBytes > 0L) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                        color = MaterialTheme.colorScheme.primaryContainer
                     ) {
                         Text(
                             text = "已用 ${summary.usedPercent}%",
@@ -311,7 +330,7 @@ private fun HeroCapacityCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             if (summary.totalQuotaBytes > 0L) {
                 Row(
@@ -321,12 +340,12 @@ private fun HeroCapacityCard(
                     Text(
                         text = formatByteSize(summary.usedQuotaBytes),
                         style = MaterialTheme.typography.headlineLarge.merge(TabularNumberStyle),
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
                         text = "/ ${formatByteSize(summary.totalQuotaBytes)}",
                         style = MaterialTheme.typography.titleMedium.merge(TabularNumberStyle),
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(bottom = 3.dp)
                     )
                 }
@@ -347,7 +366,7 @@ private fun HeroCapacityCard(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(
                                     modifier = Modifier
-                                        .size(8.dp)
+                                        .size(7.dp)
                                         .clip(CircleShape)
                                         .background(dotColor)
                                 )
@@ -355,7 +374,7 @@ private fun HeroCapacityCard(
                                 Text(
                                     text = "${seg.label} ${formatByteSize(seg.usedBytes)}",
                                     style = MaterialTheme.typography.labelSmall.merge(TabularNumberStyle),
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -365,34 +384,37 @@ private fun HeroCapacityCard(
                 }
             } else {
                 Text(
-                    text = if (hasAnyDrive) "等待各网盘上报配额" else "接入网盘查看总容量",
+                    text = if (hasAnyDrive) "等待各网盘上报配额" else "添加网盘查看总空间",
                     style = MaterialTheme.typography.headlineMedium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                    color = MaterialTheme.colorScheme.onSurface
                 )
             }
 
-            if (summary.unreportedQuotaDrives > 0) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "另有 ${summary.unreportedQuotaDrives} 个网盘未上报配额（不计入总量）",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
-                )
-            }
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(10.dp))
 
-            Spacer(modifier = Modifier.height(14.dp))
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                SummaryInfoChip(
-                    label = "已挂载 ${summary.mountedDrivesCount} / ${summary.totalDrivesCount} 盘" +
-                        if (summary.unionPoolsCount > 0) " · ${summary.unionPoolsCount} 合并池" else ""
+                Text(
+                    text = buildString {
+                        append("已挂载 ${summary.mountedDrivesCount}/${summary.totalDrivesCount} 盘")
+                        if (summary.unionPoolsCount > 0) append(" · ${summary.unionPoolsCount} 合并池")
+                    },
+                    style = MaterialTheme.typography.labelMedium.merge(TabularNumberStyle),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                SummaryInfoChip(
-                    label = "离线缓存 $offlineCount 项 (${formatByteSize(offlineUsedBytes)})",
-                    icon = Icons.Outlined.OfflinePin
+                Text(
+                    text = if (offlineCount > 0) {
+                        "离线缓存 $offlineCount 项 · ${formatByteSize(offlineUsedBytes)}"
+                    } else {
+                        "离线缓存 0 项"
+                    },
+                    style = MaterialTheme.typography.labelMedium.merge(TabularNumberStyle),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -407,9 +429,9 @@ private fun StackedQuotaBar(segments: List<QuotaSegment>) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(10.dp)
+            .height(8.dp)
             .clip(RoundedCornerShape(999.dp))
-            .background(MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.14f))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
     ) {
         segments.forEach { seg ->
             val segColor = if (seg.isOther) {
@@ -430,149 +452,89 @@ private fun StackedQuotaBar(segments: List<QuotaSegment>) {
     }
 }
 
-@Composable
-private fun SummaryInfoChip(
-    label: String,
-    icon: ImageVector? = null
-) {
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (icon != null) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(14.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-            }
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium.merge(TabularNumberStyle),
-                color = MaterialTheme.colorScheme.onSurface
-            )
-        }
-    }
-}
+private data class HomeQuickTileSpec(
+    val label: String,
+    val icon: ImageVector,
+    val tint: Color,
+    val containerColor: Color,
+    val onClick: () -> Unit
+)
 
 @Composable
-private fun QuickActionsStrip(
-    isWideLayout: Boolean,
-    activeTransfersCount: Int,
-    onOpenSearch: () -> Unit,
+private fun QuickActionsFourGrid(
+    onOpenLocalMount: () -> Unit,
     onOpenAlbum: () -> Unit,
-    onOpenTrash: () -> Unit,
-    onOpenAddDrive: () -> Unit,
-    onOpenTransfers: () -> Unit,
-    onOpenSystemFiles: () -> Unit,
-    onOpenLocalMount: () -> Unit
+    onOpenOfflineCache: () -> Unit,
+    onOpenTrash: () -> Unit
 ) {
-    val actions = listOf(
-        Triple("跨盘搜索", Icons.Outlined.Search, onOpenSearch) to null,
-        Triple("本地挂载", Icons.Outlined.Storage, onOpenLocalMount) to null,
-        Triple("云端相册", Icons.Outlined.PhotoLibrary, onOpenAlbum) to null,
-        Triple("回收站", Icons.Outlined.DeleteOutline, onOpenTrash) to null,
-        Triple("添加网盘", Icons.Outlined.AddCircleOutline, onOpenAddDrive) to null,
-        Triple("传输任务", Icons.Outlined.SwapVert, onOpenTransfers) to (if (activeTransfersCount > 0) activeTransfersCount.toString() else null),
-        Triple("系统文件", Icons.Outlined.FolderOpen, onOpenSystemFiles) to null
-    )
-    if (isWideLayout) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            actions.forEach { (triple, badge) ->
-                QuickActionTile(
-                    label = triple.first,
-                    icon = triple.second,
-                    badgeText = badge,
-                    onClick = triple.third,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-    } else {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            actions.chunked(3).forEach { rowItems ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    rowItems.forEach { (triple, badge) ->
-                        QuickActionTile(
-                            label = triple.first,
-                            icon = triple.second,
-                            badgeText = badge,
-                            onClick = triple.third,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun QuickActionTile(
-    label: String,
-    icon: ImageVector,
-    onClick: () -> Unit,
-    badgeText: String? = null,
-    modifier: Modifier = Modifier
-) {
-    Card(
-        onClick = onClick,
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
+    val semantic = MaterialTheme.semanticColors
+    val tiles = listOf(
+        HomeQuickTileSpec(
+            label = "本地挂载",
+            icon = Icons.Outlined.Storage,
+            tint = semantic.success,
+            containerColor = semantic.successContainer,
+            onClick = onOpenLocalMount
         ),
-        modifier = modifier.heightIn(min = 72.dp)
+        HomeQuickTileSpec(
+            label = "云端相册",
+            icon = Icons.Outlined.PhotoLibrary,
+            tint = semantic.image,
+            containerColor = semantic.imageContainer,
+            onClick = onOpenAlbum
+        ),
+        HomeQuickTileSpec(
+            label = "离线缓存",
+            icon = Icons.Outlined.OfflinePin,
+            tint = semantic.info,
+            containerColor = semantic.infoContainer,
+            onClick = onOpenOfflineCache
+        ),
+        HomeQuickTileSpec(
+            label = "回收站",
+            icon = Icons.Outlined.DeleteOutline,
+            tint = semantic.archive,
+            containerColor = semantic.archiveContainer,
+            onClick = onOpenTrash
+        )
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            Box(contentAlignment = Alignment.TopEnd) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = label,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(24.dp)
-                )
-                if (!badgeText.isNullOrBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(start = 14.dp)
-                    ) {
-                        Text(
-                            text = badgeText,
-                            style = MaterialTheme.typography.labelSmall.merge(TabularNumberStyle),
-                            color = MaterialTheme.colorScheme.onError,
-                            modifier = Modifier.padding(horizontal = 4.dp)
-                        )
-                    }
+        tiles.forEach { spec ->
+            RockPanSurfaceCard(
+                onClick = spec.onClick,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 82.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    SemanticIconBadge(
+                        icon = spec.icon,
+                        tint = spec.tint,
+                        containerColor = spec.containerColor,
+                        sizeDp = 38,
+                        iconSizeDp = 20
+                    )
+                    Spacer(modifier = Modifier.height(7.dp))
+                    Text(
+                        text = spec.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
                 }
             }
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center
-            )
         }
     }
 }
@@ -587,24 +549,25 @@ private fun HealthAlertBanner(
     onRunProbe: () -> Unit,
     onRenew: () -> Unit
 ) {
+    val semantic = MaterialTheme.semanticColors
     val isExpiryOnly = alertCount == 0 && expiringSoonCount > 0
     val containerColor = if (isExpiryOnly) {
-        MaterialTheme.colorScheme.secondaryContainer
+        semantic.warningContainer
     } else {
         MaterialTheme.colorScheme.errorContainer
     }
     val contentColor = if (isExpiryOnly) {
-        MaterialTheme.colorScheme.onSecondaryContainer
+        semantic.onWarningContainer
     } else {
         MaterialTheme.colorScheme.onErrorContainer
     }
     val titleText = when {
         alertCount > 0 && expiringSoonCount > 0 -> "$alertCount 个连接异常 · $expiringSoonCount 个即将到期"
-        alertCount > 0 -> "$alertCount 个网盘连接预警"
+        alertCount > 0 -> "$alertCount 个网盘连接异常"
         else -> "$expiringSoonCount 个网盘凭据即将到期"
     }
     Surface(
-        shape = RoundedCornerShape(18.dp),
+        shape = MaterialTheme.shapes.medium,
         color = containerColor,
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -622,13 +585,13 @@ private fun HealthAlertBanner(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = titleText,
-                    style = MaterialTheme.typography.labelLarge,
+                    style = MaterialTheme.typography.titleSmall,
                     color = contentColor
                 )
                 Text(
                     text = adviceTitle,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = contentColor.copy(alpha = 0.85f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = contentColor.copy(alpha = 0.88f),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -645,7 +608,8 @@ private fun HealthAlertBanner(
             FilledTonalButton(
                 onClick = onRunProbe,
                 enabled = !isProbing,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.heightIn(min = 40.dp)
             ) {
                 if (isProbing) {
                     CircularProgressIndicator(
@@ -667,10 +631,12 @@ private fun ActiveTransfersBanner(
     uploadBps: Long,
     onClick: () -> Unit
 ) {
+    val semantic = MaterialTheme.semanticColors
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer,
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -679,29 +645,29 @@ private fun ActiveTransfersBanner(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Outlined.SwapVert,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.size(20.dp)
+                SemanticIconBadge(
+                    icon = Icons.Outlined.SwapVert,
+                    tint = semantic.info,
+                    containerColor = semantic.infoContainer,
+                    sizeDp = 32,
+                    iconSizeDp = 18
                 )
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(10.dp))
                 Text(
-                    text = "$count 个任务正在传输",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                    text = "$count 个任务传输中",
+                    style = MaterialTheme.typography.titleSmall.merge(TabularNumberStyle),
+                    color = MaterialTheme.colorScheme.onSurface
                 )
             }
             Text(
                 text = "↓ ${formatTransferRate(downloadBps)} · ↑ ${formatTransferRate(uploadBps)}",
                 style = MaterialTheme.typography.labelMedium.merge(TabularNumberStyle),
-                color = MaterialTheme.colorScheme.onSecondaryContainer
+                color = MaterialTheme.colorScheme.primary
             )
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DriveQuotaCard(
     drive: DriveEntityDto,
@@ -710,6 +676,7 @@ private fun DriveQuotaCard(
     onToggleMount: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val semantic = MaterialTheme.semanticColors
     val brand = resolveDriveBrand(driver = drive.driver, isUnionPool = drive.isUnionPool)
     val displayName = drive.name.ifBlank { drive.driverTitle.ifBlank { drive.driver } }
     val hasQuota = drive.quota.total > 0L
@@ -719,20 +686,37 @@ private fun DriveQuotaCard(
         0f
     }
 
-    Card(
+    val statusDotColor = when {
+        drive.isUnionPool -> brand.color
+        drive.mounted -> semantic.success
+        else -> MaterialTheme.colorScheme.outline
+    }
+    val statusMeta = buildList {
+        add(
+            when {
+                drive.isUnionPool -> "合并池"
+                drive.mounted -> "已挂载"
+                else -> "未挂载"
+            }
+        )
+        if (drive.readOnly) add("只读")
+        if (drive.crypt.enabled) add("加密")
+        if (drive.isTempShare) add("临时分享")
+    }.joinToString(" · ")
+
+    RockPanSurfaceCard(
         onClick = onOpen,
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = MaterialTheme.shapes.large,
         modifier = modifier
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = brand.color.copy(alpha = 0.14f),
+                    shape = MaterialTheme.shapes.small,
+                    color = brand.color.copy(alpha = 0.12f),
                     modifier = Modifier.size(42.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -748,30 +732,26 @@ private fun DriveQuotaCard(
                     Text(
                         text = displayName,
                         style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(3.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        if (drive.isUnionPool) {
-                            TinyTag("合并池", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
-                        } else if (drive.mounted) {
-                            TinyTag("已挂载", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
-                        } else {
-                            TinyTag("未挂载", MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (drive.readOnly) {
-                            TinyTag("只读", MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (drive.crypt.enabled) {
-                            TinyTag("加密", MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer)
-                        }
-                        if (drive.isTempShare) {
-                            TinyTag("临时分享", MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(statusDotColor)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = statusMeta,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
                 if (!drive.isUnionPool) {
@@ -780,8 +760,8 @@ private fun DriveQuotaCard(
                         onClick = onToggleMount,
                         enabled = !isMounting,
                         shape = RoundedCornerShape(999.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 36.dp)
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        modifier = Modifier.heightIn(min = 40.dp)
                     ) {
                         if (isMounting) {
                             CircularProgressIndicator(
@@ -804,10 +784,10 @@ private fun DriveQuotaCard(
                 LinearProgressIndicator(
                     progress = { progress },
                     color = brand.color,
-                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(6.dp)
+                        .height(5.dp)
                         .clip(RoundedCornerShape(999.dp))
                 )
                 Spacer(modifier = Modifier.height(6.dp))
@@ -828,12 +808,8 @@ private fun DriveQuotaCard(
                 }
             } else {
                 Text(
-                    text = if (drive.isUnionPool) {
-                        "多盘聚合视图 · 成员配额不重复计入总容量"
-                    } else {
-                        "${drive.driverTitle.ifBlank { drive.driver }} · 未上报配额"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
+                    text = if (drive.isUnionPool) "多盘聚合视图" else "${drive.driverTitle.ifBlank { drive.driver }} · 未上报配额",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -842,29 +818,9 @@ private fun DriveQuotaCard(
 }
 
 @Composable
-private fun TinyTag(
-    text: String,
-    containerColor: Color,
-    contentColor: Color
-) {
-    Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = containerColor
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = contentColor,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-        )
-    }
-}
-
-@Composable
 private fun EmptyDrivesCard(onAddDrive: () -> Unit) {
-    Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    RockPanSurfaceCard(
+        shape = MaterialTheme.shapes.large,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -877,22 +833,25 @@ private fun EmptyDrivesCard(onAddDrive: () -> Unit) {
                 imageVector = Icons.Outlined.CloudOff,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(40.dp)
+                modifier = Modifier.size(38.dp)
             )
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "尚未接入任何网盘",
+                text = "尚未接入网盘",
                 style = MaterialTheme.typography.titleMedium
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "添加后即可统一查看多盘总容量、最近文件并通过原生界面流畅浏览。",
-                style = MaterialTheme.typography.bodyMedium,
+                text = "接入后即可统一查看总空间与浏览云端文件",
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
             )
             Spacer(modifier = Modifier.height(16.dp))
-            Button(onClick = onAddDrive) {
+            Button(
+                onClick = onAddDrive,
+                shape = MaterialTheme.shapes.small
+            ) {
                 Text("添加首个网盘")
             }
         }
@@ -927,29 +886,29 @@ private fun QuickAccessSection(
                     selected = selectedTab == idx,
                     onClick = { onSelectTab(idx) }
                 ) {
-                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelLarge.merge(TabularNumberStyle),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
 
-        Card(
-            shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        RockPanSurfaceCard(
+            shape = MaterialTheme.shapes.large,
             modifier = Modifier.fillMaxWidth()
         ) {
             if (visibleItems.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 28.dp, horizontal = 16.dp),
+                        .padding(vertical = 26.dp, horizontal = 16.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (selectedTab == 0) {
-                            "暂无最近访问记录，打开文件后将自动出现在这里"
-                        } else {
-                            "暂无收藏条目，可在文件浏览器中一键星标常用目录"
-                        },
+                        text = if (selectedTab == 0) "暂无最近访问记录" else "暂无收藏条目",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
@@ -961,7 +920,7 @@ private fun QuickAccessSection(
                         QuickAccessRow(item = item, onClick = { onOpenItem(item) })
                         if (idx < visibleItems.lastIndex) {
                             HorizontalDivider(
-                                modifier = Modifier.padding(start = 58.dp, end = 16.dp),
+                                modifier = Modifier.padding(start = 62.dp, end = 16.dp),
                                 color = MaterialTheme.colorScheme.outlineVariant
                             )
                         }
@@ -977,7 +936,15 @@ private fun QuickAccessRow(
     item: QuickAccessItemDto,
     onClick: () -> Unit
 ) {
-    val icon = resolveCategoryIcon(category = item.category, isDir = item.isDir)
+    val semantic = MaterialTheme.semanticColors
+    val displayName = item.name.ifBlank { item.path }
+    val icon = resolveCategoryIcon(category = item.category, isDir = item.isDir, fileName = displayName)
+    val (tint, containerColor) = resolveCategoryColors(
+        semantic = semantic,
+        category = item.category,
+        isDir = item.isDir,
+        fileName = displayName
+    )
     val driveLabel = item.driveName.ifBlank { item.driveTitle }
     val timeText = formatRelativeTime(item.timestamp)
     val metaParts = buildList {
@@ -990,27 +957,20 @@ private fun QuickAccessRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.size(36.dp)
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-        }
+        SemanticIconBadge(
+            icon = icon,
+            tint = tint,
+            containerColor = containerColor,
+            sizeDp = 38,
+            iconSizeDp = 20
+        )
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = formatMiddleEllipsis(item.name.ifBlank { item.path }),
+                text = formatMiddleEllipsis(displayName),
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
@@ -1020,7 +980,7 @@ private fun QuickAccessRow(
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = metaParts,
-                    style = MaterialTheme.typography.labelMedium.merge(TabularNumberStyle),
+                    style = MaterialTheme.typography.bodySmall.merge(TabularNumberStyle),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis

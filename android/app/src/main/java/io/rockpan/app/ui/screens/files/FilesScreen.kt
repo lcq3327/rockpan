@@ -7,6 +7,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.automirrored.outlined.ViewList
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Cast
@@ -105,7 +108,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -126,14 +131,18 @@ import io.rockpan.app.data.model.SearchHitDto
 import io.rockpan.app.ui.components.RockPanEmptyView
 import io.rockpan.app.ui.components.RockPanErrorView
 import io.rockpan.app.ui.components.RockPanLoadingView
+import io.rockpan.app.ui.components.RockPanSurfaceCard
+import io.rockpan.app.ui.components.SemanticIconBadge
 import io.rockpan.app.ui.screens.archive.isSupportedCloudArchive
 import io.rockpan.app.ui.screens.dlna.isDlnaCastableMedia
 import io.rockpan.app.ui.screens.preview.isPreviewableFile
 import io.rockpan.app.ui.screens.tools.BatchRenameSheet
 import kotlinx.coroutines.launch
 import io.rockpan.app.ui.theme.TabularNumberStyle
+import io.rockpan.app.ui.theme.resolveCategoryColors
 import io.rockpan.app.ui.theme.resolveCategoryIcon
 import io.rockpan.app.ui.theme.resolveDriveBrand
+import io.rockpan.app.ui.theme.semanticColors
 import io.rockpan.app.utils.formatByteSize
 import io.rockpan.app.utils.formatMiddleEllipsis
 import io.rockpan.app.utils.formatRelativeTime
@@ -256,31 +265,32 @@ fun FilesScreen(
     val mainPane: @Composable (Modifier) -> Unit = { paneModifier ->
         Box(modifier = paneModifier.fillMaxSize()) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // 顶部可折叠搜索胶囊条
+                // 压薄顶部搜索胶囊条，腾出更多内容视口
                 Surface(
                     onClick = {
                         searchViewModel.updateContext(filesState.currentDriveId, filesState.currentPath)
                         viewModel.setSearchOpen(true)
                     },
                     shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Search,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "搜索全部网盘或当前目录...",
+                            text = "搜索网盘文件...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -331,10 +341,10 @@ fun FilesScreen(
                     val activeDrive = viewModel.currentDriveInfo(drives)
                     val activeDriveLabel = activeDrive?.name?.ifBlank { activeDrive.driverTitle } ?: "网盘"
 
-                    // 横向面包屑
+                    // 紧凑横向面包屑
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (!isExpandedWidth) {
@@ -381,11 +391,11 @@ fun FilesScreen(
                         }
                     }
 
-                    // 紧凑工具栏：数量、只读/加密标识、排序、网格切换、多选
+                    // 紧凑单行工具栏：数量、只读/加密标识、相册/对比/排序/视图切换
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                            .padding(start = 16.dp, end = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -1109,20 +1119,19 @@ private fun AllDrivesListView(
                     add("${formatByteSize(drive.quota.used)} / ${formatByteSize(drive.quota.total)}")
                 }
             }.joinToString(" · ")
-            Card(
+            RockPanSurfaceCard(
                 onClick = { onSelectDrive(drive) },
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = MaterialTheme.shapes.large,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
-                    modifier = Modifier.padding(16.dp),
+                    modifier = Modifier.padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = brand.color.copy(alpha = 0.14f),
-                        modifier = Modifier.size(44.dp)
+                        shape = MaterialTheme.shapes.small,
+                        color = brand.color.copy(alpha = 0.12f),
+                        modifier = Modifier.size(42.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
@@ -1138,7 +1147,7 @@ private fun AllDrivesListView(
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             sub,
-                            style = MaterialTheme.typography.bodyMedium.merge(TabularNumberStyle),
+                            style = MaterialTheme.typography.bodySmall.merge(TabularNumberStyle),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -1373,28 +1382,30 @@ private fun FilesGridContent(
         items(entries, key = { it.path }) { entry ->
             val selected = entry.path in selectedPaths
             val highlighted = entry.path == highlightedPath
+            val semantic = MaterialTheme.semanticColors
+            val (iconTint, iconBg) = resolveCategoryColors(semantic, entry.category, entry.isDir, entry.name)
+            val isVideo = !entry.isDir && entry.category == "video"
+            val isImage = !entry.isDir && entry.category == "image"
             Card(
-                shape = RoundedCornerShape(16.dp),
+                shape = MaterialTheme.shapes.medium,
                 colors = CardDefaults.cardColors(
                     containerColor = if (selected) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                     } else {
                         MaterialTheme.colorScheme.surface
                     }
                 ),
+                border = BorderStroke(
+                    width = if (selected || highlighted) 2.dp else 1.dp,
+                    color = when {
+                        selected -> MaterialTheme.colorScheme.primary
+                        highlighted -> MaterialTheme.colorScheme.secondary
+                        else -> MaterialTheme.colorScheme.outlineVariant
+                    }
+                ),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .then(
-                        if (selected || highlighted) {
-                            Modifier.border(
-                                width = 2.dp,
-                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
-                                shape = RoundedCornerShape(16.dp)
-                            )
-                        } else {
-                            Modifier
-                        }
-                    )
                     .combinedClickable(
                         onClick = { onTap(entry) },
                         onLongClick = { onLongPress(entry) }
@@ -1406,30 +1417,95 @@ private fun FilesGridContent(
                             .fillMaxWidth()
                             .aspectRatio(1f)
                             .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                            .background(if (isVideo) Color(0xFF141923) else iconBg.copy(alpha = 0.52f)),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (!entry.isDir && entry.category == "image") {
-                            val thumbUrl = remember(driveId, entry.path) {
-                                apiClient.buildThumbnailUrl(driveId, entry.path, widthPx = 360)
+                        when {
+                            isImage -> {
+                                val thumbUrl = remember(driveId, entry.path) {
+                                    apiClient.buildThumbnailUrl(driveId, entry.path, widthPx = 360)
+                                }
+                                val loader = remember(entry.inCryptScope) {
+                                    thumbnailCacheManager.imageLoaderFor(isCryptScope = entry.inCryptScope)
+                                }
+                                AsyncImage(
+                                    model = thumbUrl,
+                                    imageLoader = loader,
+                                    contentDescription = entry.name,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
                             }
-                            val loader = remember(entry.inCryptScope) {
-                                thumbnailCacheManager.imageLoaderFor(isCryptScope = entry.inCryptScope)
+
+                            isVideo -> {
+                                // 暗色胶片占位底：缩略图加载失败、无封面或加密目录（D-020）时优雅兜底
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(
+                                            Brush.linearGradient(
+                                                listOf(Color(0xFF1C2331), Color(0xFF0E131C))
+                                            )
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = Color.White.copy(alpha = 0.16f),
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Filled.PlayArrow,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(24.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                // 非加密目录接入 Coil 3 thumbs_plain 视频封面代理（严格遵循 D-020）
+                                if (!entry.inCryptScope) {
+                                    val videoThumbUrl = remember(driveId, entry.path) {
+                                        apiClient.buildThumbnailUrl(driveId, entry.path, widthPx = 360)
+                                    }
+                                    val plainLoader = remember {
+                                        thumbnailCacheManager.imageLoaderFor(isCryptScope = false)
+                                    }
+                                    AsyncImage(
+                                        model = videoThumbUrl,
+                                        imageLoader = plainLoader,
+                                        contentDescription = entry.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                // 右下角格式徽标（如 MKV / MP4）
+                                val formatBadge = extractVideoFormatBadge(entry.name)
+                                Surface(
+                                    shape = MaterialTheme.shapes.extraSmall,
+                                    color = Color.Black.copy(alpha = 0.68f),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(6.dp)
+                                ) {
+                                    Text(
+                                        text = formatBadge,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
-                            AsyncImage(
-                                model = thumbUrl,
-                                imageLoader = loader,
-                                contentDescription = entry.name,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else {
-                            Icon(
-                                imageVector = resolveCategoryIcon(entry.category, entry.isDir),
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(38.dp)
-                            )
+
+                            else -> {
+                                Icon(
+                                    imageVector = resolveCategoryIcon(entry.category, entry.isDir, entry.name),
+                                    contentDescription = null,
+                                    tint = iconTint,
+                                    modifier = Modifier.size(38.dp)
+                                )
+                            }
                         }
                         if (selected) {
                             Icon(
@@ -1446,15 +1522,18 @@ private fun FilesGridContent(
                             onClick = { onMore(entry) },
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
-                                .size(32.dp)
+                                .size(36.dp)
                         ) {
                             Icon(
                                 Icons.Outlined.MoreVert,
                                 contentDescription = "更多操作",
-                                tint = MaterialTheme.colorScheme.onSurface,
+                                tint = if (isVideo) Color.White else MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier
                                     .size(18.dp)
-                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.72f), CircleShape)
+                                    .background(
+                                        if (isVideo) Color.Black.copy(alpha = 0.45f) else MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
+                                        CircleShape
+                                    )
                             )
                         }
                         if (isFavorite(entry) || entry.inCryptScope) {
@@ -1468,7 +1547,7 @@ private fun FilesGridContent(
                                     Icon(
                                         Icons.Filled.Star,
                                         contentDescription = "已收藏",
-                                        tint = MaterialTheme.colorScheme.primary,
+                                        tint = if (isVideo) Color(0xFFFFD166) else MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(14.dp)
                                     )
                                 }
@@ -1476,7 +1555,7 @@ private fun FilesGridContent(
                                     Icon(
                                         Icons.Outlined.Lock,
                                         contentDescription = "加密区",
-                                        tint = MaterialTheme.colorScheme.secondary,
+                                        tint = if (isVideo) Color(0xFFFFD166) else MaterialTheme.colorScheme.secondary,
                                         modifier = Modifier.size(14.dp)
                                     )
                                 }
@@ -1496,6 +1575,11 @@ private fun FilesGridContent(
     }
 }
 
+private fun extractVideoFormatBadge(name: String): String {
+    val ext = name.substringAfterLast('.', "").trim().uppercase()
+    return if (ext.isNotEmpty() && ext.length <= 5) ext else "VIDEO"
+}
+
 @Composable
 private fun EntryThumbnailOrIcon(
     driveId: String,
@@ -1504,9 +1588,11 @@ private fun EntryThumbnailOrIcon(
     thumbnailCacheManager: ThumbnailCacheManager,
     sizeDp: Int
 ) {
+    val semantic = MaterialTheme.semanticColors
+    val (iconTint, iconBg) = resolveCategoryColors(semantic, entry.category, entry.isDir, entry.name)
     Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = MaterialTheme.shapes.small,
+        color = if (!entry.isDir && entry.category == "image") MaterialTheme.colorScheme.surfaceContainerHigh else iconBg,
         modifier = Modifier.size(sizeDp.dp)
     ) {
         if (!entry.isDir && entry.category == "image") {
@@ -1526,9 +1612,9 @@ private fun EntryThumbnailOrIcon(
         } else {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    imageVector = resolveCategoryIcon(entry.category, entry.isDir),
+                    imageVector = resolveCategoryIcon(entry.category, entry.isDir, entry.name),
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
+                    tint = iconTint,
                     modifier = Modifier.size(22.dp)
                 )
             }
@@ -1584,6 +1670,15 @@ private fun BatchActionItem(
     }
 }
 
+private data class QuickSheetAction(
+    val label: String,
+    val icon: ImageVector,
+    val tint: Color,
+    val containerColor: Color,
+    val enabled: Boolean = true,
+    val onClick: () -> Unit
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun EntryActionSheet(
@@ -1609,34 +1704,190 @@ private fun EntryActionSheet(
     onShowStat: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val semantic = MaterialTheme.semanticColors
+    val (entryTint, entryBg) = resolveCategoryColors(semantic, entry.category, entry.isDir, entry.name)
+    val canDeleteNow = !readOnly && allowDelete
+    val usePinInQuickGrid = !entry.isDir && canPinOffline
+
+    val quickActions = if (!entry.isDir) {
+        listOf(
+            when {
+                canPreview -> QuickSheetAction(
+                    label = "预览/播放",
+                    icon = Icons.Outlined.Visibility,
+                    tint = MaterialTheme.colorScheme.primary,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    onClick = onPreview
+                )
+                canOpenArchive -> QuickSheetAction(
+                    label = "浏览压缩包",
+                    icon = Icons.Outlined.FolderZip,
+                    tint = semantic.archive,
+                    containerColor = semantic.archiveContainer,
+                    onClick = onOpenArchive
+                )
+                else -> QuickSheetAction(
+                    label = "外部打开",
+                    icon = Icons.AutoMirrored.Outlined.OpenInNew,
+                    tint = MaterialTheme.colorScheme.primary,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    onClick = onOpenExternal
+                )
+            },
+            QuickSheetAction(
+                label = "下载",
+                icon = Icons.Outlined.Download,
+                tint = semantic.success,
+                containerColor = semantic.successContainer,
+                onClick = onDownload
+            ),
+            if (usePinInQuickGrid) {
+                QuickSheetAction(
+                    label = "离线缓存",
+                    icon = Icons.Outlined.OfflinePin,
+                    tint = semantic.info,
+                    containerColor = semantic.infoContainer,
+                    onClick = onPinOffline
+                )
+            } else {
+                QuickSheetAction(
+                    label = if (isFavorite) "取消收藏" else "收藏",
+                    icon = if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                    tint = semantic.folder,
+                    containerColor = semantic.folderContainer,
+                    onClick = onToggleFavorite
+                )
+            },
+            QuickSheetAction(
+                label = "删除",
+                icon = Icons.Outlined.DeleteOutline,
+                tint = if (canDeleteNow) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                containerColor = if (canDeleteNow) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                enabled = canDeleteNow,
+                onClick = onDelete
+            )
+        )
+    } else {
+        listOf(
+            QuickSheetAction(
+                label = if (isFavorite) "取消收藏" else "收藏",
+                icon = if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                tint = semantic.folder,
+                containerColor = semantic.folderContainer,
+                onClick = onToggleFavorite
+            ),
+            QuickSheetAction(
+                label = "重命名",
+                icon = Icons.Outlined.DriveFileRenameOutline,
+                tint = semantic.info,
+                containerColor = semantic.infoContainer,
+                enabled = !readOnly,
+                onClick = onRename
+            ),
+            QuickSheetAction(
+                label = "移动",
+                icon = Icons.AutoMirrored.Outlined.DriveFileMove,
+                tint = semantic.video,
+                containerColor = semantic.videoContainer,
+                enabled = !readOnly,
+                onClick = onMove
+            ),
+            QuickSheetAction(
+                label = "删除",
+                icon = Icons.Outlined.DeleteOutline,
+                tint = if (canDeleteNow) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                containerColor = if (canDeleteNow) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                enabled = canDeleteNow,
+                onClick = onDelete
+            )
+        )
+    }
+
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(modifier = Modifier.padding(bottom = 24.dp)) {
-            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
-                Text(
-                    formatMiddleEllipsis(entry.name, 34),
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SemanticIconBadge(
+                    icon = resolveCategoryIcon(entry.category, entry.isDir, entry.name),
+                    tint = entryTint,
+                    containerColor = entryBg,
+                    sizeDp = 40,
+                    iconSizeDp = 22
                 )
-                val sub = if (entry.isDir) "文件夹" else formatByteSize(entry.size)
-                Text(
-                    sub,
-                    style = MaterialTheme.typography.labelMedium.merge(TabularNumberStyle),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            HorizontalDivider()
-            if (!entry.isDir) {
-                if (canPreview) {
-                    ListItem(
-                        headlineContent = { Text("预览 / 播放") },
-                        leadingContent = { Icon(Icons.Outlined.Visibility, contentDescription = null) },
-                        modifier = Modifier.clickable(onClick = onPreview)
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        formatMiddleEllipsis(entry.name, 30),
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2
+                    )
+                    val sub = buildList {
+                        add(if (entry.isDir) "文件夹" else formatByteSize(entry.size))
+                        val t = formatRelativeTime(entry.modTime)
+                        if (t.isNotBlank()) add(t)
+                    }.joinToString(" · ")
+                    Text(
+                        sub,
+                        style = MaterialTheme.typography.bodySmall.merge(TabularNumberStyle),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (canOpenArchive) {
+            }
+
+            // 顶部 4 格高频快捷宫格
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                quickActions.forEach { qa ->
+                    Surface(
+                        onClick = qa.onClick,
+                        enabled = qa.enabled,
+                        shape = MaterialTheme.shapes.medium,
+                        color = qa.containerColor.copy(alpha = if (qa.enabled) 0.72f else 0.45f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 68.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = qa.icon,
+                                contentDescription = qa.label,
+                                tint = qa.tint.copy(alpha = if (qa.enabled) 1f else 0.45f),
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.height(5.dp))
+                            Text(
+                                text = qa.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (qa.enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            // 分组 1：打开与流转
+            if (!entry.isDir) {
+                if (canOpenArchive && canPreview) {
                     ListItem(
                         headlineContent = { Text("在线浏览压缩包") },
-                        supportingContent = { Text("免整包下载查看目录并按需解压") },
                         leadingContent = { Icon(Icons.Outlined.FolderZip, contentDescription = null) },
                         modifier = Modifier.clickable(onClick = onOpenArchive)
                     )
@@ -1644,41 +1895,37 @@ private fun EntryActionSheet(
                 if (canDlnaCast) {
                     ListItem(
                         headlineContent = { Text("DLNA 局域网投屏") },
-                        supportingContent = { Text("一键推送到电视并自动匹配外挂字幕") },
                         leadingContent = { Icon(Icons.Outlined.Cast, contentDescription = null) },
                         modifier = Modifier.clickable(onClick = onDlnaCast)
                     )
                 }
-                ListItem(
-                    headlineContent = { Text("用外部应用打开 / 播放") },
-                    leadingContent = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null) },
-                    modifier = Modifier.clickable(onClick = onOpenExternal)
-                )
-                ListItem(
-                    headlineContent = { Text("下载至系统 Downloads") },
-                    leadingContent = { Icon(Icons.Outlined.Download, contentDescription = null) },
-                    modifier = Modifier.clickable(onClick = onDownload)
-                )
-                if (canPinOffline) {
+                if (canPreview || canOpenArchive) {
                     ListItem(
-                        headlineContent = { Text("固定为离线缓存") },
-                        supportingContent = { Text("非加密文件可同步至本机离线查阅") },
-                        leadingContent = { Icon(Icons.Outlined.OfflinePin, contentDescription = null) },
-                        modifier = Modifier.clickable(onClick = onPinOffline)
+                        headlineContent = { Text("用外部应用打开") },
+                        leadingContent = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null) },
+                        modifier = Modifier.clickable(onClick = onOpenExternal)
                     )
                 }
-            }
-            ListItem(
-                headlineContent = { Text(if (isFavorite) "取消收藏" else "加入收藏") },
-                leadingContent = {
-                    Icon(
-                        if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                        contentDescription = null
+                if (usePinInQuickGrid) {
+                    ListItem(
+                        headlineContent = { Text(if (isFavorite) "取消收藏" else "加入收藏") },
+                        leadingContent = {
+                            Icon(
+                                if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                                contentDescription = null
+                            )
+                        },
+                        modifier = Modifier.clickable(onClick = onToggleFavorite)
                     )
-                },
-                modifier = Modifier.clickable(onClick = onToggleFavorite)
-            )
-            if (!readOnly) {
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+            }
+
+            // 分组 2：文件管理与属性
+            if (!entry.isDir && !readOnly) {
                 ListItem(
                     headlineContent = { Text("重命名") },
                     leadingContent = { Icon(Icons.Outlined.DriveFileRenameOutline, contentDescription = null) },
@@ -1700,22 +1947,12 @@ private fun EntryActionSheet(
                 leadingContent = { Icon(Icons.Outlined.Info, contentDescription = null) },
                 modifier = Modifier.clickable(onClick = onShowStat)
             )
-            if (!readOnly) {
-                ListItem(
-                    headlineContent = {
-                        Text(
-                            if (allowDelete) "删除" else "删除（需在设置中开启删除保护）",
-                            color = if (allowDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    },
-                    leadingContent = {
-                        Icon(
-                            Icons.Outlined.DeleteOutline,
-                            contentDescription = null,
-                            tint = if (allowDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    },
-                    modifier = Modifier.clickable(enabled = allowDelete, onClick = onDelete)
+            if (!readOnly && !allowDelete) {
+                Text(
+                    text = "删除功能受保护：如需删除请在「高级工具箱 → 代理与网盘高级设置」开启",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
                 )
             }
         }

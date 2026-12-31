@@ -7,6 +7,7 @@ import java.net.URLDecoder
 
 enum class ProfileSubPage {
     NONE,
+    ADVANCED_TOOLBOX,
     SHARE_PARSER,
     OFFLINE_CACHE,
     ROM_KEEPALIVE,
@@ -22,7 +23,35 @@ enum class ProfileSubPage {
     UNION_POOLS,
     MIGRATION_BACKUP,
     SYNC_MOUNT,
-    LOCAL_MOUNT
+    LOCAL_MOUNT;
+
+    val isToolboxChild: Boolean
+        get() = when (this) {
+            FOLDER_DIFF,
+            TWO_WAY_SYNC,
+            ONE_WAY_BACKUP,
+            DEDUPE_CLEANUP,
+            AUTO_RULES,
+            UNION_POOLS,
+            MIGRATION_BACKUP,
+            LAN_PAIRING,
+            PROXY_AND_DRIVES,
+            OP_LOGS,
+            ROM_KEEPALIVE -> true
+            else -> false
+        }
+}
+
+/**
+ * 将版本号格式化为简洁消费级副标题（例如 "v2.29.0" -> "RockPan 2.29.0"）。
+ */
+fun formatConsumerAppVersion(rawVersion: String): String {
+    val clean = rawVersion.trim().removePrefix("v").removePrefix("V")
+    return if (clean.isBlank() || clean.equals("dev", ignoreCase = true)) {
+        "RockPan 2.29.0"
+    } else {
+        "RockPan $clean"
+    }
 }
 
 data class PairUriPreview(

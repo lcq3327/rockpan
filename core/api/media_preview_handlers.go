@@ -15,7 +15,9 @@ import (
 	_ "image/png"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	stdpath "path"
 	"regexp"
 	"sort"
@@ -42,11 +44,17 @@ const (
 	maxSubtitleOffsetMs      = 60_000
 	thumbMaxSourceBytes      = 20 * 1024 * 1024
 	thumbPassThroughMaxBytes = 2 * 1024 * 1024
+	videoThumbMaxSourceBytes = 4 * 1024 * 1024
+	videoThumbFetchTimeout   = 10 * time.Second
+	videoThumbMaxRedirects   = 3
 	thumbMaxPixels           = 64_000_000
 	thumbMaxDimension        = 16384
 	thumbCacheMaxEntries     = 160
 	thumbCacheMaxBytes       = 16 * 1024 * 1024
 )
+
+// videoThumbAllowLoopbackForTest 仅限单测覆盖以允许本地 httptest 回环桩；生产环境恒为 false 严格拦截 SSRF。
+var videoThumbAllowLoopbackForTest = false
 
 var (
 	srtCueTimeLineRE   = regexp.MustCompile(`^(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}(.*)$`)
@@ -1340,6 +1348,304 @@ func encodeJPEGThumbnail(raw []byte, targetW int) ([]byte, string, int, string) 
 	return buf.Bytes(), "image/jpeg", 0, ""
 }
 
+func isVideoThumbnailFile(filename string) bool {
+	ext := strings.ToLower(stdpath.Ext(strings.TrimSpace(filename)))
+	switch ext {
+	case ".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".m2ts", ".flv", ".wmv", ".rmvb", ".3gp", ".mpg", ".mpeg":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBlockedVideoThumbIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if videoThumbAllowLoopbackForTest && ip.IsLoopback() {
+		return false
+	}
+	if ip.IsMulticast() {
+		return true
+	}
+	return isBlockedUpdateIP(ip)
+}
+
+func validateVideoThumbURL(rawURL string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || len(trimmed) > 2048 {
+		return nil, errors.New("缩略图地址为空或过长")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return nil, errors.New("缩略图地址格式非法")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, errors.New("仅允许 http/https 缩略图地址")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return nil, errors.New("缩略图地址缺少主机名")
+	}
+	if !videoThumbAllowLoopbackForTest && strings.EqualFold(host, "localhost") {
+		return nil, errors.New("拒绝访问回环缩略图地址")
+	}
+	if ip := net.ParseIP(host); ip != nil && isBlockedVideoThumbIP(ip) {
+		return nil, errors.New("拒绝访问受禁内网或回环缩略图地址")
+	}
+	return u, nil
+}
+
+func buildVideoThumbHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}
+	tr := &http.Transport{
+		Proxy:                 nil,
+		MaxIdleConns:          8,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   6 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ip := range ips {
+				if isBlockedVideoThumbIP(ip) {
+					return nil, errs.WrapWithDetail(errs.ErrOutboundBlocked, "video_thumb", "http", "ssrf_blocked", "缩略图目标解析到受禁地址", nil)
+				}
+			}
+			var lastErr error
+			for _, ip := range ips {
+				conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if dErr == nil {
+					return conn, nil
+				}
+				lastErr = dErr
+			}
+			if lastErr == nil {
+				lastErr = errors.New("未解析到可用缩略图目标 IP")
+			}
+			return nil, lastErr
+		},
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   videoThumbFetchTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= videoThumbMaxRedirects {
+				return errors.New("缩略图重定向次数超过安全上限")
+			}
+			_, err := validateVideoThumbURL(req.URL.String())
+			return err
+		},
+	}
+}
+
+func looksLikeWebP(raw []byte) bool {
+	return len(raw) >= 12 && bytes.Equal(raw[:4], []byte("RIFF")) && bytes.Equal(raw[8:12], []byte("WEBP"))
+}
+
+func encodeProxyThumbBytes(raw []byte, targetW int) ([]byte, string, bool) {
+	if len(raw) == 0 {
+		return nil, "", false
+	}
+	sniff := raw[:min(512, len(raw))]
+	if looksLikeScriptableMarkup(sniff) {
+		return nil, "", false
+	}
+	if outBytes, outMime, encCode, _ := encodeJPEGThumbnail(raw, targetW); encCode == 0 && len(outBytes) > 0 {
+		return outBytes, outMime, true
+	}
+	if looksLikeWebP(raw) && int64(len(raw)) <= thumbPassThroughMaxBytes {
+		return raw, "image/webp", true
+	}
+	return nil, "", false
+}
+
+func (s *Server) fetchUpstreamVideoThumb(ctx context.Context, rawURL string, targetW int) ([]byte, string, bool) {
+	parsedURL, err := validateVideoThumbURL(rawURL)
+	if err != nil {
+		return nil, "", false
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, videoThumbFetchTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, parsedURL.String(), nil)
+	if err != nil {
+		return nil, "", false
+	}
+	req.Header.Set("Accept", "image/jpeg,image/png,image/webp,image/*;q=0.8")
+
+	resp, err := buildVideoThumbHTTPClient().Do(req)
+	if err != nil {
+		return nil, "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", false
+	}
+	if resp.ContentLength > videoThumbMaxSourceBytes {
+		return nil, "", false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, videoThumbMaxSourceBytes+1))
+	if err != nil || len(raw) == 0 || int64(len(raw)) > videoThumbMaxSourceBytes {
+		return nil, "", false
+	}
+	return encodeProxyThumbBytes(raw, targetW)
+}
+
+func selectSiblingPosterEntry(videoBase string, entries []driver.Entry) (driver.Entry, bool) {
+	videoStem := strings.ToLower(strings.TrimSuffix(videoBase, stdpath.Ext(videoBase)))
+	bestScore := 0
+	var best driver.Entry
+	for _, ent := range entries {
+		if ent.IsDir || ent.Size <= 0 || ent.Size > thumbMaxSourceBytes {
+			continue
+		}
+		ext := strings.ToLower(stdpath.Ext(ent.Name))
+		if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" {
+			continue
+		}
+		nameLower := strings.ToLower(ent.Name)
+		stemLower := strings.TrimSuffix(nameLower, ext)
+		score := 0
+		switch {
+		case videoStem != "" && stemLower == videoStem:
+			score = 100
+		case videoStem != "" && (stemLower == videoStem+"-poster" || stemLower == videoStem+"_poster" || stemLower == videoStem+".poster"):
+			score = 90
+		case stemLower == "poster":
+			score = 70
+		case stemLower == "cover":
+			score = 60
+		case stemLower == "folder":
+			score = 50
+		}
+		if score > bestScore {
+			bestScore = score
+			best = ent
+		}
+	}
+	return best, bestScore > 0
+}
+
+func (s *Server) fetchSiblingPosterThumb(ctx context.Context, fullVideoVFSPath string, targetW int) ([]byte, string, bool) {
+	parentVFS := stdpath.Dir(fullVideoVFSPath)
+	if parentVFS == "" || parentVFS == "." {
+		return nil, "", false
+	}
+	listCtx, cancel := context.WithTimeout(ctx, vfsMetaOpTimeout)
+	defer cancel()
+	entries, err := s.cfg.VFS.List(listCtx, parentVFS)
+	if err != nil || len(entries) == 0 {
+		return nil, "", false
+	}
+	poster, found := selectSiblingPosterEntry(stdpath.Base(fullVideoVFSPath), entries)
+	if !found {
+		return nil, "", false
+	}
+	posterVFS := poster.Path
+	if posterVFS == "" {
+		posterVFS = stdpath.Join(parentVFS, poster.Name)
+	}
+	if s.cfg.VFS.IsEncryptedPath(posterVFS) || s.isPathCryptConfiguredInStore(listCtx, posterVFS) {
+		return nil, "", false
+	}
+
+	lk, _, err := s.cfg.VFS.ResolveLink(listCtx, posterVFS, make(http.Header))
+	if err != nil || lk == nil || lk.OpenRange == nil || lk.ContentLength > thumbMaxSourceBytes {
+		return nil, "", false
+	}
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+	rc, err := lk.OpenRange(streamCtx, 0, thumbMaxSourceBytes+1)
+	if err != nil {
+		return nil, "", false
+	}
+	idleRC := guard.NewIdleTimeoutReadCloser(rc, streamCancel, "video_poster_thumb", 15*time.Second)
+	defer idleRC.Close()
+
+	raw, rdErr := io.ReadAll(io.LimitReader(idleRC, thumbMaxSourceBytes+1))
+	if rdErr != nil || len(raw) == 0 || int64(len(raw)) > thumbMaxSourceBytes {
+		return nil, "", false
+	}
+	return encodeProxyThumbBytes(raw, targetW)
+}
+
+func (s *Server) handleVideoThumbnail(w http.ResponseWriter, r *http.Request, driveID, relPath string, targetW int) {
+	metaCtx, metaCancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
+	defer metaCancel()
+
+	_, fullVFSPath, err := s.resolveDriveReadFileVFS(metaCtx, driveID, relPath)
+	if err != nil {
+		writeAPIStatusError(w, err)
+		return
+	}
+
+	// 严格遵守 D-020：加密盘/局部加密路径绝不拉取上游视频缩略图或同目录海报。
+	if s.cfg.VFS.IsEncryptedPath(fullVFSPath) ||
+		s.isPathCryptConfiguredInStore(metaCtx, fullVFSPath) ||
+		s.isDriveRelPathEncryptedLocal(metaCtx, driveID, relPath) {
+		writeJSONErrorWithCode(w, http.StatusForbidden, "crypt_video_thumb_blocked", "加密目录禁止拉取上游视频缩略图")
+		return
+	}
+
+	ent, err := s.cfg.VFS.Stat(metaCtx, fullVFSPath)
+	if err != nil {
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
+		return
+	}
+	if ent.IsDir {
+		writeJSONError(w, http.StatusBadRequest, "不能为文件夹生成缩略图")
+		return
+	}
+
+	cacheKey := fmt.Sprintf("vthumb|%s|%s|%d|%d|%d", driveID, relPath, ent.ModTime.Unix(), ent.Size, targetW)
+	s.thumbCacheMu.Lock()
+	cachedMime, cachedBytes, hit := s.getOrInitThumbCache().Get(cacheKey)
+	s.thumbCacheMu.Unlock()
+	if hit {
+		w.Header().Set("Content-Type", cachedMime)
+		w.Header().Set("X-RockPan-Thumb-Cache", "HIT")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(cachedBytes)
+		return
+	}
+
+	var (
+		outBytes []byte
+		outMime  string
+		ok       bool
+	)
+	if strings.TrimSpace(ent.ThumbURL) != "" {
+		outBytes, outMime, ok = s.fetchUpstreamVideoThumb(r.Context(), ent.ThumbURL, targetW)
+	}
+	if !ok {
+		outBytes, outMime, ok = s.fetchSiblingPosterThumb(r.Context(), fullVFSPath, targetW)
+	}
+	if !ok || len(outBytes) == 0 {
+		writeJSONError(w, http.StatusNotFound, "该视频暂无可用封面缩略图")
+		return
+	}
+
+	s.thumbCacheMu.Lock()
+	s.getOrInitThumbCache().Put(cacheKey, outMime, outBytes)
+	s.thumbCacheMu.Unlock()
+
+	w.Header().Set("Content-Type", outMime)
+	w.Header().Set("X-RockPan-Thumb-Cache", "MISS")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(outBytes)
+}
+
 func (s *Server) handleDriveThumbnail(w http.ResponseWriter, r *http.Request, driveID string) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox")
@@ -1349,19 +1655,24 @@ func (s *Server) handleDriveThumbnail(w http.ResponseWriter, r *http.Request, dr
 		writeJSONError(w, http.StatusServiceUnavailable, "虚拟文件系统未初始化")
 		return
 	}
-	relPath, errCode, errMsg := validateDriveFileQueryPath(r.URL.Query().Get("path"), "请指定图片文件路径")
+	relPath, errCode, errMsg := validateDriveFileQueryPath(r.URL.Query().Get("path"), "请指定图片或视频文件路径")
 	if errMsg != "" {
 		writeJSONError(w, errCode, errMsg)
 		return
 	}
 
 	base := stdpath.Base(relPath)
+	targetW := parseThumbnailWidth(r.URL.Query().Get("w"))
+	if isVideoThumbnailFile(base) {
+		s.handleVideoThumbnail(w, r, driveID, relPath, targetW)
+		return
+	}
+
 	spec, allowed := classifyPreviewFile(base)
 	if !allowed || spec.kind != "image" {
 		writeJSONError(w, http.StatusUnsupportedMediaType, "该文件格式不支持缩略图生成")
 		return
 	}
-	targetW := parseThumbnailWidth(r.URL.Query().Get("w"))
 
 	metaCtx, metaCancel := context.WithTimeout(r.Context(), vfsMetaOpTimeout)
 	defer metaCancel()
