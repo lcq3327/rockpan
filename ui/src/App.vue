@@ -166,6 +166,8 @@ const unlockErrMsg = ref('')
 const probeSummary = ref<ProbesSummaryResponse | null>(null)
 const probeRunning = ref(false)
 const healingDriveId = ref('')
+const mountingDriveId = ref('')
+const statusBarHealthTrigger = ref(0)
 const probeAlerts = computed<ProbeAccountSnapshot[]>(() => probeSummary.value?.alerts ?? [])
 const probeWarnings = computed<ProbeAccountSnapshot[]>(() =>
   probeSummary.value?.warnings?.length ? probeSummary.value.warnings : probeAlerts.value
@@ -547,6 +549,32 @@ function handleSelectDrive(driveId: string) {
   navigateWorkspace({ kind: 'drive', driveId, path: '/' })
 }
 
+function handleOpenDriveInNewTab(driveId: string) {
+  if (!driveId) return
+  insp.closeInspector()
+  activeNav.value = 'drives'
+  workspaceTabs.openNewTab({ kind: 'drive', driveId, path: '/' })
+}
+
+async function handleMountSingleDrive(driveId: string) {
+  if (!driveId || mountingDriveId.value || vaultLocked.value) return
+  mountingDriveId.value = driveId
+  try {
+    const res = await api.mountDrive(driveId, { enable: true })
+    await loadAll()
+    showBanner(
+      'success',
+      res.letter ? `已成功挂载到盘符 ${res.letter}` : '已完成网盘挂载'
+    )
+  } catch (err) {
+    if (!syncLockedOn423(err)) {
+      showBanner('error', err instanceof Error ? err.message : '挂载网盘失败')
+    }
+  } finally {
+    mountingDriveId.value = ''
+  }
+}
+
 function handleSelectFolder(payload: { driveId: string; path: string }) {
   navigateWorkspace({ kind: 'drive', driveId: payload.driveId, path: payload.path })
 }
@@ -688,6 +716,22 @@ function handleDesktopNavigateEvent(ev: Event) {
 
 function handleDesktopDrivesChangedEvent() {
   void loadAll()
+}
+
+function handleDesktopActionEvent(ev: Event) {
+  const custom = ev as CustomEvent<{ action?: string }>
+  if (custom.detail?.action === 'open-health') {
+    if (miniMode.value) {
+      void toggleMiniMode(false)
+    }
+    selectNav('drives')
+    void loadProbesSummary()
+    if (layoutMode.value === 'phone') {
+      handleFixAlertedDrive()
+    } else {
+      statusBarHealthTrigger.value += 1
+    }
+  }
 }
 
 function openDesktopUploadSheet(paths: string[]) {
@@ -1343,6 +1387,25 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
   }
   if (isEditableTarget(ev.target)) return
 
+  if (ev.altKey && !ctrlOrMeta && !ev.shiftKey && ev.key === '0') {
+    ev.preventDefault()
+    handleSelectRoot()
+    return
+  }
+  if (ev.altKey && !ctrlOrMeta && /^[1-9]$/.test(ev.key)) {
+    const idx = Number(ev.key) - 1
+    const regulars = drives.value.filter((d) => !d.is_temp_share)
+    const target = regulars[idx]
+    if (target) {
+      ev.preventDefault()
+      if (ev.shiftKey) {
+        handleOpenDriveInNewTab(target.id)
+      } else {
+        handleSelectDrive(target.id)
+      }
+      return
+    }
+  }
   if (ctrlOrMeta && !ev.altKey && !ev.shiftKey && key === 'b' && layoutMode.value === 'desktop') {
     ev.preventDefault()
     sidebarCollapsed.value = !sidebarCollapsed.value
@@ -1375,6 +1438,7 @@ onMounted(() => {
   window.addEventListener('rockpan:desktop-state', handleDesktopStateEvent)
   window.addEventListener('rockpan:desktop-navigate', handleDesktopNavigateEvent)
   window.addEventListener('rockpan:desktop-drives-changed', handleDesktopDrivesChangedEvent)
+  window.addEventListener('rockpan:desktop-action', handleDesktopActionEvent)
   window.addEventListener('rockpan:desktop-upload-paths', handleDesktopUploadPathsEvent)
 
   if (window.RockPanDesktop) {
@@ -1434,6 +1498,7 @@ onUnmounted(() => {
   window.removeEventListener('rockpan:desktop-state', handleDesktopStateEvent)
   window.removeEventListener('rockpan:desktop-navigate', handleDesktopNavigateEvent)
   window.removeEventListener('rockpan:desktop-drives-changed', handleDesktopDrivesChangedEvent)
+  window.removeEventListener('rockpan:desktop-action', handleDesktopActionEvent)
   window.removeEventListener('rockpan:desktop-upload-paths', handleDesktopUploadPathsEvent)
   unsubscribeLocalNotify?.()
   unsubscribeLocalNotify = null
@@ -1562,12 +1627,19 @@ onUnmounted(() => {
       :vault-protected="vaultProtected"
       :app-version="displayVersion"
       :app-commit="displayCommit"
+      :probe-items="probeSummary?.items ?? []"
+      :healing-drive-id="healingDriveId"
+      :probe-running="probeRunning"
       @select="selectNav"
       @select-root="handleSelectRoot"
       @select-drive="handleSelectDrive"
+      @open-drive-in-new-tab="handleOpenDriveInNewTab"
       @select-folder="handleSelectFolder"
       @select-quick-access="handleSelectQuickAccess"
       @remove-favorite="(it) => quickAccess.removeFavorite(it.drive_id, it.path)"
+      @heal-drive="handleHealDrive"
+      @relogin-drive="(drv) => openAddDrive(drv.driver)"
+      @open-drive-settings="openDriveSettings"
       @add-drive="openAddDrive()"
       @open-storage-pools="openStoragePools('')"
       @toggle-collapse="sidebarCollapsed = !sidebarCollapsed"
@@ -2422,6 +2494,12 @@ onUnmounted(() => {
       :drives="drives"
       :mount-backend="preflight?.backend || ''"
       :probe-alerts-count="probeAlerts.length"
+      :probe-expiring-count="probeSummary?.expiring_soon_count ?? 0"
+      :probe-warnings="probeWarnings"
+      :probe-running="probeRunning"
+      :healing-drive-id="healingDriveId"
+      :mounting-drive-id="mountingDriveId"
+      :health-popover-trigger="statusBarHealthTrigger"
       :has-mount-issue="Boolean(mountIssueHint?.need_fix)"
       :desktop-bridge-ready="desktopBridgeReady"
       :mini-mode="miniMode"
@@ -2433,7 +2511,14 @@ onUnmounted(() => {
       @open-alerts="handleFixAlertedDrive"
       @open-mount-fix="selectNav('settings')"
       @open-drives="handleSelectRoot"
+      @select-drive="handleSelectDrive"
+      @open-drive-in-new-tab="handleOpenDriveInNewTab"
+      @mount-drive="handleMountSingleDrive"
       @open-drive-explorer="openDriveExplorerFromStatusBar"
+      @heal-drive="handleHealDrive"
+      @heal-all-drives="handleRunProbesFromBanner"
+      @relogin-drive="(driver) => openAddDrive(driver)"
+      @open-drive-settings="openDriveSettings"
       @mount-all-drives="handleBatchMount('mount_all')"
       @unmount-all-drives="handleBatchMount('unmount_all')"
       @toggle-mini-mode="toggleMiniMode(!miniMode)"
@@ -2470,6 +2555,8 @@ onUnmounted(() => {
       :open="commandPaletteOpen"
       :drives="drives"
       :favorites="quickAccess.favorites.value"
+      :probe-items="probeSummary?.items ?? []"
+      :probe-warnings="probeWarnings"
       :desktop-bridge-ready="desktopBridgeReady"
       :mini-mode="miniMode"
       :always-on-top="alwaysOnTop"
@@ -2477,9 +2564,14 @@ onUnmounted(() => {
       :sidebar-collapsed="sidebarCollapsed"
       @close="commandPaletteOpen = false"
       @select-drive="handleSelectDrive"
+      @open-drive-in-new-tab="handleOpenDriveInNewTab"
       @select-nav="selectNav"
       @open-settings-group="handleOpenSettingsGroup"
       @open-quick-access="handleSelectQuickAccess"
+      @heal-all-drives="handleRunProbesFromBanner"
+      @heal-drive="handleHealDrive"
+      @relogin-drive="(driver) => openAddDrive(driver)"
+      @open-drive-settings="openDriveSettings"
       @mount-all-drives="handleBatchMount('mount_all')"
       @unmount-all-drives="handleBatchMount('unmount_all')"
       @toggle-mini-mode="toggleMiniMode(!miniMode)"

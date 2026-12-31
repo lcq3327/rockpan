@@ -1,18 +1,20 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
+  AlertTriangle,
   ArrowUpDown,
   Clock,
   Copy,
   HardDrive,
   Layers,
+  RefreshCw,
   Search,
   Settings,
   Share2,
   Star,
   X
 } from 'lucide-vue-next'
-import type { DriveEntityDTO, QuickAccessItemDTO } from '../api/client'
+import type { DriveEntityDTO, ProbeAccountSnapshot, QuickAccessItemDTO } from '../api/client'
 import type { NavKey } from './RpSidebar.vue'
 
 const RECENT_STORAGE_KEY = 'rockpan_cmd_recent_v1'
@@ -20,6 +22,8 @@ const MAX_RECENT_ITEMS = 5
 
 type CommandIconKind =
   | 'recent'
+  | 'alert'
+  | 'heal'
   | 'drive'
   | 'favorite'
   | 'drives'
@@ -35,11 +39,13 @@ interface CommandEntry {
   title: string
   subtitle: string
   badge?: string
+  tone?: 'danger' | 'warn'
   iconKind: CommandIconKind
   keywords: string[]
   isRecentSection?: boolean
   skipRecentRecord?: boolean
   run: () => void
+  runInNewTab?: () => void
 }
 
 interface RenderedOption extends CommandEntry {
@@ -58,6 +64,8 @@ const props = withDefaults(
     open: boolean
     drives?: DriveEntityDTO[]
     favorites?: QuickAccessItemDTO[]
+    probeItems?: ProbeAccountSnapshot[]
+    probeWarnings?: ProbeAccountSnapshot[]
     desktopBridgeReady?: boolean
     miniMode?: boolean
     alwaysOnTop?: boolean
@@ -67,6 +75,8 @@ const props = withDefaults(
   {
     drives: () => [],
     favorites: () => [],
+    probeItems: () => [],
+    probeWarnings: () => [],
     desktopBridgeReady: false,
     miniMode: false,
     alwaysOnTop: false,
@@ -78,9 +88,14 @@ const props = withDefaults(
 const emit = defineEmits<{
   close: []
   selectDrive: [driveId: string]
+  openDriveInNewTab: [driveId: string]
   selectNav: [key: NavKey]
   openSettingsGroup: [group: 'general' | 'diagnostics']
   openQuickAccess: [item: QuickAccessItemDTO]
+  healAllDrives: []
+  healDrive: [driveId: string]
+  reloginDrive: [driver: string]
+  openDriveSettings: [driveId: string]
   mountAllDrives: []
   unmountAllDrives: []
   toggleMiniMode: []
@@ -134,8 +149,78 @@ function clearRecentIds() {
 const catalog = computed<CommandEntry[]>(() => {
   const items: CommandEntry[] = []
 
+  const probeByAccountId = new Map<string, ProbeAccountSnapshot>()
+  for (const p of props.probeItems) {
+    if (p.account_id) probeByAccountId.set(p.account_id, p)
+  }
+
+  for (const warn of props.probeWarnings) {
+    const name = warn.label || warn.driver
+    const isErr = Boolean(warn.alert_active && !warn.backup_active) || warn.credential_health === 'expired'
+    const needRelogin =
+      warn.account_status === 'need_relogin' ||
+      warn.advice?.action === 'relogin' ||
+      warn.credential_health === 'expired'
+    const isExpiring = warn.credential_health === 'expiring_soon'
+
+    items.push({
+      id: `alert:heal:${warn.account_id}`,
+      group: 'alerts',
+      title: `一键自愈：${name}`,
+      subtitle: warn.advice?.title || warn.credential_warning || '重置连接池、刷新直链并重新探活',
+      badge: isErr ? '异常' : '预警',
+      tone: isErr ? 'danger' : 'warn',
+      iconKind: 'heal',
+      skipRecentRecord: true,
+      keywords: [name, warn.driver, '自愈', '修复', '重连', '异常', '断线', 'heal', 'fix'].filter(Boolean),
+      run: () => {
+        emit('healDrive', warn.account_id)
+        emit('close')
+      }
+    })
+
+    if (needRelogin || isExpiring) {
+      items.push({
+        id: `alert:relogin:${warn.account_id}`,
+        group: 'alerts',
+        title: `${isExpiring && !needRelogin ? '续期登录' : '重新登录'}：${name}`,
+        subtitle: warn.credential_warning || '打开重新授权窗口以更新会话凭据',
+        badge: isExpiring && !needRelogin ? '快过期' : '需重登',
+        tone: needRelogin ? 'danger' : 'warn',
+        iconKind: 'alert',
+        skipRecentRecord: true,
+        keywords: [name, warn.driver, '重登', '续期', '过期', '登录', 'relogin', 'renew'].filter(Boolean),
+        run: () => {
+          emit('reloginDrive', warn.driver)
+          emit('close')
+        }
+      })
+    }
+  }
+
+  let regularIdx = 0
   for (const d of props.drives) {
     const name = d.name || d.driver_title || d.driver
+    const probe = probeByAccountId.get(d.id)
+    const st = (d.status || '').toLowerCase()
+    const isErr =
+      st === 'need_relogin' ||
+      st === 'error' ||
+      st === 'offline' ||
+      Boolean(probe?.alert_active && !probe.backup_active) ||
+      probe?.credential_health === 'expired'
+    const isWarn = !isErr && Boolean(probe?.backup_active || probe?.credential_health === 'expiring_soon')
+    const needRelogin =
+      st === 'need_relogin' ||
+      probe?.advice?.action === 'relogin' ||
+      probe?.credential_health === 'expired'
+
+    let hotkey = ''
+    if (!d.is_temp_share) {
+      if (regularIdx < 9) hotkey = `Alt+${regularIdx + 1}`
+      regularIdx += 1
+    }
+
     const mountTag = d.is_union_pool
       ? `虚拟合并池 · ${d.union_member_count ?? 0} 盘`
       : d.mounted && d.letter
@@ -143,12 +228,34 @@ const catalog = computed<CommandEntry[]>(() => {
         : d.is_temp_share
           ? '临时只读分享'
           : '云端在线访问'
+    const statusLabel = isErr
+      ? needRelogin
+        ? '需重登'
+        : '连接异常'
+      : isWarn
+        ? probe?.backup_active
+          ? '备用降级'
+          : '快过期'
+        : ''
+
+    let badge: string | undefined
+    if (statusLabel) {
+      badge = statusLabel
+    } else if (d.is_union_pool) {
+      badge = hotkey ? `合并池 · ${hotkey}` : '合并池'
+    } else if (d.mounted && d.letter) {
+      badge = hotkey ? `${d.letter} · ${hotkey}` : d.letter
+    } else {
+      badge = hotkey || d.driver_title || undefined
+    }
+
     items.push({
       id: `drive:${d.id}`,
       group: 'drives',
       title: name,
-      subtitle: `${d.driver_title || d.driver} · ${mountTag}`,
-      badge: d.is_union_pool ? '合并池' : d.mounted && d.letter ? d.letter : d.driver_title || undefined,
+      subtitle: `${d.driver_title || d.driver} · ${mountTag}${statusLabel ? ` · ${statusLabel}` : ''}`,
+      badge,
+      tone: isErr ? 'danger' : isWarn ? 'warn' : undefined,
       iconKind: 'drive',
       keywords: [
         name,
@@ -156,12 +263,18 @@ const catalog = computed<CommandEntry[]>(() => {
         d.driver_title || '',
         d.driver || '',
         d.letter || '',
+        hotkey,
+        statusLabel,
         '网盘',
         '切换网盘',
         'drive'
       ].filter(Boolean),
       run: () => {
         emit('selectDrive', d.id)
+        emit('close')
+      },
+      runInNewTab: () => {
+        emit('openDriveInNewTab', d.id)
         emit('close')
       }
     })
@@ -260,6 +373,20 @@ const catalog = computed<CommandEntry[]>(() => {
       }
     })
   }
+
+  items.push({
+    id: 'action:heal-all',
+    group: 'actions',
+    title: '全盘断线自愈与健康巡检',
+    subtitle: '重置空闲连接池、刷新全盘直链缓存并立即重跑全部网盘探活',
+    badge: '自愈',
+    iconKind: 'heal',
+    keywords: ['自愈', '巡检', '修复', '重连', '断线', '健康', 'heal', 'probe', 'health'],
+    run: () => {
+      emit('healAllDrives')
+      emit('close')
+    }
+  })
 
   items.push({
     id: 'action:storage-analytics',
@@ -446,6 +573,7 @@ const catalogById = computed(() => {
 
 const groupTitleMap: Record<string, string> = {
   recent: '最近使用',
+  alerts: '异常与续期处理',
   drives: '网盘直达',
   favorites: '收藏目录',
   pages: '功能页面',
@@ -488,7 +616,7 @@ const groupedOptions = computed<OptionGroup[]>(() => {
     }
     pushGroup('recent', groupTitleMap.recent, recentEntries)
 
-    for (const gKey of ['drives', 'favorites', 'pages', 'actions']) {
+    for (const gKey of ['alerts', 'drives', 'favorites', 'pages', 'actions']) {
       pushGroup(
         gKey,
         groupTitleMap[gKey],
@@ -519,7 +647,7 @@ const groupedOptions = computed<OptionGroup[]>(() => {
 
   scored.sort((a, b) => b.score - a.score)
 
-  for (const gKey of ['drives', 'favorites', 'pages', 'actions']) {
+  for (const gKey of ['alerts', 'drives', 'favorites', 'pages', 'actions']) {
     const matches = scored.filter((s) => s.entry.group === gKey).map((s) => s.entry)
     pushGroup(gKey, groupTitleMap[gKey], matches)
   }
@@ -605,6 +733,11 @@ function handleInputKeydown(ev: KeyboardEvent) {
     ev.preventDefault()
     const target = flatOptions.value[activeIndex.value] ?? flatOptions.value[0]
     if (target) {
+      if (ev.shiftKey && target.runInNewTab) {
+        if (!target.skipRecentRecord) saveRecentId(target.id)
+        target.runInNewTab()
+        return
+      }
       executeOption(target)
     }
   }
@@ -694,8 +827,14 @@ onUnmounted(() => {
             @mouseenter="activeIndex = opt.flatIndex"
             @click="executeOption(opt)"
           >
-            <span class="rp-cmd__option-icon" aria-hidden="true">
-              <HardDrive v-if="opt.iconKind === 'drive'" :size="16" :stroke-width="1.7" />
+            <span
+              class="rp-cmd__option-icon"
+              :class="opt.tone ? `rp-cmd__option-icon--${opt.tone}` : ''"
+              aria-hidden="true"
+            >
+              <AlertTriangle v-if="opt.iconKind === 'alert'" :size="16" :stroke-width="1.7" />
+              <RefreshCw v-else-if="opt.iconKind === 'heal'" :size="16" :stroke-width="1.7" />
+              <HardDrive v-else-if="opt.iconKind === 'drive'" :size="16" :stroke-width="1.7" />
               <Star v-else-if="opt.iconKind === 'favorite'" :size="16" :stroke-width="1.7" />
               <ArrowUpDown v-else-if="opt.iconKind === 'transfers'" :size="16" :stroke-width="1.7" />
               <Share2 v-else-if="opt.iconKind === 'share'" :size="16" :stroke-width="1.7" />
@@ -710,7 +849,13 @@ onUnmounted(() => {
               <span class="rp-cmd__option-sub">{{ opt.subtitle }}</span>
             </span>
 
-            <span v-if="opt.badge" class="rp-cmd__option-badge rp-tabular">{{ opt.badge }}</span>
+            <span
+              v-if="opt.badge"
+              class="rp-cmd__option-badge rp-tabular"
+              :class="opt.tone ? `rp-cmd__option-badge--${opt.tone}` : ''"
+            >
+              {{ opt.badge }}
+            </span>
           </div>
         </template>
       </div>
@@ -719,6 +864,7 @@ onUnmounted(() => {
         <div class="rp-cmd__hints">
           <span><kbd class="rp-cmd__kbd">↑</kbd> <kbd class="rp-cmd__kbd">↓</kbd> 选择</span>
           <span><kbd class="rp-cmd__kbd">Enter</kbd> 执行</span>
+          <span><kbd class="rp-cmd__kbd">Shift+Enter</kbd> 新标签打开盘</span>
           <span><kbd class="rp-cmd__kbd">Esc</kbd> 关闭</span>
         </div>
         <span class="rp-cmd__count rp-tabular">{{ flatOptions.length }} 条命令</span>
@@ -903,6 +1049,26 @@ onUnmounted(() => {
 .rp-cmd__option--active .rp-cmd__option-badge {
   background-color: var(--color-accent-tint);
   color: var(--color-accent-text);
+}
+
+.rp-cmd__option-icon--danger {
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
+}
+
+.rp-cmd__option-icon--warn {
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
+}
+
+.rp-cmd__option-badge--danger {
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
+}
+
+.rp-cmd__option-badge--warn {
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
 }
 
 .rp-cmd__footer {

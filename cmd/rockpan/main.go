@@ -471,6 +471,35 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths 
 				UploadBPS:   sum.TotalUploadBPS,
 			}
 		},
+		GetHealthStats: func() trayHealthStats {
+			if apiSrv == nil || !v.IsUnlocked() {
+				return trayHealthStats{VaultLocked: !v.IsUnlocked()}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			sum, err := apiSrv.ProbesSummary(ctx)
+			cancel()
+			if err != nil {
+				return trayHealthStats{}
+			}
+			return trayHealthStats{
+				TotalAccounts:     sum.TotalAccounts,
+				AlertCount:        sum.AlertCount,
+				NeedReloginCount:  sum.NeedReloginCount,
+				ExpiringSoonCount: sum.ExpiringSoonCount,
+			}
+		},
+		HealAll: func() (int, error) {
+			if apiSrv == nil || !v.IsUnlocked() {
+				return 0, nil
+			}
+			ctx, cancel := context.WithTimeout(appCtx, 60*time.Second)
+			defer cancel()
+			sum, err := apiSrv.HealAllDrives(ctx)
+			if err != nil {
+				return 0, err
+			}
+			return sum.AlertCount, nil
+		},
 		MountAll: func() (int, int) {
 			if apiSrv == nil || !v.IsUnlocked() {
 				return 0, 0

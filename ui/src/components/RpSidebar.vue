@@ -16,6 +16,7 @@ import {
   PanelLeftOpen,
   Plus,
   RefreshCw,
+  Search,
   Settings,
   Share2,
   Star,
@@ -24,6 +25,7 @@ import {
 import {
   APP_RELEASE_VERSION,
   type DriveEntityDTO,
+  type ProbeAccountSnapshot,
   type QuickAccessItemDTO
 } from '../api/client'
 import { driveNodeKey, type DriveTreeController } from '../composables/useDriveTree'
@@ -54,6 +56,9 @@ const props = withDefaults(
     vaultProtected?: boolean
     appVersion?: string
     appCommit?: string
+    probeItems?: ProbeAccountSnapshot[]
+    healingDriveId?: string
+    probeRunning?: boolean
   }>(),
   {
     activeTransfersCount: 0,
@@ -64,7 +69,10 @@ const props = withDefaults(
     favorites: () => [],
     vaultProtected: false,
     appVersion: APP_RELEASE_VERSION,
-    appCommit: ''
+    appCommit: '',
+    probeItems: () => [],
+    healingDriveId: '',
+    probeRunning: false
   }
 )
 
@@ -72,9 +80,13 @@ const emit = defineEmits<{
   select: [key: NavKey]
   selectRoot: []
   selectDrive: [driveId: string]
+  openDriveInNewTab: [driveId: string]
   selectFolder: [payload: { driveId: string; path: string }]
   selectQuickAccess: [item: QuickAccessItemDTO]
   removeFavorite: [item: QuickAccessItemDTO]
+  healDrive: [driveId: string]
+  reloginDrive: [drive: DriveEntityDTO]
+  openDriveSettings: [driveId: string]
   addDrive: []
   openStoragePools: []
   toggleCollapse: []
@@ -90,9 +102,138 @@ const dropDriveForbidden = ref(false)
 const dropFavKey = ref('')
 const dropFavForbidden = ref(false)
 const favExpanded = ref(localStorage.getItem('rockpan_fav_expanded') !== '0')
+const driveFilterQuery = ref('')
 
 const regularDrives = computed(() => props.drives.filter((d) => !d.is_temp_share))
 const tempShareDrives = computed(() => props.drives.filter((d) => d.is_temp_share))
+
+const probeByAccountId = computed(() => {
+  const map = new Map<string, ProbeAccountSnapshot>()
+  for (const item of props.probeItems) {
+    if (item.account_id) {
+      map.set(item.account_id, item)
+    }
+  }
+  return map
+})
+
+const regularDriveIndexMap = computed(() => {
+  const map = new Map<string, number>()
+  regularDrives.value.forEach((d, idx) => {
+    map.set(d.id, idx)
+  })
+  return map
+})
+
+interface DriveHealthMeta {
+  state: 'ok' | 'warn' | 'err' | 'idle'
+  actionKind: '' | 'relogin' | 'renew' | 'heal'
+  badge: string
+  reason: string
+}
+
+function getDriveHealth(d: DriveEntityDTO): DriveHealthMeta {
+  if (d.is_temp_share) {
+    const st = (d.status || '').toLowerCase()
+    if (st === 'error' || st === 'offline' || st === 'disconnected') {
+      return { state: 'err', actionKind: '', badge: '', reason: '临时分享连接异常' }
+    }
+    if (!d.mounted) {
+      return { state: 'idle', actionKind: '', badge: '', reason: '未挂载本地盘符' }
+    }
+    return { state: 'ok', actionKind: '', badge: '', reason: '' }
+  }
+
+  if (d.is_union_pool) {
+    return { state: 'ok', actionKind: '', badge: '', reason: '' }
+  }
+
+  const st = (d.status || '').toLowerCase()
+  const probe = probeByAccountId.value.get(d.id)
+  const isErrStatus =
+    st === 'need_relogin' ||
+    st === 'error' ||
+    st === 'disabled' ||
+    st === 'offline' ||
+    st === 'disconnected'
+  const isExpired = probe?.credential_health === 'expired'
+  const isAlertErr = Boolean(probe?.alert_active && !probe.backup_active)
+
+  if (isErrStatus || isExpired || isAlertErr) {
+    const needRelogin =
+      st === 'need_relogin' ||
+      probe?.advice?.action === 'relogin' ||
+      isExpired
+    return {
+      state: 'err',
+      actionKind: needRelogin ? 'relogin' : 'heal',
+      badge: needRelogin ? '重登' : '自愈',
+      reason:
+        probe?.advice?.title ||
+        probe?.credential_warning ||
+        (needRelogin ? '授权已失效，需要重新登录' : '连接异常，点击自愈重连')
+    }
+  }
+
+  if (probe?.backup_active) {
+    return {
+      state: 'warn',
+      actionKind: 'heal',
+      badge: '自愈',
+      reason: probe.advice?.title || '主通道降级，当前走备用通道'
+    }
+  }
+
+  if (probe?.credential_health === 'expiring_soon') {
+    return {
+      state: 'warn',
+      actionKind: 'renew',
+      badge: '续期',
+      reason: probe.credential_warning || '登录凭据即将到期，建议续期'
+    }
+  }
+
+  if (!d.mounted) {
+    return { state: 'idle', actionKind: '', badge: '', reason: '云端在线（未挂载本地磁盘）' }
+  }
+  return { state: 'ok', actionKind: '', badge: '', reason: '' }
+}
+
+const showDriveFilter = computed(
+  () => (props.drawerMode || !props.collapsed) && regularDrives.value.length >= 4
+)
+
+const filteredRegularDrives = computed(() => {
+  const q = driveFilterQuery.value.trim().toLowerCase()
+  if (!q) return regularDrives.value
+  return regularDrives.value.filter((d) => {
+    const h = getDriveHealth(d)
+    const tokens = [
+      d.name || '',
+      d.driver_title || '',
+      d.driver || '',
+      d.letter || '',
+      d.volume_name || '',
+      d.mounted ? '已挂载' : '未挂载',
+      h.state === 'err' ? '异常 断开 故障' : '',
+      h.actionKind === 'relogin' ? '重登 过期' : '',
+      h.actionKind === 'renew' ? '到期 续期 快过期' : '',
+      h.state === 'warn' ? '预警 降级 到期' : ''
+    ]
+    return tokens.join(' ').toLowerCase().includes(q)
+  })
+})
+
+function handleDriveQuickAction(drv: DriveEntityDTO) {
+  const h = getDriveHealth(drv)
+  if (h.actionKind === 'relogin' || h.actionKind === 'renew') {
+    emit('reloginDrive', drv)
+    return
+  }
+  if (h.actionKind === 'heal') {
+    emit('healDrive', drv.id)
+  }
+}
 
 const isRootActive = computed(
   () => props.active === 'drives' && props.location.kind === 'root'
@@ -116,26 +257,21 @@ function isDriveSelectedAnyDepth(d: DriveEntityDTO): boolean {
 }
 
 function isDriveUnavailable(d: DriveEntityDTO): boolean {
-  const st = (d.status || '').toLowerCase()
-  const disconnected =
-    st === 'need_relogin' ||
-    st === 'error' ||
-    st === 'disabled' ||
-    st === 'offline' ||
-    st === 'disconnected'
-  return !d.mounted || disconnected
+  return getDriveHealth(d).state === 'err'
 }
 
 function driveTooltip(d: DriveEntityDTO): string {
   const base = d.name || d.driver_title || d.driver
-  if (isDriveUnavailable(d)) {
-    const st = (d.status || '').toLowerCase()
-    if (st === 'need_relogin' || st === 'error' || st === 'disconnected' || st === 'offline') {
-      return `${base}（未连接或授权异常）`
-    }
-    return `${base}（未挂载本地磁盘）`
+  const idx = regularDriveIndexMap.value.get(d.id)
+  const shortcut = !d.is_temp_share && idx !== undefined && idx < 9 ? ` · Alt+${idx + 1}` : ''
+  const h = getDriveHealth(d)
+  if (h.state === 'err' || h.state === 'warn') {
+    return `${base}（${h.reason}）${shortcut}`
   }
-  return d.letter ? `${base} (${d.letter})` : base
+  if (h.state === 'idle') {
+    return `${base}（未挂载本地磁盘）${shortcut}`
+  }
+  return d.letter ? `${base} (${d.letter})${shortcut}` : `${base}${shortcut}`
 }
 
 function handleRootClick() {
@@ -609,17 +745,58 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
         </div>
 
         <!-- 已展开的网盘与子目录列表 -->
+        <div
+          v-if="showDriveFilter && tree.rootExpanded.value"
+          class="rp-sidebar__filter"
+        >
+          <Search :size="13" :stroke-width="1.7" class="rp-sidebar__filter-icon" aria-hidden="true" />
+          <input
+            v-model="driveFilterQuery"
+            type="text"
+            class="rp-sidebar__filter-input"
+            aria-label="筛选已添加网盘"
+            placeholder="筛选网盘 / 异常 / 盘符…"
+            autocomplete="off"
+            spellcheck="false"
+            @keydown.escape="driveFilterQuery = ''"
+          />
+          <button
+            v-if="driveFilterQuery"
+            type="button"
+            class="rp-sidebar__filter-clear"
+            aria-label="清空网盘筛选"
+            @click="driveFilterQuery = ''"
+          >
+            <X :size="12" :stroke-width="1.8" />
+          </button>
+        </div>
+
         <ul
           v-if="collapsed && !drawerMode ? true : tree.rootExpanded.value"
           class="rp-sidebar__tree-list"
         >
-          <li v-for="drv in regularDrives" :key="drv.id" class="rp-sidebar__tree-item">
+          <li
+            v-if="showDriveFilter && filteredRegularDrives.length === 0"
+            class="rp-sidebar__tree-status"
+          >
+            <span>无匹配网盘</span>
+            <button
+              type="button"
+              class="rp-sidebar__tree-retry"
+              @click="driveFilterQuery = ''"
+            >
+              清空
+            </button>
+          </li>
+
+          <li v-for="drv in filteredRegularDrives" :key="drv.id" class="rp-sidebar__tree-item">
             <div
               class="rp-sidebar__drive-row"
               :class="{
                 'rp-sidebar__drive-row--active': isDriveRootActive(drv),
                 'rp-sidebar__drive-row--branch': isDriveSelectedAnyDepth(drv) && !isDriveRootActive(drv),
-                'rp-sidebar__drive-row--unavailable': isDriveUnavailable(drv),
+                'rp-sidebar__drive-row--unavailable': getDriveHealth(drv).state === 'err',
+                'rp-sidebar__drive-row--warn': getDriveHealth(drv).state === 'warn',
                 'rp-sidebar__drive-row--drop-target': dropDriveId === drv.id && !dropDriveForbidden,
                 'rp-sidebar__drive-row--drop-forbidden': dropDriveId === drv.id && dropDriveForbidden
               }"
@@ -658,11 +835,12 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
                 class="rp-sidebar__drive-btn"
                 :title="driveTooltip(drv)"
                 @click="handleDriveClick(drv.id)"
+                @auxclick.middle.prevent="emit('openDriveInNewTab', drv.id)"
               >
                 <span
                   v-if="drawerMode || !collapsed"
                   class="rp-sidebar__dot"
-                  :class="isDriveUnavailable(drv) ? 'rp-sidebar__dot--err' : 'rp-sidebar__dot--ok'"
+                  :class="`rp-sidebar__dot--${getDriveHealth(drv).state}`"
                   aria-hidden="true"
                 />
                 <template v-if="drawerMode || !collapsed">
@@ -675,13 +853,37 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
                     {{ localUploads.getDriveSyncBadge(drv.id)!.kind === 'failed' ? '异常' : '同步中' }}
                   </span>
                   <span
-                    v-if="drv.letter && drv.mounted"
+                    v-else-if="drv.letter && drv.mounted && getDriveHealth(drv).state === 'ok'"
                     class="rp-sidebar__letter rp-tabular"
                   >
                     {{ drv.letter }}
                   </span>
                 </template>
-                <HardDrive v-else :size="16" :stroke-width="1.6" />
+                <span v-else class="rp-sidebar__collapsed-drive-icon">
+                  <HardDrive :size="16" :stroke-width="1.6" />
+                  <span
+                    v-if="getDriveHealth(drv).state === 'err' || getDriveHealth(drv).state === 'warn'"
+                    class="rp-sidebar__collapsed-dot"
+                    :class="`rp-sidebar__dot--${getDriveHealth(drv).state}`"
+                    aria-hidden="true"
+                  />
+                </span>
+              </button>
+
+              <button
+                v-if="(drawerMode || !collapsed) && getDriveHealth(drv).actionKind"
+                type="button"
+                class="rp-sidebar__quick-fix"
+                :class="`rp-sidebar__quick-fix--${getDriveHealth(drv).state}`"
+                :disabled="getDriveHealth(drv).actionKind === 'heal' && (healingDriveId === drv.id || probeRunning)"
+                :title="getDriveHealth(drv).reason"
+                @click.stop="handleDriveQuickAction(drv)"
+              >
+                {{
+                  getDriveHealth(drv).actionKind === 'heal' && healingDriveId === drv.id
+                    ? '自愈中'
+                    : getDriveHealth(drv).badge
+                }}
               </button>
             </div>
 
@@ -1589,8 +1791,120 @@ onUnmounted(() => window.removeEventListener('keydown', handleWindowKeydown))
   background-color: var(--color-green);
 }
 
+.rp-sidebar__dot--warn {
+  background-color: var(--color-orange);
+}
+
 .rp-sidebar__dot--err {
   background-color: var(--color-red);
+}
+
+.rp-sidebar__dot--idle {
+  background-color: var(--color-label-tertiary);
+}
+
+.rp-sidebar__filter {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin: var(--space-1) 0 0;
+  padding: 0 var(--space-2);
+  min-height: 1.75rem;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--color-separator);
+  background-color: var(--color-bg-tertiary);
+}
+
+.rp-sidebar__filter:focus-within {
+  border-color: var(--color-accent);
+}
+
+.rp-sidebar__filter-icon {
+  color: var(--color-label-tertiary);
+  flex-shrink: 0;
+}
+
+.rp-sidebar__filter-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--color-label-primary);
+  font-size: var(--text-caption);
+  outline: none;
+  padding: 0.1875rem 0;
+}
+
+.rp-sidebar__filter-input::placeholder {
+  color: var(--color-label-tertiary);
+}
+
+.rp-sidebar__filter-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.25rem;
+  height: 1.25rem;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-label-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.rp-sidebar__filter-clear:hover {
+  background-color: var(--color-bg-hover);
+  color: var(--color-label-primary);
+}
+
+.rp-sidebar__drive-row--warn .rp-sidebar__drive-btn {
+  color: var(--color-orange-text);
+}
+
+.rp-sidebar__collapsed-drive-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rp-sidebar__collapsed-dot {
+  position: absolute;
+  top: -0.1875rem;
+  right: -0.25rem;
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-material-sidebar-solid);
+}
+
+.rp-sidebar__quick-fix {
+  flex-shrink: 0;
+  height: 1.25rem;
+  padding: 0 0.375rem;
+  border: none;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rp-sidebar__quick-fix:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.rp-sidebar__quick-fix--err {
+  background-color: var(--color-red-tint);
+  color: var(--color-red-text);
+}
+
+.rp-sidebar__quick-fix--warn {
+  background-color: var(--color-orange-tint);
+  color: var(--color-orange-text);
 }
 
 .rp-sidebar__footer {

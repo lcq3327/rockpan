@@ -30,11 +30,21 @@ type trayTransferStats struct {
 	UploadBPS   int64
 }
 
+type trayHealthStats struct {
+	TotalAccounts     int
+	AlertCount        int
+	NeedReloginCount  int
+	ExpiringSoonCount int
+	VaultLocked       bool
+}
+
 type desktopHostDeps struct {
 	Store            *store.Store
 	DataDir          string
 	ListActiveMounts func() []trayMountItem
 	GetTransferStats func() trayTransferStats
+	GetHealthStats   func() trayHealthStats
+	HealAll          func() (alertsLeft int, err error)
 	MountAll         func() (succeeded, failed int)
 	UnmountAll       func() int
 }
@@ -82,33 +92,140 @@ func formatCompactRate(bps int64) string {
 	return fmt.Sprintf("%.1f %s", val, units[idx])
 }
 
-func formatTrayTooltipWithStats(ver string, mountedCount int, stats trayTransferStats) string {
+func truncateRunes(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) > max {
+		return string(runes[:max])
+	}
+	return s
+}
+
+func formatTrayHealthTag(health trayHealthStats) string {
+	switch {
+	case health.AlertCount > 0 && health.ExpiringSoonCount > 0:
+		return fmt.Sprintf("异常 %d / 到期 %d", health.AlertCount, health.ExpiringSoonCount)
+	case health.AlertCount > 0 && health.NeedReloginCount > 0 && health.NeedReloginCount == health.AlertCount:
+		return fmt.Sprintf("%d 盘需重登", health.NeedReloginCount)
+	case health.AlertCount > 0:
+		return fmt.Sprintf("%d 盘异常", health.AlertCount)
+	case health.ExpiringSoonCount > 0:
+		return fmt.Sprintf("%d 盘快过期", health.ExpiringSoonCount)
+	default:
+		return ""
+	}
+}
+
+func formatTrayTooltipWithHealth(ver string, mountedCount int, stats trayTransferStats, health trayHealthStats) string {
 	trimmedVer := strings.TrimSpace(ver)
 	prefix := "RockPan"
 	if trimmedVer != "" && !strings.EqualFold(trimmedVer, "dev") {
 		prefix = "RockPan " + trimmedVer
 	}
-	var tip string
+	if health.VaultLocked {
+		return truncateRunes(prefix+" — 保险箱已锁定", 120)
+	}
+
+	healthTag := formatTrayHealthTag(health)
 	hasXfer := stats.ActiveCount > 0 || stats.DownloadBPS > 0 || stats.UploadBPS > 0
-	if hasXfer {
-		tip = fmt.Sprintf(
-			"%s — %d 盘 · 传输(%d) ↓%s ↑%s",
-			prefix,
-			mountedCount,
-			stats.ActiveCount,
-			formatCompactRate(stats.DownloadBPS),
-			formatCompactRate(stats.UploadBPS),
-		)
+
+	var tip string
+	if healthTag == "" && health.TotalAccounts == 0 {
+		if hasXfer {
+			tip = fmt.Sprintf(
+				"%s — %d 盘 · 传输(%d) ↓%s ↑%s",
+				prefix,
+				mountedCount,
+				stats.ActiveCount,
+				formatCompactRate(stats.DownloadBPS),
+				formatCompactRate(stats.UploadBPS),
+			)
+		} else if mountedCount > 0 {
+			tip = fmt.Sprintf("%s — 已挂载 %d 个盘符", prefix, mountedCount)
+		} else {
+			tip = prefix + " — 统一网盘挂载客户端"
+		}
+		return truncateRunes(tip, 120)
+	}
+
+	if hasXfer || healthTag != "" {
+		parts := make([]string, 0, 3)
+		if health.TotalAccounts > 0 && !hasXfer {
+			total := health.TotalAccounts
+			if mountedCount > total {
+				total = mountedCount
+			}
+			parts = append(parts, fmt.Sprintf("挂载 %d/%d", mountedCount, total))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d 盘", mountedCount))
+		}
+		if hasXfer {
+			parts = append(parts, fmt.Sprintf(
+				"传输(%d) ↓%s ↑%s",
+				stats.ActiveCount,
+				formatCompactRate(stats.DownloadBPS),
+				formatCompactRate(stats.UploadBPS),
+			))
+		}
+		if healthTag != "" {
+			parts = append(parts, healthTag)
+		}
+		tip = prefix + " — " + strings.Join(parts, " · ")
 	} else if mountedCount > 0 {
 		tip = fmt.Sprintf("%s — 已挂载 %d 个盘符", prefix, mountedCount)
 	} else {
-		tip = prefix + " — 统一网盘挂载客户端"
+		tip = fmt.Sprintf("%s — %d 个网盘在线（未挂载盘符）", prefix, health.TotalAccounts)
 	}
-	runes := []rune(tip)
-	if len(runes) > 120 {
-		return string(runes[:120])
+	return truncateRunes(tip, 120)
+}
+
+func formatTrayTooltipWithStats(ver string, mountedCount int, stats trayTransferStats) string {
+	return formatTrayTooltipWithHealth(ver, mountedCount, stats, trayHealthStats{})
+}
+
+func formatTrayStatusMenuSummary(mountedCount int, stats trayTransferStats, health trayHealthStats) string {
+	if health.VaultLocked {
+		return "状态：保险箱已锁定（打开主窗解锁）"
 	}
-	return tip
+	if health.TotalAccounts == 0 && mountedCount == 0 {
+		return "状态：暂未添加网盘"
+	}
+	var head string
+	if health.TotalAccounts > 0 {
+		total := health.TotalAccounts
+		if mountedCount > total {
+			total = mountedCount
+		}
+		head = fmt.Sprintf("状态：已挂载 %d/%d 盘", mountedCount, total)
+	} else {
+		head = fmt.Sprintf("状态：已挂载 %d 盘", mountedCount)
+	}
+
+	parts := []string{head}
+	hasXfer := stats.ActiveCount > 0 || stats.DownloadBPS > 0 || stats.UploadBPS > 0
+	if health.AlertCount > 0 {
+		alertPart := fmt.Sprintf("%d 异常", health.AlertCount)
+		if health.NeedReloginCount > 0 {
+			alertPart += fmt.Sprintf("(%d 需重登)", health.NeedReloginCount)
+		}
+		parts = append(parts, alertPart)
+	}
+	if health.ExpiringSoonCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d 快过期", health.ExpiringSoonCount))
+	}
+	if health.AlertCount == 0 && health.ExpiringSoonCount == 0 && !hasXfer {
+		parts = append(parts, "全部正常")
+	}
+	if hasXfer {
+		parts = append(parts, fmt.Sprintf("传输(%d) ↓%s", stats.ActiveCount, formatCompactRate(stats.DownloadBPS)))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func formatTrayHealMenuLabel(health trayHealthStats) string {
+	if health.AlertCount > 0 {
+		return fmt.Sprintf("一键全盘断线自愈 (%d 异常)", health.AlertCount)
+	}
+	return "全盘连接自愈与巡检"
 }
 
 func formatTrayTooltip(ver string, mountedCount int) string {

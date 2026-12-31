@@ -293,3 +293,44 @@ func TestWindowsSelfUpdateScriptAndHelpers(t *testing.T) {
 		t.Fatalf("expected .bak cleanup to remove %s", bakFile)
 	}
 }
+
+func TestTrayHealthTooltipAndMenuSummary(t *testing.T) {
+	if got := formatTrayTooltipWithHealth("v2.26.0", 2, trayTransferStats{ActiveCount: 1, DownloadBPS: 2048}, trayHealthStats{VaultLocked: true}); !strings.Contains(got, "保险箱已锁定") {
+		t.Fatalf("unexpected locked tooltip: %q", got)
+	}
+	if got := formatTrayTooltipWithHealth("v2.26.0", 0, trayTransferStats{}, trayHealthStats{TotalAccounts: 3}); !strings.Contains(got, "3 个网盘在线（未挂载盘符）") {
+		t.Fatalf("unexpected unmounted online tooltip: %q", got)
+	}
+	if got := formatTrayTooltipWithHealth("v2.26.0", 2, trayTransferStats{}, trayHealthStats{TotalAccounts: 3, AlertCount: 1, NeedReloginCount: 1}); !strings.Contains(got, "挂载 2/3") || !strings.Contains(got, "1 盘需重登") {
+		t.Fatalf("unexpected relogin tooltip: %q", got)
+	}
+	if got := formatTrayTooltipWithHealth("v2.26.0", 2, trayTransferStats{}, trayHealthStats{TotalAccounts: 3, AlertCount: 2, NeedReloginCount: 1, ExpiringSoonCount: 1}); !strings.Contains(got, "异常 2 / 到期 1") {
+		t.Fatalf("unexpected alert+expiring tooltip: %q", got)
+	}
+	if got := formatTrayTooltipWithHealth("v2.26.0", 2, trayTransferStats{ActiveCount: 2, DownloadBPS: 5 * 1024 * 1024}, trayHealthStats{TotalAccounts: 3, ExpiringSoonCount: 1}); !strings.Contains(got, "传输(2)") || !strings.Contains(got, "1 盘快过期") {
+		t.Fatalf("unexpected active+expiring tooltip: %q", got)
+	}
+	longTip := formatTrayTooltipWithHealth(strings.Repeat("v", 150), 3, trayTransferStats{ActiveCount: 4, DownloadBPS: 99 * 1024 * 1024}, trayHealthStats{TotalAccounts: 5, AlertCount: 2, ExpiringSoonCount: 1})
+	if len([]rune(longTip)) > 120 {
+		t.Fatalf("health tooltip exceeded 120 runes: %d", len([]rune(longTip)))
+	}
+
+	if got := formatTrayStatusMenuSummary(0, trayTransferStats{}, trayHealthStats{VaultLocked: true}); !strings.Contains(got, "保险箱已锁定") {
+		t.Fatalf("unexpected locked menu summary: %q", got)
+	}
+	if got := formatTrayStatusMenuSummary(0, trayTransferStats{}, trayHealthStats{}); got != "状态：暂未添加网盘" {
+		t.Fatalf("unexpected empty menu summary: %q", got)
+	}
+	if got := formatTrayStatusMenuSummary(2, trayTransferStats{}, trayHealthStats{TotalAccounts: 3}); !strings.Contains(got, "已挂载 2/3 盘") || !strings.Contains(got, "全部正常") {
+		t.Fatalf("unexpected healthy menu summary: %q", got)
+	}
+	if got := formatTrayStatusMenuSummary(2, trayTransferStats{ActiveCount: 1, DownloadBPS: 4096}, trayHealthStats{TotalAccounts: 3, AlertCount: 2, NeedReloginCount: 1, ExpiringSoonCount: 1}); !strings.Contains(got, "2 异常(1 需重登)") || !strings.Contains(got, "1 快过期") || !strings.Contains(got, "传输(1)") {
+		t.Fatalf("unexpected alert menu summary: %q", got)
+	}
+	if got := formatTrayHealMenuLabel(trayHealthStats{AlertCount: 2}); got != "一键全盘断线自愈 (2 异常)" {
+		t.Fatalf("unexpected alert heal label: %q", got)
+	}
+	if got := formatTrayHealMenuLabel(trayHealthStats{}); got != "全盘连接自愈与巡检" {
+		t.Fatalf("unexpected healthy heal label: %q", got)
+	}
+}

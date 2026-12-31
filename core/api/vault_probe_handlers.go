@@ -492,15 +492,22 @@ func (s *Server) handleProbesRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, summary)
 }
 
-func (s *Server) handleProbesHeal(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
-	defer cancel()
-
-	var req struct {
-		AccountID string `json:"account_id"`
+// ProbesSummary 返回当前账号健康探针与凭据预警快照（纯本地读取，不发起外网请求）。
+func (s *Server) ProbesSummary(ctx context.Context) (ProbesSummaryDTO, error) {
+	if s.isVaultLocked() {
+		return ProbesSummaryDTO{}, vault.ErrVaultLocked
 	}
-	if r.Body != nil {
-		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	return s.buildProbesSummary(ctx, s.activeProbeScheduler())
+}
+
+// HealAllDrives 执行全盘连接池重置、直链缓存失效与一轮健康巡检，供桌面宿主快捷入口复用。
+func (s *Server) HealAllDrives(ctx context.Context) (ProbesSummaryDTO, error) {
+	return s.healProbes(ctx, "")
+}
+
+func (s *Server) healProbes(ctx context.Context, accID string) (ProbesSummaryDTO, error) {
+	if s.isVaultLocked() {
+		return ProbesSummaryDTO{}, vault.ErrVaultLocked
 	}
 
 	if s.cfg.DriverMgr != nil {
@@ -514,14 +521,13 @@ func (s *Server) handleProbesHeal(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sched := s.activeProbeScheduler()
-	accID := strings.TrimSpace(req.AccountID)
+	accID = strings.TrimSpace(accID)
 	if accID != "" {
 		if s.cfg.DriverMgr != nil {
 			_ = s.cfg.DriverMgr.CloseAccount(ctx, accID)
 		}
 		if _, err := sched.RunAccount(ctx, accID); err != nil {
-			writeJSONError(w, errs.HTTPStatus(err), err.Error())
-			return
+			return ProbesSummaryDTO{}, err
 		}
 	} else {
 		if s.cfg.DriverMgr != nil && s.cfg.Store != nil {
@@ -534,15 +540,28 @@ func (s *Server) handleProbesHeal(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if _, err := sched.RunNow(ctx); err != nil {
-			writeJSONError(w, errs.HTTPStatus(err), err.Error())
-			return
+			return ProbesSummaryDTO{}, err
 		}
 	}
 
 	s.RecordAuditEvent(accID, "probe", "probes_heal", "/", 0, nil, "reset_idle_and_links")
-	summary, err := s.buildProbesSummary(ctx, sched)
+	return s.buildProbesSummary(ctx, sched)
+}
+
+func (s *Server) handleProbesHeal(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+
+	var req struct {
+		AccountID string `json:"account_id"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	}
+
+	summary, err := s.healProbes(ctx, req.AccountID)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, summary)

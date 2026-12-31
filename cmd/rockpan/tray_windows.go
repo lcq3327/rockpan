@@ -90,6 +90,8 @@ const (
 	cmdUnmountAll        = 1008
 	cmdOpenDataDir       = 1009
 	cmdToggleAlwaysOnTop = 1010
+	cmdHealAll           = 1011
+	cmdOpenAlerts        = 1012
 	cmdOpenDriveBase     = 2000
 	maxTrayDrives        = 16
 )
@@ -684,7 +686,11 @@ func (t *desktopTray) buildTooltip() string {
 	if deps.GetTransferStats != nil {
 		stats = deps.GetTransferStats()
 	}
-	return formatTrayTooltipWithStats(version.Current().Version, mountedCount, stats)
+	var health trayHealthStats
+	if deps.GetHealthStats != nil {
+		health = deps.GetHealthStats()
+	}
+	return formatTrayTooltipWithHealth(version.Current().Version, mountedCount, stats, health)
 }
 
 func (t *desktopTray) refreshTooltip() {
@@ -752,15 +758,33 @@ func (t *desktopTray) showContextMenu(hwnd uintptr) {
 	}
 	defer procDestroyMenu.Call(menu)
 
-	appendMenuItem(menu, mfString, cmdShowMain, "显示主窗口")
-	appendMenuItem(menu, mfString, cmdOpenTransfers, "打开传输队列")
-
-	_, _, _ = procAppendMenuW.Call(menu, uintptr(mfSeparator), 0, 0)
 	deps := currentDesktopHost()
 	var mounts []trayMountItem
 	if deps.ListActiveMounts != nil {
 		mounts = deps.ListActiveMounts()
 	}
+	var stats trayTransferStats
+	if deps.GetTransferStats != nil {
+		stats = deps.GetTransferStats()
+	}
+	var health trayHealthStats
+	if deps.GetHealthStats != nil {
+		health = deps.GetHealthStats()
+	}
+
+	appendMenuItem(menu, mfString|mfGrayed|mfDisabled, 0, formatTrayStatusMenuSummary(len(mounts), stats, health))
+	_, _, _ = procAppendMenuW.Call(menu, uintptr(mfSeparator), 0, 0)
+
+	appendMenuItem(menu, mfString, cmdShowMain, "显示主窗口")
+	appendMenuItem(menu, mfString, cmdOpenTransfers, "打开传输队列")
+	if !health.VaultLocked && (health.AlertCount > 0 || health.ExpiringSoonCount > 0) {
+		appendMenuItem(menu, mfString, cmdOpenAlerts, "处理异常 / 即将到期网盘")
+	}
+	if !health.VaultLocked && deps.HealAll != nil && health.TotalAccounts > 0 {
+		appendMenuItem(menu, mfString, cmdHealAll, formatTrayHealMenuLabel(health))
+	}
+
+	_, _, _ = procAppendMenuW.Call(menu, uintptr(mfSeparator), 0, 0)
 	if len(mounts) > maxTrayDrives {
 		mounts = mounts[:maxTrayDrives]
 	}
@@ -830,6 +854,17 @@ func (t *desktopTray) showContextMenu(hwnd uintptr) {
 	case cmd == cmdOpenTransfers:
 		t.ShowMainWindow()
 		t.pushNavigateToWebView("transfers")
+	case cmd == cmdOpenAlerts:
+		t.ShowMainWindow()
+		t.pushActionToWebView("open-health")
+	case cmd == cmdHealAll:
+		if deps.HealAll != nil {
+			go func() {
+				_, _ = deps.HealAll()
+				t.refreshTooltip()
+				t.pushDrivesChangedToWebView()
+			}()
+		}
 	case cmd == cmdMountAll:
 		if deps.MountAll != nil {
 			go func() {
@@ -1093,6 +1128,22 @@ func (t *desktopTray) pushNavigateToWebView(nav string) {
 		return
 	}
 	script := `window.dispatchEvent(new CustomEvent('rockpan:desktop-navigate',{detail:` + string(raw) + `}));`
+	t.w.Dispatch(func() {
+		t.w.Eval(script)
+	})
+}
+
+func (t *desktopTray) pushActionToWebView(action string) {
+	if t.closed.Load() || t.w == nil {
+		return
+	}
+	raw, err := json.Marshal(struct {
+		Action string `json:"action"`
+	}{Action: action})
+	if err != nil {
+		return
+	}
+	script := `window.dispatchEvent(new CustomEvent('rockpan:desktop-action',{detail:` + string(raw) + `}));`
 	t.w.Dispatch(func() {
 		t.w.Eval(script)
 	})
