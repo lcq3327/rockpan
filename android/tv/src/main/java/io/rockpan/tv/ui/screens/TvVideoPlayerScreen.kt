@@ -89,16 +89,29 @@ import io.rockpan.app.ui.screens.preview.normalizedVideoQualities
 import io.rockpan.app.ui.screens.preview.pickFallbackVideoQuality
 import io.rockpan.app.ui.screens.preview.pickInitialVideoQuality
 import io.rockpan.app.ui.screens.preview.shouldSaveResumeProgress
+import io.rockpan.tv.TvPlaybackErrorKind
+import io.rockpan.tv.TvPlaybackErrorPlan
+import io.rockpan.tv.TvPreferredSubtitleLang
 import io.rockpan.tv.TvSubtitleEdgePreset
 import io.rockpan.tv.TvSubtitleStyleConfig
+import io.rockpan.tv.TvTrackCandidate
+import io.rockpan.tv.TvTrackMemoryEntry
 import io.rockpan.tv.clampSubtitleOffsetMs
+import io.rockpan.tv.classifyTvPlaybackError
 import io.rockpan.tv.data.TvPrefsStore
 import io.rockpan.tv.formatSubtitleOffsetLabel
+import io.rockpan.tv.matchTvAudioTrackIndex
+import io.rockpan.tv.matchTvEmbeddedSubtitleIndex
+import io.rockpan.tv.matchTvExternalSubtitle
+import io.rockpan.tv.normalizeTvTrackLang
 import io.rockpan.tv.parseTvVideoTitle
+import io.rockpan.tv.tvReconnectBackoffMs
+import io.rockpan.tv.tvReconnectStageLabel
 import io.rockpan.tv.tvSeekDeltaMs
 import io.rockpan.tv.ui.TvCardSurface
 import io.rockpan.tv.ui.TvPrimaryButton
 import io.rockpan.tv.ui.theme.TvPalette
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -118,7 +131,9 @@ private data class TvEmbeddedTrack(
     val group: Tracks.Group,
     val trackIndex: Int,
     val label: String,
-    val selected: Boolean
+    val selected: Boolean,
+    val lang: String = "",
+    val rawLabel: String = ""
 )
 
 @OptIn(UnstableApi::class)
@@ -158,14 +173,26 @@ fun TvVideoPlayerScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val playerFocusRequester = remember { FocusRequester() }
+    val panelFocusRequester = remember { FocusRequester() }
+    val errorPrimaryFocus = remember { FocusRequester() }
 
     var currentIndex by remember { mutableIntStateOf(initialIndex.coerceIn(0, (videos.size - 1).coerceAtLeast(0))) }
     val currentEntry = videos.getOrNull(currentIndex) ?: return
+    val parentDir = remember(currentEntry.path) { parentRelPath(currentEntry.path) }
 
     var isLoading by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var errorPlan by remember { mutableStateOf<TvPlaybackErrorPlan?>(null) }
+    var errorDetailCode by remember { mutableStateOf("") }
+    var manualHealing by remember { mutableStateOf(false) }
+
+    var lastGoodPosMs by remember { mutableLongStateOf(0L) }
+    var reconnectAttempt by remember { mutableIntStateOf(0) }
+    var reconnectStage by remember { mutableStateOf<String?>(null) }
+    var reconnectMax by remember { mutableIntStateOf(3) }
+    var reconnectJob by remember { mutableStateOf<Job?>(null) }
 
     var streamUrl by remember { mutableStateOf("") }
     var qualities by remember { mutableStateOf<List<VideoQualityOptionDto>>(emptyList()) }
@@ -179,6 +206,10 @@ fun TvVideoPlayerScreen(
     var selectedEmbeddedSubKey by remember { mutableStateOf<String?>(null) }
     var audioTracks by remember { mutableStateOf<List<TvEmbeddedTrack>>(emptyList()) }
     var textTracks by remember { mutableStateOf<List<TvEmbeddedTrack>>(emptyList()) }
+
+    var dirTrackMemory by remember { mutableStateOf<TvTrackMemoryEntry?>(null) }
+    var audioMemoryApplied by remember { mutableStateOf(false) }
+    var subMemoryApplied by remember { mutableStateOf(false) }
 
     var mediaPrefs by remember { mutableStateOf(MediaPrefsDto()) }
     var episodeMetaMap by remember { mutableStateOf<Map<String, MediaMetaItemDto>>(emptyMap()) }
@@ -273,10 +304,24 @@ fun TvVideoPlayerScreen(
         showHud(message)
     }
 
+    fun saveDirTrackMemory(update: (TvTrackMemoryEntry) -> TvTrackMemoryEntry) {
+        if (currentEntry.inCryptScope || !prefsStore.rememberTrackPerSeries) return
+        prefsStore.saveTrackMemory(driveId, parentDir, update)
+        dirTrackMemory = prefsStore.getTrackMemory(driveId, parentDir)
+    }
+
     fun shiftExternalSubtitle(nextOffsetRaw: Int) {
         val subTrack = selectedSub ?: return
         val nextOffset = clampSubtitleOffsetMs(nextOffsetRaw)
         subtitleOffsetMs = nextOffset
+        saveDirTrackMemory {
+            it.copy(
+                subtitleMode = "external",
+                subtitleLang = normalizeTvTrackLang(subTrack.lang, subTrack.label.ifBlank { subTrack.name }),
+                subtitleLabel = subTrack.label.ifBlank { subTrack.name },
+                subtitleOffsetMs = nextOffset
+            )
+        }
         val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
         exoPlayer.setMediaItem(
             buildMediaItem(streamUrl, currentEntry, subTrack, activeQuality?.type.orEmpty(), nextOffset),
@@ -294,10 +339,12 @@ fun TvVideoPlayerScreen(
         attemptedIds = nextAttempted
         val next = pickFallbackVideoQuality(qualities, cur.id, nextAttempted) ?: return false
         if (!AndroidFileBridge.isLoopbackHttpUrl(next.url)) return false
-        val resumeMs = exoPlayer.currentPosition.coerceAtLeast(positionMs)
+        val resumeMs = exoPlayer.currentPosition.takeIf { it > 0L } ?: lastGoodPosMs.coerceAtLeast(positionMs)
         activeQuality = next
         streamUrl = next.url
         errorMessage = null
+        errorPlan = null
+        reconnectStage = null
         isBuffering = true
         readyForAttempt = false
         attemptSeq += 1
@@ -309,6 +356,103 @@ fun TvVideoPlayerScreen(
         return true
     }
 
+    fun startReconnectAttempt(
+        attempt: Int,
+        plan: TvPlaybackErrorPlan,
+        rawDetail: String,
+        isManual: Boolean = false
+    ) {
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            reconnectAttempt = attempt
+            reconnectMax = plan.autoReconnectMax.coerceAtLeast(attempt)
+            reconnectStage = if (isManual) "重置网络通道并自愈中…" else tvReconnectStageLabel(attempt)
+            errorMessage = null
+            errorPlan = null
+            errorDetailCode = rawDetail
+            isBuffering = true
+            readyForAttempt = false
+            manualHealing = isManual
+
+            if (!isManual) {
+                delay(tvReconnectBackoffMs(attempt))
+            }
+
+            val resumeMs = exoPlayer.currentPosition.takeIf { it > 0L } ?: lastGoodPosMs.coerceAtLeast(positionMs)
+            try {
+                if (!isManual && attempt == 1 && streamUrl.isNotBlank() && AndroidFileBridge.isLoopbackHttpUrl(streamUrl)) {
+                    attemptSeq += 1
+                    exoPlayer.setMediaItem(
+                        buildMediaItem(streamUrl, currentEntry, selectedSub, activeQuality?.type.orEmpty(), subtitleOffsetMs),
+                        resumeMs
+                    )
+                    exoPlayer.setPlaybackSpeed(playbackSpeed)
+                    exoPlayer.prepare()
+                    exoPlayer.playWhenReady = true
+                    return@launch
+                }
+
+                if (isManual || attempt >= 3) {
+                    val healRes = runCatching { apiClient.healDrive(driveId) }.getOrNull()
+                    if (healRes?.needRelogin == true) {
+                        reconnectStage = null
+                        manualHealing = false
+                        isBuffering = false
+                        val authPlan = classifyTvPlaybackError(401, "need_relogin")
+                        errorPlan = authPlan
+                        errorMessage = healRes.message.ifBlank { authPlan.title }
+                        errorDetailCode = rawDetail
+                        return@launch
+                    }
+                }
+
+                val streamRes = apiClient.getDriveStreamUrl(driveId, currentEntry.path)
+                val safeQualities = normalizedVideoQualities(streamRes).filter { AndroidFileBridge.isLoopbackHttpUrl(it.url) }
+                val targetOpt = activeQuality?.id?.let { prevId ->
+                    safeQualities.firstOrNull { it.id == prevId }
+                } ?: pickInitialVideoQuality(streamRes)?.takeIf { AndroidFileBridge.isLoopbackHttpUrl(it.url) }
+                    ?: safeQualities.firstOrNull()
+                    ?: throw IllegalStateException("未获取到可用的本机视频流地址")
+
+                qualities = safeQualities
+                activeQuality = targetOpt
+                streamUrl = targetOpt.url
+                attemptSeq += 1
+                exoPlayer.setMediaItem(
+                    buildMediaItem(targetOpt.url, currentEntry, selectedSub, targetOpt.type, subtitleOffsetMs),
+                    resumeMs
+                )
+                exoPlayer.setPlaybackSpeed(playbackSpeed)
+                exoPlayer.prepare()
+                exoPlayer.playWhenReady = true
+                manualHealing = false
+            } catch (err: Exception) {
+                manualHealing = false
+                val nextPlan = classifyTvPlaybackError(0, err.message)
+                if (nextPlan.kind == TvPlaybackErrorKind.AUTH_EXPIRED) {
+                    reconnectStage = null
+                    isBuffering = false
+                    errorPlan = nextPlan
+                    errorMessage = nextPlan.title
+                    errorDetailCode = rawDetail
+                } else if (!isManual && attempt < plan.autoReconnectMax) {
+                    startReconnectAttempt(attempt + 1, plan, rawDetail)
+                } else if (!tryFallback()) {
+                    reconnectStage = null
+                    isBuffering = false
+                    errorPlan = nextPlan
+                    errorMessage = nextPlan.title
+                    errorDetailCode = rawDetail
+                }
+            }
+        }
+    }
+
+    fun manualHealAndRetry() {
+        val basePlan = errorPlan ?: classifyTvPlaybackError(2001, "network")
+        startReconnectAttempt(attempt = 3, plan = basePlan, rawDetail = errorDetailCode, isManual = true)
+    }
+
     LaunchedEffect(hudText) {
         if (hudText != null) {
             delay(1_800L)
@@ -318,6 +462,22 @@ fun TvVideoPlayerScreen(
 
     LaunchedEffect(Unit) {
         runCatching { playerFocusRequester.requestFocus() }
+    }
+
+    LaunchedEffect(panelOpen) {
+        delay(60L)
+        if (panelOpen) {
+            runCatching { panelFocusRequester.requestFocus() }
+        } else if (errorMessage == null) {
+            runCatching { playerFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(errorMessage) {
+        if (errorMessage != null) {
+            delay(60L)
+            runCatching { errorPrimaryFocus.requestFocus() }
+        }
     }
 
     BackHandler {
@@ -355,6 +515,11 @@ fun TvVideoPlayerScreen(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     readyForAttempt = true
+                    reconnectAttempt = 0
+                    reconnectStage = null
+                    manualHealing = false
+                    errorPlan = null
+                    errorMessage = null
                 }
                 val dur = exoPlayer.duration
                 if (dur > 0L) durationMs = dur
@@ -372,39 +537,120 @@ fun TvVideoPlayerScreen(
                         C.TRACK_TYPE_AUDIO -> {
                             for (i in 0 until g.length) {
                                 val fmt = g.getTrackFormat(i)
+                                val rawLbl = fmt.label.orEmpty()
+                                val langStr = fmt.language.orEmpty()
                                 val label = listOfNotNull(
-                                    fmt.label?.takeIf { it.isNotBlank() },
-                                    fmt.language?.takeIf { it.isNotBlank() }
+                                    rawLbl.takeIf { it.isNotBlank() },
+                                    langStr.takeIf { it.isNotBlank() }
                                 ).joinToString(" · ").ifBlank { "音轨 ${aList.size + 1}" }
-                                aList += TvEmbeddedTrack("a:$gIdx:$i", g, i, label, g.isTrackSelected(i))
+                                aList += TvEmbeddedTrack("a:$gIdx:$i", g, i, label, g.isTrackSelected(i), langStr, rawLbl)
                             }
                         }
 
                         C.TRACK_TYPE_TEXT -> {
                             for (i in 0 until g.length) {
                                 val fmt = g.getTrackFormat(i)
+                                val rawLbl = fmt.label.orEmpty()
+                                val langStr = fmt.language.orEmpty()
                                 val label = listOfNotNull(
-                                    fmt.label?.takeIf { it.isNotBlank() },
-                                    fmt.language?.takeIf { it.isNotBlank() }
+                                    rawLbl.takeIf { it.isNotBlank() },
+                                    langStr.takeIf { it.isNotBlank() }
                                 ).joinToString(" · ").ifBlank { "内封字幕 ${tList.size + 1}" }
-                                tList += TvEmbeddedTrack("t:$gIdx:$i", g, i, label, g.isTrackSelected(i))
+                                tList += TvEmbeddedTrack("t:$gIdx:$i", g, i, label, g.isTrackSelected(i), langStr, rawLbl)
                             }
                         }
                     }
                 }
                 audioTracks = aList
                 textTracks = tList
+
+                val appliedNotes = mutableListOf<String>()
+                if (!audioMemoryApplied && aList.isNotEmpty()) {
+                    audioMemoryApplied = true
+                    val candidates = aList.mapIndexed { idx, t -> TvTrackCandidate(idx, t.lang, t.label) }
+                    val matchedIdx = matchTvAudioTrackIndex(candidates, dirTrackMemory, prefsStore.preferredAudioLang.key)
+                    if (matchedIdx in aList.indices) {
+                        val tr = aList[matchedIdx]
+                        if (!tr.selected) {
+                            val ov = TrackSelectionOverride(tr.group.mediaTrackGroup, listOf(tr.trackIndex))
+                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                .buildUpon()
+                                .setOverrideForType(ov)
+                                .build()
+                            appliedNotes += "音轨 ${tr.label}"
+                        }
+                    }
+                }
+                if (!subMemoryApplied && selectedSub == null &&
+                    (tList.isNotEmpty() || dirTrackMemory?.subtitleMode == "off" || prefsStore.preferredSubtitleLang == TvPreferredSubtitleLang.OFF)
+                ) {
+                    subMemoryApplied = true
+                    val candidates = tList.mapIndexed { idx, t -> TvTrackCandidate(idx, t.lang, t.label) }
+                    val matchedIdx = matchTvEmbeddedSubtitleIndex(candidates, dirTrackMemory, prefsStore.preferredSubtitleLang.key)
+                    if (matchedIdx == -2) {
+                        selectedEmbeddedSubKey = null
+                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                            .buildUpon()
+                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                            .build()
+                        appliedNotes += "字幕已按记忆关闭"
+                    } else if (matchedIdx in tList.indices) {
+                        val tr = tList[matchedIdx]
+                        selectedEmbeddedSubKey = tr.key
+                        val ov = TrackSelectionOverride(tr.group.mediaTrackGroup, listOf(tr.trackIndex))
+                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                            .buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                            .setOverrideForType(ov)
+                            .build()
+                        appliedNotes += "字幕 ${tr.label}"
+                    }
+                }
+                if (appliedNotes.isNotEmpty() && hudText == null) {
+                    showHud("已应用记忆：${appliedNotes.joinToString(" · ")}")
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                if (!tryFallback()) {
-                    errorMessage = error.localizedMessage ?: "解码或拉流失败，可尝试外部播放器打开"
-                    isBuffering = false
+                val rawDetail = "错误码 ${error.errorCode}"
+                val plan = classifyTvPlaybackError(error.errorCode, error.localizedMessage ?: error.cause?.message)
+                when (plan.kind) {
+                    TvPlaybackErrorKind.DECODER -> {
+                        if (!tryFallback()) {
+                            reconnectStage = null
+                            isBuffering = false
+                            errorPlan = plan
+                            errorMessage = plan.title
+                            errorDetailCode = rawDetail
+                        }
+                    }
+
+                    TvPlaybackErrorKind.AUTH_EXPIRED -> {
+                        reconnectStage = null
+                        isBuffering = false
+                        errorPlan = plan
+                        errorMessage = plan.title
+                        errorDetailCode = rawDetail
+                    }
+
+                    TvPlaybackErrorKind.NETWORK_OR_LINK, TvPlaybackErrorKind.GENERIC -> {
+                        if (reconnectAttempt < plan.autoReconnectMax) {
+                            startReconnectAttempt(reconnectAttempt + 1, plan, rawDetail)
+                        } else if (!tryFallback()) {
+                            reconnectStage = null
+                            isBuffering = false
+                            errorPlan = plan
+                            errorMessage = plan.title
+                            errorDetailCode = rawDetail
+                        }
+                    }
                 }
             }
         }
         exoPlayer.addListener(listener)
         onDispose {
+            reconnectJob?.cancel()
             persistProgress(currentEntry, exoPlayer.currentPosition, exoPlayer.duration)
             exoPlayer.removeListener(listener)
             exoPlayer.release()
@@ -426,21 +672,45 @@ fun TvVideoPlayerScreen(
 
     // 加载流地址、外挂字幕、偏好与断点
     LaunchedEffect(driveId, currentEntry.path) {
+        reconnectJob?.cancel()
         isLoading = true
         isBuffering = true
         errorMessage = null
+        errorPlan = null
+        errorDetailCode = ""
+        reconnectAttempt = 0
+        reconnectStage = null
+        manualHealing = false
+        lastGoodPosMs = 0L
         qualities = emptyList()
         activeQuality = null
         attemptedIds = emptySet()
         readyForAttempt = false
         nextCountdownSec = 0
         subtitleOffsetMs = 0
+        selectedSub = null
+        selectedEmbeddedSubKey = null
+        audioMemoryApplied = false
+        subMemoryApplied = false
         positionMs = 0L
         durationMs = 0L
         audioTracks = emptyList()
         textTracks = emptyList()
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .build()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
+
+        val loadedDirMem = if (!currentEntry.inCryptScope && prefsStore.rememberTrackPerSeries) {
+            prefsStore.getTrackMemory(driveId, parentDir)
+        } else {
+            null
+        }
+        dirTrackMemory = loadedDirMem
 
         try {
             val (streamRes, subsRes, prefsRes, resumeSec) = coroutineScope {
@@ -448,7 +718,7 @@ fun TvVideoPlayerScreen(
                 val sub = async { runCatching { apiClient.listDriveSubtitles(driveId, currentEntry.path) }.getOrNull() }
                 val pref = async { runCatching { apiClient.getMediaPrefs() }.getOrNull() }
                 val metaDef = async {
-                    runCatching { apiClient.getMediaMeta(driveId, parentRelPath(currentEntry.path)) }.getOrNull()
+                    runCatching { apiClient.getMediaMeta(driveId, parentDir) }.getOrNull()
                 }
                 val prog = if (!currentEntry.inCryptScope) {
                     async { runCatching { apiClient.getMediaProgress(driveId, currentEntry.path) }.getOrNull() }
@@ -475,24 +745,34 @@ fun TvVideoPlayerScreen(
             if (!currentEntry.inCryptScope) {
                 onVideoStarted(driveId, currentEntry)
             }
-            val autoSub = subsRes.firstOrNull {
-                prefsRes.subtitleLang.isNotBlank() && it.lang.lowercase().startsWith(prefsRes.subtitleLang.lowercase())
-            }
+            val effectiveGlobalSub = prefsStore.preferredSubtitleLang.key.ifBlank { prefsRes.subtitleLang }
+            val autoSub = matchTvExternalSubtitle(subsRes, loadedDirMem, effectiveGlobalSub)
             selectedSub = autoSub
+            if (autoSub != null) {
+                subMemoryApplied = true
+                if (loadedDirMem?.subtitleMode == "external") {
+                    subtitleOffsetMs = clampSubtitleOffsetMs(loadedDirMem.subtitleOffsetMs)
+                }
+            }
             attemptSeq += 1
-            exoPlayer.setMediaItem(buildMediaItem(initOpt.url, currentEntry, autoSub, initOpt.type))
+            exoPlayer.setMediaItem(buildMediaItem(initOpt.url, currentEntry, autoSub, initOpt.type, subtitleOffsetMs))
             exoPlayer.setPlaybackSpeed(playbackSpeed)
             exoPlayer.prepare()
             if (resumeSec >= 3.0) {
-                exoPlayer.seekTo((resumeSec * 1000.0).toLong())
-                showHud("已从 ${formatMediaDuration((resumeSec * 1000.0).toLong())} 续播")
+                val targetMs = (resumeSec * 1000.0).toLong()
+                lastGoodPosMs = targetMs
+                exoPlayer.seekTo(targetMs)
+                showHud("已从 ${formatMediaDuration(targetMs)} 续播")
             }
             exoPlayer.playWhenReady = true
             isLoading = false
         } catch (err: Exception) {
             isLoading = false
             isBuffering = false
-            errorMessage = err.message ?: "无法加载视频流"
+            val plan = classifyTvPlaybackError(0, err.message)
+            errorPlan = plan
+            errorMessage = err.message ?: plan.title
+            errorDetailCode = ""
         }
     }
 
@@ -509,7 +789,9 @@ fun TvVideoPlayerScreen(
     LaunchedEffect(exoPlayer, currentEntry.path) {
         var tick = 0
         while (isActive) {
-            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val curPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            positionMs = curPos
+            if (curPos > 0L) lastGoodPosMs = curPos
             val dur = exoPlayer.duration
             if (dur > 0L) durationMs = dur
             tick += 1
@@ -563,6 +845,16 @@ fun TvVideoPlayerScreen(
                         true
                     }
 
+                    AndroidKeyEvent.KEYCODE_DPAD_UP -> {
+                        val qLabel = activeQuality?.label?.ifBlank { "原画" } ?: "原画"
+                        val aLabel = audioTracks.firstOrNull { it.selected }?.label ?: "默认音轨"
+                        val sLabel = selectedSub?.let { it.label.ifBlank { it.name } }
+                            ?: textTracks.firstOrNull { it.key == selectedEmbeddedSubKey || it.selected }?.label
+                            ?: "无字幕"
+                        showHud("$qLabel · $aLabel · $sLabel")
+                        true
+                    }
+
                     AndroidKeyEvent.KEYCODE_DPAD_DOWN,
                     AndroidKeyEvent.KEYCODE_MENU -> {
                         panelOpen = true
@@ -596,11 +888,50 @@ fun TvVideoPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        if ((isLoading || isBuffering) && errorMessage == null) {
+        if ((isLoading || isBuffering) && errorMessage == null && reconnectStage == null) {
             CircularProgressIndicator(
                 color = TvPalette.FocusRing,
                 modifier = Modifier.align(Alignment.Center)
             )
+        }
+
+        if (reconnectStage != null && errorMessage == null) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .background(TvPalette.Surface.copy(alpha = 0.94f), RoundedCornerShape(18.dp))
+                    .padding(horizontal = 28.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CircularProgressIndicator(color = TvPalette.FocusRing)
+                Text(
+                    text = if (manualHealing) "正在执行自愈重连…" else "连接中断，正在自动重连（第 $reconnectAttempt/$reconnectMax 次）",
+                    color = TvPalette.TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = reconnectStage.orEmpty(),
+                    color = TvPalette.TextSecondary,
+                    fontSize = 13.sp
+                )
+                TvCardSurface(onClick = {
+                    val url = activeQuality?.url ?: streamUrl
+                    if (url.isNotBlank()) {
+                        reconnectJob?.cancel()
+                        reconnectStage = null
+                        AndroidFileBridge.openLoopbackExternalPlayer(context, url, "video/*", currentEntry.name)
+                    }
+                }) {
+                    Text(
+                        text = "切外部播放",
+                        color = TvPalette.Warning,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                }
+            }
         }
 
         if (hudText != null) {
@@ -644,27 +975,69 @@ fun TvVideoPlayerScreen(
         }
 
         if (errorMessage != null) {
+            val plan = errorPlan
+            val preferExternal = plan?.preferExternalPlayer == true
+            val openExternal: () -> Unit = {
+                val url = activeQuality?.url ?: streamUrl
+                if (url.isNotBlank()) {
+                    AndroidFileBridge.openLoopbackExternalPlayer(context, url, "video/*", currentEntry.name)
+                }
+            }
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .background(TvPalette.Surface.copy(alpha = 0.95f), RoundedCornerShape(18.dp))
-                    .padding(28.dp),
+                    .background(TvPalette.Surface.copy(alpha = 0.96f), RoundedCornerShape(18.dp))
+                    .padding(horizontal = 32.dp, vertical = 26.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(errorMessage.orEmpty(), color = Color.White, fontSize = 16.sp)
+                Text(
+                    text = plan?.title ?: errorMessage.orEmpty(),
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (!plan?.hint.isNullOrBlank()) {
+                    Text(
+                        text = plan?.hint.orEmpty(),
+                        color = TvPalette.TextSecondary,
+                        fontSize = 13.sp
+                    )
+                }
+                if (errorDetailCode.isNotBlank()) {
+                    Text(
+                        text = errorDetailCode,
+                        color = TvPalette.TextMuted,
+                        fontSize = 11.sp
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TvPrimaryButton(label = "外部播放器打开", onClick = {
-                        val url = activeQuality?.url ?: streamUrl
-                        if (url.isNotBlank()) {
-                            AndroidFileBridge.openLoopbackExternalPlayer(context, url, "video/*", currentEntry.name)
+                    if (preferExternal) {
+                        TvPrimaryButton(
+                            label = "外部播放器打开",
+                            onClick = openExternal,
+                            modifier = Modifier.focusRequester(errorPrimaryFocus)
+                        )
+                        TvCardSurface(onClick = { manualHealAndRetry() }) {
+                            Text("自愈重连", modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp), fontSize = 14.sp)
                         }
-                    })
+                    } else {
+                        TvPrimaryButton(
+                            label = "自愈重连",
+                            onClick = { manualHealAndRetry() },
+                            modifier = Modifier.focusRequester(errorPrimaryFocus)
+                        )
+                        TvCardSurface(onClick = openExternal) {
+                            Text("外部播放器打开", color = TvPalette.Warning, modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp), fontSize = 14.sp)
+                        }
+                    }
                     TvCardSurface(onClick = {
+                        reconnectJob?.cancel()
                         persistProgress(currentEntry, exoPlayer.currentPosition, exoPlayer.duration)
                         onClose()
                     }) {
-                        Text("返回", modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp))
+                        Text("返回", modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp), fontSize = 14.sp)
                     }
                 }
             }
@@ -720,9 +1093,12 @@ fun TvVideoPlayerScreen(
                     trackColor = TvPalette.Border
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvPanelTab.entries.forEach { tab ->
+                    TvPanelTab.entries.forEachIndexed { idx, tab ->
                         val active = panelTab == tab
-                        TvCardSurface(onClick = { panelTab = tab }) {
+                        TvCardSurface(
+                            onClick = { panelTab = tab },
+                            modifier = if (idx == 0) Modifier.focusRequester(panelFocusRequester) else Modifier
+                        ) {
                             Text(
                                 text = tab.label,
                                 color = if (active) TvPalette.FocusRing else TvPalette.TextPrimary,
@@ -833,6 +1209,12 @@ fun TvVideoPlayerScreen(
                                             .buildUpon()
                                             .setOverrideForType(ov)
                                             .build()
+                                        saveDirTrackMemory {
+                                            it.copy(
+                                                audioLang = normalizeTvTrackLang(tr.lang, tr.rawLabel),
+                                                audioLabel = tr.label
+                                            )
+                                        }
                                         showHud("音轨：${tr.label}")
                                         panelOpen = false
                                     }) {
@@ -857,6 +1239,14 @@ fun TvVideoPlayerScreen(
                                         .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                                         .build()
+                                    saveDirTrackMemory {
+                                        it.copy(
+                                            subtitleMode = "off",
+                                            subtitleLang = "",
+                                            subtitleLabel = "",
+                                            subtitleOffsetMs = 0
+                                        )
+                                    }
                                     showHud("已关闭字幕")
                                     panelOpen = false
                                 }) {
@@ -874,6 +1264,22 @@ fun TvVideoPlayerScreen(
                                     val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
                                     selectedSub = tr
                                     selectedEmbeddedSubKey = null
+                                    val normLang = normalizeTvTrackLang(tr.lang, tr.label.ifBlank { tr.name })
+                                    val lbl = tr.label.ifBlank { tr.name }
+                                    saveDirTrackMemory {
+                                        it.copy(
+                                            subtitleMode = "external",
+                                            subtitleLang = normLang,
+                                            subtitleLabel = lbl,
+                                            subtitleOffsetMs = subtitleOffsetMs
+                                        )
+                                    }
+                                    if (normLang.isNotBlank()) {
+                                        scope.launch {
+                                            runCatching { apiClient.saveMediaPrefs(mediaPrefs.copy(subtitleLang = normLang)) }
+                                                .onSuccess { mediaPrefs = it }
+                                        }
+                                    }
                                     exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                                         .buildUpon()
                                         .clearOverridesOfType(C.TRACK_TYPE_TEXT)
@@ -885,7 +1291,7 @@ fun TvVideoPlayerScreen(
                                     )
                                     exoPlayer.prepare()
                                     exoPlayer.playWhenReady = true
-                                    showHud("字幕：${tr.label.ifBlank { tr.name }}")
+                                    showHud("字幕：$lbl")
                                     panelOpen = false
                                 }) {
                                     Text(
@@ -901,6 +1307,14 @@ fun TvVideoPlayerScreen(
                                 TvCardSurface(onClick = {
                                     selectedSub = null
                                     selectedEmbeddedSubKey = tr.key
+                                    val normLang = normalizeTvTrackLang(tr.lang, tr.rawLabel)
+                                    saveDirTrackMemory {
+                                        it.copy(
+                                            subtitleMode = "embedded",
+                                            subtitleLang = normLang,
+                                            subtitleLabel = tr.label
+                                        )
+                                    }
                                     val ov = TrackSelectionOverride(tr.group.mediaTrackGroup, listOf(tr.trackIndex))
                                     exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                                         .buildUpon()

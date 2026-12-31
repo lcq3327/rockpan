@@ -3,6 +3,7 @@ package io.rockpan.tv
 import io.rockpan.app.data.model.DriveCryptDto
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.DriveFileEntryDto
+import io.rockpan.app.data.model.DriveSubtitleTrackDto
 import io.rockpan.app.data.model.MediaLibraryEpisodeDto
 import io.rockpan.app.data.model.MediaLibraryItemDto
 import io.rockpan.app.data.model.MediaLibrarySeasonDto
@@ -313,5 +314,116 @@ class TvHelpersTest {
         assertEquals(2, bundle?.videos?.size)
         assertEquals(1, bundle?.initialIndex)
         assertEquals("/show/poster.jpg", bundle?.posterByPath?.get("/s1/e2.mkv"))
+    }
+
+    @Test
+    fun `normalizes track language codes and Chinese labels`() {
+        assertEquals("zh", normalizeTvTrackLang("chi"))
+        assertEquals("zh", normalizeTvTrackLang("zh-Hans"))
+        assertEquals("zh", normalizeTvTrackLang("und", "国语中字"))
+        assertEquals("ja", normalizeTvTrackLang("jpn"))
+        assertEquals("ja", normalizeTvTrackLang("", "日语原声"))
+        assertEquals("en", normalizeTvTrackLang("eng"))
+        assertEquals("ko", normalizeTvTrackLang("kor", "韩语"))
+    }
+
+    @Test
+    fun `matches audio and subtitle tracks with dir memory priority`() {
+        val audio = listOf(
+            TvTrackCandidate(0, "eng", "English DTS"),
+            TvTrackCandidate(1, "jpn", "日语 2.0"),
+            TvTrackCandidate(2, "chi", "国语配音")
+        )
+        assertEquals(2, matchTvAudioTrackIndex(audio, null, "zh"))
+        assertEquals(
+            1,
+            matchTvAudioTrackIndex(
+                audio,
+                TvTrackMemoryEntry(audioLang = "en", audioLabel = "日语 2.0"),
+                "zh"
+            )
+        )
+        assertEquals(
+            0,
+            matchTvAudioTrackIndex(
+                audio,
+                TvTrackMemoryEntry(audioLang = "en"),
+                "zh"
+            )
+        )
+        assertEquals(-1, matchTvAudioTrackIndex(audio, null, "auto"))
+
+        val extSubs = listOf(
+            DriveSubtitleTrackDto(name = "ep1.en.srt", path = "/ep1.en.srt", lang = "en", label = "英文"),
+            DriveSubtitleTrackDto(name = "ep1.chs.srt", path = "/ep1.chs.srt", lang = "chi", label = "简中")
+        )
+        assertEquals("/ep1.chs.srt", matchTvExternalSubtitle(extSubs, null, "zh")?.path)
+        assertNull(matchTvExternalSubtitle(extSubs, TvTrackMemoryEntry(subtitleMode = "off"), "zh"))
+        assertNull(matchTvExternalSubtitle(extSubs, TvTrackMemoryEntry(subtitleMode = "embedded", subtitleLang = "zh"), "zh"))
+        assertEquals(
+            "/ep1.en.srt",
+            matchTvExternalSubtitle(extSubs, TvTrackMemoryEntry(subtitleMode = "external", subtitleLabel = "英文"), "zh")?.path
+        )
+
+        val embSubs = listOf(
+            TvTrackCandidate(0, "eng", "English"),
+            TvTrackCandidate(1, "zho", "简体中文")
+        )
+        assertEquals(-2, matchTvEmbeddedSubtitleIndex(embSubs, null, "off"))
+        assertEquals(-2, matchTvEmbeddedSubtitleIndex(embSubs, TvTrackMemoryEntry(subtitleMode = "off"), "zh"))
+        assertEquals(1, matchTvEmbeddedSubtitleIndex(embSubs, null, "zh"))
+        assertEquals(
+            0,
+            matchTvEmbeddedSubtitleIndex(embSubs, TvTrackMemoryEntry(subtitleMode = "embedded", subtitleLabel = "English"), "zh")
+        )
+    }
+
+    @Test
+    fun `persists track memory map with lru cap`() {
+        var map = emptyMap<String, TvTrackMemoryEntry>()
+        for (i in 1..66) {
+            map = upsertTvTrackMemory(
+                existing = map,
+                key = "d1:/show$i",
+                entry = TvTrackMemoryEntry(audioLang = "ja", subtitleOffsetMs = 120_000, updatedAt = i.toLong()),
+                maxEntries = 64
+            )
+        }
+        assertEquals(64, map.size)
+        assertFalse(map.containsKey("d1:/show1"))
+        assertFalse(map.containsKey("d1:/show2"))
+        assertEquals(60_000, map["d1:/show66"]?.subtitleOffsetMs)
+
+        val decoded = decodeTvTrackMemoryMap(encodeTvTrackMemoryMap(map))
+        assertEquals(64, decoded.size)
+        assertEquals("ja", decoded["d1:/show66"]?.audioLang)
+    }
+
+    @Test
+    fun `classifies playback errors and reconnect backoff`() {
+        val ioPlan = classifyTvPlaybackError(2004, "HTTP 403 Forbidden")
+        assertEquals(TvPlaybackErrorKind.NETWORK_OR_LINK, ioPlan.kind)
+        assertEquals(3, ioPlan.autoReconnectMax)
+        assertFalse(ioPlan.preferExternalPlayer)
+
+        val decPlan = classifyTvPlaybackError(4003, "MediaCodecVideoRenderer error")
+        assertEquals(TvPlaybackErrorKind.DECODER, decPlan.kind)
+        assertEquals(0, decPlan.autoReconnectMax)
+        assertTrue(decPlan.preferExternalPlayer)
+
+        val authPlan = classifyTvPlaybackError(2004, "401 need_relogin")
+        assertEquals(TvPlaybackErrorKind.AUTH_EXPIRED, authPlan.kind)
+        assertEquals(0, authPlan.autoReconnectMax)
+
+        val genPlan = classifyTvPlaybackError(1000, "unexpected error")
+        assertEquals(TvPlaybackErrorKind.GENERIC, genPlan.kind)
+        assertEquals(2, genPlan.autoReconnectMax)
+
+        assertEquals(1_500L, tvReconnectBackoffMs(1))
+        assertEquals(3_000L, tvReconnectBackoffMs(2))
+        assertEquals(5_000L, tvReconnectBackoffMs(3))
+        assertTrue(tvReconnectStageLabel(1).contains("恢复"))
+        assertTrue(tvReconnectStageLabel(2).contains("直链"))
+        assertTrue(tvReconnectStageLabel(3).contains("重置"))
     }
 }

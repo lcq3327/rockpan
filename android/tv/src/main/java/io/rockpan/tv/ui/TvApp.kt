@@ -35,6 +35,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -42,11 +43,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.tv.material3.Border
 import androidx.tv.material3.Button
 import androidx.tv.material3.ButtonDefaults
+import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.DrawerValue
 import androidx.tv.material3.ExperimentalTvMaterial3Api
+import androidx.tv.material3.Glow
 import androidx.tv.material3.NavigationDrawer
 import androidx.tv.material3.NavigationDrawerItem
 import androidx.tv.material3.NavigationDrawerItemDefaults
@@ -552,14 +556,30 @@ fun TvPrimaryButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var focused by remember { mutableStateOf(false) }
     Button(
         onClick = onClick,
-        modifier = modifier,
+        modifier = modifier
+            .zIndex(if (focused) 1f else 0f)
+            .onFocusChanged { focused = it.isFocused },
         colors = ButtonDefaults.colors(
             containerColor = TvPalette.Accent,
             contentColor = Color.White,
             focusedContainerColor = TvPalette.FocusRing,
             focusedContentColor = TvPalette.Background
+        ),
+        scale = ButtonDefaults.scale(focusedScale = 1.05f, pressedScale = 0.97f),
+        glow = ButtonDefaults.glow(
+            focusedGlow = Glow(
+                elevationColor = TvPalette.FocusRing.copy(alpha = 0.48f),
+                elevation = 14.dp
+            )
+        ),
+        border = ButtonDefaults.border(
+            focusedBorder = Border(
+                border = BorderStroke(2.dp, Color.White.copy(alpha = 0.85f)),
+                shape = RoundedCornerShape(99.dp)
+            )
         )
     ) {
         Text(text = label, fontSize = 15.sp, fontWeight = FontWeight.Medium)
@@ -572,26 +592,44 @@ fun TvCardSurface(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
+    focusedScale: Float = 1.05f,
+    onFocusChanged: ((Boolean) -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
+    var isFocused by remember { mutableStateOf(false) }
     TvSurface(
         onClick = onClick,
         onLongClick = onLongClick,
-        modifier = modifier,
-        shape = androidx.tv.material3.ClickableSurfaceDefaults.shape(RoundedCornerShape(14.dp)),
-        colors = androidx.tv.material3.ClickableSurfaceDefaults.colors(
+        modifier = modifier
+            .zIndex(if (isFocused) 1f else 0f)
+            .onFocusChanged {
+                isFocused = it.isFocused
+                onFocusChanged?.invoke(it.isFocused)
+            },
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(14.dp)),
+        colors = ClickableSurfaceDefaults.colors(
             containerColor = TvPalette.Surface,
             focusedContainerColor = TvPalette.SurfaceFocused,
             contentColor = TvPalette.TextPrimary,
             focusedContentColor = TvPalette.TextPrimary
         ),
-        border = androidx.tv.material3.ClickableSurfaceDefaults.border(
+        border = ClickableSurfaceDefaults.border(
+            border = Border(
+                border = BorderStroke(1.dp, TvPalette.Border.copy(alpha = 0.55f)),
+                shape = RoundedCornerShape(14.dp)
+            ),
             focusedBorder = Border(
                 border = BorderStroke(2.5.dp, TvPalette.FocusRing),
                 shape = RoundedCornerShape(14.dp)
             )
         ),
-        scale = androidx.tv.material3.ClickableSurfaceDefaults.scale(focusedScale = 1.04f)
+        glow = ClickableSurfaceDefaults.glow(
+            focusedGlow = Glow(
+                elevationColor = TvPalette.FocusRing.copy(alpha = 0.40f),
+                elevation = 16.dp
+            )
+        ),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = focusedScale, pressedScale = 0.97f)
     ) {
         content()
     }

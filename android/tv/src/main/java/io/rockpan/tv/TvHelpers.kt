@@ -2,11 +2,13 @@ package io.rockpan.tv
 
 import io.rockpan.app.data.model.DriveEntityDto
 import io.rockpan.app.data.model.DriveFileEntryDto
+import io.rockpan.app.data.model.DriveSubtitleTrackDto
 import io.rockpan.app.data.model.MediaLibraryItemDto
 import io.rockpan.app.data.model.QuickAccessItemDto
 import io.rockpan.app.ui.screens.preview.PreviewKind
 import io.rockpan.app.ui.screens.preview.classifyPreviewKind
 import io.rockpan.app.ui.screens.preview.formatMediaDuration
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.security.MessageDigest
@@ -714,4 +716,267 @@ fun collectTvSeasonPlaybackPayload(
         initialIndex = initialIdx,
         posterByPath = posters
     )
+}
+
+// ---------- TV-06：字幕/音轨记忆与播放错误自动重连 ----------
+
+enum class TvPreferredAudioLang(val key: String, val label: String) {
+    AUTO("auto", "跟随片源"),
+    ZH("zh", "中文 / 国语"),
+    JA("ja", "日语"),
+    EN("en", "英语"),
+    KO("ko", "韩语");
+
+    fun next(): TvPreferredAudioLang = entries[(ordinal + 1) % entries.size]
+
+    companion object {
+        fun fromKey(key: String?): TvPreferredAudioLang =
+            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) } ?: AUTO
+    }
+}
+
+enum class TvPreferredSubtitleLang(val key: String, val label: String) {
+    ZH("zh", "中文优先"),
+    EN("en", "英文"),
+    AUTO("auto", "跟随片源"),
+    OFF("off", "默认关闭");
+
+    fun next(): TvPreferredSubtitleLang = entries[(ordinal + 1) % entries.size]
+
+    companion object {
+        fun fromKey(key: String?): TvPreferredSubtitleLang =
+            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) } ?: ZH
+    }
+}
+
+@Serializable
+data class TvTrackMemoryEntry(
+    val audioLang: String = "",
+    val audioLabel: String = "",
+    val subtitleMode: String = "", // "" | "off" | "external" | "embedded"
+    val subtitleLang: String = "",
+    val subtitleLabel: String = "",
+    val subtitleOffsetMs: Int = 0,
+    val updatedAt: Long = 0L
+)
+
+data class TvTrackCandidate(
+    val index: Int,
+    val lang: String,
+    val label: String
+)
+
+fun encodeTvTrackMemoryMap(items: Map<String, TvTrackMemoryEntry>): String =
+    tvHistoryJson.encodeToString(items)
+
+fun decodeTvTrackMemoryMap(raw: String): Map<String, TvTrackMemoryEntry> {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return emptyMap()
+    return runCatching {
+        tvHistoryJson.decodeFromString<Map<String, TvTrackMemoryEntry>>(trimmed)
+    }.getOrDefault(emptyMap())
+}
+
+fun upsertTvTrackMemory(
+    existing: Map<String, TvTrackMemoryEntry>,
+    key: String,
+    entry: TvTrackMemoryEntry,
+    maxEntries: Int = 64
+): Map<String, TvTrackMemoryEntry> {
+    val cleanKey = key.trim()
+    if (cleanKey.isEmpty() || maxEntries <= 0) return existing
+    val clamped = entry.copy(subtitleOffsetMs = clampSubtitleOffsetMs(entry.subtitleOffsetMs))
+    val mutable = existing.toMutableMap()
+    mutable[cleanKey] = clamped
+    if (mutable.size <= maxEntries) return mutable
+    return mutable.entries
+        .sortedByDescending { it.value.updatedAt }
+        .take(maxEntries)
+        .associate { it.key to it.value }
+}
+
+private val ZH_LABEL_HINTS = listOf("中文", "简", "繁", "国语", "粤语", "普通话", "chinese", "mandarin", "cantonese")
+private val JA_LABEL_HINTS = listOf("日语", "日文", "japanese")
+private val EN_LABEL_HINTS = listOf("英语", "英文", "english")
+private val KO_LABEL_HINTS = listOf("韩语", "韩文", "korean")
+
+fun normalizeTvTrackLang(rawLang: String, label: String = ""): String {
+    val cleanLang = rawLang.trim().lowercase().replace('_', '-')
+    val primary = cleanLang.substringBefore('-')
+    when (cleanLang) {
+        "zh-cn", "zh-hans", "zh-tw", "zh-hant", "zh-hk", "zh-sg" -> return "zh"
+    }
+    when (primary) {
+        "zh", "zho", "chi", "chs", "cht", "cmn", "yue" -> return "zh"
+        "ja", "jpn" -> return "ja"
+        "en", "eng" -> return "en"
+        "ko", "kor" -> return "ko"
+    }
+    val cleanLabel = label.trim().lowercase()
+    if (cleanLabel.isNotEmpty()) {
+        if (ZH_LABEL_HINTS.any { cleanLabel.contains(it) }) return "zh"
+        if (JA_LABEL_HINTS.any { cleanLabel.contains(it) }) return "ja"
+        if (EN_LABEL_HINTS.any { cleanLabel.contains(it) }) return "en"
+        if (KO_LABEL_HINTS.any { cleanLabel.contains(it) }) return "ko"
+    }
+    return primary
+}
+
+fun matchTvAudioTrackIndex(
+    tracks: List<TvTrackCandidate>,
+    dirMem: TvTrackMemoryEntry?,
+    globalAudioLang: String
+): Int {
+    if (tracks.isEmpty()) return -1
+    val memLabel = dirMem?.audioLabel?.trim().orEmpty()
+    if (memLabel.isNotEmpty()) {
+        tracks.firstOrNull { it.label.trim().equals(memLabel, ignoreCase = true) }?.let { return it.index }
+    }
+    val memLang = normalizeTvTrackLang(dirMem?.audioLang.orEmpty())
+    if (memLang.isNotEmpty() && memLang != "auto") {
+        tracks.firstOrNull { normalizeTvTrackLang(it.lang, it.label) == memLang }?.let { return it.index }
+    }
+    val globalLang = normalizeTvTrackLang(globalAudioLang)
+    if (globalLang.isNotEmpty() && globalLang != "auto") {
+        tracks.firstOrNull { normalizeTvTrackLang(it.lang, it.label) == globalLang }?.let { return it.index }
+    }
+    return -1
+}
+
+fun matchTvExternalSubtitle(
+    subs: List<DriveSubtitleTrackDto>,
+    dirMem: TvTrackMemoryEntry?,
+    globalSubLang: String
+): DriveSubtitleTrackDto? {
+    if (subs.isEmpty()) return null
+    val memMode = dirMem?.subtitleMode?.trim()?.lowercase().orEmpty()
+    if (memMode == "off" || memMode == "embedded") return null
+    if (dirMem == null && globalSubLang.trim().equals("off", ignoreCase = true)) return null
+
+    if (memMode == "external") {
+        val memLabel = dirMem?.subtitleLabel?.trim().orEmpty()
+        if (memLabel.isNotEmpty()) {
+            subs.firstOrNull {
+                it.label.trim().equals(memLabel, ignoreCase = true) ||
+                    it.name.trim().equals(memLabel, ignoreCase = true)
+            }?.let { return it }
+        }
+    }
+    val memLang = normalizeTvTrackLang(dirMem?.subtitleLang.orEmpty())
+    if (memLang.isNotEmpty() && memLang != "auto" && memLang != "off") {
+        subs.firstOrNull {
+            normalizeTvTrackLang(it.lang, it.label.ifBlank { it.name }) == memLang
+        }?.let { return it }
+    }
+    val globalLang = normalizeTvTrackLang(globalSubLang)
+    if (globalLang.isNotEmpty() && globalLang != "auto" && globalLang != "off") {
+        subs.firstOrNull {
+            normalizeTvTrackLang(it.lang, it.label.ifBlank { it.name }) == globalLang
+        }?.let { return it }
+    }
+    return null
+}
+
+/**
+ * 匹配内封字幕索引：返回 >=0 为目标轨道索引，-2 表示显式关闭字幕，-1 表示保持播放器默认。
+ */
+fun matchTvEmbeddedSubtitleIndex(
+    tracks: List<TvTrackCandidate>,
+    dirMem: TvTrackMemoryEntry?,
+    globalSubLang: String
+): Int {
+    val memMode = dirMem?.subtitleMode?.trim()?.lowercase().orEmpty()
+    if (memMode == "off") return -2
+    if (dirMem == null && globalSubLang.trim().equals("off", ignoreCase = true)) return -2
+    if (tracks.isEmpty()) return -1
+
+    val memLabel = dirMem?.subtitleLabel?.trim().orEmpty()
+    if (memLabel.isNotEmpty()) {
+        tracks.firstOrNull { it.label.trim().equals(memLabel, ignoreCase = true) }?.let { return it.index }
+    }
+    val memLang = normalizeTvTrackLang(dirMem?.subtitleLang.orEmpty())
+    if (memLang.isNotEmpty() && memLang != "auto" && memLang != "off") {
+        tracks.firstOrNull { normalizeTvTrackLang(it.lang, it.label) == memLang }?.let { return it.index }
+    }
+    val globalLang = normalizeTvTrackLang(globalSubLang)
+    if (globalLang.isNotEmpty() && globalLang != "auto" && globalLang != "off") {
+        tracks.firstOrNull { normalizeTvTrackLang(it.lang, it.label) == globalLang }?.let { return it.index }
+    }
+    return -1
+}
+
+enum class TvPlaybackErrorKind {
+    NETWORK_OR_LINK,
+    DECODER,
+    AUTH_EXPIRED,
+    GENERIC
+}
+
+data class TvPlaybackErrorPlan(
+    val kind: TvPlaybackErrorKind,
+    val title: String,
+    val hint: String,
+    val autoReconnectMax: Int,
+    val preferExternalPlayer: Boolean
+)
+
+fun classifyTvPlaybackError(errorCode: Int, message: String?): TvPlaybackErrorPlan {
+    val low = message.orEmpty().trim().lowercase()
+    val isAuth = listOf("401", "need_relogin", "token_expired", "unauthorized", "授权已失效", "重新登录")
+        .any { low.contains(it) }
+    if (isAuth) {
+        return TvPlaybackErrorPlan(
+            kind = TvPlaybackErrorKind.AUTH_EXPIRED,
+            title = "网盘登录授权已失效",
+            hint = "请返回「网盘 / 添加网盘」重新扫码或手机一键同步以续期",
+            autoReconnectMax = 0,
+            preferExternalPlayer = false
+        )
+    }
+
+    val isDecoder = errorCode in 3000..5999 ||
+        listOf("decoder", "mediacodec", "unsupported", "format", "extractor", "unrecognizedinputformat")
+            .any { low.contains(it) }
+    if (isDecoder) {
+        return TvPlaybackErrorPlan(
+            kind = TvPlaybackErrorKind.DECODER,
+            title = "当前电视解码器不支持该视频编码",
+            hint = "建议尝试切换云端转码画质，或一键调用外部播放器（Kodi / Nova / VLC）",
+            autoReconnectMax = 0,
+            preferExternalPlayer = true
+        )
+    }
+
+    val isNetwork = errorCode in 2000..2999 ||
+        listOf("403", "404", "410", "502", "503", "timeout", "reset", "eof", "network", "connect", "socket", "http")
+            .any { low.contains(it) }
+    if (isNetwork) {
+        return TvPlaybackErrorPlan(
+            kind = TvPlaybackErrorKind.NETWORK_OR_LINK,
+            title = "网络连接波动或直链已过期",
+            hint = "可点击「自愈重连」重置网络通道并重新签发直链，或切换清晰度继续观看",
+            autoReconnectMax = 3,
+            preferExternalPlayer = false
+        )
+    }
+
+    return TvPlaybackErrorPlan(
+        kind = TvPlaybackErrorKind.GENERIC,
+        title = "视频播放意外中断",
+        hint = "可尝试「自愈重连」刷新流地址，或使用外部播放器打开",
+        autoReconnectMax = 2,
+        preferExternalPlayer = false
+    )
+}
+
+fun tvReconnectBackoffMs(attempt: Int): Long = when {
+    attempt <= 1 -> 1_500L
+    attempt == 2 -> 3_000L
+    else -> 5_000L
+}
+
+fun tvReconnectStageLabel(attempt: Int): String = when {
+    attempt <= 1 -> "恢复断点连接中…"
+    attempt == 2 -> "重新签发网盘直链中…"
+    else -> "重置网络通道并自愈中…"
 }

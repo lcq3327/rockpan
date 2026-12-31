@@ -81,7 +81,7 @@ fun TvSettingsScreen(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "2.23.0" }
+        }.getOrNull().orEmpty().ifBlank { "2.25.0" }
     }
     val supportedAbis = remember { Build.SUPPORTED_ABIS.toList() }
     val primaryAbi = supportedAbis.firstOrNull().orEmpty().ifBlank { "arm64-v8a" }
@@ -92,6 +92,10 @@ fun TvSettingsScreen(
     var autoOpenLastDir by remember { mutableStateOf(prefsStore.autoOpenLastDir) }
     var browserGridMode by remember { mutableStateOf(prefsStore.browserGridMode) }
     var subtitleStyle by remember(prefsStore) { mutableStateOf(prefsStore.getSubtitleStyle()) }
+    var rememberTrackPerSeries by remember(prefsStore) { mutableStateOf(prefsStore.rememberTrackPerSeries) }
+    var preferredAudioLang by remember(prefsStore) { mutableStateOf(prefsStore.preferredAudioLang) }
+    var preferredSubtitleLang by remember(prefsStore) { mutableStateOf(prefsStore.preferredSubtitleLang) }
+    var trackMemoryCount by remember(prefsStore) { mutableStateOf(prefsStore.countTrackMemories()) }
     var lastWatched by remember { mutableStateOf(prefsStore.getLastWatched()) }
 
     var pinEnabled by remember(prefsStore) { mutableStateOf(prefsStore.isPinEnabled()) }
@@ -116,6 +120,7 @@ fun TvSettingsScreen(
         }
         lastWatched = prefsStore.getLastWatched()
         pinEnabled = prefsStore.isPinEnabled()
+        trackMemoryCount = prefsStore.countTrackMemories()
     }
 
     fun runUpdateCheck() {
@@ -435,6 +440,81 @@ fun TvSettingsScreen(
             }
         }
 
+        // 音轨与字幕智能记忆
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(TvPalette.Surface, RoundedCornerShape(16.dp))
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("音轨与字幕智能记忆", color = TvPalette.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = "按剧集目录自动记住你上次选择的音轨、字幕与时间轴偏移（加密目录绝不记录）。",
+                    color = TvPalette.TextSecondary,
+                    fontSize = 12.sp
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvCardSurface(onClick = {
+                        val next = !rememberTrackPerSeries
+                        rememberTrackPerSeries = next
+                        prefsStore.rememberTrackPerSeries = next
+                        tip = if (next) "已开启按剧集自动记忆音轨与字幕" else "已关闭按剧集记忆（仅使用全局默认偏好）"
+                    }) {
+                        Text(
+                            text = "按目录记忆：${if (rememberTrackPerSeries) "开" else "关"}",
+                            color = if (rememberTrackPerSeries) TvPalette.FocusRing else TvPalette.TextSecondary,
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                        )
+                    }
+                    TvCardSurface(onClick = {
+                        val next = preferredAudioLang.next()
+                        preferredAudioLang = next
+                        prefsStore.preferredAudioLang = next
+                        tip = "默认优先音轨已设为：${next.label}"
+                    }) {
+                        Text(
+                            text = "优先音轨：${preferredAudioLang.label}",
+                            color = TvPalette.FocusRing,
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                        )
+                    }
+                    TvCardSurface(onClick = {
+                        val next = preferredSubtitleLang.next()
+                        preferredSubtitleLang = next
+                        prefsStore.preferredSubtitleLang = next
+                        scope.launch {
+                            runCatching { apiClient.saveMediaPrefs(prefs.copy(subtitleLang = next.key)) }
+                                .onSuccess { prefs = it }
+                        }
+                        tip = "默认优先字幕已设为：${next.label}"
+                    }) {
+                        Text(
+                            text = "优先字幕：${preferredSubtitleLang.label}",
+                            color = TvPalette.FocusRing,
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                        )
+                    }
+                    TvCardSurface(onClick = {
+                        prefsStore.clearTrackMemory()
+                        trackMemoryCount = 0
+                        tip = "已清除全部音轨与字幕目录记忆"
+                    }) {
+                        Text(
+                            text = "清除记忆 ($trackMemoryCount)",
+                            color = if (trackMemoryCount > 0) TvPalette.Danger else TvPalette.TextSecondary,
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                        )
+                    }
+                }
+            }
+        }
+
         // 客厅数字 PIN 锁
         item {
             Column(
@@ -685,6 +765,7 @@ fun TvSettingsScreen(
                 Text("播放遥控器快捷键", color = TvPalette.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                 Text("• 左 / 右方向键：短按快退 / 快进 15 秒，长按加速拖动", color = TvPalette.TextSecondary, fontSize = 14.sp)
                 Text("• 确定 / OK 键：暂停 / 恢复播放", color = TvPalette.TextSecondary, fontSize = 14.sp)
+                Text("• 上键：查看当前画质、音轨与字幕状态", color = TvPalette.TextSecondary, fontSize = 14.sp)
                 Text("• 下键 / 菜单键：呼出选集、清晰度、音轨、字幕样式与时间轴偏移面板", color = TvPalette.TextSecondary, fontSize = 14.sp)
                 Text("• 返回键：优先收起面板；播放态双击返回退出防误触", color = TvPalette.TextSecondary, fontSize = 14.sp)
             }

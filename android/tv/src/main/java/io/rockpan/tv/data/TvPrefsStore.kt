@@ -2,18 +2,24 @@ package io.rockpan.tv.data
 
 import android.content.Context
 import io.rockpan.tv.TvLastWatchedLocation
+import io.rockpan.tv.TvPreferredAudioLang
+import io.rockpan.tv.TvPreferredSubtitleLang
 import io.rockpan.tv.TvSubtitleBgPreset
 import io.rockpan.tv.TvSubtitleColorPreset
 import io.rockpan.tv.TvSubtitleEdgePreset
 import io.rockpan.tv.TvSubtitleSizePreset
 import io.rockpan.tv.TvSubtitleStyleConfig
+import io.rockpan.tv.TvTrackMemoryEntry
 import io.rockpan.tv.decodeTvSearchHistory
+import io.rockpan.tv.decodeTvTrackMemoryMap
 import io.rockpan.tv.encodeTvSearchHistory
+import io.rockpan.tv.encodeTvTrackMemoryMap
 import io.rockpan.tv.generateTvPinSaltHex
 import io.rockpan.tv.hashTvPin
 import io.rockpan.tv.isValidTvPinFormat
 import io.rockpan.tv.recordTvSearchHistory
 import io.rockpan.tv.removeTvSearchHistoryItem
+import io.rockpan.tv.upsertTvTrackMemory
 import io.rockpan.tv.verifyTvPin
 
 /**
@@ -187,6 +193,57 @@ class TvPrefsStore(context: Context) {
             .apply()
     }
 
+    // ---------- 音轨与字幕智能记忆 ----------
+
+    var rememberTrackPerSeries: Boolean
+        get() = prefs.getBoolean(KEY_REMEMBER_TRACK_PER_SERIES, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_REMEMBER_TRACK_PER_SERIES, value).apply()
+        }
+
+    var preferredAudioLang: TvPreferredAudioLang
+        get() = TvPreferredAudioLang.fromKey(prefs.getString(KEY_PREFERRED_AUDIO_LANG, null))
+        set(value) {
+            prefs.edit().putString(KEY_PREFERRED_AUDIO_LANG, value.key).apply()
+        }
+
+    var preferredSubtitleLang: TvPreferredSubtitleLang
+        get() = TvPreferredSubtitleLang.fromKey(prefs.getString(KEY_PREFERRED_SUBTITLE_LANG, null))
+        set(value) {
+            prefs.edit().putString(KEY_PREFERRED_SUBTITLE_LANG, value.key).apply()
+        }
+
+    fun getTrackMemory(driveId: String, dirPath: String): TvTrackMemoryEntry? {
+        val cleanDrive = driveId.trim()
+        val cleanDir = dirPath.trim().ifEmpty { "/" }
+        if (cleanDrive.isEmpty() || !isSafeRelPath(cleanDir)) return null
+        val map = decodeTvTrackMemoryMap(prefs.getString(KEY_TRACK_MEMORY_MAP, "").orEmpty())
+        return map["$cleanDrive:$cleanDir"]
+    }
+
+    fun saveTrackMemory(
+        driveId: String,
+        dirPath: String,
+        update: (TvTrackMemoryEntry) -> TvTrackMemoryEntry
+    ) {
+        val cleanDrive = driveId.trim()
+        val cleanDir = dirPath.trim().ifEmpty { "/" }
+        if (cleanDrive.isEmpty() || !isSafeRelPath(cleanDir)) return
+        val key = "$cleanDrive:$cleanDir"
+        val existing = decodeTvTrackMemoryMap(prefs.getString(KEY_TRACK_MEMORY_MAP, "").orEmpty())
+        val base = existing[key] ?: TvTrackMemoryEntry()
+        val updated = update(base).copy(updatedAt = System.currentTimeMillis() / 1000L)
+        val next = upsertTvTrackMemory(existing, key, updated, maxEntries = 64)
+        prefs.edit().putString(KEY_TRACK_MEMORY_MAP, encodeTvTrackMemoryMap(next)).apply()
+    }
+
+    fun countTrackMemories(): Int =
+        decodeTvTrackMemoryMap(prefs.getString(KEY_TRACK_MEMORY_MAP, "").orEmpty()).size
+
+    fun clearTrackMemory() {
+        prefs.edit().remove(KEY_TRACK_MEMORY_MAP).apply()
+    }
+
     private fun isSafeRelPath(path: String): Boolean {
         if (!path.startsWith("/")) return false
         return path.split('/').none { it == ".." }
@@ -212,5 +269,9 @@ class TvPrefsStore(context: Context) {
         private const val KEY_LAST_DIR_NAME = "last_dir_name"
         private const val KEY_LAST_VIDEO_PATH = "last_video_path"
         private const val KEY_LAST_UPDATED_AT = "last_updated_at"
+        private const val KEY_REMEMBER_TRACK_PER_SERIES = "remember_track_per_series"
+        private const val KEY_PREFERRED_AUDIO_LANG = "preferred_audio_lang"
+        private const val KEY_PREFERRED_SUBTITLE_LANG = "preferred_subtitle_lang"
+        private const val KEY_TRACK_MEMORY_MAP = "track_memory_map"
     }
 }
