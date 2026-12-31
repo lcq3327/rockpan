@@ -382,7 +382,7 @@ class TvLanImportServer(
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>RockPan TV 导入备份</title>
 <style>
-  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:#0a0d14; color:#f8fafc; padding:24px; }
+  body { margin:0; font-family:system-ui,sans-serif; background:#0a0d14; color:#f8fafc; padding:24px; }
   .card { max-width:440px; margin:24px auto; background:#141923; border:1px solid #263042; border-radius:16px; padding:24px; }
   h1 { font-size:20px; margin:0 0 8px; }
   p { color:#94a3b8; font-size:14px; margin:0 0 20px; line-height:1.5; }

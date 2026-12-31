@@ -14,6 +14,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -51,6 +52,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -120,6 +122,7 @@ import io.rockpan.tv.matchTvExternalSubtitle
 import io.rockpan.tv.normalizeTvTrackLang
 import io.rockpan.tv.parseTvVideoTitle
 import io.rockpan.tv.reduceTvPlayerOsdLayer
+import io.rockpan.tv.shouldPassThroughTvPlayerKeys
 import io.rockpan.tv.tvReconnectBackoffMs
 import io.rockpan.tv.tvReconnectStageLabel
 import io.rockpan.tv.tvSeekDeltaMs
@@ -196,12 +199,20 @@ fun TvVideoPlayerScreen(
     val playerFocusRequester = remember { FocusRequester() }
     val panelFocusRequester = remember { FocusRequester() }
     val errorPrimaryFocus = remember { FocusRequester() }
+    val reconnectPrimaryFocus = remember { FocusRequester() }
+    val countdownPrimaryFocus = remember { FocusRequester() }
 
     var currentIndex by remember { mutableIntStateOf(initialIndex.coerceIn(0, (videos.size - 1).coerceAtLeast(0))) }
     val currentEntry = videos.getOrNull(currentIndex) ?: return
     val parentDir = remember(currentEntry.path) { parentRelPath(currentEntry.path) }
     val parsedCurrent = remember(currentEntry.name) { parseTvVideoTitle(currentEntry.name) }
     val cleanDisplayTitle = remember(currentEntry.name) { formatTvPlayerOsdTitle(currentEntry.name) }
+
+    val latestCurrentIndex by rememberUpdatedState(currentIndex)
+    val latestCurrentEntry by rememberUpdatedState(currentEntry)
+    val latestParentDir by rememberUpdatedState(parentDir)
+    val latestVideos by rememberUpdatedState(videos)
+    val latestPosterByPath by rememberUpdatedState(posterByPath)
 
     var isLoading by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
@@ -235,6 +246,7 @@ fun TvVideoPlayerScreen(
     var subMemoryApplied by remember { mutableStateOf(false) }
 
     var mediaPrefs by remember { mutableStateOf(MediaPrefsDto()) }
+    val latestMediaPrefs by rememberUpdatedState(mediaPrefs)
     var episodeMetaMap by remember { mutableStateOf<Map<String, MediaMetaItemDto>>(emptyMap()) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var positionMs by remember { mutableLongStateOf(0L) }
@@ -281,7 +293,7 @@ fun TvVideoPlayerScreen(
         val posSec = posMs / 1000.0
         val durSec = durMs / 1000.0
         if (!shouldSaveResumeProgress(entry.inCryptScope, posSec, durSec)) return
-        val posterPath = posterByPath[entry.path].orEmpty()
+        val posterPath = latestPosterByPath[entry.path].orEmpty()
         val isCompleted = (durSec > 30.0 && posSec >= durSec - 5.0) || (durSec > 0.0 && posSec / durSec >= 0.97)
         episodeMetaMap = episodeMetaMap + (
             entry.path to MediaMetaItemDto(
@@ -336,9 +348,11 @@ fun TvVideoPlayerScreen(
     }
 
     fun saveDirTrackMemory(update: (TvTrackMemoryEntry) -> TvTrackMemoryEntry) {
-        if (currentEntry.inCryptScope || !prefsStore.rememberTrackPerSeries) return
-        prefsStore.saveTrackMemory(driveId, parentDir, update)
-        dirTrackMemory = prefsStore.getTrackMemory(driveId, parentDir)
+        val entry = latestCurrentEntry
+        val dir = latestParentDir
+        if (entry.inCryptScope || !prefsStore.rememberTrackPerSeries) return
+        prefsStore.saveTrackMemory(driveId, dir, update)
+        dirTrackMemory = prefsStore.getTrackMemory(driveId, dir)
     }
 
     fun shiftExternalSubtitle(nextOffsetRaw: Int) {
@@ -355,7 +369,7 @@ fun TvVideoPlayerScreen(
         }
         val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
         exoPlayer.setMediaItem(
-            buildMediaItem(streamUrl, currentEntry, subTrack, activeQuality?.type.orEmpty(), nextOffset),
+            buildMediaItem(streamUrl, latestCurrentEntry, subTrack, activeQuality?.type.orEmpty(), nextOffset),
             pos
         )
         exoPlayer.setPlaybackSpeed(playbackSpeed)
@@ -379,7 +393,7 @@ fun TvVideoPlayerScreen(
         isBuffering = true
         readyForAttempt = false
         attemptSeq += 1
-        exoPlayer.setMediaItem(buildMediaItem(next.url, currentEntry, selectedSub, next.type), resumeMs)
+        exoPlayer.setMediaItem(buildMediaItem(next.url, latestCurrentEntry, selectedSub, next.type), resumeMs)
         exoPlayer.setPlaybackSpeed(playbackSpeed)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
@@ -395,6 +409,7 @@ fun TvVideoPlayerScreen(
     ) {
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
+            val targetEntry = latestCurrentEntry
             reconnectAttempt = attempt
             reconnectMax = plan.autoReconnectMax.coerceAtLeast(attempt)
             reconnectStage = if (isManual) "重置网络通道并自愈中…" else tvReconnectStageLabel(attempt)
@@ -414,7 +429,7 @@ fun TvVideoPlayerScreen(
                 if (!isManual && attempt == 1 && streamUrl.isNotBlank() && AndroidFileBridge.isLoopbackHttpUrl(streamUrl)) {
                     attemptSeq += 1
                     exoPlayer.setMediaItem(
-                        buildMediaItem(streamUrl, currentEntry, selectedSub, activeQuality?.type.orEmpty(), subtitleOffsetMs),
+                        buildMediaItem(streamUrl, targetEntry, selectedSub, activeQuality?.type.orEmpty(), subtitleOffsetMs),
                         resumeMs
                     )
                     exoPlayer.setPlaybackSpeed(playbackSpeed)
@@ -437,7 +452,7 @@ fun TvVideoPlayerScreen(
                     }
                 }
 
-                val streamRes = apiClient.getDriveStreamUrl(driveId, currentEntry.path)
+                val streamRes = apiClient.getDriveStreamUrl(driveId, targetEntry.path)
                 val safeQualities = normalizedVideoQualities(streamRes).filter { AndroidFileBridge.isLoopbackHttpUrl(it.url) }
                 val targetOpt = activeQuality?.id?.let { prevId ->
                     safeQualities.firstOrNull { it.id == prevId }
@@ -450,7 +465,7 @@ fun TvVideoPlayerScreen(
                 streamUrl = targetOpt.url
                 attemptSeq += 1
                 exoPlayer.setMediaItem(
-                    buildMediaItem(targetOpt.url, currentEntry, selectedSub, targetOpt.type, subtitleOffsetMs),
+                    buildMediaItem(targetOpt.url, targetEntry, selectedSub, targetOpt.type, subtitleOffsetMs),
                     resumeMs
                 )
                 exoPlayer.setPlaybackSpeed(playbackSpeed)
@@ -479,6 +494,10 @@ fun TvVideoPlayerScreen(
         }
     }
 
+    val latestPersistProgress by rememberUpdatedState(::persistProgress)
+    val latestTryFallback by rememberUpdatedState(::tryFallback)
+    val latestStartReconnectAttempt by rememberUpdatedState(::startReconnectAttempt)
+
     fun manualHealAndRetry() {
         val basePlan = errorPlan ?: classifyTvPlaybackError(2001, "network")
         startReconnectAttempt(attempt = 3, plan = basePlan, rawDetail = errorDetailCode, isManual = true)
@@ -505,23 +524,18 @@ fun TvVideoPlayerScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        runCatching { playerFocusRequester.requestFocus() }
-    }
+    val hasErrorOverlay = errorMessage != null
+    val hasReconnectOverlay = reconnectStage != null && errorMessage == null
+    val hasCountdownOverlay = nextCountdownSec > 0 && currentIndex < videos.lastIndex && errorMessage == null && reconnectStage == null
 
-    LaunchedEffect(osdLayer) {
+    LaunchedEffect(osdLayer, hasErrorOverlay, hasReconnectOverlay, hasCountdownOverlay) {
         delay(60L)
-        if (osdLayer == TvPlayerOsdLayer.HEAVY) {
-            runCatching { panelFocusRequester.requestFocus() }
-        } else if (errorMessage == null) {
-            runCatching { playerFocusRequester.requestFocus() }
-        }
-    }
-
-    LaunchedEffect(errorMessage) {
-        if (errorMessage != null) {
-            delay(60L)
-            runCatching { errorPrimaryFocus.requestFocus() }
+        when {
+            hasErrorOverlay -> runCatching { errorPrimaryFocus.requestFocus() }
+            hasReconnectOverlay -> runCatching { reconnectPrimaryFocus.requestFocus() }
+            osdLayer == TvPlayerOsdLayer.HEAVY -> runCatching { panelFocusRequester.requestFocus() }
+            hasCountdownOverlay -> runCatching { countdownPrimaryFocus.requestFocus() }
+            else -> runCatching { playerFocusRequester.requestFocus() }
         }
     }
 
@@ -532,15 +546,21 @@ fun TvVideoPlayerScreen(
                 runCatching { playerFocusRequester.requestFocus() }
             }
 
-            errorMessage != null -> {
-                persistProgress(currentEntry, exoPlayer.currentPosition, exoPlayer.duration)
+            nextCountdownSec > 0 -> {
+                nextCountdownSec = 0
+                runCatching { playerFocusRequester.requestFocus() }
+            }
+
+            errorMessage != null || reconnectStage != null -> {
+                reconnectJob?.cancel()
+                persistProgress(latestCurrentEntry, exoPlayer.currentPosition, exoPlayer.duration)
                 onClose()
             }
 
             else -> {
                 val now = System.currentTimeMillis()
                 if (now - lastBackPressMs <= 2_000L) {
-                    persistProgress(currentEntry, exoPlayer.currentPosition, exoPlayer.duration)
+                    persistProgress(latestCurrentEntry, exoPlayer.currentPosition, exoPlayer.duration)
                     onClose()
                 } else {
                     lastBackPressMs = now
@@ -568,8 +588,11 @@ fun TvVideoPlayerScreen(
                 }
                 val dur = exoPlayer.duration
                 if (dur > 0L) durationMs = dur
-                if (playbackState == Player.STATE_ENDED && mediaPrefs.autoPlayNext && currentIndex < videos.lastIndex) {
-                    persistProgress(currentEntry, exoPlayer.duration, exoPlayer.duration)
+                if (playbackState == Player.STATE_ENDED &&
+                    latestMediaPrefs.autoPlayNext &&
+                    latestCurrentIndex < latestVideos.lastIndex
+                ) {
+                    latestPersistProgress(latestCurrentEntry, exoPlayer.duration, exoPlayer.duration)
                     nextCountdownSec = 5
                 }
             }
@@ -662,7 +685,7 @@ fun TvVideoPlayerScreen(
                 val plan = classifyTvPlaybackError(error.errorCode, error.localizedMessage ?: error.cause?.message)
                 when (plan.kind) {
                     TvPlaybackErrorKind.DECODER -> {
-                        if (!tryFallback()) {
+                        if (!latestTryFallback()) {
                             reconnectStage = null
                             isBuffering = false
                             errorPlan = plan
@@ -681,8 +704,8 @@ fun TvVideoPlayerScreen(
 
                     TvPlaybackErrorKind.NETWORK_OR_LINK, TvPlaybackErrorKind.GENERIC -> {
                         if (reconnectAttempt < plan.autoReconnectMax) {
-                            startReconnectAttempt(reconnectAttempt + 1, plan, rawDetail)
-                        } else if (!tryFallback()) {
+                            latestStartReconnectAttempt(reconnectAttempt + 1, plan, rawDetail, false)
+                        } else if (!latestTryFallback()) {
                             reconnectStage = null
                             isBuffering = false
                             errorPlan = plan
@@ -696,7 +719,7 @@ fun TvVideoPlayerScreen(
         exoPlayer.addListener(listener)
         onDispose {
             reconnectJob?.cancel()
-            persistProgress(currentEntry, exoPlayer.currentPosition, exoPlayer.duration)
+            latestPersistProgress(latestCurrentEntry, exoPlayer.currentPosition, exoPlayer.duration)
             exoPlayer.removeListener(listener)
             exoPlayer.release()
         }
@@ -707,8 +730,9 @@ fun TvVideoPlayerScreen(
         delay(1_000L)
         if (nextCountdownSec <= 1) {
             nextCountdownSec = 0
-            if (currentIndex < videos.lastIndex) {
-                currentIndex += 1
+            val idx = latestCurrentIndex
+            if (idx < latestVideos.lastIndex) {
+                currentIndex = idx + 1
             }
         } else {
             nextCountdownSec -= 1
@@ -869,7 +893,16 @@ fun TvVideoPlayerScreen(
             .focusRequester(playerFocusRequester)
             .focusable()
             .onPreviewKeyEvent { ev ->
-                if (osdLayer == TvPlayerOsdLayer.HEAVY) return@onPreviewKeyEvent false
+                if (
+                    shouldPassThroughTvPlayerKeys(
+                        osdLayer = osdLayer,
+                        hasErrorOverlay = errorMessage != null,
+                        hasReconnectOverlay = reconnectStage != null,
+                        nextCountdownSec = nextCountdownSec
+                    )
+                ) {
+                    return@onPreviewKeyEvent false
+                }
                 val native = ev.nativeKeyEvent
                 if (native.action != AndroidKeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
                 when (native.keyCode) {
@@ -954,11 +987,12 @@ fun TvVideoPlayerScreen(
             )
         }
 
-        // 断流自动重连提示框（统一半透明影院玻璃质感）
-        if (reconnectStage != null && errorMessage == null) {
+        // 断流自动重连提示框（统一半透明影院玻璃质感 + 独立焦点容器）
+        if (hasReconnectOverlay) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
+                    .focusGroup()
                     .background(TvPalette.SurfaceOverlay, RoundedCornerShape(20.dp))
                     .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(20.dp))
                     .padding(horizontal = 32.dp, vertical = 24.dp),
@@ -984,9 +1018,10 @@ fun TvVideoPlayerScreen(
                         if (url.isNotBlank()) {
                             reconnectJob?.cancel()
                             reconnectStage = null
-                            AndroidFileBridge.openLoopbackExternalPlayer(context, url, "video/*", currentEntry.name)
+                            AndroidFileBridge.openLoopbackExternalPlayer(context, url, "video/*", latestCurrentEntry.name)
                         }
-                    }
+                    },
+                    modifier = Modifier.focusRequester(reconnectPrimaryFocus)
                 )
             }
         }
@@ -1016,12 +1051,13 @@ fun TvVideoPlayerScreen(
             }
         }
 
-        // 片尾 5 秒连播倒计时（半透明影院玻璃质感）
-        if (nextCountdownSec > 0 && currentIndex < videos.lastIndex) {
+        // 片尾 5 秒连播倒计时（半透明影院玻璃质感 + 独立焦点容器）
+        if (hasCountdownOverlay) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(horizontal = 48.dp, vertical = 40.dp)
+                    .focusGroup()
                     .background(TvPalette.SurfaceOverlay, RoundedCornerShape(18.dp))
                     .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(18.dp))
                     .padding(horizontal = 22.dp, vertical = 18.dp)
@@ -1035,28 +1071,42 @@ fun TvVideoPlayerScreen(
                         color = TvPalette.TextPrimary,
                         style = TvTypography.Numeric
                     )
-                    TvPrimaryButton(label = "立即播放", onClick = {
-                        nextCountdownSec = 0
-                        currentIndex += 1
-                    })
-                    TvGlassButton(label = "取消", onClick = { nextCountdownSec = 0 })
+                    TvPrimaryButton(
+                        label = "立即播放",
+                        onClick = {
+                            nextCountdownSec = 0
+                            val idx = latestCurrentIndex
+                            if (idx < latestVideos.lastIndex) {
+                                currentIndex = idx + 1
+                            }
+                        },
+                        modifier = Modifier.focusRequester(countdownPrimaryFocus)
+                    )
+                    TvGlassButton(
+                        label = "取消",
+                        onClick = {
+                            nextCountdownSec = 0
+                            runCatching { playerFocusRequester.requestFocus() }
+                        }
+                    )
                 }
             }
         }
 
-        // 播放错误与自愈引导浮层（半透明影院玻璃质感）
-        if (errorMessage != null) {
+        // 播放错误与自愈引导浮层（半透明影院玻璃质感 + 独立焦点容器）
+        if (hasErrorOverlay) {
             val plan = errorPlan
             val preferExternal = plan?.preferExternalPlayer == true
             val openExternal: () -> Unit = {
                 val url = activeQuality?.url ?: streamUrl
                 if (url.isNotBlank()) {
-                    AndroidFileBridge.openLoopbackExternalPlayer(context, url, "video/*", currentEntry.name)
+                    AndroidFileBridge.openLoopbackExternalPlayer(context, url, "video/*", latestCurrentEntry.name)
                 }
             }
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
+                    .focusGroup()
                     .background(TvPalette.SurfaceOverlay, RoundedCornerShape(22.dp))
                     .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(22.dp))
                     .padding(horizontal = 36.dp, vertical = 28.dp),
@@ -1103,7 +1153,7 @@ fun TvVideoPlayerScreen(
                         label = "返回",
                         onClick = {
                             reconnectJob?.cancel()
-                            persistProgress(currentEntry, exoPlayer.currentPosition, exoPlayer.duration)
+                            persistProgress(latestCurrentEntry, exoPlayer.currentPosition, exoPlayer.duration)
                             onClose()
                         }
                     )

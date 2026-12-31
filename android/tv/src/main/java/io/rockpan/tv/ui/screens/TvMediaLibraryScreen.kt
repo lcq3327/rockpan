@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -45,17 +47,21 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import coil3.compose.AsyncImage
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.cache.ThumbnailCacheManager
@@ -65,11 +71,13 @@ import io.rockpan.app.data.model.MediaContinueWatchingDto
 import io.rockpan.app.data.model.MediaLibraryEpisodeDto
 import io.rockpan.app.data.model.MediaLibraryItemDto
 import io.rockpan.app.data.model.MediaLibraryResponseDto
+import io.rockpan.app.data.model.MediaLibrarySeasonDto
 import io.rockpan.app.data.model.MediaLibrarySourceCreateRequest
 import io.rockpan.app.data.model.QuickAccessItemDto
 import io.rockpan.app.data.model.RecentMediaProgressItemDto
 import io.rockpan.app.ui.screens.files.parentRelPath
 import io.rockpan.app.ui.screens.preview.formatMediaDuration
+import io.rockpan.tv.TV_HERO_FOCUS_DEBOUNCE_MS
 import io.rockpan.tv.TvHeroShowcase
 import io.rockpan.tv.TvLibraryEmptyState
 import io.rockpan.tv.buildTvHeroShowcaseFromContinueWatching
@@ -85,8 +93,11 @@ import io.rockpan.tv.formatTvRemainingText
 import io.rockpan.tv.isWholeDriveEncrypted
 import io.rockpan.tv.mergeTvContinueWatching
 import io.rockpan.tv.parseTvVideoTitle
+import io.rockpan.tv.resolveTvContinueWatchingArtworkSource
 import io.rockpan.tv.resolveTvEpisodeStillSource
+import io.rockpan.tv.resolveTvLibraryBackdropSource
 import io.rockpan.tv.resolveTvLibraryEmptyState
+import io.rockpan.tv.resolveTvLibraryPosterSource
 import io.rockpan.tv.resolveTvSeriesPrimaryAction
 import io.rockpan.tv.ui.TvFilterChip
 import io.rockpan.tv.ui.TvGlassButton
@@ -115,6 +126,7 @@ internal fun TvVerticalPosterCard(
     item: MediaLibraryItemDto,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    cardFocusRequester: FocusRequester? = null,
     onFocused: (() -> Unit)? = null
 ) {
     var cardFocused by remember { mutableStateOf(false) }
@@ -123,6 +135,9 @@ internal fun TvVerticalPosterCard(
         label = "posterTitleColor"
     )
     val gradIdx = remember(item.id) { abs(item.id.hashCode()) % TvPalette.ArtworkGradients.size }
+    val posterRef = remember(item.id, item.driveId, item.driveIds, item.posterPath, item.posterDriveId) {
+        resolveTvLibraryPosterSource(item)
+    }
     val primaryTechTag = remember(item.qualityTags) {
         item.qualityTags.firstOrNull { it.equals("4K", ignoreCase = true) || it.equals("DV", ignoreCase = true) || it.startsWith("HDR", ignoreCase = true) }
     }
@@ -154,7 +169,8 @@ internal fun TvVerticalPosterCard(
             onClick = onClick,
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(2f / 3f),
+                .aspectRatio(2f / 3f)
+                .then(if (cardFocusRequester != null) Modifier.focusRequester(cardFocusRequester) else Modifier),
             focusedScale = 1.06f,
             onFocusChanged = { focused ->
                 cardFocused = focused
@@ -166,9 +182,9 @@ internal fun TvVerticalPosterCard(
                     .fillMaxSize()
                     .background(Brush.verticalGradient(TvPalette.ArtworkGradients[gradIdx]))
             ) {
-                if (item.posterPath.isNotBlank()) {
-                    val thumbUrl = remember(item.driveId, item.posterPath) {
-                        apiClient.buildThumbnailUrl(item.driveId, item.posterPath, widthPx = 540)
+                if (posterRef != null) {
+                    val thumbUrl = remember(posterRef.driveId, posterRef.path) {
+                        apiClient.buildThumbnailUrl(posterRef.driveId, posterRef.path, widthPx = 540)
                     }
                     val loader = remember(thumbnailCacheManager) {
                         thumbnailCacheManager.imageLoaderFor(isCryptScope = false)
@@ -292,7 +308,8 @@ private fun TvContinueWatchingCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onFocused: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    cardFocusRequester: FocusRequester? = null
 ) {
     var focused by remember { mutableStateOf(false) }
     val titleColor by animateColorAsState(
@@ -302,6 +319,7 @@ private fun TvContinueWatchingCard(
     val parsed = remember(item.fileName, item.title) {
         parseTvVideoTitle(item.fileName.ifBlank { item.title })
     }
+    val artworkRef = remember(item) { resolveTvContinueWatchingArtworkSource(item) }
     val displayTitle = item.title.ifBlank { parsed.displayTitle }
     val ratio = if (!item.isUpNext && item.durationSec > 0) {
         (item.positionSec / item.durationSec).toFloat().coerceIn(0f, 1f)
@@ -338,7 +356,8 @@ private fun TvContinueWatchingCard(
             onLongClick = onLongClick,
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(16f / 9f),
+                .aspectRatio(16f / 9f)
+                .then(if (cardFocusRequester != null) Modifier.focusRequester(cardFocusRequester) else Modifier),
             focusedScale = 1.05f,
             onFocusChanged = { isFocused ->
                 focused = isFocused
@@ -348,8 +367,8 @@ private fun TvContinueWatchingCard(
             TvCinemaPosterArtwork(
                 apiClient = apiClient,
                 thumbnailCacheManager = thumbnailCacheManager,
-                driveId = item.driveId,
-                posterPath = item.backdropPath.ifBlank { item.posterPath },
+                driveId = artworkRef?.driveId.orEmpty(),
+                posterPath = artworkRef?.path.orEmpty(),
                 titleSeed = displayTitle,
                 episodeBadge = item.episodeBadge.ifBlank { parsed.episodeBadge },
                 qualityTags = item.qualityTags.ifEmpty { parsed.qualityTags },
@@ -386,11 +405,14 @@ private fun TvContinueWatchingCard(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun TvMediaLibraryScreen(
     apiClient: RockPanApiClient,
     thumbnailCacheManager: ThumbnailCacheManager,
     refreshTick: Int,
+    restoreFocusTick: Int = 0,
+    isCoveredByOverlay: Boolean = false,
     onOverlayModeChanged: (Boolean) -> Unit = {},
     onOpenDrivesTab: () -> Unit = {},
     onOpenDrive: (driveId: String, path: String) -> Unit,
@@ -398,6 +420,12 @@ fun TvMediaLibraryScreen(
     onPlayVideo: (driveId: String, videos: List<DriveFileEntryDto>, index: Int, posterByPath: Map<String, String>) -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val mainListState = rememberLazyListState()
+    val continueRowState = rememberLazyListState()
+    val cardFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    val sourceManagerBackFocus = remember { FocusRequester() }
+    fun requesterFor(key: String): FocusRequester = cardFocusRequesters.getOrPut(key) { FocusRequester() }
+
     var loading by remember { mutableStateOf(true) }
     var scanning by remember { mutableStateOf(false) }
     var statusTip by remember { mutableStateOf<String?>(null) }
@@ -407,8 +435,10 @@ fun TvMediaLibraryScreen(
     var recentItems by remember { mutableStateOf<List<RecentMediaProgressItemDto>>(emptyList()) }
     var favFolders by remember { mutableStateOf<List<QuickAccessItemDto>>(emptyList()) }
 
-    var kindFilter by remember { mutableStateOf("all") }
-    var driveFilter by remember { mutableStateOf("") }
+    var kindFilter by rememberSaveable { mutableStateOf("all") }
+    var driveFilter by rememberSaveable { mutableStateOf("") }
+    var lastFocusedKey by rememberSaveable { mutableStateOf("") }
+    var innerRestoreTick by remember { mutableIntStateOf(0) }
     var activeDetail by remember { mutableStateOf<MediaLibraryItemDto?>(null) }
     var focusedHero by remember { mutableStateOf<TvHeroShowcase?>(null) }
     var showSourceManager by remember { mutableStateOf(false) }
@@ -649,141 +679,6 @@ fun TvMediaLibraryScreen(
         )
     }
 
-    val curDetail = activeDetail
-    if (curDetail != null) {
-        BackHandler { activeDetail = null }
-        TvMediaDetailOverlay(
-            item = curDetail,
-            apiClient = apiClient,
-            thumbnailCacheManager = thumbnailCacheManager,
-            onBack = { activeDetail = null },
-            onOpenDir = { did, dir ->
-                activeDetail = null
-                onOpenDrive(did, dir)
-            },
-            onPlayMovie = { movie ->
-                val entry = DriveFileEntryDto(
-                    name = movie.fileName.ifBlank { movie.title },
-                    path = movie.videoPath,
-                    size = movie.size,
-                    category = "video"
-                )
-                val posters = if (movie.posterPath.isNotBlank()) mapOf(movie.videoPath to movie.posterPath) else emptyMap()
-                onPlayVideo(movie.driveId, listOf(entry), 0, posters)
-            },
-            onPlayEpisode = { show, si, ei ->
-                val bundle = collectTvSeasonPlaybackPayload(show, si, ei)
-                if (bundle != null) {
-                    onPlayVideo(bundle.driveId, bundle.videos, bundle.initialIndex, bundle.posterByPath)
-                }
-            }
-        )
-        return
-    }
-
-    if (showSourceManager) {
-        BackHandler { showSourceManager = false }
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(TvPalette.Background)
-                .padding(TvOverscanPadding),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("管理影视库目录", color = TvPalette.TextPrimary, style = TvTypography.ScreenTitle)
-                    Text(
-                        text = "仅支持非加密网盘目录；加入后会自动识别季集、本地 .nfo 与高清海报",
-                        color = TvPalette.TextSecondary,
-                        style = TvTypography.Label
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (favFolders.isNotEmpty()) {
-                        TvGlassButton(
-                            label = "导入常看目录",
-                            icon = Icons.Outlined.Folder,
-                            accentContent = true,
-                            onClick = { importFavoritesAndScan() }
-                        )
-                    }
-                    TvPrimaryButton(
-                        label = "返回影视库",
-                        icon = Icons.AutoMirrored.Outlined.ArrowBack,
-                        onClick = { showSourceManager = false }
-                    )
-                }
-            }
-            if (statusTip != null) Text(statusTip.orEmpty(), color = TvPalette.Success, style = TvTypography.LabelMedium)
-            if (errorMsg != null) Text(errorMsg.orEmpty(), color = TvPalette.Danger, style = TvTypography.LabelMedium)
-
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                if (library.sources.isEmpty()) {
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(TvPalette.Surface, RoundedCornerShape(16.dp))
-                                .padding(28.dp)
-                        ) {
-                            Text(
-                                text = "暂未添加影视库目录。可前往「网盘」浏览任意非加密文件夹后点击「加入影视库」。",
-                                color = TvPalette.TextSecondary,
-                                style = TvTypography.Body
-                            )
-                        }
-                    }
-                }
-                items(library.sources, key = { it.id }) { src ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(TvPalette.Surface, RoundedCornerShape(16.dp))
-                            .border(1.dp, TvPalette.Border.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        Icon(
-                            Icons.Outlined.Folder,
-                            contentDescription = null,
-                            tint = TvPalette.Warning,
-                            modifier = Modifier.size(26.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(src.name.ifBlank { src.path }, color = TvPalette.TextPrimary, style = TvTypography.CardTitle)
-                            Text("${src.driveLabel} · ${src.path}", color = TvPalette.TextSecondary, style = TvTypography.Label)
-                        }
-                        TvGlassButton(label = "扫描", icon = Icons.Outlined.Refresh, onClick = { triggerScan(src.id) })
-                        TvGlassButton(
-                            label = "移除",
-                            dangerContent = true,
-                            onClick = {
-                                scope.launch {
-                                    runCatching { apiClient.deleteMediaLibrarySource(src.id) }
-                                        .onSuccess {
-                                            statusTip = "已移除「${src.name}」"
-                                            reloadTick += 1
-                                        }
-                                        .onFailure { errorMsg = it.message ?: "移除失败" }
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-        }
-        return
-    }
-
     val continueItems = remember(library.continueWatching, recentItems) {
         mergeTvContinueWatching(library.continueWatching, recentItems, maxItems = 16)
     }
@@ -812,232 +707,500 @@ fun TvMediaLibraryScreen(
         )
     }
 
-    if (loading && visibleDrives.isEmpty() && allItems.isEmpty() && continueItems.isEmpty()) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(color = TvPalette.FocusRing)
-        }
-        return
-    }
-
-    // 空库 / 无网盘影院引导态
-    if (emptyState != TvLibraryEmptyState.READY) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = TvTopBarContentPadding,
-            verticalArrangement = Arrangement.spacedBy(24.dp)
-        ) {
-            if (statusTip != null) item { Text(statusTip.orEmpty(), color = TvPalette.Success, style = TvTypography.LabelMedium) }
-            if (errorMsg != null) item { Text(errorMsg.orEmpty(), color = TvPalette.Danger, style = TvTypography.LabelMedium) }
-
-            item {
-                TvCinemaEmptyGuide(
-                    emptyState = emptyState,
-                    favoriteFolderCount = favFolders.size,
-                    scanning = scanning,
-                    onImportFavorites = { importFavoritesAndScan() },
-                    onOpenDrivesTab = onOpenDrivesTab,
-                    onAddDrive = onAddDrive
-                )
-            }
-
-            if (continueItems.isNotEmpty()) {
-                item {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("继续观看", color = TvPalette.TextPrimary, style = TvTypography.SectionTitle)
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            contentPadding = PaddingValues(end = 16.dp)
-                        ) {
-                            items(continueItems, key = { it.key.ifBlank { "${it.driveId}:${it.path}" } }) { cw ->
-                                TvContinueWatchingCard(
-                                    apiClient = apiClient,
-                                    thumbnailCacheManager = thumbnailCacheManager,
-                                    item = cw,
-                                    isLaunching = launchingKey == "${cw.driveId}:${cw.path}",
-                                    onClick = { playContinueItem(cw) },
-                                    onLongClick = { pendingContinueAction = cw },
-                                    onFocused = { focusedHero = buildTvHeroShowcaseFromContinueWatching(cw) }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return
-    }
-
-    // 决定当前动态 Hero 展示内容：跟随遥控器焦点，否则回退首部影片或首条继续观看
+    // 决定当前动态 Hero 展示内容并施加 150ms 焦点停留防抖（快速连按方向键时不频繁请求 1280px 剧照）
     val defaultHero = remember(continueItems, allItems) {
         allItems.firstOrNull()?.let { buildTvHeroShowcaseFromLibraryItem(it) }
             ?: continueItems.firstOrNull()?.let { buildTvHeroShowcaseFromContinueWatching(it) }
     }
-    val activeHero = focusedHero ?: defaultHero
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        // 顶部紧凑动态剧照 Hero（约占屏高 42%，剧照延展至顶部悬浮胶囊导航后方）
-        if (activeHero != null) {
-            TvCinemaHeroBanner(
-                showcase = activeHero,
-                apiClient = apiClient,
-                thumbnailCacheManager = thumbnailCacheManager
-            )
-        } else {
-            Spacer(modifier = Modifier.height(84.dp))
+    val pendingHero = focusedHero ?: defaultHero
+    var activeHero by remember { mutableStateOf<TvHeroShowcase?>(null) }
+    LaunchedEffect(pendingHero) {
+        val target = pendingHero
+        if (target == null) {
+            activeHero = null
+        } else if (activeHero == null) {
+            activeHero = target
+        } else if (activeHero != target) {
+            delay(TV_HERO_FOCUS_DEBOUNCE_MS)
+            activeHero = target
         }
+    }
 
-        // 下方滚动区：继续观看横轨 + 筛选/扫描胶囊栏 + 5 列纯净 2:3 海报墙
-        LazyColumn(
+    val curDetail = activeDetail
+    val hasInnerOverlay = curDetail != null || showSourceManager
+    val isBaseCovered = hasInnerOverlay || isCoveredByOverlay
+
+    // 从详情页 / 目录管理 / 播放器 / 添加网盘返回后，滚动定位并恢复焦点到来源卡片
+    LaunchedEffect(restoreFocusTick, innerRestoreTick, isBaseCovered) {
+        if (isBaseCovered) return@LaunchedEffect
+        if (restoreFocusTick == 0 && innerRestoreTick == 0) return@LaunchedEffect
+        val targetKey = lastFocusedKey
+        if (targetKey.isBlank()) return@LaunchedEffect
+        if (targetKey.startsWith("cw:")) {
+            val cwIdx = continueItems.indexOfFirst { "cw:${it.driveId}:${it.path}" == targetKey }
+            if (cwIdx >= 0) {
+                val railIdx = (if (statusTip != null) 1 else 0) + (if (errorMsg != null) 1 else 0)
+                if (mainListState.layoutInfo.visibleItemsInfo.none { it.index == railIdx }) {
+                    runCatching { mainListState.scrollToItem(railIdx) }
+                }
+                if (continueRowState.layoutInfo.visibleItemsInfo.none { it.index == cwIdx }) {
+                    runCatching { continueRowState.scrollToItem(cwIdx) }
+                }
+            }
+        } else if (targetKey.startsWith("lib:")) {
+            val itemIdx = allItems.indexOfFirst { "lib:${it.id}" == targetKey }
+            if (itemIdx >= 0) {
+                val rowOffset = (if (statusTip != null) 1 else 0) +
+                    (if (errorMsg != null) 1 else 0) +
+                    (if (continueItems.isNotEmpty()) 1 else 0) +
+                    1
+                val targetRowItemIdx = rowOffset + (itemIdx / 5)
+                if (mainListState.layoutInfo.visibleItemsInfo.none { it.index == targetRowItemIdx }) {
+                    runCatching { mainListState.scrollToItem(targetRowItemIdx) }
+                }
+            }
+        }
+        delay(60L)
+        runCatching { cardFocusRequesters[targetKey]?.requestFocus() }
+    }
+
+    LaunchedEffect(showSourceManager) {
+        if (showSourceManager) {
+            delay(60L)
+            runCatching { sourceManagerBackFocus.requestFocus() }
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // 底层主界面常驻组合（不因打开详情/管理目录而销毁滚动位置）
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            contentPadding = PaddingValues(start = 48.dp, end = 48.dp, top = 8.dp, bottom = 36.dp),
-            verticalArrangement = Arrangement.spacedBy(22.dp)
+                .fillMaxSize()
+                .focusProperties {
+                    canFocus = !isBaseCovered
+                    if (isBaseCovered) {
+                        enter = { FocusRequester.Cancel }
+                    }
+                }
+                .focusGroup()
         ) {
-            if (statusTip != null) {
-                item { Text(statusTip.orEmpty(), color = TvPalette.Success, style = TvTypography.LabelMedium) }
-            }
-            if (errorMsg != null) {
-                item { Text(errorMsg.orEmpty(), color = TvPalette.Danger, style = TvTypography.LabelMedium) }
-            }
-
-            // 「继续观看」16:9 横轨（含跨盘下一集待看 + 长按菜单）
-            if (continueItems.isNotEmpty()) {
-                item(key = "continue_watching_rail") {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text(
-                            text = "继续观看",
-                            color = TvPalette.TextPrimary,
-                            style = TvTypography.SectionTitle
-                        )
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            contentPadding = PaddingValues(vertical = 4.dp, horizontal = 2.dp)
-                        ) {
-                            items(continueItems, key = { it.key.ifBlank { "${it.driveId}:${it.path}" } }) { cw ->
-                                TvContinueWatchingCard(
-                                    apiClient = apiClient,
-                                    thumbnailCacheManager = thumbnailCacheManager,
-                                    item = cw,
-                                    isLaunching = launchingKey == "${cw.driveId}:${cw.path}",
-                                    onClick = { playContinueItem(cw) },
-                                    onLongClick = { pendingContinueAction = cw },
-                                    onFocused = { focusedHero = buildTvHeroShowcaseFromContinueWatching(cw) }
-                                )
-                            }
-                        }
-                    }
+            if (loading && visibleDrives.isEmpty() && allItems.isEmpty() && continueItems.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = TvPalette.FocusRing)
                 }
-            }
+            } else if (emptyState != TvLibraryEmptyState.READY) {
+                // 空库 / 无网盘影院引导态
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = TvTopBarContentPadding,
+                    verticalArrangement = Arrangement.spacedBy(24.dp)
+                ) {
+                    if (statusTip != null) item { Text(statusTip.orEmpty(), color = TvPalette.Success, style = TvTypography.LabelMedium) }
+                    if (errorMsg != null) item { Text(errorMsg.orEmpty(), color = TvPalette.Danger, style = TvTypography.LabelMedium) }
 
-            // 分类 / 网盘筛选胶囊 + 扫描与目录管理
-            item(key = "library_filter_row") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "全部影视",
-                            color = TvPalette.TextPrimary,
-                            style = TvTypography.SectionTitle
-                        )
-                        Text(
-                            text = "${library.totalSeries} 部剧集 · ${library.totalMovies} 部电影 · ${formatTvLibraryScanTime(library.scannedAt, nowUnix)}",
-                            color = TvPalette.TextMuted,
-                            style = TvTypography.NumericSmall
+                    item {
+                        TvCinemaEmptyGuide(
+                            emptyState = emptyState,
+                            favoriteFolderCount = favFolders.size,
+                            scanning = scanning,
+                            onImportFavorites = { importFavoritesAndScan() },
+                            onOpenDrivesTab = onOpenDrivesTab,
+                            onAddDrive = onAddDrive
                         )
                     }
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(vertical = 4.dp)
-                    ) {
-                        val tabs = listOf(
-                            "all" to "全部 (${library.totalSeries + library.totalMovies})",
-                            "series" to "剧集 (${library.totalSeries})",
-                            "movie" to "电影 (${library.totalMovies})"
-                        )
-                        items(tabs, key = { it.first }) { (key, label) ->
-                            TvFilterChip(
-                                label = label,
-                                selected = kindFilter == key,
-                                onClick = { kindFilter = key }
-                            )
-                        }
-                        if (driveFilters.size >= 2) {
-                            item(key = "drv_all") {
-                                TvFilterChip(
-                                    label = "全部网盘",
-                                    selected = driveFilter.isBlank(),
-                                    onClick = { driveFilter = "" }
-                                )
-                            }
-                            items(driveFilters, key = { "drv:${it.key}" }) { (id, lbl) ->
-                                TvFilterChip(
-                                    label = lbl,
-                                    selected = driveFilter == id,
-                                    onClick = { driveFilter = id }
-                                )
-                            }
-                        }
-                        item(key = "manage_sources") {
-                            TvFilterChip(
-                                label = "管理目录 (${library.sources.size})",
-                                selected = false,
-                                leadingIcon = Icons.Outlined.Folder,
-                                onClick = { showSourceManager = true }
-                            )
-                        }
-                        item(key = "scan_refresh") {
-                            TvFilterChip(
-                                label = if (scanning) "正在扫描…" else "扫描刷新",
-                                selected = scanning,
-                                leadingIcon = Icons.Outlined.Refresh,
-                                onClick = { triggerScan() }
-                            )
-                        }
-                    }
-                }
-            }
 
-            // 5 列纯净 2:3 海报墙（widthPx = 540，标题外置下方）
-            if (allItems.isEmpty()) {
-                item {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(TvPalette.Surface, RoundedCornerShape(16.dp))
-                            .padding(28.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "当前筛选条件下暂无影片，可切换上方分类或点击「扫描刷新」",
-                            color = TvPalette.TextSecondary,
-                            style = TvTypography.Body
-                        )
+                    if (continueItems.isNotEmpty()) {
+                        item {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text("继续观看", color = TvPalette.TextPrimary, style = TvTypography.SectionTitle)
+                                LazyRow(
+                                    state = continueRowState,
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    contentPadding = PaddingValues(end = 16.dp)
+                                ) {
+                                    items(continueItems, key = { it.key.ifBlank { "${it.driveId}:${it.path}" } }) { cw ->
+                                        val cwKey = "cw:${cw.driveId}:${cw.path}"
+                                        TvContinueWatchingCard(
+                                            apiClient = apiClient,
+                                            thumbnailCacheManager = thumbnailCacheManager,
+                                            item = cw,
+                                            isLaunching = launchingKey == "${cw.driveId}:${cw.path}",
+                                            cardFocusRequester = requesterFor(cwKey),
+                                            onClick = {
+                                                lastFocusedKey = cwKey
+                                                playContinueItem(cw)
+                                            },
+                                            onLongClick = {
+                                                lastFocusedKey = cwKey
+                                                pendingContinueAction = cw
+                                            },
+                                            onFocused = {
+                                                lastFocusedKey = cwKey
+                                                focusedHero = buildTvHeroShowcaseFromContinueWatching(cw)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             } else {
-                val rows = allItems.chunked(5)
-                items(rows.size, key = { "row-$it-$kindFilter-$driveFilter" }) { rowIdx ->
-                    val rowItems = rows[rowIdx]
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(18.dp)
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // 顶部紧凑动态剧照 Hero（约占屏高 42%，剧照延展至顶部悬浮胶囊导航后方）
+                    val shownHero = activeHero
+                    if (shownHero != null) {
+                        TvCinemaHeroBanner(
+                            showcase = shownHero,
+                            apiClient = apiClient,
+                            thumbnailCacheManager = thumbnailCacheManager,
+                            backdropDebounceMs = 0L
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.height(84.dp))
+                    }
+
+                    // 下方滚动区：继续观看横轨 + 筛选/扫描胶囊栏 + 5 列纯净 2:3 海报墙
+                    LazyColumn(
+                        state = mainListState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentPadding = PaddingValues(start = 48.dp, end = 48.dp, top = 8.dp, bottom = 36.dp),
+                        verticalArrangement = Arrangement.spacedBy(22.dp)
                     ) {
-                        rowItems.forEach { libItem ->
-                            TvVerticalPosterCard(
-                                apiClient = apiClient,
-                                thumbnailCacheManager = thumbnailCacheManager,
-                                item = libItem,
-                                onClick = { activeDetail = libItem },
-                                onFocused = { focusedHero = buildTvHeroShowcaseFromLibraryItem(libItem) },
-                                modifier = Modifier.weight(1f)
+                        if (statusTip != null) {
+                            item { Text(statusTip.orEmpty(), color = TvPalette.Success, style = TvTypography.LabelMedium) }
+                        }
+                        if (errorMsg != null) {
+                            item { Text(errorMsg.orEmpty(), color = TvPalette.Danger, style = TvTypography.LabelMedium) }
+                        }
+
+                        // 「继续观看」16:9 横轨（含跨盘下一集待看 + 长按菜单）
+                        if (continueItems.isNotEmpty()) {
+                            item(key = "continue_watching_rail") {
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Text(
+                                        text = "继续观看",
+                                        color = TvPalette.TextPrimary,
+                                        style = TvTypography.SectionTitle
+                                    )
+                                    LazyRow(
+                                        state = continueRowState,
+                                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                        contentPadding = PaddingValues(vertical = 4.dp, horizontal = 2.dp)
+                                    ) {
+                                        items(continueItems, key = { it.key.ifBlank { "${it.driveId}:${it.path}" } }) { cw ->
+                                            val cwKey = "cw:${cw.driveId}:${cw.path}"
+                                            TvContinueWatchingCard(
+                                                apiClient = apiClient,
+                                                thumbnailCacheManager = thumbnailCacheManager,
+                                                item = cw,
+                                                isLaunching = launchingKey == "${cw.driveId}:${cw.path}",
+                                                cardFocusRequester = requesterFor(cwKey),
+                                                onClick = {
+                                                    lastFocusedKey = cwKey
+                                                    playContinueItem(cw)
+                                                },
+                                                onLongClick = {
+                                                    lastFocusedKey = cwKey
+                                                    pendingContinueAction = cw
+                                                },
+                                                onFocused = {
+                                                    lastFocusedKey = cwKey
+                                                    focusedHero = buildTvHeroShowcaseFromContinueWatching(cw)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 分类 / 网盘筛选胶囊 + 扫描与目录管理
+                        item(key = "library_filter_row") {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "全部影视",
+                                        color = TvPalette.TextPrimary,
+                                        style = TvTypography.SectionTitle
+                                    )
+                                    Text(
+                                        text = "${library.totalSeries} 部剧集 · ${library.totalMovies} 部电影 · ${formatTvLibraryScanTime(library.scannedAt, nowUnix)}",
+                                        color = TvPalette.TextMuted,
+                                        style = TvTypography.NumericSmall
+                                    )
+                                }
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    contentPadding = PaddingValues(vertical = 4.dp)
+                                ) {
+                                    val tabs = listOf(
+                                        "all" to "全部 (${library.totalSeries + library.totalMovies})",
+                                        "series" to "剧集 (${library.totalSeries})",
+                                        "movie" to "电影 (${library.totalMovies})"
+                                    )
+                                    items(tabs, key = { it.first }) { (key, label) ->
+                                        TvFilterChip(
+                                            label = label,
+                                            selected = kindFilter == key,
+                                            onClick = { kindFilter = key }
+                                        )
+                                    }
+                                    if (driveFilters.size >= 2) {
+                                        item(key = "drv_all") {
+                                            TvFilterChip(
+                                                label = "全部网盘",
+                                                selected = driveFilter.isBlank(),
+                                                onClick = { driveFilter = "" }
+                                            )
+                                        }
+                                        items(driveFilters, key = { "drv:${it.key}" }) { (id, lbl) ->
+                                            TvFilterChip(
+                                                label = lbl,
+                                                selected = driveFilter == id,
+                                                onClick = { driveFilter = id }
+                                            )
+                                        }
+                                    }
+                                    item(key = "manage_sources") {
+                                        TvFilterChip(
+                                            label = "管理目录 (${library.sources.size})",
+                                            selected = false,
+                                            leadingIcon = Icons.Outlined.Folder,
+                                            onClick = {
+                                                lastFocusedKey = "action:manage_sources"
+                                                showSourceManager = true
+                                            },
+                                            modifier = Modifier.focusRequester(requesterFor("action:manage_sources"))
+                                        )
+                                    }
+                                    item(key = "scan_refresh") {
+                                        TvFilterChip(
+                                            label = if (scanning) "正在扫描…" else "扫描刷新",
+                                            selected = scanning,
+                                            leadingIcon = Icons.Outlined.Refresh,
+                                            onClick = { triggerScan() }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // 5 列纯净 2:3 海报墙（widthPx = 540，标题外置下方）
+                        if (allItems.isEmpty()) {
+                            item {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(TvPalette.Surface, RoundedCornerShape(16.dp))
+                                        .padding(28.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "当前筛选条件下暂无影片，可切换上方分类或点击「扫描刷新」",
+                                        color = TvPalette.TextSecondary,
+                                        style = TvTypography.Body
+                                    )
+                                }
+                            }
+                        } else {
+                            val rows = allItems.chunked(5)
+                            items(rows.size, key = { "row-$it-$kindFilter-$driveFilter" }) { rowIdx ->
+                                val rowItems = rows[rowIdx]
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(18.dp)
+                                ) {
+                                    rowItems.forEach { libItem ->
+                                        val cardKey = "lib:${libItem.id}"
+                                        TvVerticalPosterCard(
+                                            apiClient = apiClient,
+                                            thumbnailCacheManager = thumbnailCacheManager,
+                                            item = libItem,
+                                            cardFocusRequester = requesterFor(cardKey),
+                                            onClick = {
+                                                lastFocusedKey = cardKey
+                                                activeDetail = libItem
+                                            },
+                                            onFocused = {
+                                                lastFocusedKey = cardKey
+                                                focusedHero = buildTvHeroShowcaseFromLibraryItem(libItem)
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    repeat(5 - rowItems.size) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 沉浸详情覆盖层（关闭后无损恢复主海报墙滚动位置与焦点）
+        if (curDetail != null) {
+            BackHandler(enabled = !isCoveredByOverlay) {
+                activeDetail = null
+                innerRestoreTick += 1
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(10f)
+            ) {
+                TvMediaDetailOverlay(
+                    item = curDetail,
+                    apiClient = apiClient,
+                    thumbnailCacheManager = thumbnailCacheManager,
+                    restoreFocusTick = restoreFocusTick,
+                    isCoveredByOverlay = isCoveredByOverlay,
+                    onBack = {
+                        activeDetail = null
+                        innerRestoreTick += 1
+                    },
+                    onOpenDir = { did, dir ->
+                        activeDetail = null
+                        onOpenDrive(did, dir)
+                    },
+                    onPlayMovie = { movie ->
+                        val entry = DriveFileEntryDto(
+                            name = movie.fileName.ifBlank { movie.title },
+                            path = movie.videoPath,
+                            size = movie.size,
+                            category = "video"
+                        )
+                        val posterRef = resolveTvLibraryPosterSource(movie)
+                        val posters = if (posterRef != null && posterRef.driveId == movie.driveId) {
+                            mapOf(movie.videoPath to posterRef.path)
+                        } else {
+                            emptyMap()
+                        }
+                        onPlayVideo(movie.driveId, listOf(entry), 0, posters)
+                    },
+                    onPlayEpisode = { show, si, ei ->
+                        val bundle = collectTvSeasonPlaybackPayload(show, si, ei)
+                        if (bundle != null) {
+                            onPlayVideo(bundle.driveId, bundle.videos, bundle.initialIndex, bundle.posterByPath)
+                        }
+                    }
+                )
+            }
+        }
+
+        // 影视库目录管理覆盖层（关闭后无损恢复主海报墙滚动位置与焦点）
+        if (showSourceManager) {
+            BackHandler(enabled = !isCoveredByOverlay) {
+                showSourceManager = false
+                innerRestoreTick += 1
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(12f)
+                    .background(TvPalette.Background)
+                    .padding(TvOverscanPadding),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("管理影视库目录", color = TvPalette.TextPrimary, style = TvTypography.ScreenTitle)
+                        Text(
+                            text = "仅支持非加密网盘目录；加入后会自动识别季集、本地 .nfo 与高清海报",
+                            color = TvPalette.TextSecondary,
+                            style = TvTypography.Label
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (favFolders.isNotEmpty()) {
+                            TvGlassButton(
+                                label = "导入常看目录",
+                                icon = Icons.Outlined.Folder,
+                                accentContent = true,
+                                onClick = { importFavoritesAndScan() }
                             )
                         }
-                        repeat(5 - rowItems.size) {
-                            Spacer(modifier = Modifier.weight(1f))
+                        TvPrimaryButton(
+                            label = "返回影视库",
+                            icon = Icons.AutoMirrored.Outlined.ArrowBack,
+                            onClick = {
+                                showSourceManager = false
+                                innerRestoreTick += 1
+                            },
+                            modifier = Modifier.focusRequester(sourceManagerBackFocus)
+                        )
+                    }
+                }
+                if (statusTip != null) Text(statusTip.orEmpty(), color = TvPalette.Success, style = TvTypography.LabelMedium)
+                if (errorMsg != null) Text(errorMsg.orEmpty(), color = TvPalette.Danger, style = TvTypography.LabelMedium)
+
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (library.sources.isEmpty()) {
+                        item {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(TvPalette.Surface, RoundedCornerShape(16.dp))
+                                    .padding(28.dp)
+                            ) {
+                                Text(
+                                    text = "暂未添加影视库目录。可前往「网盘」浏览任意非加密文件夹后点击「加入影视库」。",
+                                    color = TvPalette.TextSecondary,
+                                    style = TvTypography.Body
+                                )
+                            }
+                        }
+                    }
+                    items(library.sources, key = { it.id }) { src ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(TvPalette.Surface, RoundedCornerShape(16.dp))
+                                .border(1.dp, TvPalette.Border.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                                .padding(horizontal = 20.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Icon(
+                                Icons.Outlined.Folder,
+                                contentDescription = null,
+                                tint = TvPalette.Warning,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(src.name.ifBlank { src.path }, color = TvPalette.TextPrimary, style = TvTypography.CardTitle)
+                                Text("${src.driveLabel} · ${src.path}", color = TvPalette.TextSecondary, style = TvTypography.Label)
+                            }
+                            TvGlassButton(label = "扫描", icon = Icons.Outlined.Refresh, onClick = { triggerScan(src.id) })
+                            TvGlassButton(
+                                label = "移除",
+                                dangerContent = true,
+                                onClick = {
+                                    scope.launch {
+                                        runCatching { apiClient.deleteMediaLibrarySource(src.id) }
+                                            .onSuccess {
+                                                statusTip = "已移除「${src.name}」"
+                                                reloadTick += 1
+                                            }
+                                            .onFailure { errorMsg = it.message ?: "移除失败" }
+                                    }
+                                }
+                            )
                         }
                     }
                 }
@@ -1057,6 +1220,8 @@ private fun TvMediaDetailOverlay(
     item: MediaLibraryItemDto,
     apiClient: RockPanApiClient,
     thumbnailCacheManager: ThumbnailCacheManager,
+    restoreFocusTick: Int = 0,
+    isCoveredByOverlay: Boolean = false,
     onBack: () -> Unit,
     onOpenDir: (driveId: String, dirPath: String) -> Unit,
     onPlayMovie: (MediaLibraryItemDto) -> Unit,
@@ -1067,12 +1232,32 @@ private fun TvMediaDetailOverlay(
         mutableIntStateOf(primary?.seasonIndex ?: 0)
     }
     val playFocusRequester = remember { FocusRequester() }
+    val episodeRowState = rememberLazyListState()
+    val episodeFocusRequesters = remember(item.id) { mutableMapOf<String, FocusRequester>() }
+    var lastFocusedDetailKey by remember(item.id) { mutableStateOf("primary_play") }
+
     LaunchedEffect(item.id) {
         delay(60L)
         runCatching { playFocusRequester.requestFocus() }
     }
+    LaunchedEffect(restoreFocusTick, isCoveredByOverlay) {
+        if (restoreFocusTick == 0 || isCoveredByOverlay) return@LaunchedEffect
+        delay(60L)
+        if (lastFocusedDetailKey == "primary_play") {
+            runCatching { playFocusRequester.requestFocus() }
+        } else {
+            val activeSeason = item.seasons.getOrNull(selectedSeasonIdx)
+            val epIdx = activeSeason?.episodes?.indexOfFirst { "ep:$selectedSeasonIdx:${it.driveId}:${it.path}" == lastFocusedDetailKey } ?: -1
+            if (epIdx >= 0 && episodeRowState.layoutInfo.visibleItemsInfo.none { it.index == epIdx }) {
+                runCatching { episodeRowState.scrollToItem(epIdx) }
+                delay(40L)
+            }
+            runCatching { episodeFocusRequesters[lastFocusedDetailKey]?.requestFocus() ?: playFocusRequester.requestFocus() }
+        }
+    }
     val ratingText = formatTvRatingBadge(item.rating)
-    val backdropSrc = item.backdropPath.ifBlank { item.posterPath }
+    val backdropRef = remember(item) { resolveTvLibraryBackdropSource(item, fallbackToPoster = true) }
+    val posterRef = remember(item) { resolveTvLibraryPosterSource(item) }
     val primaryAction = remember(item) { resolveTvSeriesPrimaryAction(item) }
 
     Box(
@@ -1080,9 +1265,9 @@ private fun TvMediaDetailOverlay(
             .fillMaxSize()
             .background(TvPalette.Background)
     ) {
-        if (backdropSrc.isNotBlank()) {
-            val bgUrl = remember(item.driveId, backdropSrc) {
-                apiClient.buildThumbnailUrl(item.driveId, backdropSrc, widthPx = 1280)
+        if (backdropRef != null) {
+            val bgUrl = remember(backdropRef.driveId, backdropRef.path) {
+                apiClient.buildThumbnailUrl(backdropRef.driveId, backdropRef.path, widthPx = 1280)
             }
             val loader = remember(thumbnailCacheManager) {
                 thumbnailCacheManager.imageLoaderFor(isCryptScope = false)
@@ -1127,9 +1312,9 @@ private fun TvMediaDetailOverlay(
                             .background(TvPalette.Surface)
                             .border(1.dp, TvPalette.BorderSubtle, RoundedCornerShape(14.dp))
                     ) {
-                        if (item.posterPath.isNotBlank()) {
-                            val pUrl = remember(item.driveId, item.posterPath) {
-                                apiClient.buildThumbnailUrl(item.driveId, item.posterPath, widthPx = 540)
+                        if (posterRef != null) {
+                            val pUrl = remember(posterRef.driveId, posterRef.path) {
+                                apiClient.buildThumbnailUrl(posterRef.driveId, posterRef.path, widthPx = 540)
                             }
                             val loader = remember(thumbnailCacheManager) {
                                 thumbnailCacheManager.imageLoaderFor(isCryptScope = false)
@@ -1222,14 +1407,20 @@ private fun TvMediaDetailOverlay(
                                 TvPrimaryButton(
                                     label = label,
                                     icon = Icons.Outlined.PlayArrow,
-                                    onClick = { onPlayMovie(item) },
+                                    onClick = {
+                                        lastFocusedDetailKey = "primary_play"
+                                        onPlayMovie(item)
+                                    },
                                     modifier = Modifier.focusRequester(playFocusRequester)
                                 )
                             } else if (primaryAction != null) {
                                 TvPrimaryButton(
                                     label = primaryAction.label,
                                     icon = Icons.Outlined.PlayArrow,
-                                    onClick = { onPlayEpisode(item, primaryAction.seasonIndex, primaryAction.episodeIndex) },
+                                    onClick = {
+                                        lastFocusedDetailKey = "primary_play"
+                                        onPlayEpisode(item, primaryAction.seasonIndex, primaryAction.episodeIndex)
+                                    },
                                     modifier = Modifier.focusRequester(playFocusRequester)
                                 )
                             }
@@ -1268,18 +1459,26 @@ private fun TvMediaDetailOverlay(
 
                         val activeSeason = item.seasons.getOrNull(selectedSeasonIdx) ?: item.seasons.first()
                         LazyRow(
+                            state = episodeRowState,
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                             contentPadding = PaddingValues(top = 4.dp, bottom = 12.dp, end = 16.dp)
                         ) {
                             items(activeSeason.episodes.size, key = { "ep-$selectedSeasonIdx-$it" }) { ei ->
                                 val ep = activeSeason.episodes[ei]
+                                val epKey = "ep:$selectedSeasonIdx:${ep.driveId}:${ep.path}"
+                                val epRequester = episodeFocusRequesters.getOrPut(epKey) { FocusRequester() }
                                 TvEpisodeStillCard(
                                     item = item,
-                                    seasonPosterPath = activeSeason.posterPath,
+                                    season = activeSeason,
                                     episode = ep,
                                     apiClient = apiClient,
                                     thumbnailCacheManager = thumbnailCacheManager,
-                                    onClick = { onPlayEpisode(item, selectedSeasonIdx, ei) }
+                                    cardFocusRequester = epRequester,
+                                    onFocused = { lastFocusedDetailKey = epKey },
+                                    onClick = {
+                                        lastFocusedDetailKey = epKey
+                                        onPlayEpisode(item, selectedSeasonIdx, ei)
+                                    }
                                 )
                             }
                         }
@@ -1296,19 +1495,21 @@ private fun TvMediaDetailOverlay(
 @Composable
 private fun TvEpisodeStillCard(
     item: MediaLibraryItemDto,
-    seasonPosterPath: String,
+    season: MediaLibrarySeasonDto,
     episode: MediaLibraryEpisodeDto,
     apiClient: RockPanApiClient,
     thumbnailCacheManager: ThumbnailCacheManager,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    cardFocusRequester: FocusRequester? = null,
+    onFocused: (() -> Unit)? = null
 ) {
     var focused by remember { mutableStateOf(false) }
     val titleColor by animateColorAsState(
         targetValue = if (focused) TvPalette.FocusRing else TvPalette.TextPrimary,
         label = "epStillTitleColor"
     )
-    val stillRef = remember(item.id, item.backdropPath, seasonPosterPath, episode.driveId, episode.backdropPath, episode.posterPath) {
-        resolveTvEpisodeStillSource(item, seasonPosterPath, episode)
+    val stillRef = remember(item, season, episode) {
+        resolveTvEpisodeStillSource(item, season, episode)
     }
     val epCode = if (episode.episode > 0) "E${episode.episode.toString().padStart(2, '0')}" else "剧集"
     val cleanEpTitle = remember(episode.title, episode.fileName) {
@@ -1342,9 +1543,13 @@ private fun TvEpisodeStillCard(
             onClick = onClick,
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(16f / 9f),
+                .aspectRatio(16f / 9f)
+                .then(if (cardFocusRequester != null) Modifier.focusRequester(cardFocusRequester) else Modifier),
             focusedScale = 1.05f,
-            onFocusChanged = { focused = it }
+            onFocusChanged = { isFocused ->
+                focused = isFocused
+                if (isFocused) onFocused?.invoke()
+            }
         ) {
             TvCinemaPosterArtwork(
                 apiClient = apiClient,

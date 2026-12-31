@@ -103,4 +103,68 @@ func TestBuildLibraryCrossDriveMergeAndUpNext(t *testing.T) {
 	if len(cw) != 1 || !cw[0].IsUpNext || cw[0].DriveID != "d2" || cw[0].EpisodeBadge != "S02E01" {
 		t.Fatalf("expected cross-drive Up Next card pointing to d2 S02E01, got %+v", cw)
 	}
+	if cw[0].PosterPath != "/庆余年/poster.jpg" || cw[0].PosterDriveID != "d1" {
+		t.Fatalf("expected Up Next poster bound to source drive d1, got path=%q drive=%q", cw[0].PosterPath, cw[0].PosterDriveID)
+	}
+	if cw[0].BackdropPath != "/庆余年/fanart.jpg" || cw[0].BackdropDriveID != "d1" {
+		t.Fatalf("expected Up Next backdrop bound to source drive d1, got path=%q drive=%q", cw[0].BackdropPath, cw[0].BackdropDriveID)
+	}
+}
+
+func TestCrossDriveArtworkSourceDriveBinding(t *testing.T) {
+	// 剧集海报位于 d1，剧集背景图与第 2 季封面位于 d2
+	idx := BuildLibraryIndex([]ScannedVideoInput{
+		{
+			SourceID: "s1", DriveID: "d1", DriveLabel: "网盘A",
+			DirPath: "/三体/Season 1", ParentDir: "Season 1", GrandParentDir: "三体",
+			VideoPath: "/三体/Season 1/S01E01.mkv", FileName: "S01E01.mkv",
+			ModTime: 100, ShowPoster: "/三体/poster-a.jpg",
+		},
+		{
+			SourceID: "s2", DriveID: "d2", DriveLabel: "网盘B",
+			DirPath: "/追剧/三体/Season 2", ParentDir: "Season 2", GrandParentDir: "三体",
+			VideoPath: "/追剧/三体/Season 2/S02E01.mkv", FileName: "S02E01.mkv",
+			ModTime: 200, SeasonPoster: "/追剧/三体/s2-poster-b.jpg", ShowBackdrop: "/追剧/三体/fanart-b.jpg",
+		},
+	}, 2000)
+
+	if len(idx.Items) != 1 {
+		t.Fatalf("expected 1 merged series, got %d", len(idx.Items))
+	}
+	ser := idx.Items[0]
+	if ser.PosterPath != "/三体/poster-a.jpg" || ser.PosterDriveID != "d1" {
+		t.Fatalf("unexpected series poster binding: path=%q drive=%q", ser.PosterPath, ser.PosterDriveID)
+	}
+	if ser.BackdropPath != "/追剧/三体/fanart-b.jpg" || ser.BackdropDriveID != "d2" {
+		t.Fatalf("unexpected series backdrop binding: path=%q drive=%q", ser.BackdropPath, ser.BackdropDriveID)
+	}
+	if len(ser.Seasons) != 2 {
+		t.Fatalf("expected 2 seasons, got %d", len(ser.Seasons))
+	}
+	s1 := ser.Seasons[0]
+	s2 := ser.Seasons[1]
+	if s1.PosterPath != "/三体/poster-a.jpg" || s1.PosterDriveID != "d1" {
+		t.Fatalf("unexpected season 1 poster binding: path=%q drive=%q", s1.PosterPath, s1.PosterDriveID)
+	}
+	if s2.PosterPath != "/追剧/三体/s2-poster-b.jpg" || s2.PosterDriveID != "d2" {
+		t.Fatalf("unexpected season 2 poster binding: path=%q drive=%q", s2.PosterPath, s2.PosterDriveID)
+	}
+	if s2.Episodes[0].PosterDriveID != "d2" || s2.Episodes[0].BackdropDriveID != "d2" {
+		t.Fatalf("unexpected season 2 ep artwork binding: %+v", s2.Episodes[0])
+	}
+
+	// 验证在看断点在 d1 上时，背景图仍准确携带 d2 来源盘 ID
+	_, _, cw := EnrichLibraryAndContinueWatching(
+		idx,
+		[]ResumeSnapshot{{DriveID: "d1", Path: "/三体/Season 1/S01E01.mkv", PositionSec: 120, DurationSec: 2400, UpdatedAt: 300}},
+		nil,
+		map[string]string{"d1": "网盘A", "d2": "网盘B"},
+	)
+	if len(cw) != 1 {
+		t.Fatalf("expected 1 continue watching item, got %d", len(cw))
+	}
+	if cw[0].PosterDriveID != "d1" || cw[0].BackdropDriveID != "d2" {
+		t.Fatalf("expected cw posterDrive=d1 backdropDrive=d2, got poster=%q(%q) backdrop=%q(%q)",
+			cw[0].PosterPath, cw[0].PosterDriveID, cw[0].BackdropPath, cw[0].BackdropDriveID)
+	}
 }

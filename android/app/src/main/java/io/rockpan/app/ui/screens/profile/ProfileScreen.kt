@@ -702,7 +702,7 @@ private fun ProfileMainContent(
 ) {
     val context = LocalContext.current
     val semantic = MaterialTheme.semanticColors
-    val appVer = preflight?.appVersion?.takeIf { it.isNotBlank() } ?: vaultStatus.appVersion.ifBlank { "2.30.0" }
+    val appVer = preflight?.appVersion?.takeIf { it.isNotBlank() } ?: vaultStatus.appVersion.ifBlank { "2.31.0" }
     val versionSubtitle = formatConsumerAppVersion(appVer)
 
     LazyColumn(

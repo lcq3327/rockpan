@@ -22,33 +22,36 @@ type LibrarySource struct {
 
 // LibraryEpisode 描述剧集单集条目及其播放进度状态。
 type LibraryEpisode struct {
-	DriveID      string   `json:"drive_id"`
-	DriveLabel   string   `json:"drive_label,omitempty"`
-	Path         string   `json:"path"`
-	FileName     string   `json:"file_name"`
-	Title        string   `json:"title"`
-	Season       int      `json:"season"`
-	Episode      int      `json:"episode"`
-	Size         int64    `json:"size"`
-	ModTime      int64    `json:"mod_time"`
-	PosterPath   string   `json:"poster_path,omitempty"`
-	BackdropPath string   `json:"backdrop_path,omitempty"`
-	Plot         string   `json:"plot,omitempty"`
-	Rating       float64  `json:"rating,omitempty"`
-	QualityTags  []string `json:"quality_tags,omitempty"`
-	AudioTags    []string `json:"audio_tags,omitempty"`
-	PositionSec  float64  `json:"position_sec"`
-	DurationSec  float64  `json:"duration_sec"`
-	Completed    bool     `json:"completed"`
-	UpdatedAt    int64    `json:"updated_at"`
+	DriveID         string   `json:"drive_id"`
+	DriveLabel      string   `json:"drive_label,omitempty"`
+	Path            string   `json:"path"`
+	FileName        string   `json:"file_name"`
+	Title           string   `json:"title"`
+	Season          int      `json:"season"`
+	Episode         int      `json:"episode"`
+	Size            int64    `json:"size"`
+	ModTime         int64    `json:"mod_time"`
+	PosterPath      string   `json:"poster_path,omitempty"`
+	PosterDriveID   string   `json:"poster_drive_id,omitempty"`
+	BackdropPath    string   `json:"backdrop_path,omitempty"`
+	BackdropDriveID string   `json:"backdrop_drive_id,omitempty"`
+	Plot            string   `json:"plot,omitempty"`
+	Rating          float64  `json:"rating,omitempty"`
+	QualityTags     []string `json:"quality_tags,omitempty"`
+	AudioTags       []string `json:"audio_tags,omitempty"`
+	PositionSec     float64  `json:"position_sec"`
+	DurationSec     float64  `json:"duration_sec"`
+	Completed       bool     `json:"completed"`
+	UpdatedAt       int64    `json:"updated_at"`
 }
 
 // LibrarySeason 描述剧集按季聚合的视图。
 type LibrarySeason struct {
-	Season     int              `json:"season"`
-	Label      string           `json:"label"`
-	PosterPath string           `json:"poster_path,omitempty"`
-	Episodes   []LibraryEpisode `json:"episodes"`
+	Season        int              `json:"season"`
+	Label         string           `json:"label"`
+	PosterPath    string           `json:"poster_path,omitempty"`
+	PosterDriveID string           `json:"poster_drive_id,omitempty"`
+	Episodes      []LibraryEpisode `json:"episodes"`
 }
 
 // LibraryItem 描述电影或跨网盘聚合后的剧集主卡片。
@@ -66,7 +69,9 @@ type LibraryItem struct {
 	QualityTags     []string        `json:"quality_tags,omitempty"`
 	AudioTags       []string        `json:"audio_tags,omitempty"`
 	PosterPath      string          `json:"poster_path,omitempty"`
+	PosterDriveID   string          `json:"poster_drive_id,omitempty"`
 	BackdropPath    string          `json:"backdrop_path,omitempty"`
+	BackdropDriveID string          `json:"backdrop_drive_id,omitempty"`
 	DriveID         string          `json:"drive_id"`
 	DriveLabel      string          `json:"drive_label,omitempty"`
 	DriveIDs        []string        `json:"drive_ids,omitempty"`
@@ -87,25 +92,27 @@ type LibraryItem struct {
 
 // ContinueWatchingItem 描述跨盘续播或剧集下一集待看卡片。
 type ContinueWatchingItem struct {
-	Key           string   `json:"key"`
-	Kind          string   `json:"kind"` // movie | series
-	IsUpNext      bool     `json:"is_up_next"`
-	LibraryItemID string   `json:"library_item_id,omitempty"`
-	Title         string   `json:"title"`
-	Subtitle      string   `json:"subtitle,omitempty"`
-	EpisodeBadge  string   `json:"episode_badge,omitempty"`
-	DriveID       string   `json:"drive_id"`
-	DriveLabel    string   `json:"drive_label,omitempty"`
-	Path          string   `json:"path"`
-	FileName      string   `json:"file_name"`
-	PosterPath    string   `json:"poster_path,omitempty"`
-	BackdropPath  string   `json:"backdrop_path,omitempty"`
-	Season        int      `json:"season,omitempty"`
-	Episode       int      `json:"episode,omitempty"`
-	PositionSec   float64  `json:"position_sec"`
-	DurationSec   float64  `json:"duration_sec"`
-	QualityTags   []string `json:"quality_tags,omitempty"`
-	UpdatedAt     int64    `json:"updated_at"`
+	Key             string   `json:"key"`
+	Kind            string   `json:"kind"` // movie | series
+	IsUpNext        bool     `json:"is_up_next"`
+	LibraryItemID   string   `json:"library_item_id,omitempty"`
+	Title           string   `json:"title"`
+	Subtitle        string   `json:"subtitle,omitempty"`
+	EpisodeBadge    string   `json:"episode_badge,omitempty"`
+	DriveID         string   `json:"drive_id"`
+	DriveLabel      string   `json:"drive_label,omitempty"`
+	Path            string   `json:"path"`
+	FileName        string   `json:"file_name"`
+	PosterPath      string   `json:"poster_path,omitempty"`
+	PosterDriveID   string   `json:"poster_drive_id,omitempty"`
+	BackdropPath    string   `json:"backdrop_path,omitempty"`
+	BackdropDriveID string   `json:"backdrop_drive_id,omitempty"`
+	Season          int      `json:"season,omitempty"`
+	Episode         int      `json:"episode,omitempty"`
+	PositionSec     float64  `json:"position_sec"`
+	DurationSec     float64  `json:"duration_sec"`
+	QualityTags     []string `json:"quality_tags,omitempty"`
+	UpdatedAt       int64    `json:"updated_at"`
 }
 
 // LibraryIndex 为持久化存储的影视库索引快照。
@@ -254,32 +261,42 @@ func BuildLibraryIndex(rawVideos []ScannedVideoInput, scannedAt int64) LibraryIn
 				actors = rv.VideoNFO.Actors
 			}
 			poster := firstNonEmpty(rv.PosterPath, rv.ShowPoster)
+			posterDriveID := ""
+			if poster != "" {
+				posterDriveID = rv.DriveID
+			}
 			backdrop := firstNonEmpty(rv.BackdropPath, rv.ShowBackdrop)
+			backdropDriveID := ""
+			if backdrop != "" {
+				backdropDriveID = rv.DriveID
+			}
 			movieList = append(movieList, LibraryItem{
-				ID:            stableID("mov", mKey),
-				Kind:          "movie",
-				GroupKey:      NormalizeTitleKey(title),
-				Title:         title,
-				OriginalTitle: origTitle,
-				Year:          year,
-				Rating:        rating,
-				Plot:          plot,
-				Genres:        genres,
-				Actors:        actors,
-				QualityTags:   parsed.QualityTags,
-				AudioTags:     parsed.AudioTags,
-				PosterPath:    poster,
-				BackdropPath:  backdrop,
-				DriveID:       rv.DriveID,
-				DriveLabel:    rv.DriveLabel,
-				DriveIDs:      []string{rv.DriveID},
-				DirPath:       rv.DirPath,
-				VideoPath:     rv.VideoPath,
-				FileName:      rv.FileName,
-				Size:          rv.Size,
-				ModTime:       rv.ModTime,
-				SourceIDs:     compactCleanList([]string{rv.SourceID}, 8),
-				UpdatedAt:     rv.ModTime,
+				ID:              stableID("mov", mKey),
+				Kind:            "movie",
+				GroupKey:        NormalizeTitleKey(title),
+				Title:           title,
+				OriginalTitle:   origTitle,
+				Year:            year,
+				Rating:          rating,
+				Plot:            plot,
+				Genres:          genres,
+				Actors:          actors,
+				QualityTags:     parsed.QualityTags,
+				AudioTags:       parsed.AudioTags,
+				PosterPath:      poster,
+				PosterDriveID:   posterDriveID,
+				BackdropPath:    backdrop,
+				BackdropDriveID: backdropDriveID,
+				DriveID:         rv.DriveID,
+				DriveLabel:      rv.DriveLabel,
+				DriveIDs:        []string{rv.DriveID},
+				DirPath:         rv.DirPath,
+				VideoPath:       rv.VideoPath,
+				FileName:        rv.FileName,
+				Size:            rv.Size,
+				ModTime:         rv.ModTime,
+				SourceIDs:       compactCleanList([]string{rv.SourceID}, 8),
+				UpdatedAt:       rv.ModTime,
 			})
 			continue
 		}
@@ -345,14 +362,18 @@ func BuildLibraryIndex(rawVideos []ScannedVideoInput, scannedAt int64) LibraryIn
 			item.Year = parsed.Year
 		}
 		if item.PosterPath == "" {
-			item.PosterPath = firstNonEmpty(rv.ShowPoster, rv.SeasonPoster, rv.PosterPath)
-			if item.PosterPath != "" {
+			if p := firstNonEmpty(rv.ShowPoster, rv.SeasonPoster, rv.PosterPath); p != "" {
+				item.PosterPath = p
+				item.PosterDriveID = rv.DriveID
 				item.DriveID = rv.DriveID
 				item.DriveLabel = rv.DriveLabel
 			}
 		}
 		if item.BackdropPath == "" {
-			item.BackdropPath = firstNonEmpty(rv.ShowBackdrop, rv.BackdropPath)
+			if b := firstNonEmpty(rv.ShowBackdrop, rv.BackdropPath); b != "" {
+				item.BackdropPath = b
+				item.BackdropDriveID = rv.DriveID
+			}
 		}
 
 		seasonNum := parsed.Season
@@ -380,33 +401,61 @@ func BuildLibraryIndex(rawVideos []ScannedVideoInput, scannedAt int64) LibraryIn
 		sMap := seriesSeasonMap[groupKey]
 		sec, ok := sMap[seasonNum]
 		if !ok {
+			sp := firstNonEmpty(rv.SeasonPoster, rv.ShowPoster)
+			spDrive := ""
+			if sp != "" {
+				spDrive = rv.DriveID
+			}
 			sec = &LibrarySeason{
-				Season:     seasonNum,
-				Label:      seasonDisplayLabel(seasonNum),
-				PosterPath: firstNonEmpty(rv.SeasonPoster, rv.ShowPoster),
+				Season:        seasonNum,
+				Label:         seasonDisplayLabel(seasonNum),
+				PosterPath:    sp,
+				PosterDriveID: spDrive,
 			}
 			sMap[seasonNum] = sec
 		}
 		if sec.PosterPath == "" {
-			sec.PosterPath = firstNonEmpty(rv.SeasonPoster, rv.ShowPoster, rv.PosterPath)
+			if sp := firstNonEmpty(rv.SeasonPoster, rv.ShowPoster, rv.PosterPath); sp != "" {
+				sec.PosterPath = sp
+				sec.PosterDriveID = rv.DriveID
+			}
+		}
+
+		epPoster, epPosterDrive := "", ""
+		switch {
+		case strings.TrimSpace(rv.PosterPath) != "":
+			epPoster, epPosterDrive = strings.TrimSpace(rv.PosterPath), rv.DriveID
+		case sec.PosterPath != "" && sec.PosterDriveID != "":
+			epPoster, epPosterDrive = sec.PosterPath, sec.PosterDriveID
+		case item.PosterPath != "" && item.PosterDriveID != "":
+			epPoster, epPosterDrive = item.PosterPath, item.PosterDriveID
+		}
+		epBackdrop, epBackdropDrive := "", ""
+		switch {
+		case strings.TrimSpace(rv.BackdropPath) != "":
+			epBackdrop, epBackdropDrive = strings.TrimSpace(rv.BackdropPath), rv.DriveID
+		case item.BackdropPath != "" && item.BackdropDriveID != "":
+			epBackdrop, epBackdropDrive = item.BackdropPath, item.BackdropDriveID
 		}
 
 		sec.Episodes = append(sec.Episodes, LibraryEpisode{
-			DriveID:      rv.DriveID,
-			DriveLabel:   rv.DriveLabel,
-			Path:         rv.VideoPath,
-			FileName:     rv.FileName,
-			Title:        epTitle,
-			Season:       seasonNum,
-			Episode:      epNum,
-			Size:         rv.Size,
-			ModTime:      rv.ModTime,
-			PosterPath:   firstNonEmpty(rv.PosterPath, sec.PosterPath, item.PosterPath),
-			BackdropPath: firstNonEmpty(rv.BackdropPath, item.BackdropPath),
-			Plot:         epPlot,
-			Rating:       epRating,
-			QualityTags:  parsed.QualityTags,
-			AudioTags:    parsed.AudioTags,
+			DriveID:         rv.DriveID,
+			DriveLabel:      rv.DriveLabel,
+			Path:            rv.VideoPath,
+			FileName:        rv.FileName,
+			Title:           epTitle,
+			Season:          seasonNum,
+			Episode:         epNum,
+			Size:            rv.Size,
+			ModTime:         rv.ModTime,
+			PosterPath:      epPoster,
+			PosterDriveID:   epPosterDrive,
+			BackdropPath:    epBackdrop,
+			BackdropDriveID: epBackdropDrive,
+			Plot:            epPlot,
+			Rating:          epRating,
+			QualityTags:     parsed.QualityTags,
+			AudioTags:       parsed.AudioTags,
 		})
 	}
 
@@ -483,6 +532,26 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func isSingleDriveLibraryItem(it LibraryItem) bool {
+	seen := make(map[string]bool)
+	if id := strings.TrimSpace(it.DriveID); id != "" {
+		seen[id] = true
+	}
+	for _, id := range it.DriveIDs {
+		if t := strings.TrimSpace(id); t != "" {
+			seen[t] = true
+		}
+	}
+	for _, sc := range it.Seasons {
+		for _, ep := range sc.Episodes {
+			if t := strings.TrimSpace(ep.DriveID); t != "" {
+				seen[t] = true
+			}
+		}
+	}
+	return len(seen) <= 1
+}
+
 // EnrichLibraryAndContinueWatching 将最新播放进度与完播状态叠加到索引上，并合成跨盘续播与下一集待看列表。
 func EnrichLibraryAndContinueWatching(
 	index LibraryIndex,
@@ -500,13 +569,15 @@ func EnrichLibraryAndContinueWatching(
 	}
 
 	type videoOwner struct {
-		item    *LibraryItem
-		season  int
-		episode int
-		epTitle string
-		poster  string
-		backdr  string
-		qTags   []string
+		item          *LibraryItem
+		season        int
+		episode       int
+		epTitle       string
+		poster        string
+		posterDriveID string
+		backdr        string
+		backdrDriveID string
+		qTags         []string
 	}
 	ownerByKey := make(map[string]videoOwner)
 
@@ -518,7 +589,14 @@ func EnrichLibraryAndContinueWatching(
 		if lbl := driveLabelByID[it.DriveID]; lbl != "" {
 			it.DriveLabel = lbl
 		}
+		singleDrive := isSingleDriveLibraryItem(it)
 		if it.Kind == "movie" {
+			if it.PosterPath != "" && it.PosterDriveID == "" {
+				it.PosterDriveID = it.DriveID
+			}
+			if it.BackdropPath != "" && it.BackdropDriveID == "" {
+				it.BackdropDriveID = it.DriveID
+			}
 			k := mediaKey(it.DriveID, it.VideoPath)
 			if m, ok := metaByKey[k]; ok {
 				it.PositionSec = m.PositionSec
@@ -541,22 +619,44 @@ func EnrichLibraryAndContinueWatching(
 			movies = append(movies, it)
 			ptr := &movies[len(movies)-1]
 			ownerByKey[k] = videoOwner{
-				item:   ptr,
-				poster: ptr.PosterPath,
-				backdr: ptr.BackdropPath,
-				qTags:  ptr.QualityTags,
+				item:          ptr,
+				poster:        ptr.PosterPath,
+				posterDriveID: ptr.PosterDriveID,
+				backdr:        ptr.BackdropPath,
+				backdrDriveID: ptr.BackdropDriveID,
+				qTags:         ptr.QualityTags,
 			}
 			continue
 		}
 
-		// Series: enrich every episode
+		// Series: 仅在可确认单盘旧索引时向后兼容补齐缺省来源盘 ID，跨盘绝不猜测
+		if singleDrive {
+			if it.PosterPath != "" && it.PosterDriveID == "" {
+				it.PosterDriveID = it.DriveID
+			}
+			if it.BackdropPath != "" && it.BackdropDriveID == "" {
+				it.BackdropDriveID = it.DriveID
+			}
+		}
 		watched := 0
 		seasonsCopy := make([]LibrarySeason, len(it.Seasons))
 		for si, sc := range it.Seasons {
+			seasonPosterDriveID := sc.PosterDriveID
+			if singleDrive && sc.PosterPath != "" && seasonPosterDriveID == "" {
+				seasonPosterDriveID = it.DriveID
+			}
 			epsCopy := make([]LibraryEpisode, len(sc.Episodes))
 			for ei, ep := range sc.Episodes {
 				if lbl := driveLabelByID[ep.DriveID]; lbl != "" {
 					ep.DriveLabel = lbl
+				}
+				if singleDrive {
+					if ep.PosterPath != "" && ep.PosterDriveID == "" {
+						ep.PosterDriveID = ep.DriveID
+					}
+					if ep.BackdropPath != "" && ep.BackdropDriveID == "" {
+						ep.BackdropDriveID = ep.DriveID
+					}
 				}
 				k := mediaKey(ep.DriveID, ep.Path)
 				if m, ok := metaByKey[k]; ok {
@@ -581,10 +681,11 @@ func EnrichLibraryAndContinueWatching(
 				epsCopy[ei] = ep
 			}
 			seasonsCopy[si] = LibrarySeason{
-				Season:     sc.Season,
-				Label:      sc.Label,
-				PosterPath: sc.PosterPath,
-				Episodes:   epsCopy,
+				Season:        sc.Season,
+				Label:         sc.Label,
+				PosterPath:    sc.PosterPath,
+				PosterDriveID: seasonPosterDriveID,
+				Episodes:      epsCopy,
 			}
 		}
 		it.Seasons = seasonsCopy
@@ -594,14 +695,28 @@ func EnrichLibraryAndContinueWatching(
 		for si := range ptr.Seasons {
 			for ei := range ptr.Seasons[si].Episodes {
 				ep := ptr.Seasons[si].Episodes[ei]
+				owPoster, owPosterDrive := "", ""
+				if ep.PosterPath != "" && ep.PosterDriveID != "" {
+					owPoster, owPosterDrive = ep.PosterPath, ep.PosterDriveID
+				} else if ptr.PosterPath != "" && ptr.PosterDriveID != "" {
+					owPoster, owPosterDrive = ptr.PosterPath, ptr.PosterDriveID
+				}
+				owBackdr, owBackdrDrive := "", ""
+				if ep.BackdropPath != "" && ep.BackdropDriveID != "" {
+					owBackdr, owBackdrDrive = ep.BackdropPath, ep.BackdropDriveID
+				} else if ptr.BackdropPath != "" && ptr.BackdropDriveID != "" {
+					owBackdr, owBackdrDrive = ptr.BackdropPath, ptr.BackdropDriveID
+				}
 				ownerByKey[mediaKey(ep.DriveID, ep.Path)] = videoOwner{
-					item:    ptr,
-					season:  ep.Season,
-					episode: ep.Episode,
-					epTitle: ep.Title,
-					poster:  firstNonEmpty(ep.PosterPath, ptr.PosterPath),
-					backdr:  firstNonEmpty(ep.BackdropPath, ptr.BackdropPath),
-					qTags:   ep.QualityTags,
+					item:          ptr,
+					season:        ep.Season,
+					episode:       ep.Episode,
+					epTitle:       ep.Title,
+					poster:        owPoster,
+					posterDriveID: owPosterDrive,
+					backdr:        owBackdr,
+					backdrDriveID: owBackdrDrive,
+					qTags:         ep.QualityTags,
 				}
 			}
 		}
@@ -626,26 +741,40 @@ func EnrichLibraryAndContinueWatching(
 		if idx := strings.LastIndex(r.Path, "/"); idx >= 0 {
 			fileName = r.Path[idx+1:]
 		}
+		rPosterDrive := ""
+		if r.PosterPath != "" {
+			rPosterDrive = r.DriveID
+		}
 		cw := ContinueWatchingItem{
-			Key:         k,
-			Kind:        "movie",
-			IsUpNext:    false,
-			Title:       fileName,
-			DriveID:     r.DriveID,
-			DriveLabel:  lbl,
-			Path:        r.Path,
-			FileName:    fileName,
-			PosterPath:  r.PosterPath,
-			PositionSec: r.PositionSec,
-			DurationSec: r.DurationSec,
-			UpdatedAt:   r.UpdatedAt,
+			Key:           k,
+			Kind:          "movie",
+			IsUpNext:      false,
+			Title:         fileName,
+			DriveID:       r.DriveID,
+			DriveLabel:    lbl,
+			Path:          r.Path,
+			FileName:      fileName,
+			PosterPath:    r.PosterPath,
+			PosterDriveID: rPosterDrive,
+			PositionSec:   r.PositionSec,
+			DurationSec:   r.DurationSec,
+			UpdatedAt:     r.UpdatedAt,
 		}
 		if ow, ok := ownerByKey[k]; ok && ow.item != nil {
 			cw.Kind = ow.item.Kind
 			cw.LibraryItemID = ow.item.ID
 			cw.Title = ow.item.Title
-			cw.PosterPath = firstNonEmpty(ow.poster, r.PosterPath)
-			cw.BackdropPath = ow.backdr
+			if ow.poster != "" && ow.posterDriveID != "" {
+				cw.PosterPath = ow.poster
+				cw.PosterDriveID = ow.posterDriveID
+			} else if r.PosterPath != "" {
+				cw.PosterPath = r.PosterPath
+				cw.PosterDriveID = r.DriveID
+			}
+			if ow.backdr != "" && ow.backdrDriveID != "" {
+				cw.BackdropPath = ow.backdr
+				cw.BackdropDriveID = ow.backdrDriveID
+			}
 			cw.QualityTags = ow.qTags
 			if ow.item.Kind == "series" {
 				if seenSeriesInCW[ow.item.ID] {
@@ -701,25 +830,39 @@ func EnrichLibraryAndContinueWatching(
 		nxt := flat[nextIdx].ep
 		lbl := firstNonEmpty(driveLabelByID[nxt.DriveID], nxt.DriveLabel, nxt.DriveID)
 		badge := formatSeasonEp(nxt.Season, nxt.Episode)
+		cwPoster, cwPosterDrive := "", ""
+		if nxt.PosterPath != "" && nxt.PosterDriveID != "" {
+			cwPoster, cwPosterDrive = nxt.PosterPath, nxt.PosterDriveID
+		} else if sItem.PosterPath != "" && sItem.PosterDriveID != "" {
+			cwPoster, cwPosterDrive = sItem.PosterPath, sItem.PosterDriveID
+		}
+		cwBackdr, cwBackdrDrive := "", ""
+		if nxt.BackdropPath != "" && nxt.BackdropDriveID != "" {
+			cwBackdr, cwBackdrDrive = nxt.BackdropPath, nxt.BackdropDriveID
+		} else if sItem.BackdropPath != "" && sItem.BackdropDriveID != "" {
+			cwBackdr, cwBackdrDrive = sItem.BackdropPath, sItem.BackdropDriveID
+		}
 		continueWatching = append(continueWatching, ContinueWatchingItem{
-			Key:           "upnext|" + sItem.ID,
-			Kind:          "series",
-			IsUpNext:      true,
-			LibraryItemID: sItem.ID,
-			Title:         sItem.Title,
-			Subtitle:      "下一集：" + nxt.Title,
-			EpisodeBadge:  badge,
-			DriveID:       nxt.DriveID,
-			DriveLabel:    lbl,
-			Path:          nxt.Path,
-			FileName:      nxt.FileName,
-			PosterPath:    firstNonEmpty(nxt.PosterPath, sItem.PosterPath),
-			BackdropPath:  firstNonEmpty(nxt.BackdropPath, sItem.BackdropPath),
-			Season:        nxt.Season,
-			Episode:       nxt.Episode,
-			DurationSec:   nxt.DurationSec,
-			QualityTags:   nxt.QualityTags,
-			UpdatedAt:     latestCompletedAt,
+			Key:             "upnext|" + sItem.ID,
+			Kind:            "series",
+			IsUpNext:        true,
+			LibraryItemID:   sItem.ID,
+			Title:           sItem.Title,
+			Subtitle:        "下一集：" + nxt.Title,
+			EpisodeBadge:    badge,
+			DriveID:         nxt.DriveID,
+			DriveLabel:      lbl,
+			Path:            nxt.Path,
+			FileName:        nxt.FileName,
+			PosterPath:      cwPoster,
+			PosterDriveID:   cwPosterDrive,
+			BackdropPath:    cwBackdr,
+			BackdropDriveID: cwBackdrDrive,
+			Season:          nxt.Season,
+			Episode:         nxt.Episode,
+			DurationSec:     nxt.DurationSec,
+			QualityTags:     nxt.QualityTags,
+			UpdatedAt:       latestCompletedAt,
 		})
 	}
 

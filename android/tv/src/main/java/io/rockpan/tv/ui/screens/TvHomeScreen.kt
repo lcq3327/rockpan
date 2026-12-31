@@ -28,7 +28,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -39,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import io.rockpan.app.data.api.RockPanApiClient
 import io.rockpan.app.data.cache.ThumbnailCacheManager
+import io.rockpan.tv.TV_HERO_FOCUS_DEBOUNCE_MS
 import io.rockpan.tv.TvHeroShowcase
 import io.rockpan.tv.TvLibraryEmptyState
 import io.rockpan.tv.ui.TvGlassButton
@@ -46,6 +51,7 @@ import io.rockpan.tv.ui.TvPrimaryButton
 import io.rockpan.tv.ui.theme.TvPalette
 import io.rockpan.tv.ui.theme.TvTypography
 import io.rockpan.tv.ui.theme.tvTechBadgeColors
+import kotlinx.coroutines.delay
 import kotlin.math.abs
 
 /**
@@ -250,8 +256,21 @@ internal fun TvCinemaHeroBanner(
     showcase: TvHeroShowcase,
     apiClient: RockPanApiClient,
     thumbnailCacheManager: ThumbnailCacheManager,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    backdropDebounceMs: Long = TV_HERO_FOCUS_DEBOUNCE_MS
 ) {
+    // 若调用方未外置防抖，可由 Hero 内部兜底按焦点停留时长防抖加载 1280px 剧照
+    var activeBackdrop by remember { mutableStateOf(showcase.backdropDriveId to showcase.backdropPath) }
+    val targetBackdrop = showcase.backdropDriveId to showcase.backdropPath
+    LaunchedEffect(targetBackdrop, backdropDebounceMs) {
+        if (backdropDebounceMs <= 0L || activeBackdrop == targetBackdrop) {
+            activeBackdrop = targetBackdrop
+        } else {
+            delay(backdropDebounceMs)
+            activeBackdrop = targetBackdrop
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -260,7 +279,7 @@ internal fun TvCinemaHeroBanner(
     ) {
         // 高清 1280px 全幅剧照背景，平滑 Crossfade
         Crossfade(
-            targetState = showcase.backdropDriveId to showcase.backdropPath,
+            targetState = activeBackdrop,
             animationSpec = tween(durationMillis = 360),
             label = "heroBackdropCrossfade",
             modifier = Modifier.fillMaxSize()

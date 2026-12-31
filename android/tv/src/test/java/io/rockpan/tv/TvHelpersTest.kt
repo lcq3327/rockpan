@@ -285,11 +285,15 @@ class TvHelpersTest {
             kind = "series",
             title = "庆余年",
             driveId = "d1",
+            driveIds = listOf("d1", "d2"),
             posterPath = "/show/poster.jpg",
+            posterDriveId = "d1",
             seasons = listOf(
                 MediaLibrarySeasonDto(
                     season = 1,
                     label = "第 1 季",
+                    posterPath = "/show/s1.jpg",
+                    posterDriveId = "d1",
                     episodes = listOf(
                         MediaLibraryEpisodeDto(driveId = "d1", path = "/s1/e1.mkv", fileName = "e1.mkv", season = 1, episode = 1, completed = true, updatedAt = 100L),
                         MediaLibraryEpisodeDto(driveId = "d1", path = "/s1/e2.mkv", fileName = "e2.mkv", season = 1, episode = 2, completed = false, updatedAt = 0L)
@@ -298,6 +302,8 @@ class TvHelpersTest {
                 MediaLibrarySeasonDto(
                     season = 2,
                     label = "第 2 季",
+                    posterPath = "/show/s1-on-d1.jpg",
+                    posterDriveId = "d1",
                     episodes = listOf(
                         MediaLibraryEpisodeDto(driveId = "d2", path = "/s2/e1.mkv", fileName = "e1.mkv", season = 2, episode = 1, completed = false)
                     )
@@ -315,7 +321,13 @@ class TvHelpersTest {
         assertEquals("d1", bundle?.driveId)
         assertEquals(2, bundle?.videos?.size)
         assertEquals(1, bundle?.initialIndex)
-        assertEquals("/show/poster.jpg", bundle?.posterByPath?.get("/s1/e2.mkv"))
+        assertEquals("/show/s1.jpg", bundle?.posterByPath?.get("/s1/e2.mkv"))
+
+        // 跨盘第 2 季（d2）不可误把 d1 的季/剧集海报塞进 d2 播放队列 posterByPath
+        val bundleD2 = collectTvSeasonPlaybackPayload(show, 1, 0)
+        assertNotNull(bundleD2)
+        assertEquals("d2", bundleD2?.driveId)
+        assertTrue(bundleD2?.posterByPath.orEmpty().isEmpty())
     }
 
     @Test
@@ -521,30 +533,146 @@ class TvHelpersTest {
 
     @Test
     fun `resolves cross-drive episode still source with safe driveId binding`() {
-        val show = MediaLibraryItemDto(
+        val crossDriveShow = MediaLibraryItemDto(
             id = "s-1",
             kind = "series",
             title = "三体",
             driveId = "d1",
-            backdropPath = "/s/fanart.jpg"
+            driveIds = listOf("d1", "d2"),
+            posterPath = "/s/poster-a.jpg",
+            posterDriveId = "d1",
+            backdropPath = "/s/fanart-b.jpg",
+            backdropDriveId = "d2"
+        )
+        val s2OnD2 = MediaLibrarySeasonDto(
+            season = 2,
+            label = "第 2 季",
+            posterPath = "/s2/season2-b.jpg",
+            posterDriveId = "d2"
         )
         val epWithBackdrop = MediaLibraryEpisodeDto(
             driveId = "d2",
             path = "/s2/e1.mkv",
-            backdropPath = "/s2/e1-thumb.jpg"
+            backdropPath = "/s2/e1-thumb.jpg",
+            backdropDriveId = "d2"
         )
-        val r1 = resolveTvEpisodeStillSource(show, "/s/season1.jpg", epWithBackdrop)
+        val r1 = resolveTvEpisodeStillSource(crossDriveShow, s2OnD2, epWithBackdrop)
         assertEquals(TvImageSourceRef("d2", "/s2/e1-thumb.jpg"), r1)
 
+        // 单集无独立剧照 -> 回退季封面（使用 season.posterDriveId = d2，绝不用 item.driveId = d1）
         val epFallbackSeason = MediaLibraryEpisodeDto(driveId = "d2", path = "/s2/e2.mkv")
-        val r2 = resolveTvEpisodeStillSource(show, "/s/season1.jpg", epFallbackSeason)
-        assertEquals(TvImageSourceRef("d1", "/s/season1.jpg"), r2)
+        val r2 = resolveTvEpisodeStillSource(crossDriveShow, s2OnD2, epFallbackSeason)
+        assertEquals(TvImageSourceRef("d2", "/s2/season2-b.jpg"), r2)
 
-        val r3 = resolveTvEpisodeStillSource(show, "", epFallbackSeason)
-        assertEquals(TvImageSourceRef("d1", "/s/fanart.jpg"), r3)
+        // 季无封面 -> 回退剧集背景图（使用 item.backdropDriveId = d2）
+        val r3 = resolveTvEpisodeStillSource(crossDriveShow, s2OnD2.copy(posterPath = "", posterDriveId = ""), epFallbackSeason)
+        assertEquals(TvImageSourceRef("d2", "/s/fanart-b.jpg"), r3)
 
-        val r4 = resolveTvEpisodeStillSource(show.copy(backdropPath = ""), "", epFallbackSeason)
-        assertNull(r4)
+        // 跨盘剧集若来源 driveId 缺失且无法确认同盘 -> 严禁猜盘，返回 null 回退本地渐变占位
+        val legacyCrossDriveShow = MediaLibraryItemDto(
+            id = "s-legacy",
+            kind = "series",
+            title = "跨盘旧索引",
+            driveId = "d1",
+            driveIds = listOf("d1", "d2"),
+            posterPath = "/a/poster.jpg",
+            backdropPath = "/b/fanart.jpg"
+        )
+        val legacySeason = MediaLibrarySeasonDto(season = 2, posterPath = "/b/s2.jpg")
+        val legacyEp = MediaLibraryEpisodeDto(driveId = "d2", path = "/b/e1.mkv", backdropPath = "/a/fanart.jpg")
+        assertNull(resolveTvLibraryPosterSource(legacyCrossDriveShow))
+        assertNull(resolveTvLibraryBackdropSource(legacyCrossDriveShow))
+        assertNull(resolveTvSeasonPosterSource(legacyCrossDriveShow, legacySeason))
+        assertNull(resolveTvEpisodeStillSource(legacyCrossDriveShow, legacySeason, legacyEp))
+
+        // 跨盘继续观看卡片：有来源盘 ID 时精准绑定，缺失来源盘 ID 时不拿 B 盘猜 A 盘
+        val cwValid = MediaContinueWatchingDto(
+            key = "upnext|s-1",
+            kind = "series",
+            isUpNext = true,
+            libraryItemId = "s-1",
+            driveId = "d2",
+            path = "/s2/e1.mkv",
+            posterPath = "/s/poster-a.jpg",
+            posterDriveId = "d1",
+            backdropPath = "/s/fanart-b.jpg",
+            backdropDriveId = "d2"
+        )
+        assertEquals(TvImageSourceRef("d2", "/s/fanart-b.jpg"), resolveTvContinueWatchingArtworkSource(cwValid))
+        val cwMissingSource = cwValid.copy(posterDriveId = "", backdropDriveId = "")
+        assertNull(resolveTvContinueWatchingArtworkSource(cwMissingSource))
+
+        // 单盘旧索引可安全确认同盘并回退 item.driveId
+        val singleDriveShow = MediaLibraryItemDto(
+            id = "s-single",
+            kind = "series",
+            title = "单盘剧",
+            driveId = "d1",
+            driveIds = listOf("d1"),
+            posterPath = "/d1/poster.jpg",
+            backdropPath = "/d1/fanart.jpg"
+        )
+        assertEquals(TvImageSourceRef("d1", "/d1/poster.jpg"), resolveTvLibraryPosterSource(singleDriveShow))
+        assertEquals(TvImageSourceRef("d1", "/d1/fanart.jpg"), resolveTvLibraryBackdropSource(singleDriveShow))
+        assertEquals(
+            TvImageSourceRef("d1", "/d1/s1.jpg"),
+            resolveTvEpisodeStillSource(singleDriveShow, MediaLibrarySeasonDto(1, posterPath = "/d1/s1.jpg"), MediaLibraryEpisodeDto(driveId = "d1", path = "/d1/e1.mkv"))
+        )
+    }
+
+    @Test
+    fun `passes through player keys for heavy osd error reconnect and countdown overlays`() {
+        // 正常播放（隐藏/轻态 OSD 且无浮层）由底层播放器处理快进/暂停
+        assertFalse(
+            shouldPassThroughTvPlayerKeys(
+                osdLayer = TvPlayerOsdLayer.HIDDEN,
+                hasErrorOverlay = false,
+                hasReconnectOverlay = false,
+                nextCountdownSec = 0
+            )
+        )
+        assertFalse(
+            shouldPassThroughTvPlayerKeys(
+                osdLayer = TvPlayerOsdLayer.LIGHT,
+                hasErrorOverlay = false,
+                hasReconnectOverlay = false,
+                nextCountdownSec = 0
+            )
+        )
+
+        // 重态面板 / 错误浮层 / 重连浮层 / 片尾倒计时浮层 必须放行按键给上层按钮
+        assertTrue(
+            shouldPassThroughTvPlayerKeys(
+                osdLayer = TvPlayerOsdLayer.HEAVY,
+                hasErrorOverlay = false,
+                hasReconnectOverlay = false,
+                nextCountdownSec = 0
+            )
+        )
+        assertTrue(
+            shouldPassThroughTvPlayerKeys(
+                osdLayer = TvPlayerOsdLayer.HIDDEN,
+                hasErrorOverlay = true,
+                hasReconnectOverlay = false,
+                nextCountdownSec = 0
+            )
+        )
+        assertTrue(
+            shouldPassThroughTvPlayerKeys(
+                osdLayer = TvPlayerOsdLayer.LIGHT,
+                hasErrorOverlay = false,
+                hasReconnectOverlay = true,
+                nextCountdownSec = 0
+            )
+        )
+        assertTrue(
+            shouldPassThroughTvPlayerKeys(
+                osdLayer = TvPlayerOsdLayer.HIDDEN,
+                hasErrorOverlay = false,
+                hasReconnectOverlay = false,
+                nextCountdownSec = 5
+            )
+        )
     }
 
     @Test

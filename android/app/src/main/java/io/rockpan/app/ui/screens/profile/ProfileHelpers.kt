@@ -99,12 +99,12 @@ data class ProfileSubPageNavState(
 }
 
 /**
- * 将版本号格式化为简洁消费级副标题（例如 "v2.30.0" -> "RockPan 2.30.0"）。
+ * 将版本号格式化为简洁消费级副标题（例如 "v2.31.0" -> "RockPan 2.31.0"）。
  */
 fun formatConsumerAppVersion(rawVersion: String): String {
     val clean = rawVersion.trim().removePrefix("v").removePrefix("V")
     return if (clean.isBlank() || clean.equals("dev", ignoreCase = true)) {
-        "RockPan 2.30.0"
+        "RockPan 2.31.0"
     } else {
         "RockPan $clean"
     }

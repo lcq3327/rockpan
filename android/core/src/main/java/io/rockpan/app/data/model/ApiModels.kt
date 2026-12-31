@@ -2297,7 +2297,9 @@ data class MediaLibraryEpisodeDto(
     val size: Long = 0L,
     @SerialName("mod_time") val modTime: Long = 0L,
     @SerialName("poster_path") val posterPath: String = "",
+    @SerialName("poster_drive_id") val posterDriveId: String = "",
     @SerialName("backdrop_path") val backdropPath: String = "",
+    @SerialName("backdrop_drive_id") val backdropDriveId: String = "",
     val plot: String = "",
     val rating: Double = 0.0,
     @SerialName("quality_tags") val qualityTags: List<String> = emptyList(),
@@ -2313,6 +2315,7 @@ data class MediaLibrarySeasonDto(
     val season: Int = 1,
     val label: String = "",
     @SerialName("poster_path") val posterPath: String = "",
+    @SerialName("poster_drive_id") val posterDriveId: String = "",
     val episodes: List<MediaLibraryEpisodeDto> = emptyList()
 )
 
@@ -2331,7 +2334,9 @@ data class MediaLibraryItemDto(
     @SerialName("quality_tags") val qualityTags: List<String> = emptyList(),
     @SerialName("audio_tags") val audioTags: List<String> = emptyList(),
     @SerialName("poster_path") val posterPath: String = "",
+    @SerialName("poster_drive_id") val posterDriveId: String = "",
     @SerialName("backdrop_path") val backdropPath: String = "",
+    @SerialName("backdrop_drive_id") val backdropDriveId: String = "",
     @SerialName("drive_id") val driveId: String = "",
     @SerialName("drive_label") val driveLabel: String = "",
     @SerialName("drive_ids") val driveIds: List<String> = emptyList(),
@@ -2364,7 +2369,9 @@ data class MediaContinueWatchingDto(
     val path: String = "",
     @SerialName("file_name") val fileName: String = "",
     @SerialName("poster_path") val posterPath: String = "",
+    @SerialName("poster_drive_id") val posterDriveId: String = "",
     @SerialName("backdrop_path") val backdropPath: String = "",
+    @SerialName("backdrop_drive_id") val backdropDriveId: String = "",
     val season: Int = 0,
     val episode: Int = 0,
     @SerialName("position_sec") val positionSec: Double = 0.0,

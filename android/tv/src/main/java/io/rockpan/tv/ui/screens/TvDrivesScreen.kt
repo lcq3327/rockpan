@@ -50,12 +50,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.rockpan.app.data.api.RockPanApiClient
@@ -98,6 +102,7 @@ import io.rockpan.tv.ui.theme.TvTopBarContentPadding
 import io.rockpan.tv.ui.theme.TvTypography
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -112,6 +117,8 @@ fun TvDrivesScreen(
     autoResumedBanner: Boolean,
     onDismissAutoResumedBanner: () -> Unit,
     refreshTick: Int,
+    restoreFocusTick: Int = 0,
+    isCoveredByOverlay: Boolean = false,
     onAddDrive: () -> Unit,
     onPlayVideo: (driveId: String, videos: List<DriveFileEntryDto>, index: Int, posterByPath: Map<String, String>) -> Unit,
     onFavoriteChanged: () -> Unit,
@@ -120,16 +127,21 @@ fun TvDrivesScreen(
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
     val listState = rememberLazyListState()
+    val entryFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    val dirReturnPathMap = remember { mutableStateMapOf<String, String>() }
+    fun requesterForEntry(path: String): FocusRequester = entryFocusRequesters.getOrPut(path) { FocusRequester() }
 
     var drives by remember { mutableStateOf<List<DriveEntityDto>>(emptyList()) }
     var favFolders by remember { mutableStateOf<List<QuickAccessItemDto>>(emptyList()) }
     var manageFavSort by remember { mutableStateOf(false) }
     var lastResumeTarget by remember { mutableStateOf<TvLastWatchedLocation?>(null) }
 
-    var selectedDriveId by remember { mutableStateOf(initialDriveId) }
-    var currentPath by remember { mutableStateOf(initialPath.ifBlank { "/" }) }
-    var videoOnly by remember { mutableStateOf(true) }
+    var selectedDriveId by rememberSaveable { mutableStateOf(initialDriveId) }
+    var currentPath by rememberSaveable { mutableStateOf(initialPath.ifBlank { "/" }) }
+    var videoOnly by rememberSaveable { mutableStateOf(true) }
     var gridMode by remember { mutableStateOf(prefsStore.browserGridMode) }
+    var pendingRestorePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastFocusedEntryPath by rememberSaveable { mutableStateOf("") }
     var loading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var rawEntries by remember { mutableStateOf<List<DriveFileEntryDto>>(emptyList()) }
@@ -138,6 +150,20 @@ fun TvDrivesScreen(
     var librarySources by remember { mutableStateOf<Map<String, MediaLibrarySourceDto>>(emptyMap()) }
     var statusTip by remember { mutableStateOf<String?>(null) }
     var localReloadTick by remember { mutableIntStateOf(0) }
+
+    fun enterSubDirectory(dirPath: String) {
+        dirReturnPathMap[currentPath] = dirPath
+        pendingRestorePath = null
+        currentPath = dirPath
+        onDismissAutoResumedBanner()
+    }
+
+    fun navigateUpDirectory() {
+        val parent = parentRelPath(currentPath)
+        pendingRestorePath = dirReturnPathMap[parent] ?: currentPath
+        currentPath = parent
+        onDismissAutoResumedBanner()
+    }
 
     LaunchedEffect(initialDriveId, initialPath) {
         if (!initialDriveId.isNullOrBlank()) {
@@ -204,12 +230,11 @@ fun TvDrivesScreen(
         }
     }
 
-    BackHandler(enabled = manageFavSort || currentPath != "/") {
+    BackHandler(enabled = !isCoveredByOverlay && (manageFavSort || currentPath != "/")) {
         if (manageFavSort) {
             manageFavSort = false
         } else {
-            currentPath = parentRelPath(currentPath)
-            onDismissAutoResumedBanner()
+            navigateUpDirectory()
         }
     }
 
@@ -228,12 +253,29 @@ fun TvDrivesScreen(
         }
     }
 
-    LaunchedEffect(visibleEntries, highlightVideoPath, gridMode) {
-        val target = highlightVideoPath ?: return@LaunchedEffect
+    LaunchedEffect(visibleEntries, loading, highlightVideoPath, gridMode, restoreFocusTick, isCoveredByOverlay) {
+        if (loading || isCoveredByOverlay) return@LaunchedEffect
+        val target = pendingRestorePath?.takeIf { it.isNotBlank() }
+            ?: highlightVideoPath?.takeIf { it.isNotBlank() }
+            ?: lastFocusedEntryPath.takeIf { restoreFocusTick > 0 && it.isNotBlank() }
+            ?: return@LaunchedEffect
         val idx = visibleEntries.indexOfFirst { it.path == target }
         if (idx >= 0) {
             runCatching {
-                if (gridMode) gridState.scrollToItem(idx) else listState.scrollToItem(idx)
+                if (gridMode) {
+                    if (gridState.layoutInfo.visibleItemsInfo.none { it.index == idx }) {
+                        gridState.scrollToItem(idx)
+                    }
+                } else {
+                    if (listState.layoutInfo.visibleItemsInfo.none { it.index == idx }) {
+                        listState.scrollToItem(idx)
+                    }
+                }
+            }
+            delay(60L)
+            runCatching { entryFocusRequesters[target]?.requestFocus() }
+            if (pendingRestorePath == target) {
+                pendingRestorePath = null
             }
         }
     }
@@ -363,7 +405,14 @@ fun TvDrivesScreen(
                     }
                 )
             }
-            TvPrimaryButton(label = "添加网盘", icon = Icons.Outlined.Add, onClick = onAddDrive)
+            TvPrimaryButton(
+                label = "添加网盘",
+                icon = Icons.Outlined.Add,
+                onClick = {
+                    if (lastFocusedEntryPath.isNotBlank()) pendingRestorePath = lastFocusedEntryPath
+                    onAddDrive()
+                }
+            )
         }
 
         // 2. 「常看目录」（含完整排序管理面板，原首页收纳至此）
@@ -573,10 +622,7 @@ fun TvDrivesScreen(
                         label = "返回上级",
                         selected = false,
                         leadingIcon = Icons.AutoMirrored.Outlined.ArrowBack,
-                        onClick = {
-                            currentPath = parentRelPath(currentPath)
-                            onDismissAutoResumedBanner()
-                        }
+                        onClick = { navigateUpDirectory() }
                     )
                 }
                 Text(
@@ -748,6 +794,8 @@ fun TvDrivesScreen(
                             TvPosterCardSurface(
                                 onClick = {
                                     val did = selectedDriveId ?: return@TvPosterCardSurface
+                                    pendingRestorePath = entry.path
+                                    lastFocusedEntryPath = entry.path
                                     val idx = siblingVideos.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
                                     val list = if (siblingVideos.isNotEmpty()) siblingVideos else listOf(entry)
                                     onPlayVideo(did, list, idx, posterByPath)
@@ -755,6 +803,10 @@ fun TvDrivesScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(16f / 9f)
+                                    .focusRequester(requesterForEntry(entry.path)),
+                                onFocusChanged = { focused ->
+                                    if (focused) lastFocusedEntryPath = entry.path
+                                }
                             ) {
                                 TvCinemaPosterArtwork(
                                     apiClient = apiClient,
@@ -796,8 +848,7 @@ fun TvDrivesScreen(
                         TvCardSurface(
                             onClick = {
                                 if (entry.isDir) {
-                                    currentPath = entry.path
-                                    onDismissAutoResumedBanner()
+                                    enterSubDirectory(entry.path)
                                 } else {
                                     statusTip = "客厅影院暂仅内置播放视频文件"
                                 }
@@ -810,6 +861,10 @@ fun TvDrivesScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(168.dp)
+                                .focusRequester(requesterForEntry(entry.path)),
+                            onFocusChanged = { focused ->
+                                if (focused) lastFocusedEntryPath = entry.path
+                            }
                         ) {
                             Column(
                                 modifier = Modifier
@@ -868,9 +923,10 @@ fun TvDrivesScreen(
                         onClick = {
                             val did = selectedDriveId ?: return@TvListRowSurface
                             if (entry.isDir) {
-                                currentPath = entry.path
-                                onDismissAutoResumedBanner()
+                                enterSubDirectory(entry.path)
                             } else if (isVideo) {
+                                pendingRestorePath = entry.path
+                                lastFocusedEntryPath = entry.path
                                 val idx = siblingVideos.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
                                 val list = if (siblingVideos.isNotEmpty()) siblingVideos else listOf(entry)
                                 onPlayVideo(did, list, idx, posterByPath)
@@ -883,7 +939,12 @@ fun TvDrivesScreen(
                         } else {
                             null
                         },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(requesterForEntry(entry.path)),
+                        onFocusChanged = { focused ->
+                            if (focused) lastFocusedEntryPath = entry.path
+                        }
                     ) {
                         Row(
                             modifier = Modifier

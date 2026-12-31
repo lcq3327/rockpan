@@ -115,7 +115,7 @@ fun TvSettingsScreen(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "2.30.0" }
+        }.getOrNull().orEmpty().ifBlank { "2.31.0" }
     }
     val supportedAbis = remember { Build.SUPPORTED_ABIS.toList() }
     val primaryAbi = supportedAbis.firstOrNull().orEmpty().ifBlank { "arm64-v8a" }

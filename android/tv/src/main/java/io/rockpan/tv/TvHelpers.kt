@@ -6,6 +6,7 @@ import io.rockpan.app.data.model.DriveSubtitleTrackDto
 import io.rockpan.app.data.model.MediaContinueWatchingDto
 import io.rockpan.app.data.model.MediaLibraryEpisodeDto
 import io.rockpan.app.data.model.MediaLibraryItemDto
+import io.rockpan.app.data.model.MediaLibrarySeasonDto
 import io.rockpan.app.data.model.QuickAccessItemDto
 import io.rockpan.app.data.model.RecentMediaProgressItemDto
 import io.rockpan.app.ui.screens.preview.PreviewKind
@@ -713,10 +714,17 @@ fun collectTvSeasonPlaybackPayload(
             category = "video"
         )
     }
+    val singleDrive = isSingleDriveLibraryItem(item)
     val posters = buildMap {
         sameDriveEps.forEach { ep ->
-            val p = ep.posterPath.ifBlank { season.posterPath }.ifBlank {
-                if (item.driveId == targetDriveId) item.posterPath else ""
+            val p = when {
+                ep.posterPath.isNotBlank() &&
+                    (ep.posterDriveId == targetDriveId || (ep.posterDriveId.isBlank() && singleDrive)) -> ep.posterPath
+                season.posterPath.isNotBlank() &&
+                    (season.posterDriveId == targetDriveId || (season.posterDriveId.isBlank() && singleDrive)) -> season.posterPath
+                item.posterPath.isNotBlank() &&
+                    (item.posterDriveId == targetDriveId || (item.posterDriveId.isBlank() && item.driveId == targetDriveId && singleDrive)) -> item.posterPath
+                else -> ""
             }
             if (p.isNotBlank()) put(ep.path, p)
         }
@@ -997,6 +1005,9 @@ fun tvReconnectStageLabel(attempt: Int): String = when {
 /** 合并「首页」与「影视库」后的 4 项悬浮顶部胶囊导航顺序。 */
 val TV_TOP_NAV_KEYS: List<String> = listOf("library", "drives", "search", "settings")
 
+/** 影视库 Hero 焦点停留防抖时长（ms），避免长按方向键频繁发起 1280px 剧照请求。 */
+const val TV_HERO_FOCUS_DEBOUNCE_MS: Long = 150L
+
 enum class TvLibraryEmptyState {
     NO_DRIVES,
     NO_SOURCES,
@@ -1023,28 +1034,124 @@ data class TvImageSourceRef(
     val path: String
 )
 
+internal fun isSingleDriveLibraryItem(item: MediaLibraryItemDto): Boolean {
+    val distinct = buildSet {
+        if (item.driveId.isNotBlank()) add(item.driveId)
+        item.driveIds.filter { it.isNotBlank() }.forEach(::add)
+        item.seasons.forEach { sc ->
+            sc.episodes.mapNotNull { it.driveId.takeIf(String::isNotBlank) }.forEach(::add)
+        }
+    }
+    return distinct.size <= 1
+}
+
+/**
+ * 解析影片/剧集主海报来源：优先使用后端透出的独立 posterDriveId；
+ * 若缺省，仅在可确认单盘条目时回退 item.driveId，跨盘条目绝不猜盘，返回 null 交由本地渐变占位。
+ */
+fun resolveTvLibraryPosterSource(item: MediaLibraryItemDto): TvImageSourceRef? {
+    if (item.posterPath.isBlank()) return null
+    if (item.posterDriveId.isNotBlank()) {
+        return TvImageSourceRef(item.posterDriveId, item.posterPath)
+    }
+    if ((item.kind == "movie" || isSingleDriveLibraryItem(item)) && item.driveId.isNotBlank()) {
+        return TvImageSourceRef(item.driveId, item.posterPath)
+    }
+    return null
+}
+
+/**
+ * 解析影片/剧集背景图来源：优先使用独立 backdropDriveId，跨盘且缺省来源盘 ID 时绝不猜盘，
+ * 按需回退已确认来源的 poster，否则返回 null。
+ */
+fun resolveTvLibraryBackdropSource(
+    item: MediaLibraryItemDto,
+    fallbackToPoster: Boolean = true
+): TvImageSourceRef? {
+    if (item.backdropPath.isNotBlank()) {
+        if (item.backdropDriveId.isNotBlank()) {
+            return TvImageSourceRef(item.backdropDriveId, item.backdropPath)
+        }
+        if ((item.kind == "movie" || isSingleDriveLibraryItem(item)) && item.driveId.isNotBlank()) {
+            return TvImageSourceRef(item.driveId, item.backdropPath)
+        }
+    }
+    return if (fallbackToPoster) resolveTvLibraryPosterSource(item) else null
+}
+
+/**
+ * 解析剧集季封面来源：仅信任独立 posterDriveId 或可确认单盘时的 item.driveId。
+ */
+fun resolveTvSeasonPosterSource(
+    item: MediaLibraryItemDto,
+    season: MediaLibrarySeasonDto
+): TvImageSourceRef? {
+    if (season.posterPath.isBlank()) return null
+    if (season.posterDriveId.isNotBlank()) {
+        return TvImageSourceRef(season.posterDriveId, season.posterPath)
+    }
+    if (isSingleDriveLibraryItem(item) && item.driveId.isNotBlank()) {
+        return TvImageSourceRef(item.driveId, season.posterPath)
+    }
+    return null
+}
+
 /**
  * 为剧集选集卡解析 16:9 剧照来源：
- * 优先单集 backdrop -> 单集 poster -> 季封面 -> 剧集背景图；跨盘剧集严格绑定对应网盘 driveId。
+ * 优先单集 backdrop -> 单集 poster -> 季封面 -> 剧集背景图；
+ * 全链路严格匹配独立来源 driveId，跨盘且来源字段缺失无法确认同盘时回退 null（展示本地渐变占位）。
  */
 fun resolveTvEpisodeStillSource(
     item: MediaLibraryItemDto,
-    seasonPosterPath: String,
+    season: MediaLibrarySeasonDto?,
     episode: MediaLibraryEpisodeDto
 ): TvImageSourceRef? {
-    val epDrive = episode.driveId.ifBlank { item.driveId }
-    if (epDrive.isNotBlank() && episode.backdropPath.isNotBlank()) {
-        return TvImageSourceRef(epDrive, episode.backdropPath)
+    val singleDrive = isSingleDriveLibraryItem(item)
+    if (episode.backdropPath.isNotBlank()) {
+        if (episode.backdropDriveId.isNotBlank()) {
+            return TvImageSourceRef(episode.backdropDriveId, episode.backdropPath)
+        }
+        val epDrive = episode.driveId.ifBlank { item.driveId }
+        if (singleDrive && epDrive.isNotBlank()) {
+            return TvImageSourceRef(epDrive, episode.backdropPath)
+        }
     }
-    if (epDrive.isNotBlank() && episode.posterPath.isNotBlank()) {
-        return TvImageSourceRef(epDrive, episode.posterPath)
+    if (episode.posterPath.isNotBlank()) {
+        if (episode.posterDriveId.isNotBlank()) {
+            return TvImageSourceRef(episode.posterDriveId, episode.posterPath)
+        }
+        val epDrive = episode.driveId.ifBlank { item.driveId }
+        if (singleDrive && epDrive.isNotBlank()) {
+            return TvImageSourceRef(epDrive, episode.posterPath)
+        }
     }
-    val showDrive = item.driveId.ifBlank { epDrive }
-    if (showDrive.isNotBlank() && seasonPosterPath.isNotBlank()) {
-        return TvImageSourceRef(showDrive, seasonPosterPath)
+    if (season != null) {
+        resolveTvSeasonPosterSource(item, season)?.let { return it }
     }
-    if (showDrive.isNotBlank() && item.backdropPath.isNotBlank()) {
-        return TvImageSourceRef(showDrive, item.backdropPath)
+    return resolveTvLibraryBackdropSource(item, fallbackToPoster = false)
+}
+
+/**
+ * 解析继续观看卡片封面/剧照来源：优先独立 backdropDriveId / posterDriveId，
+ * 电影或非影视库直放断点确认同盘可回退 cw.driveId，跨盘剧集缺省来源盘时不猜盘。
+ */
+fun resolveTvContinueWatchingArtworkSource(cw: MediaContinueWatchingDto): TvImageSourceRef? {
+    val canAssumeSameDrive = cw.kind == "movie" || cw.libraryItemId.isBlank()
+    if (cw.backdropPath.isNotBlank()) {
+        if (cw.backdropDriveId.isNotBlank()) {
+            return TvImageSourceRef(cw.backdropDriveId, cw.backdropPath)
+        }
+        if (canAssumeSameDrive && cw.driveId.isNotBlank()) {
+            return TvImageSourceRef(cw.driveId, cw.backdropPath)
+        }
+    }
+    if (cw.posterPath.isNotBlank()) {
+        if (cw.posterDriveId.isNotBlank()) {
+            return TvImageSourceRef(cw.posterDriveId, cw.posterPath)
+        }
+        if (canAssumeSameDrive && cw.driveId.isNotBlank()) {
+            return TvImageSourceRef(cw.driveId, cw.posterPath)
+        }
     }
     return null
 }
@@ -1071,6 +1178,7 @@ fun mergeTvContinueWatching(
         val k = "${rec.driveId}:${rec.path}"
         if (rec.driveId.isBlank() || rec.path.isBlank() || !seen.add(k)) continue
         val parsed = parseTvVideoTitle(rec.fileName)
+        val artDrive = if (rec.posterPath.isNotBlank()) rec.driveId else ""
         merged += MediaContinueWatchingDto(
             key = "recent:$k",
             kind = if (parsed.episodeBadge != null) "series" else "movie",
@@ -1082,7 +1190,9 @@ fun mergeTvContinueWatching(
             path = rec.path,
             fileName = rec.fileName,
             posterPath = rec.posterPath,
+            posterDriveId = artDrive,
             backdropPath = rec.posterPath,
+            backdropDriveId = artDrive,
             positionSec = rec.positionSec,
             durationSec = rec.durationSec,
             qualityTags = parsed.qualityTags,
@@ -1130,11 +1240,12 @@ fun buildTvHeroShowcaseFromLibraryItem(item: MediaLibraryItemDto): TvHeroShowcas
         else "按确定键查看影片详情、音画规格并立即播放"
     }
     val hint = if (item.kind == "series") "按确定查看详情与选集" else "按确定查看详情与播放"
+    val artwork = resolveTvLibraryBackdropSource(item, fallbackToPoster = true)
     return TvHeroShowcase(
         id = "lib:${item.id}",
         title = cleanTitle,
-        backdropDriveId = item.driveId,
-        backdropPath = item.backdropPath.ifBlank { item.posterPath },
+        backdropDriveId = artwork?.driveId.orEmpty(),
+        backdropPath = artwork?.path.orEmpty(),
         metaLineItems = meta,
         techTags = tech,
         ratingBadge = formatTvRatingBadge(item.rating),
@@ -1162,11 +1273,12 @@ fun buildTvHeroShowcaseFromContinueWatching(cw: MediaContinueWatchingDto): TvHer
         cw.durationSec > 0 -> "上次看到 ${formatMediaDuration((cw.positionSec * 1000.0).toLong())} · ${formatTvRemainingText(cw.positionSec, cw.durationSec)}"
         else -> "按确定键继续播放，长按打开更多操作"
     }
+    val artwork = resolveTvContinueWatchingArtworkSource(cw)
     return TvHeroShowcase(
         id = "cw:${cw.key.ifBlank { "${cw.driveId}:${cw.path}" }}",
         title = cleanTitle,
-        backdropDriveId = cw.driveId,
-        backdropPath = cw.backdropPath.ifBlank { cw.posterPath },
+        backdropDriveId = artwork?.driveId.orEmpty(),
+        backdropPath = artwork?.path.orEmpty(),
         metaLineItems = meta,
         techTags = tech,
         ratingBadge = "",
@@ -1188,6 +1300,22 @@ enum class TvPlayerOsdAction {
     CLOSE_PANEL,
     AUTO_HIDE_TIMEOUT,
     BACK_PRESS
+}
+
+/**
+ * 判断播放器底层全屏按键监听是否应放行按键事件给上层交互浮层
+ * （重态控制面板 / 播放错误浮层 / 自动重连浮层 / 片尾自动连播倒计时浮层）。
+ */
+fun shouldPassThroughTvPlayerKeys(
+    osdLayer: TvPlayerOsdLayer,
+    hasErrorOverlay: Boolean,
+    hasReconnectOverlay: Boolean,
+    nextCountdownSec: Int
+): Boolean {
+    return osdLayer == TvPlayerOsdLayer.HEAVY ||
+        hasErrorOverlay ||
+        hasReconnectOverlay ||
+        nextCountdownSec > 0
 }
 
 /**

@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：安卓端极简通透消费风 UI 重塑、安全加固与全端发版 / `v2.30.0`
-- 已完成卡片与里程碑：74 张基础与专项卡片 + `v2.6.1`～`v2.30.0` 全端持续迭代（含安卓纯原生 `A0-00`～`A3-08`、桌面端 `D-01`～`D-06` 与 `v2.26.0` 多盘快切/托盘自愈、播放器 `P-01`～`P-02`、电视端 `TV-01`～`TV-05` 与 `v2.25.0`、MCP `v2.20.0`、扫码同步 `v2.21.0`～`v2.22.0` 与 `v2.29.0` 双轨/喷泉码/`zxing-cpp` 升级、凭据健康与直链自愈 `v2.24.0`、安卓三通道本地挂载中心 `v2.27.0`～`v2.28.0`、安卓消费风 UI 重塑/视频封面代理/生物识别保险箱与安全加固 `v2.30.0`，基线 `v2.30.0`）
+- 阶段：Android TV 影院级海报库重塑、Phase 3 Review 闭环与全端发版 / `v2.31.0`
+- 已完成卡片与里程碑：74 张基础与专项卡片 + `v2.6.1`～`v2.31.0` 全端持续迭代（含安卓纯原生 `A0-00`～`A3-08`、桌面端 `D-01`～`D-06` 与 `v2.26.0` 多盘快切/托盘自愈、播放器 `P-01`～`P-02`、电视端 `TV-01`～`TV-05`、`v2.25.0` 及 `v2.31.0` 影院级重塑、MCP `v2.20.0`、扫码同步 `v2.21.0`～`v2.22.0` 与 `v2.29.0` 双轨/喷泉码/`zxing-cpp` 升级、凭据健康与直链自愈 `v2.24.0`、安卓三通道本地挂载中心 `v2.27.0`～`v2.28.0`、安卓消费风 UI 重塑/视频封面代理/生物识别保险箱与安全加固 `v2.30.0`，基线 `v2.31.0`）
 - 待开发卡片：无（已进入稳定演进态，按需规划下一阶段）
 - 进行中：无
 - 阻塞：无
@@ -127,3 +127,13 @@
 - 已完成：Go 后端 `core/api/media_preview_handlers.go` 新增纯标准库 RIFF WebP 容器头解析校验（`parseAndValidateStaticWebP`，支持 `VP8 ` / `VP8L` / `VP8X` 并拦截动画 `0x02`/`ANIM`/`ANMF` 与超 `thumbMaxDimension`/`thumbMaxPixels` 炸弹返回 415/413），`core/api/vault_probe_handlers.go` & `server.go` 为 `unlock`/`verify`/`change`/`disable` 接入线程安全共享限流器（连续 5 次错密锁 60s 返回 429 + `Retry-After` + 脱敏审计），`core/api/video_thumb_test.go` 补齐 WebP 校验、局部 Crypt 前缀零读取、可控 DNS 解析 `127.0.0.1`/ULA 与公网首跳重定向私网 SSRF 及共享限流 `-race` 单测；Android `:app` 在 `BiometricVaultHelper.kt` & `RockPanApp.kt` 落地 `launchWithWipedSecret`（同步复制+`try/finally`+`invokeOnCompletion` 杜绝未启动取消泄漏），`RockPanApp.kt`/`ProfileScreen.kt`/`ProfileViewModel.kt`/`ProfileHelpers.kt` 修复平板返回键跳过子页并维护 `ProfileSubPageNavState` 子页返回栈，`MountStatusMiniBar.kt` 引入 `AccessoryBarSelectionState` 允许告警期切音频并带告警角标一键切回，`LocalMountCenterScreen.kt`/`ViewModel.kt` 保留高级配置失败态并在折叠标题展示告警+展开/重试，补齐 `TextButton` `48.dp` 热区并将 `FilesScreen`/`ImageLightboxScreen`/`VideoPlayerScreen` 字面颜色收敛至 `RockPanSemanticColors`；全端升版 `v2.30.0`（`versionCode = 2300`）并更新 `CHANGELOG.md`
 - 未完成：无（已本地全量验证并推送 `main` 与 `v2.30.0` 标签）
 - 坑：① 生物识别 `onAuthenticationSucceeded` 回调若直接把 `plainBytes` 丢进 `rememberCoroutineScope().launch`，当作用域在协程启动前取消时协程体内的 `try/finally` 永不执行；必须由回调本身在 `finally` 同步擦除原数组，并通过 `invokeOnCompletion` 托管独立副本；② `buildVideoThumbHTTPClient()` 可通过包级 `videoThumbLookupIPFunc` / `videoThumbDialIPFunc` 钩子在不修改生产拨号逻辑的前提下稳定离线回归 DNS 重绑定与首跳公网重定向私网 SSRF
+
+## Phase-3 Android TV 客厅影院级视觉与交互重塑 ✅ 2026-12-31
+- 已完成：融合首页与影视库为「影视库即首页」+ 4 项悬浮半透明顶部胶囊导航（`TvApp.kt`），新增动态 1280px 剧照 `TvCinemaHeroBanner`、`TvCinemaPosterArtwork`、5 列无框 2:3 纯净海报墙与 16:9 横向选集剧照卡（`TvHomeScreen.kt`/`TvMediaLibraryScreen.kt`），重构双栏设置页（`TvSettingsScreen.kt`）、常看目录收纳进网盘页（`TvDrivesScreen.kt`）及轻重双层播放器 OSD 状态机（`TvVideoPlayerScreen.kt`/`TvHelpers.kt`）
+- 未完成：Review 发现的 1 P0 + 3 P1 + 2 P2 已在下节闭环并发布 `v2.31.0`
+- 坑：TV 全屏播放器若仅在重态 OSD 放行 `onPreviewKeyEvent`，错误/重连/片尾倒计时浮层按钮会被底层拦截；跨盘剧集缩略图不能复用 `item.driveId` 猜测来源盘
+
+## v2.31.0 Phase 3 Code Review 6 项问题闭环与全端发版 ✅ 2026-12-31
+- 已完成：P0-1 扩展 `TvVideoPlayerScreen.kt` 按键放行（抽出 `shouldPassThroughTvPlayerKeys` 并补单测）与错误/重连/片尾倒计时 `focusGroup` 独立焦点自动请求；P1-1 用 `rememberUpdatedState` 跟踪 `currentEntry`/`currentIndex`/`mediaPrefs` 及回调，保持 `DisposableEffect(exoPlayer)` 切集不释放播放器且准确落盘当前集进度；P1-2 在 `TvApp.kt`/`TvMediaLibraryScreen.kt`/`TvDrivesScreen.kt` 改用 `SaveableStateHolder` + 分层覆盖层与来源条目 `FocusRequester` 恢复滚动与焦点；P1-3 在 `core/medialib/builder.go`、`core/api/media_library_handlers.go`、`:core` `ApiModels.kt` 与 `TvHelpers.kt` 透出并严格校验 `poster_drive_id`/`backdrop_drive_id`（缺省且跨盘无法确认同盘时回退渐变占位，补齐 Go/Kotlin 单测）；P2-1 为 Hero 剧照增加 150ms 焦点停留防抖；P2-2 移除 `TvLanImportServer.kt` `-apple-system`；全端升版 `v2.31.0`（`versionCode = 2310`）
+- 未完成：无（已本地全量验证并推送 `main` 与 `v2.31.0` 标签）
+- 坑：① Compose 分层覆盖层保留底层组合时，必须给底层容器加 `focusProperties { canFocus = !covered; if (covered) enter = { FocusRequester.Cancel } } + focusGroup()` 并给底层 `BackHandler` 加 `enabled = !covered`，防止焦点与返回键穿透；② 播放器 `tryFallback`/`startReconnectAttempt` 等局部函数被 `DisposableEffect(exoPlayer)` 间接捕获时同样会冻结初始 `currentEntry`，需一并经 `rememberUpdatedState` 读取最新集

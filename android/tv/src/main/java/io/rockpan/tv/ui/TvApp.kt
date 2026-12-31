@@ -3,6 +3,7 @@ package io.rockpan.tv.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,9 +32,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -220,6 +225,7 @@ private fun TvVaultUnlockScreen(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun TvReadyShell(
     apiClient: RockPanApiClient,
@@ -227,9 +233,11 @@ private fun TvReadyShell(
 ) {
     val context = LocalContext.current
     val prefsStore = remember(context) { TvPrefsStore(context.applicationContext) }
+    val stateHolder = rememberSaveableStateHolder()
     var activeTab by remember { mutableStateOf(TvNavTab.LIBRARY) }
     var showAddDrive by remember { mutableStateOf(false) }
     var drivesRefreshTick by remember { mutableIntStateOf(0) }
+    var restoreFocusTick by remember { mutableIntStateOf(0) }
     var targetDriveId by remember { mutableStateOf<String?>(null) }
     var targetDrivePath by remember { mutableStateOf("/") }
     var highlightVideoPath by remember { mutableStateOf<String?>(null) }
@@ -313,164 +321,213 @@ private fun TvReadyShell(
         return
     }
 
-    if (pendingPinGate != null) {
-        TvPinPadOverlay(
-            mode = TvPinMode.UNLOCK,
-            title = "需要验证 PIN 码",
-            subtitle = "当前已开启设置与网盘管理保护",
-            dismissible = true,
-            onVerify = { prefsStore.verifyPin(it) },
-            onUnlocked = {
-                settingsPinUnlocked = true
-                val target = pendingPinGate
-                pendingPinGate = null
-                if (target == "add_drive") showAddDrive = true
-                else {
-                    hideTopNav = false
-                    activeTab = TvNavTab.SETTINGS
-                }
-            },
-            onCancel = { pendingPinGate = null }
-        )
-        return
-    }
-
     val currentPlayer = playerPayload
-    if (currentPlayer != null) {
-        TvVideoPlayerScreen(
-            driveId = currentPlayer.driveId,
-            videos = currentPlayer.videos,
-            initialIndex = currentPlayer.initialIndex,
-            apiClient = apiClient,
-            thumbnailCacheManager = thumbnailCacheManager,
-            prefsStore = prefsStore,
-            posterByPath = currentPlayer.posterByPath,
-            onVideoStarted = { did, entry ->
-                if (!entry.inCryptScope) {
-                    val dir = parentRelPath(entry.path)
-                    val dirName = dir.substringAfterLast('/').ifBlank { "根目录" }
-                    prefsStore.saveLastWatched(did, dir, dirName, entry.path)
-                }
-            },
-            onClose = {
-                playerPayload = null
-                drivesRefreshTick += 1
-            }
-        )
-        return
-    }
-
-    if (showAddDrive) {
-        TvAddDriveScreen(
-            apiClient = apiClient,
-            onConnected = {
-                showAddDrive = false
-                drivesRefreshTick += 1
-                hideTopNav = false
-                activeTab = TvNavTab.LIBRARY
-            },
-            onClose = { showAddDrive = false }
-        )
-        return
-    }
+    val hasModalOverlay = pendingPinGate != null || currentPlayer != null || showAddDrive
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(TvPalette.Background)
     ) {
-        // 主视图全屏铺展，影视库 Hero 剧照自然延伸至悬浮导航栏后方
-        when (activeTab) {
-            TvNavTab.LIBRARY -> {
-                TvMediaLibraryScreen(
-                    apiClient = apiClient,
-                    thumbnailCacheManager = thumbnailCacheManager,
-                    refreshTick = drivesRefreshTick,
-                    onOverlayModeChanged = { hideTopNav = it },
-                    onOpenDrivesTab = {
-                        hideTopNav = false
-                        activeTab = TvNavTab.DRIVES
-                    },
-                    onOpenDrive = { driveId, path ->
-                        targetDriveId = driveId
-                        targetDrivePath = path
-                        highlightVideoPath = null
-                        autoResumedBanner = false
-                        hideTopNav = false
-                        activeTab = TvNavTab.DRIVES
-                    },
-                    onAddDrive = { requestOpenAddDrive() },
-                    onPlayVideo = { driveId, videos, index, posterByPath ->
-                        playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
+        // 底层主视图使用 SaveableStateHolder + 分层覆盖层常驻，打开详情/播放器/添加网盘返回时完整保留滚动位置与焦点
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .focusProperties {
+                    canFocus = !hasModalOverlay
+                    if (hasModalOverlay) {
+                        enter = { FocusRequester.Cancel }
                     }
-                )
-            }
-
-            TvNavTab.DRIVES -> {
-                TvDrivesScreen(
-                    apiClient = apiClient,
-                    thumbnailCacheManager = thumbnailCacheManager,
-                    prefsStore = prefsStore,
-                    initialDriveId = targetDriveId,
-                    initialPath = targetDrivePath,
-                    highlightVideoPath = highlightVideoPath,
-                    autoResumedBanner = autoResumedBanner,
-                    onDismissAutoResumedBanner = { autoResumedBanner = false },
-                    refreshTick = drivesRefreshTick,
-                    onAddDrive = { requestOpenAddDrive() },
-                    onPlayVideo = { driveId, videos, index, posterByPath ->
-                        playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
-                    },
-                    onFavoriteChanged = { drivesRefreshTick += 1 },
-                    onLibraryChanged = { drivesRefreshTick += 1 }
-                )
-            }
-
-            TvNavTab.SEARCH -> {
-                TvSearchScreen(
-                    apiClient = apiClient,
-                    prefsStore = prefsStore,
-                    onPlayVideo = { driveId, entry ->
-                        playerPayload = TvPlayerPayload(driveId, listOf(entry), 0)
+                }
+                .focusGroup()
+        ) {
+            stateHolder.SaveableStateProvider(activeTab.name) {
+                when (activeTab) {
+                    TvNavTab.LIBRARY -> {
+                        TvMediaLibraryScreen(
+                            apiClient = apiClient,
+                            thumbnailCacheManager = thumbnailCacheManager,
+                            refreshTick = drivesRefreshTick,
+                            restoreFocusTick = restoreFocusTick,
+                            isCoveredByOverlay = hasModalOverlay,
+                            onOverlayModeChanged = { hideTopNav = it },
+                            onOpenDrivesTab = {
+                                hideTopNav = false
+                                activeTab = TvNavTab.DRIVES
+                            },
+                            onOpenDrive = { driveId, path ->
+                                targetDriveId = driveId
+                                targetDrivePath = path
+                                highlightVideoPath = null
+                                autoResumedBanner = false
+                                hideTopNav = false
+                                activeTab = TvNavTab.DRIVES
+                            },
+                            onAddDrive = { requestOpenAddDrive() },
+                            onPlayVideo = { driveId, videos, index, posterByPath ->
+                                playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
+                            }
+                        )
                     }
-                )
+
+                    TvNavTab.DRIVES -> {
+                        TvDrivesScreen(
+                            apiClient = apiClient,
+                            thumbnailCacheManager = thumbnailCacheManager,
+                            prefsStore = prefsStore,
+                            initialDriveId = targetDriveId,
+                            initialPath = targetDrivePath,
+                            highlightVideoPath = highlightVideoPath,
+                            autoResumedBanner = autoResumedBanner,
+                            onDismissAutoResumedBanner = { autoResumedBanner = false },
+                            refreshTick = drivesRefreshTick,
+                            restoreFocusTick = restoreFocusTick,
+                            isCoveredByOverlay = hasModalOverlay,
+                            onAddDrive = { requestOpenAddDrive() },
+                            onPlayVideo = { driveId, videos, index, posterByPath ->
+                                playerPayload = TvPlayerPayload(driveId, videos, index, posterByPath)
+                            },
+                            onFavoriteChanged = { drivesRefreshTick += 1 },
+                            onLibraryChanged = { drivesRefreshTick += 1 }
+                        )
+                    }
+
+                    TvNavTab.SEARCH -> {
+                        TvSearchScreen(
+                            apiClient = apiClient,
+                            prefsStore = prefsStore,
+                            onPlayVideo = { driveId, entry ->
+                                playerPayload = TvPlayerPayload(driveId, listOf(entry), 0)
+                            }
+                        )
+                    }
+
+                    TvNavTab.SETTINGS -> {
+                        TvSettingsScreen(
+                            apiClient = apiClient,
+                            thumbnailCacheManager = thumbnailCacheManager,
+                            prefsStore = prefsStore,
+                            refreshTick = drivesRefreshTick,
+                            onAddDrive = { requestOpenAddDrive() },
+                            onDrivesChanged = { drivesRefreshTick += 1 },
+                            onRequestLockNow = {
+                                if (prefsStore.isPinEnabled()) {
+                                    settingsPinUnlocked = false
+                                    launchPinUnlocked = false
+                                }
+                            },
+                            onUpdateDismissed = { updateNoticeVersion = null }
+                        )
+                    }
+                }
             }
 
-            TvNavTab.SETTINGS -> {
-                TvSettingsScreen(
-                    apiClient = apiClient,
-                    thumbnailCacheManager = thumbnailCacheManager,
-                    prefsStore = prefsStore,
-                    refreshTick = drivesRefreshTick,
-                    onAddDrive = { requestOpenAddDrive() },
-                    onDrivesChanged = { drivesRefreshTick += 1 },
-                    onRequestLockNow = {
-                        if (prefsStore.isPinEnabled()) {
-                            settingsPinUnlocked = false
-                            launchPinUnlocked = false
-                        }
+            // 悬浮半透明顶部胶囊导航栏（尊重 5% 过扫描安全区）
+            if (!hideTopNav) {
+                TvFloatingTopNavBar(
+                    activeTab = activeTab,
+                    updateNoticeVersion = updateNoticeVersion,
+                    onSelectTab = { tab ->
+                        hideTopNav = false
+                        if (tab == TvNavTab.SETTINGS) requestOpenSettings()
+                        else activeTab = tab
                     },
-                    onUpdateDismissed = { updateNoticeVersion = null }
+                    onOpenUpdate = { requestOpenSettings() },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .zIndex(5f)
                 )
             }
         }
 
-        // 悬浮半透明顶部胶囊导航栏（尊重 5% 过扫描安全区）
-        if (!hideTopNav) {
-            TvFloatingTopNavBar(
-                activeTab = activeTab,
-                updateNoticeVersion = updateNoticeVersion,
-                onSelectTab = { tab ->
-                    hideTopNav = false
-                    if (tab == TvNavTab.SETTINGS) requestOpenSettings()
-                    else activeTab = tab
-                },
-                onOpenUpdate = { requestOpenSettings() },
+        // 添加网盘全屏覆盖层（关闭后恢复底层页面滚动与焦点）
+        if (showAddDrive) {
+            Box(
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .zIndex(5f)
-            )
+                    .fillMaxSize()
+                    .background(TvPalette.Background)
+                    .zIndex(10f)
+            ) {
+                TvAddDriveScreen(
+                    apiClient = apiClient,
+                    onConnected = {
+                        showAddDrive = false
+                        drivesRefreshTick += 1
+                        hideTopNav = false
+                        activeTab = TvNavTab.LIBRARY
+                        restoreFocusTick += 1
+                    },
+                    onClose = {
+                        showAddDrive = false
+                        restoreFocusTick += 1
+                    }
+                )
+            }
+        }
+
+        // 全屏视频播放器覆盖层（退出后无缝回到来源详情/海报墙/目录卡片）
+        if (currentPlayer != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(TvPalette.Scrim)
+                    .zIndex(20f)
+            ) {
+                TvVideoPlayerScreen(
+                    driveId = currentPlayer.driveId,
+                    videos = currentPlayer.videos,
+                    initialIndex = currentPlayer.initialIndex,
+                    apiClient = apiClient,
+                    thumbnailCacheManager = thumbnailCacheManager,
+                    prefsStore = prefsStore,
+                    posterByPath = currentPlayer.posterByPath,
+                    onVideoStarted = { did, entry ->
+                        if (!entry.inCryptScope) {
+                            val dir = parentRelPath(entry.path)
+                            val dirName = dir.substringAfterLast('/').ifBlank { "根目录" }
+                            prefsStore.saveLastWatched(did, dir, dirName, entry.path)
+                        }
+                    },
+                    onClose = {
+                        playerPayload = null
+                        drivesRefreshTick += 1
+                        restoreFocusTick += 1
+                    }
+                )
+            }
+        }
+
+        // 设置 / 添加网盘 PIN 验证覆盖层
+        if (pendingPinGate != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(TvPalette.Background)
+                    .zIndex(30f)
+            ) {
+                TvPinPadOverlay(
+                    mode = TvPinMode.UNLOCK,
+                    title = "需要验证 PIN 码",
+                    subtitle = "当前已开启设置与网盘管理保护",
+                    dismissible = true,
+                    onVerify = { prefsStore.verifyPin(it) },
+                    onUnlocked = {
+                        settingsPinUnlocked = true
+                        val target = pendingPinGate
+                        pendingPinGate = null
+                        if (target == "add_drive") showAddDrive = true
+                        else {
+                            hideTopNav = false
+                            activeTab = TvNavTab.SETTINGS
+                        }
+                    },
+                    onCancel = {
+                        pendingPinGate = null
+                        restoreFocusTick += 1
+                    }
+                )
+            }
         }
     }
 }

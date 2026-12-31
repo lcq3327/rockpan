@@ -66,9 +66,9 @@ class ProfileHelpersTest {
 
     @Test
     fun `formats consumer version subtitle and classifies toolbox children`() {
-        assertEquals("RockPan 2.30.0", formatConsumerAppVersion("v2.30.0"))
-        assertEquals("RockPan 2.30.0", formatConsumerAppVersion("2.30.0"))
-        assertEquals("RockPan 2.30.0", formatConsumerAppVersion("dev"))
+        assertEquals("RockPan 2.31.0", formatConsumerAppVersion("v2.31.0"))
+        assertEquals("RockPan 2.31.0", formatConsumerAppVersion("2.31.0"))
+        assertEquals("RockPan 2.31.0", formatConsumerAppVersion("dev"))
 
         assertTrue(ProfileSubPage.FOLDER_DIFF.isToolboxChild)
         assertTrue(ProfileSubPage.TWO_WAY_SYNC.isToolboxChild)

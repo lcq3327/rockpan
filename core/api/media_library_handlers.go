@@ -794,6 +794,18 @@ func (s *Server) writeEnrichedMediaLibrary(w http.ResponseWriter, ctx context.Co
 
 	// 读取时再次严格剔除已删除或后续改为加密作用域的条目
 	filteredItems := make([]medialib.LibraryItem, 0, len(idx.Items))
+	isArtworkValid := func(artDriveID, artPath string) bool {
+		if artPath == "" {
+			return false
+		}
+		if artDriveID == "" {
+			return false
+		}
+		if _, ok := driveLabelByID[artDriveID]; !ok {
+			return false
+		}
+		return !s.isDriveOrPathCryptIsolated(ctx, artDriveID, artPath)
+	}
 	for _, it := range idx.Items {
 		if it.Kind == "movie" {
 			if _, ok := driveLabelByID[it.DriveID]; !ok {
@@ -802,11 +814,15 @@ func (s *Server) writeEnrichedMediaLibrary(w http.ResponseWriter, ctx context.Co
 			if s.isDriveOrPathCryptIsolated(ctx, it.DriveID, it.VideoPath) {
 				continue
 			}
-			if it.PosterPath != "" && s.isDriveOrPathCryptIsolated(ctx, it.DriveID, it.PosterPath) {
+			posterDrive := firstStr(it.PosterDriveID, it.DriveID)
+			if it.PosterPath != "" && !isArtworkValid(posterDrive, it.PosterPath) {
 				it.PosterPath = ""
+				it.PosterDriveID = ""
 			}
-			if it.BackdropPath != "" && s.isDriveOrPathCryptIsolated(ctx, it.DriveID, it.BackdropPath) {
+			backdropDrive := firstStr(it.BackdropDriveID, it.DriveID)
+			if it.BackdropPath != "" && !isArtworkValid(backdropDrive, it.BackdropPath) {
 				it.BackdropPath = ""
+				it.BackdropDriveID = ""
 			}
 			filteredItems = append(filteredItems, it)
 			continue
@@ -824,6 +840,14 @@ func (s *Server) writeEnrichedMediaLibrary(w http.ResponseWriter, ctx context.Co
 				if s.isDriveOrPathCryptIsolated(ctx, ep.DriveID, ep.Path) {
 					continue
 				}
+				if ep.PosterPath != "" && ep.PosterDriveID != "" && !isArtworkValid(ep.PosterDriveID, ep.PosterPath) {
+					ep.PosterPath = ""
+					ep.PosterDriveID = ""
+				}
+				if ep.BackdropPath != "" && ep.BackdropDriveID != "" && !isArtworkValid(ep.BackdropDriveID, ep.BackdropPath) {
+					ep.BackdropPath = ""
+					ep.BackdropDriveID = ""
+				}
 				keptEps = append(keptEps, ep)
 				totalEps++
 				if !seenDrive[ep.DriveID] {
@@ -833,6 +857,10 @@ func (s *Server) writeEnrichedMediaLibrary(w http.ResponseWriter, ctx context.Co
 			}
 			if len(keptEps) > 0 {
 				scCopy := sc
+				if scCopy.PosterPath != "" && scCopy.PosterDriveID != "" && !isArtworkValid(scCopy.PosterDriveID, scCopy.PosterPath) {
+					scCopy.PosterPath = ""
+					scCopy.PosterDriveID = ""
+				}
 				scCopy.Episodes = keptEps
 				keptSeasons = append(keptSeasons, scCopy)
 			}
@@ -843,10 +871,22 @@ func (s *Server) writeEnrichedMediaLibrary(w http.ResponseWriter, ctx context.Co
 		it.Seasons = keptSeasons
 		it.TotalEpisodes = totalEps
 		it.DriveIDs = driveIDs
+		if it.PosterPath != "" {
+			pDrive := firstStr(it.PosterDriveID, it.DriveID)
+			if !isArtworkValid(pDrive, it.PosterPath) {
+				it.PosterPath = ""
+				it.PosterDriveID = ""
+			}
+		}
+		if it.BackdropPath != "" {
+			bDrive := firstStr(it.BackdropDriveID, it.DriveID)
+			if !isArtworkValid(bDrive, it.BackdropPath) {
+				it.BackdropPath = ""
+				it.BackdropDriveID = ""
+			}
+		}
 		if _, ok := driveLabelByID[it.DriveID]; !ok {
 			it.DriveID = driveIDs[0]
-			it.PosterPath = ""
-			it.BackdropPath = ""
 		}
 		filteredItems = append(filteredItems, it)
 	}
