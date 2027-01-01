@@ -450,3 +450,105 @@ func TestProbeSchedulerStopContextBoundedAndRetryable(t *testing.T) {
 		t.Fatalf("释放阻塞后二次 StopContext 期望 nil，实际=%v", err)
 	}
 }
+
+func TestProbeSchedulerPauseAndStopBarrierAndCloseContext(t *testing.T) {
+	st, v := setupProbeTestStoreAndVault(t)
+	ctx := context.Background()
+
+	seedProbeAccount(t, st, v, store.Account{
+		ID:            "acc-barrier-1",
+		Driver:        "Quark",
+		Label:         "屏障测试盘",
+		PrimaryDriver: "Quark",
+		Status:        "ok",
+	})
+
+	var blockNext atomic.Bool
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	var probeCalls atomic.Int32
+	sched := driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
+		Store:          st,
+		Vault:          v,
+		InitialDelay:   10 * time.Millisecond,
+		Interval:       20 * time.Millisecond,
+		DisableStagger: true,
+		ProbeFunc: func(callCtx context.Context, _ store.Account) (bool, error) {
+			probeCalls.Add(1)
+			if blockNext.Load() {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-release
+				return false, callCtx.Err()
+			}
+			return false, nil
+		},
+	})
+
+	// 1. PauseAndStop 超时返回错误时必须自动释放屏障，不永久阻塞后续探活。
+	blockNext.Store(true)
+	runDone := make(chan error, 1)
+	go func() {
+		_, err := sched.RunNow(ctx)
+		runDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待 RunNow 进入阻塞超时")
+	}
+	shortCtx, shortCancel := context.WithTimeout(ctx, 60*time.Millisecond)
+	resumeNil, err := sched.PauseAndStop(shortCtx)
+	shortCancel()
+	if !errors.Is(err, context.DeadlineExceeded) || resumeNil != nil {
+		t.Fatalf("阻塞期间 PauseAndStop 期望 (nil, DeadlineExceeded)，实际=(%v, %v)", resumeNil != nil, err)
+	}
+	unblock()
+	<-runDone
+	blockNext.Store(false)
+
+	// 2. 排空成功后进入屏障期间（模拟锁箱清理中、Vault.Lock() 前）：RunNow / RunAccount / Start 全部被拒绝。
+	resume, err := sched.PauseAndStop(ctx)
+	if err != nil || resume == nil {
+		t.Fatalf("空闲态 PauseAndStop 期望成功，实际 err=%v", err)
+	}
+	callsBefore := probeCalls.Load()
+	if _, err := sched.RunNow(ctx); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("屏障期间 RunNow 期望 ErrVaultLocked，实际=%v", err)
+	}
+	if _, err := sched.RunAccount(ctx, "acc-barrier-1"); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("屏障期间 RunAccount 期望 ErrVaultLocked，实际=%v", err)
+	}
+	sched.Start(ctx)
+	time.Sleep(40 * time.Millisecond)
+	if probeCalls.Load() != callsBefore {
+		t.Fatalf("屏障期间 Start 不得拉起后台探活，实际新增 calls=%d", probeCalls.Load()-callsBefore)
+	}
+
+	// 3. 解除屏障后（幂等调用多次 resume），RunNow / RunAccount 恢复可用。
+	resume()
+	resume()
+	if snaps, err := sched.RunNow(ctx); err != nil || len(snaps) != 1 {
+		t.Fatalf("解除屏障后 RunNow 应恢复可用，实际 len=%d err=%v", len(snaps), err)
+	}
+	if _, err := sched.RunAccount(ctx, "acc-barrier-1"); err != nil {
+		t.Fatalf("解除屏障后 RunAccount 应恢复可用，实际 err=%v", err)
+	}
+
+	// 4. CloseContext 永久关停后，后续 RunNow / RunAccount / Start 均被拒绝。
+	if err := sched.CloseContext(ctx); err != nil {
+		t.Fatalf("CloseContext 失败: %v", err)
+	}
+	if _, err := sched.RunNow(ctx); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("CloseContext 后 RunNow 期望 ErrVaultLocked，实际=%v", err)
+	}
+	if _, err := sched.RunAccount(ctx, "acc-barrier-1"); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("CloseContext 后 RunAccount 期望 ErrVaultLocked，实际=%v", err)
+	}
+}

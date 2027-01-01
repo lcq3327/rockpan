@@ -118,7 +118,6 @@ func (c *desktopAutoMountCoordinator) CancelAndWait(waitCtx context.Context) err
 	c.restoreGen++
 	cancel := c.restoreCancel
 	done := c.restoreDone
-	c.restoreCancel = nil
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()

@@ -180,9 +180,10 @@ func TestBaiduOAuthListVideoStreamsRealDriverHLSGuard(t *testing.T) {
 
 	baseOAuthAddition := `{"AccessToken":"tok_secret_123","access_token":"tok_secret_123","refresh_token":"rt_secret_456","client_id":"cid_test","client_secret":"csec_test","root_folder_path":"/"}`
 
-	// (a) BaiduNetdisk.List 拨号 DNS 解析到私网/回环 IP 在建连前返回 ErrOutboundBlocked。
+	// (a) BaiduNetdisk.List 拨号 DNS 解析到私网/回环 IP 在建连前返回 ErrOutboundBlocked，且严格仅触发 1 次上游尝试（无 retry.Do 盲目重试）。
 	for _, blockedIP := range []string{"10.0.0.8", "127.0.0.1"} {
 		var dialCalls atomic.Int32
+		var rtCalls atomic.Int32
 		baseDirect := &http.Transport{
 			Proxy: nil,
 			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
@@ -191,7 +192,11 @@ func TestBaiduOAuthListVideoStreamsRealDriverHLSGuard(t *testing.T) {
 			},
 		}
 		pt := NewPolicyTransport(baseDirect)
-		initFacade(t, pt)
+		countingRT := hlsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rtCalls.Add(1)
+			return pt.RoundTrip(req)
+		})
+		initFacade(t, countingRT)
 		md := newRealBaiduManaged(t, pt, baseOAuthAddition, false)
 
 		hlsCtx := WithHLSFetchPolicy(ctx, HLSFetchPolicy{
@@ -204,6 +209,9 @@ func TestBaiduOAuthListVideoStreamsRealDriverHLSGuard(t *testing.T) {
 		}
 		if dialCalls.Load() != 0 {
 			t.Fatalf("(a) DNS=%s 被拦截后不得触发真实拨号，实际=%d", blockedIP, dialCalls.Load())
+		}
+		if rtCalls.Load() != 1 {
+			t.Fatalf("(a) DNS=%s 命中 ErrOutboundBlocked 时上游尝试次数应严格为 1，实际=%d", blockedIP, rtCalls.Load())
 		}
 	}
 
@@ -277,6 +285,49 @@ func TestBaiduOAuthListVideoStreamsRealDriverHLSGuard(t *testing.T) {
 		}
 		if secondHdr.Get("Referer") != "" || secondHdr.Get("Cookie") != "" || secondHdr.Get("Authorization") != "" {
 			t.Fatalf("(c) 302 至第三方公网域名严禁携带 Referer/Cookie/Authorization，实际=%+v", secondHdr)
+		}
+	}
+
+	// (c2) BaiduNetdisk.List 首跳（URL 含 access_token）302 跳至同信任域（d.baidupcs.com）时，
+	//      第二跳同样不得携带 Go 自动填入的含 access_token 的 Referer。
+	{
+		var firstHadToken atomic.Bool
+		var secondHdr http.Header
+		pt := NewPolicyTransport(hlsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() == "pan.baidu.com" {
+				if req.URL.Query().Get("access_token") == "tok_secret_123" {
+					firstHadToken.Store(true)
+				}
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"https://d.baidupcs.com/rest/2.0/xpan/file"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    req,
+				}, nil
+			}
+			secondHdr = req.Header.Clone()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(
+					`{"errno":0,"list":[{"fs_id":102,"path":"/movie.mp4","server_filename":"movie.mp4","size":4096,"isdir":0,"server_mtime":1700000000,"server_ctime":1700000000}]}`,
+				)),
+				Request: req,
+			}, nil
+		}))
+		initFacade(t, pt)
+		md := newRealBaiduManaged(t, pt, baseOAuthAddition, false)
+
+		hlsCtx := WithHLSFetchPolicy(ctx, HLSFetchPolicy{})
+		variants, err := md.ListVideoStreams(hlsCtx, "/movie.mp4")
+		if err != nil || len(variants) == 0 {
+			t.Fatalf("(c2) 302 到同信任域 d.baidupcs.com 后 ListVideoStreams 应成功，实际 len=%d err=%v", len(variants), err)
+		}
+		if !firstHadToken.Load() {
+			t.Fatalf("(c2) 首跳请求应包含 access_token")
+		}
+		if ref := secondHdr.Get("Referer"); ref != "" || strings.Contains(ref, "access_token") {
+			t.Fatalf("(c2) 302 至同信任域 d.baidupcs.com 不得携带自动填入的含 access_token 的 Referer，实际=%q", ref)
 		}
 	}
 
@@ -408,5 +459,42 @@ func TestBaiduOAuthListVideoStreamsRealDriverHLSGuard(t *testing.T) {
 		if refreshCalled.Load() != 0 {
 			t.Fatalf("(d/online_loopback) 回环 URL 应在发包前被拦截，实际=%d", refreshCalled.Load())
 		}
+	}
+}
+
+func TestCheckHLSRedirectIfActiveNonHLSDefaultBehavior(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	nextReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8080/hop", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8080/start", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 非 HLS 上下文（Active == false）下，1～9 跳全部放行（包括回环目标），第 10 跳按 Go 标准报错。
+	for hops := 1; hops <= 9; hops++ {
+		via := make([]*http.Request, hops)
+		for i := range via {
+			via[i] = prevReq
+		}
+		if err := CheckHLSRedirectIfActive(nextReq, via); err != nil {
+			t.Fatalf("非 HLS 路径第 %d 跳应放行，实际=%v", hops, err)
+		}
+	}
+
+	via10 := make([]*http.Request, 10)
+	for i := range via10 {
+		via10[i] = prevReq
+	}
+	err10 := CheckHLSRedirectIfActive(nextReq, via10)
+	if err10 == nil || !strings.Contains(err10.Error(), "stopped after 10 redirects") {
+		t.Fatalf("非 HLS 路径第 10 跳期望标准 Go 10 跳报错，实际=%v", err10)
+	}
+	if errors.Is(err10, errs.ErrOutboundBlocked) {
+		t.Fatalf("非 HLS 路径第 10 跳不应归类为 ErrOutboundBlocked: %v", err10)
 	}
 }

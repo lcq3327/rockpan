@@ -112,6 +112,7 @@ type Server struct {
 	diagLogs        *diagLogRing
 	vaultOpMu       sync.Mutex
 	vaultPwdLimiter *masterPasswordRateLimiter
+	probeSchedMu    sync.Mutex
 	probeSched      *driver.ProbeScheduler
 	statusNotes   sync.Map
 	scanSessions  sync.Map
@@ -329,8 +330,8 @@ func (s *Server) Close(ctx context.Context) error {
 	s.cancelAllDedupeScans()
 	s.cancelAllEmptyDirScans()
 	s.cancelSelfUpdateTask()
-	if s.probeSched != nil {
-		_ = s.probeSched.StopContext(ctx)
+	if sched := s.cachedProbeScheduler(); sched != nil {
+		_ = sched.CloseContext(ctx)
 	}
 	if s.httpSrv == nil {
 		return nil
@@ -1204,8 +1205,8 @@ func (s *Server) handlePatchAccount(w http.ResponseWriter, r *http.Request, accI
 	if s.cfg.DriverMgr != nil {
 		_ = s.cfg.DriverMgr.CloseAccount(ctx, accID)
 	}
-	if s.probeSched != nil {
-		s.probeSched.ResetAccount(accID)
+	if sched := s.cachedProbeScheduler(); sched != nil {
+		sched.ResetAccount(accID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1233,8 +1234,8 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request, acc
 		writeJSONError(w, errs.HTTPStatus(err), err.Error())
 		return
 	}
-	if s.probeSched != nil {
-		s.probeSched.ResetAccount(accID)
+	if sched := s.cachedProbeScheduler(); sched != nil {
+		sched.ResetAccount(accID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

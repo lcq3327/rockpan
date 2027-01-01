@@ -380,7 +380,6 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 		restoreGen++
 		cancel := restoreCancel
 		done := restoreDone
-		restoreCancel = nil
 		rt.bgMu.Unlock()
 		if cancel != nil {
 			cancel()

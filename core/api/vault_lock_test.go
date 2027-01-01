@@ -354,3 +354,172 @@ func TestHandleVaultLockProbeTimeoutAndCleanupFailuresKeepUnlockedAndRetryable(t
 		t.Fatalf("恢复后锁定应再次调用 Close 并成功移除句柄，期望 calls=3 实际=%d", got)
 	}
 }
+
+type blockingListDriver struct {
+	*fakedriver.FakeDriver
+	listEntered chan struct{}
+	listRelease chan struct{}
+	closeCalls  atomic.Int32
+}
+
+func (d *blockingListDriver) List(ctx context.Context, dirPath string) ([]driver.Entry, error) {
+	select {
+	case d.listEntered <- struct{}{}:
+	default:
+	}
+	<-d.listRelease
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return d.FakeDriver.List(ctx, dirPath)
+}
+
+func (d *blockingListDriver) Close(ctx context.Context) error {
+	d.closeCalls.Add(1)
+	return d.FakeDriver.Close(ctx)
+}
+
+func TestHandleVaultLockLazyCachedProbeSchedulerAndActiveAccountCleanup(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	st, err := store.Open(ctx, filepath.Join(dir, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	vl := vault.New(nil)
+	env, err := vl.InitNew("Vault-Lock-LazyProbe-2026!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cipherBlob, nonce, err := vl.SealCredential("acc-lazy-probe", []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-lazy-probe",
+		Driver:        "Fake",
+		Label:         "懒创建探活盘",
+		PrimaryDriver: "Fake",
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: "acc-lazy-probe",
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	drvMgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: dir,
+		TempDir: filepath.Join(dir, "tmp"),
+		Store:   st,
+		Vault:   vl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listEntered := make(chan struct{}, 1)
+	listRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockList := func() { releaseOnce.Do(func() { close(listRelease) }) }
+	defer unblockList()
+
+	blkDrv := &blockingListDriver{
+		FakeDriver:  fakedriver.New("acc-lazy-probe", "Fake", nil),
+		listEntered: listEntered,
+		listRelease: listRelease,
+	}
+	drvMgr.RegisterCustomDriver("acc-lazy-probe", blkDrv)
+
+	// 额外注册一个不在 Store.ListAccounts 中的内存态自定义实例，验证 ActiveAccountIDs() 兜底关闭。
+	extraDrv := &flakyCloseDriver{FakeDriver: fakedriver.New("acc-extra-inmem", "Fake", nil)}
+	drvMgr.RegisterCustomDriver("acc-extra-inmem", extraDrv)
+
+	// 刻意不调用 SetProbeScheduler（模拟无头 rockpan-core 与 Android 运行态）。
+	srv, err := NewServer(Config{
+		ListenAddr:           "127.0.0.1:0",
+		Store:                st,
+		Vault:                vl,
+		DriverMgr:            drvMgr,
+		VFS:                  vfs.New(vfs.Config{StagingDir: filepath.Join(dir, "staging")}),
+		VaultLockWaitTimeout: 120 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	postAPI := func(path, body string) (*http.Response, string) {
+		t.Helper()
+		req, rErr := http.NewRequest(http.MethodPost, srv.BaseURL()+path, strings.NewReader(body))
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Content-Type", "application/json")
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, string(raw)
+	}
+
+	// 1. 经 HTTP POST /api/probes/run 懒创建单实例 ProbeScheduler 并进入阻塞态。
+	probeDone := make(chan int, 1)
+	go func() {
+		resp, _ := postAPI("/api/probes/run", `{}`)
+		probeDone <- resp.StatusCode
+	}()
+	select {
+	case <-listEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待 /api/probes/run 进入驱动 List 阻塞超时")
+	}
+
+	// 2. 此时调用 /api/vault/lock 必须命中同一个已缓存单实例并在有界超时后返回 503 且保持解锁态。
+	if resp, body := postAPI("/api/vault/lock", `{}`); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("未调用 SetProbeScheduler 时手动探活阻塞期间 /api/vault/lock 期望 503，实际=%d body=%s", resp.StatusCode, body)
+	}
+	if !vl.IsUnlocked() {
+		t.Fatalf("503 中止后 Vault 必须保持解锁态")
+	}
+
+	// 3. 释放阻塞待探活返回后，再次 /api/vault/lock 必须返回 200、锁定 Vault 并关闭全部活跃实例（含内存自定义实例）。
+	unblockList()
+	select {
+	case <-probeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("释放阻塞后等待 /api/probes/run 返回超时")
+	}
+
+	if resp, body := postAPI("/api/vault/lock", `{}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("释放探活阻塞后 /api/vault/lock 期望 200，实际=%d body=%s", resp.StatusCode, body)
+	}
+	if vl.IsUnlocked() {
+		t.Fatalf("锁箱完成后 Vault 应已锁定")
+	}
+	if blkDrv.closeCalls.Load() != 1 || extraDrv.closeCalls.Load() != 1 {
+		t.Fatalf("锁箱应关闭全部已加载账号及内存自定义实例，实际 blk=%d extra=%d", blkDrv.closeCalls.Load(), extraDrv.closeCalls.Load())
+	}
+	if ids := drvMgr.ActiveAccountIDs(); len(ids) != 0 {
+		t.Fatalf("锁箱完成后 DriverMgr.ActiveAccountIDs 应为空，实际=%v", ids)
+	}
+}

@@ -91,6 +91,8 @@ type ProbeScheduler struct {
 
 	lifecycleMu   sync.Mutex
 	running       bool
+	closed        bool
+	pauseDepth    int
 	cancel        context.CancelFunc
 	loopDone      chan struct{}
 	inFlightRuns  int
@@ -160,12 +162,16 @@ func (s *ProbeScheduler) getRunSem() chan struct{} {
 	return s.runSem
 }
 
-func (s *ProbeScheduler) beginRun(ctx context.Context) (context.Context, func()) {
+func (s *ProbeScheduler) beginRun(ctx context.Context) (context.Context, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	runCtx, cancel := context.WithCancel(ctx)
 	s.lifecycleMu.Lock()
+	if s.pauseDepth > 0 || s.closed {
+		s.lifecycleMu.Unlock()
+		return nil, nil, vault.ErrVaultLocked
+	}
+	runCtx, cancel := context.WithCancel(ctx)
 	if s.activeCancels == nil {
 		s.activeCancels = make(map[uint64]context.CancelFunc)
 	}
@@ -188,21 +194,21 @@ func (s *ProbeScheduler) beginRun(ctx context.Context) (context.Context, func())
 			s.inFlightZero = nil
 		}
 		s.lifecycleMu.Unlock()
-	}
+	}, nil
 }
 
 func (s *ProbeScheduler) isVaultUnlocked() bool {
 	return s.cfg.Vault == nil || s.cfg.Vault.IsUnlocked()
 }
 
-// Start 启动后台温和错峰探针协程（幂等；重复调用不会起多条协程）。
+// Start 启动后台温和错峰探针协程（幂等；处于暂停屏障或永久关闭态时拒绝启动）。
 func (s *ProbeScheduler) Start(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
-	if s.running {
+	if s.running || s.pauseDepth > 0 || s.closed {
 		return
 	}
 	runCtx, cancel := context.WithCancel(ctx)
@@ -213,9 +219,7 @@ func (s *ProbeScheduler) Start(ctx context.Context) {
 	go s.loop(runCtx, done)
 }
 
-// StopContext 取消后台探针循环与全部在途手动探活，并在 ctx 期限内有界等待其退出。
-// 超时仅返回 ctx.Err()，绝不提前改写 running 状态以便后续继续等待。
-func (s *ProbeScheduler) StopContext(ctx context.Context) error {
+func (s *ProbeScheduler) drainActive(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -257,6 +261,45 @@ func (s *ProbeScheduler) StopContext(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+// PauseAndStop 原子开启准入屏障阻止新探活进入，随后取消并有界排空后台循环与在途探活。
+// 排空超时/失败时自动解除屏障并返回错误；排空成功后调用方须在锁箱或清理完毕后调用返回的 resume。
+func (s *ProbeScheduler) PauseAndStop(ctx context.Context) (func(), error) {
+	s.lifecycleMu.Lock()
+	s.pauseDepth++
+	s.lifecycleMu.Unlock()
+
+	var resumeOnce sync.Once
+	resume := func() {
+		resumeOnce.Do(func() {
+			s.lifecycleMu.Lock()
+			if s.pauseDepth > 0 {
+				s.pauseDepth--
+			}
+			s.lifecycleMu.Unlock()
+		})
+	}
+
+	if err := s.drainActive(ctx); err != nil {
+		resume()
+		return nil, err
+	}
+	return resume, nil
+}
+
+// CloseContext 永久关闭探针调度器（拒绝后续所有新探活与后台循环启动）并有界等待既有任务退出。
+func (s *ProbeScheduler) CloseContext(ctx context.Context) error {
+	s.lifecycleMu.Lock()
+	s.closed = true
+	s.lifecycleMu.Unlock()
+	return s.drainActive(ctx)
+}
+
+// StopContext 取消后台探针循环与全部在途手动探活，并在 ctx 期限内有界等待其退出。
+// 超时仅返回 ctx.Err()，绝不提前改写 running 状态以便后续继续等待。
+func (s *ProbeScheduler) StopContext(ctx context.Context) error {
+	return s.drainActive(ctx)
 }
 
 // Stop 取消后台探针协程及在途手动探活并等待退出，确保关闭数据库前无残留读写。
@@ -305,7 +348,10 @@ func (s *ProbeScheduler) loop(ctx context.Context, done chan struct{}) {
 
 // RunNow 立即按错峰顺序对全部非禁用账号执行一轮健康探活。
 func (s *ProbeScheduler) RunNow(ctx context.Context) ([]ProbeAccountSnapshot, error) {
-	runCtx, finishRun := s.beginRun(ctx)
+	runCtx, finishRun, err := s.beginRun(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer finishRun()
 
 	sem := s.getRunSem()
@@ -362,7 +408,10 @@ func (s *ProbeScheduler) RunNow(ctx context.Context) ([]ProbeAccountSnapshot, er
 
 // RunAccount 对指定单个账号立即执行一次探活并落库更新状态。
 func (s *ProbeScheduler) RunAccount(ctx context.Context, accountID string) (ProbeAccountSnapshot, error) {
-	runCtx, finishRun := s.beginRun(ctx)
+	runCtx, finishRun, err := s.beginRun(ctx)
+	if err != nil {
+		return ProbeAccountSnapshot{}, err
+	}
 	defer finishRun()
 
 	sem := s.getRunSem()

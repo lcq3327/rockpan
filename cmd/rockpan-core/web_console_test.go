@@ -1370,6 +1370,13 @@ func TestHeadlessVaultLockBoundedWaitAndAbortOnTimeout(t *testing.T) {
 	if !isVaultUnlocked() {
 		t.Fatalf("锁定中止后 Vault 必须保持未锁态（严禁假锁定）")
 	}
+	// 首次 503 超时后立即再次锁定：旧恢复仍在途，必须继续等待并返回 503，绝不跳过在途挂载。
+	if resp, raw := postAPI("/api/vault/lock", `{}`); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("首次 503 后旧恢复仍在途，立即再次 /api/vault/lock 期望仍返回 503，实际=%d body=%s", resp.StatusCode, string(raw))
+	}
+	if !isVaultUnlocked() {
+		t.Fatalf("二次 503 中止后无头端 Vault 仍必须保持未锁态")
+	}
 
 	// (c) 503 超时后直接释放卡死且不先重试锁定，旧恢复协程退出必须主动将 auto_mount_in_progress 归零，随后再锁定成功并再解锁恢复挂载。
 	unblock2()

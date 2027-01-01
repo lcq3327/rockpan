@@ -155,7 +155,16 @@ func (s *Server) isVaultLocked() bool {
 
 // SetProbeScheduler 将后台探针调度器挂载到 API 服务，供锁定停止与手动巡检复用。
 func (s *Server) SetProbeScheduler(p *driver.ProbeScheduler) {
+	s.probeSchedMu.Lock()
 	s.probeSched = p
+	s.probeSchedMu.Unlock()
+}
+
+func (s *Server) cachedProbeScheduler() *driver.ProbeScheduler {
+	s.probeSchedMu.Lock()
+	p := s.probeSched
+	s.probeSchedMu.Unlock()
+	return p
 }
 
 // ProbeAccount 执行单账号轻量根目录探活，并联动检测天翼主备降级包装器状态。
@@ -504,18 +513,23 @@ func (s *Server) handleVaultLock(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if s.probeSched != nil {
-		probeWaitCtx, probeWaitCancel := context.WithTimeout(r.Context(), waitTimeout)
-		err := s.probeSched.StopContext(probeWaitCtx)
-		probeWaitCancel()
-		if err != nil {
-			// 探活任务未在有界时间内退出时中止锁箱，保留解锁态供重试。
-			writeJSONError(w, http.StatusServiceUnavailable, "后台健康探活任务尚未安全退出，已中止锁定，请稍后重试")
-			return
-		}
+	sched := s.activeProbeScheduler()
+	probeWaitCtx, probeWaitCancel := context.WithTimeout(r.Context(), waitTimeout)
+	resumeProbe, err := sched.PauseAndStop(probeWaitCtx)
+	probeWaitCancel()
+	if err != nil {
+		// 探活任务未在有界时间内退出时中止锁箱，保留解锁态供重试。
+		writeJSONError(w, http.StatusServiceUnavailable, "后台健康探活任务尚未安全退出，已中止锁定，请稍后重试")
+		return
+	}
+	defer resumeProbe()
+
+	if s.cfg.DriverMgr != nil {
+		endMgrCleanup := s.cfg.DriverMgr.BeginLockCleanup()
+		defer endMgrCleanup()
 	}
 
-	// 确认恢复与探活均已退出后改用独立有界上下文完成卸载与账号关闭，防止原请求接近超时导致跳过清理。
+	// 确认恢复与探活均已退出且驱动准入屏障已开启后，改用独立有界上下文完成卸载与账号关闭，防止原请求接近超时导致跳过清理。
 	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cleanCancel()
 
@@ -538,26 +552,45 @@ func (s *Server) handleVaultLock(w http.ResponseWriter, r *http.Request) {
 			s.cfg.VFS.Unmount(b.Mount.VFSPath)
 		}
 	}
-	if s.cfg.DriverMgr != nil && s.cfg.Store != nil {
-		accs, err := s.cfg.Store.ListAccounts(cleanCtx)
-		if err != nil {
-			// 查询账号失败时不得静默跳过 CloseAccount 并继续擦除 DEK，避免已激活会话滞留内存。
-			cleanupErrs = append(cleanupErrs, fmt.Errorf("list_accounts: %w", err))
-		} else {
-			for _, a := range accs {
-				if cErr := s.cfg.DriverMgr.CloseAccount(cleanCtx, a.ID); cErr != nil {
-					cleanupErrs = append(cleanupErrs, fmt.Errorf("close_account(%s): %w", a.ID, cErr))
+	if s.cfg.DriverMgr != nil {
+		seenIDs := make(map[string]struct{})
+		closeIDs := make([]string, 0)
+		addCloseID := func(id string) {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				return
+			}
+			if _, exists := seenIDs[id]; exists {
+				return
+			}
+			seenIDs[id] = struct{}{}
+			closeIDs = append(closeIDs, id)
+		}
+		if s.cfg.Store != nil {
+			accs, err := s.cfg.Store.ListAccounts(cleanCtx)
+			if err != nil {
+				// 查询账号失败时不得静默跳过 CloseAccount 并继续擦除 DEK，避免已激活会话滞留内存。
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("list_accounts: %w", err))
+			} else {
+				for _, a := range accs {
+					addCloseID(a.ID)
+				}
+			}
+			peers, pErr := s.loadPairedPeersStrict(cleanCtx)
+			if pErr != nil {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("load_paired_peers: %w", pErr))
+			} else {
+				for _, peer := range peers {
+					addCloseID(peer.ID)
 				}
 			}
 		}
-		peers, pErr := s.loadPairedPeersStrict(cleanCtx)
-		if pErr != nil {
-			cleanupErrs = append(cleanupErrs, fmt.Errorf("load_paired_peers: %w", pErr))
-		} else {
-			for _, peer := range peers {
-				if cErr := s.cfg.DriverMgr.CloseAccount(cleanCtx, peer.ID); cErr != nil {
-					cleanupErrs = append(cleanupErrs, fmt.Errorf("close_peer(%s): %w", peer.ID, cErr))
-				}
+		for _, activeID := range s.cfg.DriverMgr.ActiveAccountIDs() {
+			addCloseID(activeID)
+		}
+		for _, id := range closeIDs {
+			if cErr := s.cfg.DriverMgr.CloseAccount(cleanCtx, id); cErr != nil {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("close_account(%s): %w", id, cErr))
 			}
 		}
 	}
@@ -579,18 +612,20 @@ func (s *Server) handleVaultLock(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) activeProbeScheduler() *driver.ProbeScheduler {
-	if s.probeSched != nil {
-		return s.probeSched
+	s.probeSchedMu.Lock()
+	defer s.probeSchedMu.Unlock()
+	if s.probeSched == nil {
+		s.probeSched = driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
+			Store:             s.cfg.Store,
+			Vault:             s.cfg.Vault,
+			Manager:           s.cfg.DriverMgr,
+			DisableStagger:    true,
+			AuthFailThreshold: 1,
+			ProbeFunc:         s.ProbeAccount,
+			OnAccountEvent:    s.HandleProbeEvent,
+		})
 	}
-	return driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
-		Store:             s.cfg.Store,
-		Vault:             s.cfg.Vault,
-		Manager:           s.cfg.DriverMgr,
-		DisableStagger:    true,
-		AuthFailThreshold: 1,
-		ProbeFunc:         s.ProbeAccount,
-		OnAccountEvent:    s.HandleProbeEvent,
-	})
+	return s.probeSched
 }
 
 func (s *Server) collectStreamHealStats() StreamHealStatsDTO {

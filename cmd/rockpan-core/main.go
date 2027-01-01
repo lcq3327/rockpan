@@ -460,7 +460,6 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		restoreGen++
 		cancel := restoreCancel
 		done := restoreDone
-		restoreCancel = nil
 		runtimeMu.Unlock()
 		if cancel != nil {
 			cancel()

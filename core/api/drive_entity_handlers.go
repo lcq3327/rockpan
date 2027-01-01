@@ -553,15 +553,9 @@ func redactProxyURL(raw string) string {
 
 func (s *Server) buildDriveProbeMap(ctx context.Context) map[string]DriveProbeDTO {
 	out := make(map[string]DriveProbeDTO)
-	sched := s.probeSched
+	sched := s.cachedProbeScheduler()
 	if sched == nil && s.cfg.Store != nil {
-		sched = driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
-			Store:             s.cfg.Store,
-			Vault:             s.cfg.Vault,
-			Manager:           s.cfg.DriverMgr,
-			DisableStagger:    true,
-			AuthFailThreshold: 1,
-		})
+		sched = s.activeProbeScheduler()
 	}
 	if sched == nil {
 		return out
@@ -1492,8 +1486,8 @@ func (s *Server) handleDeleteDrive(w http.ResponseWriter, r *http.Request, drive
 		return
 	}
 	s.clearWorkspaceDefaultLocationIfDrive(ctx, acc.ID)
-	if s.probeSched != nil {
-		s.probeSched.ResetAccount(acc.ID)
+	if sched := s.cachedProbeScheduler(); sched != nil {
+		sched.ResetAccount(acc.ID)
 	}
 	s.statusNotes.Delete(acc.ID)
 	s.RecordAuditEvent(acc.ID, acc.Driver, "drive_delete", "/", time.Since(start), nil, "")

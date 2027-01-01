@@ -40,8 +40,12 @@ type Manager struct {
 	transport *PolicyTransport
 	httpCli   *http.Client
 
-	mu        sync.RWMutex
-	instances map[string]FSDriver
+	accountOpMu  sync.Mutex
+	accountLocks map[string]*sync.Mutex
+
+	mu               sync.RWMutex
+	instances        map[string]FSDriver
+	lockCleanupDepth int
 
 	routeMu         sync.RWMutex
 	accountRoutes   map[string]AccountRoute
@@ -65,6 +69,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		httpCli: &http.Client{
 			Transport: pt,
 		},
+		accountLocks:  make(map[string]*sync.Mutex),
 		instances:     make(map[string]FSDriver),
 		accountRoutes: make(map[string]AccountRoute),
 	}
@@ -352,8 +357,70 @@ func (m *Manager) handleSaveAddition(accountID string, _ rockpanfacade.Driver, a
 	return nil
 }
 
+// lockAccount 按账号维度串行化打开、注册与关闭操作。
+// 严格锁序：始终先获取账号锁，再短时获取 m.mu；严禁在持有 m.mu 时调用 lockAccount 或执行任何 I/O。
+func (m *Manager) lockAccount(accountID string) func() {
+	m.accountOpMu.Lock()
+	if m.accountLocks == nil {
+		m.accountLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := m.accountLocks[accountID]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.accountLocks[accountID] = mu
+	}
+	m.accountOpMu.Unlock()
+
+	mu.Lock()
+	return mu.Unlock
+}
+
+// BeginLockCleanup 开启锁箱清理准入屏障，阻止清理期间并发 OpenAccount 写入新实例；返回的 end 幂等。
+func (m *Manager) BeginLockCleanup() func() {
+	m.mu.Lock()
+	m.lockCleanupDepth++
+	m.mu.Unlock()
+
+	var endOnce sync.Once
+	return func() {
+		endOnce.Do(func() {
+			m.mu.Lock()
+			if m.lockCleanupDepth > 0 {
+				m.lockCleanupDepth--
+			}
+			m.mu.Unlock()
+		})
+	}
+}
+
+// ActiveAccountIDs 返回当前内存实例池中的账号 ID 排序快照。
+func (m *Manager) ActiveAccountIDs() []string {
+	m.mu.RLock()
+	ids := make([]string, 0, len(m.instances))
+	for id := range m.instances {
+		ids = append(ids, id)
+	}
+	m.mu.RUnlock()
+	sort.Strings(ids)
+	return ids
+}
+
 // OpenAccount 解密指定账号的凭据并实例化受 core/guard 保护的 FSDriver（已缓存则直接复用）。
 func (m *Manager) OpenAccount(ctx context.Context, accountID string) (FSDriver, error) {
+	unlock := m.lockAccount(accountID)
+	defer unlock()
+
+	m.mu.RLock()
+	if m.lockCleanupDepth > 0 {
+		m.mu.RUnlock()
+		return nil, vault.ErrVaultLocked
+	}
+	if existing, ok := m.instances[accountID]; ok {
+		m.mu.RUnlock()
+		return existing, nil
+	}
+	m.mu.RUnlock()
+
 	m.routeMu.RLock()
 	baseID := normalizeRouteAccountID(accountID)
 	_, hasRoute := m.accountRoutes[baseID]
@@ -362,13 +429,6 @@ func (m *Manager) OpenAccount(ctx context.Context, accountID string) (FSDriver, 
 	if needSync && m.cfg.Store != nil {
 		_ = m.RefreshProxyRouting(ctx)
 	}
-
-	m.mu.RLock()
-	if existing, ok := m.instances[accountID]; ok {
-		m.mu.RUnlock()
-		return existing, nil
-	}
-	m.mu.RUnlock()
 
 	if m.cfg.Store == nil || m.cfg.Vault == nil {
 		return nil, errs.WrapWithDetail(errs.ErrNotSupported, "manager", "open_account", "missing_deps", "Store 或 Vault 未就绪", nil)
@@ -393,6 +453,17 @@ func (m *Manager) OpenAccount(ctx context.Context, accountID string) (FSDriver, 
 	}
 
 	m.mu.Lock()
+	if m.lockCleanupDepth > 0 {
+		m.mu.Unlock()
+		closeCtx := ctx
+		if closeCtx == nil || closeCtx.Err() != nil {
+			var cancel context.CancelFunc
+			closeCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+		}
+		_ = drv.Close(closeCtx)
+		return nil, vault.ErrVaultLocked
+	}
 	m.instances[accountID] = drv
 	m.mu.Unlock()
 	return drv, nil
@@ -470,6 +541,9 @@ func (m *Manager) InstantiateRaw(ctx context.Context, acc store.Account, additio
 
 // RegisterCustomDriver 允许测试或双驱动包装器（如天翼主备 Fallback）直接注册到管理器实例池。
 func (m *Manager) RegisterCustomDriver(accountID string, d FSDriver) {
+	unlock := m.lockAccount(accountID)
+	defer unlock()
+
 	m.mu.Lock()
 	m.instances[accountID] = d
 	m.mu.Unlock()
@@ -492,6 +566,9 @@ func (m *Manager) TransportStats() TransportHealStats {
 }
 
 func (m *Manager) closeAccountOnly(ctx context.Context, accountID string) error {
+	unlock := m.lockAccount(accountID)
+	defer unlock()
+
 	m.mu.RLock()
 	d, ok := m.instances[accountID]
 	m.mu.RUnlock()

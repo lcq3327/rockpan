@@ -544,6 +544,13 @@ func TestDesktopAutoMountVaultLockLifecycleAndTimeout(t *testing.T) {
 	if !vl.IsUnlocked() {
 		t.Fatalf("锁定超时中止后桌面端 Vault 必须保持未锁态")
 	}
+	// 首次 503 超时后立即再次锁定：旧恢复仍在途，必须继续等待并返回 503，绝不跳过在途挂载。
+	if resp, raw := postAPI("/api/vault/lock", `{}`); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("首次 503 后旧恢复仍在途，立即再次 /api/vault/lock 期望仍返回 503，实际=%d %s", resp.StatusCode, string(raw))
+	}
+	if !vl.IsUnlocked() {
+		t.Fatalf("二次 503 中止后桌面端 Vault 仍必须保持未锁态")
+	}
 
 	// (c) 503 超时后直接释放卡死且不先重试锁定，旧恢复协程退出必须主动将 autoMountInProgress 归零，随后再次锁定成功并正常再解锁。
 	unblock2()
