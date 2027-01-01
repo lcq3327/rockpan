@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/cloud189"
 	"github.com/lcq3327/rockpan/core/driver/fakedriver"
 	webdavdrv "github.com/lcq3327/rockpan/core/driver/webdav"
 	"github.com/lcq3327/rockpan/core/share"
@@ -999,4 +1000,248 @@ func TestMountPairedPeerLockBarrierAndVaultLockedRace(t *testing.T) {
 	t.Run("vault_locked", func(t *testing.T) {
 		runCase(t, true)
 	})
+}
+
+func TestOpenAccountWithFallbackConcurrentUnlockedReuse(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	st, err := store.Open(ctx, filepath.Join(dir, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	vl := vault.New(nil)
+	if _, err := vl.InitNew("Vault-FB-Concurrent-2026!"); err != nil {
+		t.Fatal(err)
+	}
+
+	accID := "acc-fb-concurrent"
+	primaryDrvName := "MockFBConcPrimary"
+	backupDrvName := "MockFBConcBackup"
+	primaryDrv := &countingProbeDriver{FakeDriver: fakedriver.New(accID, primaryDrvName, nil)}
+	backupDrv1 := &countingProbeDriver{FakeDriver: fakedriver.New(accID+"#backup", backupDrvName, nil)}
+	backupDrv2 := &countingProbeDriver{FakeDriver: fakedriver.New(accID+"#backup", backupDrvName, nil)}
+
+	var (
+		backupIdx   atomic.Int32
+		bothEntered = make(chan struct{})
+		releaseGate = make(chan struct{})
+	)
+
+	driver.RegisterAdapter(driver.AdapterSpec{
+		DriverName: primaryDrvName,
+		InstantiateCustom: func(_ context.Context, _ driver.CustomDriverDeps) (driver.FSDriver, bool, error) {
+			return primaryDrv, true, nil
+		},
+	})
+	driver.RegisterAdapter(driver.AdapterSpec{
+		DriverName: backupDrvName,
+		InstantiateCustom: func(_ context.Context, _ driver.CustomDriverDeps) (driver.FSDriver, bool, error) {
+			n := backupIdx.Add(1)
+			if n == 2 {
+				close(bothEntered)
+			}
+			<-releaseGate
+			if n == 1 {
+				return backupDrv1, true, nil
+			}
+			return backupDrv2, true, nil
+		},
+	})
+
+	cipherBlob, nonce, err := vl.SealCredential(accID, []byte(`{"token":"mock"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := store.Account{
+		ID:            accID,
+		Driver:        primaryDrvName,
+		Label:         "并发复用主备盘",
+		PrimaryDriver: primaryDrvName,
+		BackupDriver:  backupDrvName,
+		Status:        "ok",
+	}
+	if err := st.SaveAccountWithCredential(ctx, acc, store.Credential{
+		AccountID: accID,
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	drvMgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: dir,
+		TempDir: filepath.Join(dir, "tmp"),
+		Store:   st,
+		Vault:   vl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vl,
+		DriverMgr:  drvMgr,
+		VFS:        vfs.New(vfs.Config{StagingDir: filepath.Join(dir, "staging")}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	type openRes struct {
+		drv driver.FSDriver
+		err error
+	}
+	resCh := make(chan openRes, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			d, oErr := srv.openAccountWithFallback(ctx, acc)
+			resCh <- openRes{drv: d, err: oErr}
+		}()
+	}
+
+	select {
+	case <-bothEntered:
+	case <-time.After(5 * time.Second):
+		close(releaseGate)
+		t.Fatalf("等待两个协程同时进入备用驱动构造超时")
+	}
+	close(releaseGate)
+
+	r1 := <-resCh
+	r2 := <-resCh
+	if r1.err != nil || r2.err != nil {
+		t.Fatalf("解锁态并发 openAccountWithFallback 不应报错（尤其不应返回 ErrVaultLocked），实际 r1=%v r2=%v", r1.err, r2.err)
+	}
+	fb1, ok1 := r1.drv.(*cloud189.FallbackDriver)
+	fb2, ok2 := r2.drv.(*cloud189.FallbackDriver)
+	if !ok1 || !ok2 || fb1 == nil || fb1 != fb2 {
+		t.Fatalf("并发双方必须返回完全相同的 *cloud189.FallbackDriver 实例，实际 r1=%T(%p) r2=%T(%p)", r1.drv, r1.drv, r2.drv, r2.drv)
+	}
+	if got := primaryDrv.closeCalls.Load(); got != 0 {
+		t.Fatalf("并发复用路径严禁提前关闭 primary，实际=%d", got)
+	}
+	c1 := backupDrv1.closeCalls.Load()
+	c2 := backupDrv2.closeCalls.Load()
+	if c1+c2 != 1 || (c1 != 0 && c2 != 0) {
+		t.Fatalf("落败协程必须恰好关闭其多余 backupDrv 且胜出者保持存活，实际 b1=%d b2=%d", c1, c2)
+	}
+
+	if err := drvMgr.CloseAccount(ctx, accID); err != nil {
+		t.Fatalf("CloseAccount 失败: %v", err)
+	}
+	if got := primaryDrv.closeCalls.Load(); got != 1 {
+		t.Fatalf("CloseAccount 后 primary 应恰好关闭 1 次，实际=%d", got)
+	}
+	if backupDrv1.closeCalls.Load() != 1 || backupDrv2.closeCalls.Load() != 1 {
+		t.Fatalf("CloseAccount 后两个备用驱动均应恰好关闭 1 次，实际 b1=%d b2=%d",
+			backupDrv1.closeCalls.Load(), backupDrv2.closeCalls.Load())
+	}
+}
+
+func TestOpenAccountWithFallbackSequentialNoDoubleWrap(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	st, err := store.Open(ctx, filepath.Join(dir, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	vl := vault.New(nil)
+	if _, err := vl.InitNew("Vault-FB-Seq-2026!"); err != nil {
+		t.Fatal(err)
+	}
+
+	accID := "acc-fb-seq"
+	primaryDrvName := "MockFBSeqPrimary"
+	backupDrvName := "MockFBSeqBackup"
+	primaryDrv := &countingProbeDriver{FakeDriver: fakedriver.New(accID, primaryDrvName, nil)}
+	backupDrv := &countingProbeDriver{FakeDriver: fakedriver.New(accID+"#backup", backupDrvName, nil)}
+
+	var primaryInstCount, backupInstCount atomic.Int32
+	driver.RegisterAdapter(driver.AdapterSpec{
+		DriverName: primaryDrvName,
+		InstantiateCustom: func(_ context.Context, _ driver.CustomDriverDeps) (driver.FSDriver, bool, error) {
+			primaryInstCount.Add(1)
+			return primaryDrv, true, nil
+		},
+	})
+	driver.RegisterAdapter(driver.AdapterSpec{
+		DriverName: backupDrvName,
+		InstantiateCustom: func(_ context.Context, _ driver.CustomDriverDeps) (driver.FSDriver, bool, error) {
+			backupInstCount.Add(1)
+			return backupDrv, true, nil
+		},
+	})
+
+	cipherBlob, nonce, err := vl.SealCredential(accID, []byte(`{"token":"mock"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := store.Account{
+		ID:            accID,
+		Driver:        primaryDrvName,
+		Label:         "顺序防双层包装盘",
+		PrimaryDriver: primaryDrvName,
+		BackupDriver:  backupDrvName,
+		Status:        "ok",
+	}
+	if err := st.SaveAccountWithCredential(ctx, acc, store.Credential{
+		AccountID: accID,
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	drvMgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: dir,
+		TempDir: filepath.Join(dir, "tmp"),
+		Store:   st,
+		Vault:   vl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vl,
+		DriverMgr:  drvMgr,
+		VFS:        vfs.New(vfs.Config{StagingDir: filepath.Join(dir, "staging")}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	d1, err := srv.openAccountWithFallback(ctx, acc)
+	if err != nil {
+		t.Fatalf("首次 openAccountWithFallback 失败: %v", err)
+	}
+	d2, err := srv.openAccountWithFallback(ctx, acc)
+	if err != nil {
+		t.Fatalf("二次 openAccountWithFallback 失败: %v", err)
+	}
+	fb1, ok1 := d1.(*cloud189.FallbackDriver)
+	fb2, ok2 := d2.(*cloud189.FallbackDriver)
+	if !ok1 || !ok2 || fb1 == nil || fb1 != fb2 {
+		t.Fatalf("两次顺序调用必须返回完全相同的 *cloud189.FallbackDriver 指针，实际 d1=%T(%p) d2=%T(%p)", d1, d1, d2, d2)
+	}
+	if primaryInstCount.Load() != 1 || backupInstCount.Load() != 1 {
+		t.Fatalf("备用驱动仅应实例化 1 次且不发生双层包装，实际 primaryInst=%d backupInst=%d",
+			primaryInstCount.Load(), backupInstCount.Load())
+	}
 }

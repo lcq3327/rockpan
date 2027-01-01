@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：Android TV 影院级海报库重塑、Phase 3 Review 闭环与全端发版 / `v2.31.0`
-- 已完成卡片与里程碑：74 张基础与专项卡片 + `v2.6.1`～`v2.31.0` 全端持续迭代（含安卓纯原生 `A0-00`～`A3-08`、桌面端 `D-01`～`D-06` 与 `v2.26.0` 多盘快切/托盘自愈、播放器 `P-01`～`P-02`、电视端 `TV-01`～`TV-05`、`v2.25.0` 及 `v2.31.0` 影院级重塑、MCP `v2.20.0`、扫码同步 `v2.21.0`～`v2.22.0` 与 `v2.29.0` 双轨/喷泉码/`zxing-cpp` 升级、凭据健康与直链自愈 `v2.24.0`、安卓三通道本地挂载中心 `v2.27.0`～`v2.28.0`、安卓消费风 UI 重塑/视频封面代理/生物识别保险箱与安全加固 `v2.30.0`，基线 `v2.31.0`）
+- 阶段：全仓安全审计加固、扫码同步与主备驱动并发缺陷闭环及全端发版 / `v2.31.1`
+- 已完成卡片与里程碑：74 张基础与专项卡片 + `v2.6.1`～`v2.31.1` 全端持续迭代（含安卓纯原生 `A0-00`～`A3-08`、桌面端 `D-01`～`D-06` 与 `v2.26.0` 多盘快切/托盘自愈、播放器 `P-01`～`P-02`、电视端 `TV-01`～`TV-05`、`v2.25.0` 及 `v2.31.0` 影院级重塑、MCP `v2.20.0`、扫码同步 `v2.21.0`～`v2.22.0` 与 `v2.29.0` 双轨/喷泉码/`zxing-cpp` 升级、凭据健康与直链自愈 `v2.24.0`、安卓三通道本地挂载中心 `v2.27.0`～`v2.28.0`、安卓消费风 UI 重塑/视频封面代理/生物识别保险箱 `v2.30.0` 及安全加固/并发闭环 `v2.31.1`，基线 `v2.31.1`）
 - 待开发卡片：无（已进入稳定演进态，按需规划下一阶段）
 - 进行中：无
 - 阻塞：无
@@ -167,3 +167,8 @@
 - 已完成：#1 为 `core/driver/probe_scheduler.go` 新增非阻塞 `MarkClosed()`，`core/api/{server,vault_probe_handlers}.go` 新增 `probeClosed` 标记、`newDefaultProbeSchedulerLocked()` 与 `closeProbeScheduler(ctx)`，封堵 `Server.Close` 后首次懒创建或 `SetProbeScheduler` 注入未关闭调度器窗口（锁序固定 `probeSchedMu` → `lifecycleMu`）；#2 将 `core/driver/manager.go` `RegisterCustomDriver` 升级为校验 `lockCleanupDepth > 0 || !Vault.IsUnlocked()` 并返回 `error`，新增所有权校验 `ReplaceCustomDriver(accountID, expectedExisting, replacement)` 并对齐 `OpenAccount` 双屏障，`openAccountWithFallback` 失败仅关 `backupDrv` 杜绝 `primary` 二次 `Drop`，`mountPairedPeer` 失败即关 `drv` 且中止 `VFS.Mount`；补齐全部 `-race` 回归单测
 - 未完成：无（已提交于隔离 worktree 分支，待 DeepSeek 最终只读复审拿到 `Ship.` 后再合入推送）
 - 坑：锁箱清理中 `CloseAccount(primary)` 成功后若后续清理项报错中止回退，此时 `lockCleanupDepth` 归零且 `Vault` 仍处于解锁态，必须依赖 `ReplaceCustomDriver` 比对 `m.instances[accountID] == expectedExisting` 才能拦截延迟返回的 `openAccountWithFallback` 写回已关闭主驱动包装器
+
+## v2.31.1 主备驱动并发复用与 SyncMount 残留 6 项缺陷闭环发版 ✅ 2027-01-01
+- 已完成：`core/driver/manager.go` `ReplaceCustomDriver` 升级为 `(FSDriver, bool, error)` 区分解锁态并发替换与锁箱/驱逐，`core/api/server.go` `openAccountWithFallback` 增加 `*cloud189.FallbackDriver` 防双层包装与并发落败方关闭多余备用驱动；`core/api/sync_mount_handlers.go` 新增 `buildSyncMountID`（SHA-256 摘要防 64B 截断碰撞）与 `resolveCollisionFreeSyncMountID`、扩展 `syncMountStagingStore`（`inflightTickets`/`consumedTickets`/`stagingToTicket` + `tryPut`/`takeAndReserveForApply`/`releaseInflight`/`markApplied`）与 `syncMountConsumedMu` 消除慢预览及并发应用重放 TOCTOU、`idRemap`/`importedDrives` 前移至账号落库后并新增 `mergeKeepNewProxyRoutes` 保留本地代理端点增量合并新导入驱动路由；补全 `-race` 回归单测并全端升版 `v2.31.1`（`versionCode = 2311`）更新 `CHANGELOG.md`
+- 未完成：无（已本地全量验证并原子推送 `main` 与 `v2.31.1` 标签，按约定免等远端 CI）
+- 坑：并发 `apply` 若仅清理 `entries` 而不记录 `stagingToTicket` 映射，第二笔同票据或共享 `staging_id` 的请求会误返回 `ticket_expired` 而非 `ticket_already_used`；`keep_new` 下若本地代理已启用且无 `proxyChanged`，需在 Stage 1.5 仅将 `importedDrives`（排除 `preExistingAccIDs` 及已有键）合并进既有代理信封后调 `RefreshProxyRouting`

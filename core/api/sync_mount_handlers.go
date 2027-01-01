@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +39,7 @@ const (
 	syncMountStagingTTL          = 180 * time.Second
 	syncMountMaxStaging          = 8
 	syncMountMaxClientNonces     = 64
+	syncMountMaxConsumedTickets  = 256
 	syncMountMaxBodyBytes        = 512 * 1024
 	syncMountPingTimeout         = 2 * time.Second
 	syncMountOverallTimeout      = 5 * time.Second
@@ -118,19 +121,127 @@ func newSyncMountLANHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
+type stagingTicketRef struct {
+	ticketID  string
+	expiresAt int64
+}
+
 type syncMountStagingStore struct {
-	mu           sync.Mutex
-	entries      map[string]*syncMountStagingEntry
-	pinFails     map[string]int
-	clientNonces map[string]lanClientNonceEntry
+	mu              sync.Mutex
+	entries         map[string]*syncMountStagingEntry
+	pinFails        map[string]int
+	clientNonces    map[string]lanClientNonceEntry
+	inflightTickets map[string]struct{}
+	consumedTickets map[string]int64
+	stagingToTicket map[string]stagingTicketRef
 }
 
 func newSyncMountStagingStore() *syncMountStagingStore {
 	return &syncMountStagingStore{
-		entries:      make(map[string]*syncMountStagingEntry),
-		pinFails:     make(map[string]int),
-		clientNonces: make(map[string]lanClientNonceEntry),
+		entries:         make(map[string]*syncMountStagingEntry),
+		pinFails:        make(map[string]int),
+		clientNonces:    make(map[string]lanClientNonceEntry),
+		inflightTickets: make(map[string]struct{}),
+		consumedTickets: make(map[string]int64),
+		stagingToTicket: make(map[string]stagingTicketRef),
 	}
+}
+
+func (st *syncMountStagingStore) pruneConsumedLocked(nowUnix int64) {
+	for k, exp := range st.consumedTickets {
+		if exp+syncmount.ClockSkewToleranceSec < nowUnix {
+			delete(st.consumedTickets, k)
+		}
+	}
+	for sid, ref := range st.stagingToTicket {
+		if ref.expiresAt+syncmount.ClockSkewToleranceSec < nowUnix {
+			delete(st.stagingToTicket, sid)
+		}
+	}
+}
+
+func (st *syncMountStagingStore) isTicketBlockedLocked(ticketID string, nowUnix int64) bool {
+	if ticketID == "" {
+		return false
+	}
+	if _, inflight := st.inflightTickets[ticketID]; inflight {
+		return true
+	}
+	if exp, consumed := st.consumedTickets[ticketID]; consumed && exp+syncmount.ClockSkewToleranceSec >= nowUnix {
+		return true
+	}
+	return false
+}
+
+func (st *syncMountStagingStore) isTicketBlocked(ticketID string) bool {
+	if ticketID == "" {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	nowUnix := time.Now().Unix()
+	st.pruneConsumedLocked(nowUnix)
+	return st.isTicketBlockedLocked(ticketID, nowUnix)
+}
+
+func (st *syncMountStagingStore) recordConsumedLocked(ticketID string, expUnix, nowUnix int64) {
+	if ticketID == "" {
+		return
+	}
+	clamped := expUnix
+	if clamped < nowUnix {
+		clamped = nowUnix
+	}
+	if clamped > nowUnix+86400 {
+		clamped = nowUnix + 86400
+	}
+	if _, exists := st.consumedTickets[ticketID]; !exists {
+		for len(st.consumedTickets) >= syncMountMaxConsumedTickets {
+			var victimK string
+			var victimExp int64
+			for k, v := range st.consumedTickets {
+				if victimK == "" || v < victimExp || (v == victimExp && k < victimK) {
+					victimK = k
+					victimExp = v
+				}
+			}
+			if victimK == "" {
+				break
+			}
+			delete(st.consumedTickets, victimK)
+		}
+	}
+	st.consumedTickets[ticketID] = clamped
+}
+
+func (st *syncMountStagingStore) recordStagingTicketLocked(stagingID, ticketID string, expUnix, nowUnix int64) {
+	if stagingID == "" || ticketID == "" {
+		return
+	}
+	clamped := expUnix
+	if clamped < nowUnix {
+		clamped = nowUnix
+	}
+	if clamped > nowUnix+86400 {
+		clamped = nowUnix + 86400
+	}
+	if _, exists := st.stagingToTicket[stagingID]; !exists {
+		for len(st.stagingToTicket) >= syncMountMaxConsumedTickets {
+			var victimK string
+			var victimExp int64
+			for k, v := range st.stagingToTicket {
+				if victimK == "" || v.expiresAt < victimExp || (v.expiresAt == victimExp && k < victimK) {
+					victimK = k
+					victimExp = v.expiresAt
+				}
+			}
+			if victimK == "" {
+				break
+			}
+			delete(st.stagingToTicket, victimK)
+		}
+	}
+	st.stagingToTicket[stagingID] = stagingTicketRef{ticketID: ticketID, expiresAt: clamped}
 }
 
 func (st *syncMountStagingStore) getOrCreateClientNonce(ticketID string, expUnix int64) string {
@@ -190,6 +301,10 @@ func (st *syncMountStagingStore) findActiveLANPreviewSnapshot(ticketID string) (
 	defer st.mu.Unlock()
 	now := time.Now()
 	nowUnix := now.Unix()
+	st.pruneConsumedLocked(nowUnix)
+	if st.isTicketBlockedLocked(ticketID, nowUnix) {
+		return syncMountStagingPreviewSnapshot{}, false
+	}
 	for k, v := range st.entries {
 		if now.Sub(v.createdAt) > syncMountStagingTTL || nowUnix > v.expiresAt+syncmount.ClockSkewToleranceSec {
 			v.wipe()
@@ -240,11 +355,24 @@ func (st *syncMountStagingStore) deleteByTicketID(ticketID string) {
 	}
 }
 
-func (st *syncMountStagingStore) put(e *syncMountStagingEntry) {
+// tryPut 在锁外先行校验 DB 消费态，再在锁内原子拒绝已进入 apply 或已消费票据的重复暂存（防慢预览回放）。
+func (st *syncMountStagingStore) tryPut(e *syncMountStagingEntry, dbConsumed func() bool) bool {
+	if e == nil {
+		return false
+	}
+	if dbConsumed != nil && dbConsumed() {
+		e.wipe()
+		return false
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	now := time.Now()
 	nowUnix := now.Unix()
+	st.pruneConsumedLocked(nowUnix)
+	if st.isTicketBlockedLocked(e.ticketID, nowUnix) {
+		e.wipe()
+		return false
+	}
 	for k, v := range st.entries {
 		if now.Sub(v.createdAt) > syncMountStagingTTL || nowUnix > v.expiresAt+syncmount.ClockSkewToleranceSec {
 			v.wipe()
@@ -276,6 +404,11 @@ func (st *syncMountStagingStore) put(e *syncMountStagingEntry) {
 		delete(st.entries, oldestK)
 	}
 	st.entries[e.id] = e
+	return true
+}
+
+func (st *syncMountStagingStore) put(e *syncMountStagingEntry) {
+	st.tryPut(e, nil)
 }
 
 func (st *syncMountStagingStore) take(id string) (*syncMountStagingEntry, bool) {
@@ -291,6 +424,77 @@ func (st *syncMountStagingStore) take(id string) (*syncMountStagingEntry, bool) 
 		return nil, false
 	}
 	return e, true
+}
+
+// takeAndReserveForApply 原子取出暂存条目并登记 inflightTickets，确保同票据至多一个 apply 执行。
+func (st *syncMountStagingStore) takeAndReserveForApply(stagingID string) (*syncMountStagingEntry, string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	now := time.Now()
+	nowUnix := now.Unix()
+	st.pruneConsumedLocked(nowUnix)
+	e, ok := st.entries[stagingID]
+	if !ok {
+		if ref, known := st.stagingToTicket[stagingID]; known && st.isTicketBlockedLocked(ref.ticketID, nowUnix) {
+			return nil, syncmount.CodeTicketAlreadyUsed
+		}
+		return nil, syncmount.CodeTicketExpired
+	}
+	if st.isTicketBlockedLocked(e.ticketID, nowUnix) {
+		st.recordStagingTicketLocked(stagingID, e.ticketID, e.expiresAt, nowUnix)
+		e.wipe()
+		delete(st.entries, stagingID)
+		return nil, syncmount.CodeTicketAlreadyUsed
+	}
+	if now.Sub(e.createdAt) > syncMountStagingTTL || nowUnix > e.expiresAt+syncmount.ClockSkewToleranceSec {
+		e.wipe()
+		delete(st.entries, stagingID)
+		return nil, syncmount.CodeTicketExpired
+	}
+	if e.ticketID != "" {
+		st.inflightTickets[e.ticketID] = struct{}{}
+	}
+	st.recordStagingTicketLocked(stagingID, e.ticketID, e.expiresAt, nowUnix)
+	delete(st.entries, stagingID)
+	if e.ticketID != "" {
+		for k, v := range st.entries {
+			if v.ticketID == e.ticketID {
+				st.recordStagingTicketLocked(k, v.ticketID, v.expiresAt, nowUnix)
+				v.wipe()
+				delete(st.entries, k)
+			}
+		}
+	}
+	return e, ""
+}
+
+func (st *syncMountStagingStore) releaseInflight(ticketID string) {
+	if ticketID == "" {
+		return
+	}
+	st.mu.Lock()
+	delete(st.inflightTickets, ticketID)
+	st.mu.Unlock()
+}
+
+func (st *syncMountStagingStore) markApplied(ticketID string, expUnix int64) {
+	if ticketID == "" {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	nowUnix := time.Now().Unix()
+	st.pruneConsumedLocked(nowUnix)
+	st.recordConsumedLocked(ticketID, expUnix, nowUnix)
+	delete(st.inflightTickets, ticketID)
+	for k, v := range st.entries {
+		if v.ticketID == ticketID {
+			st.recordStagingTicketLocked(k, v.ticketID, v.expiresAt, nowUnix)
+			v.wipe()
+			delete(st.entries, k)
+		}
+	}
+	delete(st.clientNonces, ticketID)
 }
 
 func (st *syncMountStagingStore) recordPINFail(jti string) int {
@@ -321,6 +525,15 @@ func (st *syncMountStagingStore) closeAll() {
 	}
 	for k := range st.clientNonces {
 		delete(st.clientNonces, k)
+	}
+	for k := range st.inflightTickets {
+		delete(st.inflightTickets, k)
+	}
+	for k := range st.consumedTickets {
+		delete(st.consumedTickets, k)
+	}
+	for k := range st.stagingToTicket {
+		delete(st.stagingToTicket, k)
 	}
 }
 
@@ -1122,6 +1335,8 @@ func (s *Server) isSyncMountTicketConsumed(ctx context.Context, ticketID string)
 	if s.cfg.Store == nil || strings.TrimSpace(ticketID) == "" {
 		return false
 	}
+	s.syncMountConsumedMu.Lock()
+	defer s.syncMountConsumedMu.Unlock()
 	raw, err := s.cfg.Store.GetPref(ctx, prefSyncMountConsumed)
 	if err != nil || strings.TrimSpace(raw) == "" {
 		return false
@@ -1138,6 +1353,8 @@ func (s *Server) markSyncMountTicketConsumed(ctx context.Context, ticketID strin
 	if s.cfg.Store == nil || strings.TrimSpace(ticketID) == "" {
 		return
 	}
+	s.syncMountConsumedMu.Lock()
+	defer s.syncMountConsumedMu.Unlock()
 	m := make(map[string]int64)
 	if raw, err := s.cfg.Store.GetPref(ctx, prefSyncMountConsumed); err == nil && strings.TrimSpace(raw) != "" {
 		_ = json.Unmarshal([]byte(raw), &m)
@@ -1262,7 +1479,7 @@ func (s *Server) handlePreviewSyncMount(w http.ResponseWriter, r *http.Request) 
 		writeSyncMountErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if s.isSyncMountTicketConsumed(ctx, hdr.JTI) {
+	if s.syncMountStage.isTicketBlocked(hdr.JTI) || s.isSyncMountTicketConsumed(ctx, hdr.JTI) {
 		writeJSONErrorWithCode(w, http.StatusGone, syncmount.CodeTicketAlreadyUsed, "此同步码在本机已完成导入并失效，如需重新同步请在桌面端刷新生成")
 		return
 	}
@@ -1302,14 +1519,17 @@ func (s *Server) handlePreviewSyncMount(w http.ResponseWriter, r *http.Request) 
 	driveCount := len(bundle.Drives)
 	previewDrives := s.buildPreviewDrives(ctx, bundle)
 	extrasPreview := buildSyncMountExtrasPreview(bundle.Extras)
-	s.syncMountStage.put(&syncMountStagingEntry{
+	if !s.syncMountStage.tryPut(&syncMountStagingEntry{
 		id:        stagingID,
 		ticketID:  hdr.JTI,
 		mode:      "offline",
 		expiresAt: hdr.Exp,
 		bundle:    bundle,
 		createdAt: time.Now(),
-	})
+	}, func() bool { return s.isSyncMountTicketConsumed(ctx, hdr.JTI) }) {
+		writeJSONErrorWithCode(w, http.StatusGone, syncmount.CodeTicketAlreadyUsed, "此同步码在本机已完成导入并失效，如需重新同步请在桌面端刷新生成")
+		return
+	}
 
 	writeJSON(w, http.StatusOK, SyncMountPreviewResponseDTO{
 		StagingID:    stagingID,
@@ -1331,7 +1551,7 @@ func (s *Server) handlePreviewLANSyncMount(w http.ResponseWriter, ctx context.Co
 	}
 	defer vault.WipeBytes(ticket.Key)
 
-	if s.isSyncMountTicketConsumed(ctx, ticket.SID) {
+	if s.syncMountStage.isTicketBlocked(ticket.SID) || s.isSyncMountTicketConsumed(ctx, ticket.SID) {
 		writeJSONErrorWithCode(w, http.StatusGone, syncmount.CodeTicketAlreadyUsed, "此同步码在本机已完成同步并失效")
 		return
 	}
@@ -1476,7 +1696,7 @@ func (s *Server) handlePreviewLANSyncMount(w http.ResponseWriter, ctx context.Co
 	driveCount := len(bundle.Drives)
 	previewDrives := s.buildPreviewDrives(ctx, bundle)
 	extrasPreview := buildSyncMountExtrasPreview(bundle.Extras)
-	s.syncMountStage.put(&syncMountStagingEntry{
+	if !s.syncMountStage.tryPut(&syncMountStagingEntry{
 		id:          stagingID,
 		ticketID:    ticket.SID,
 		mode:        "lan",
@@ -1486,7 +1706,10 @@ func (s *Server) handlePreviewLANSyncMount(w http.ResponseWriter, ctx context.Co
 		lanNonce:    clientNonce,
 		lanKAuth:    kAuthCopy,
 		createdAt:   time.Now(),
-	})
+	}, func() bool { return s.isSyncMountTicketConsumed(ctx, ticket.SID) }) {
+		writeJSONErrorWithCode(w, http.StatusGone, syncmount.CodeTicketAlreadyUsed, "此同步码在本机已完成同步并失效")
+		return
+	}
 
 	writeJSON(w, http.StatusOK, SyncMountPreviewResponseDTO{
 		StagingID:    stagingID,
@@ -1806,6 +2029,141 @@ func (s *Server) applySyncMountExtras(
 	return applied, proxyChanged
 }
 
+// buildSyncMountID 构造不超过 64 字节的确定性同步挂载 ID；超长账号 ID 追加完整 accID 的 SHA-256 摘要，避免截断碰撞。
+func buildSyncMountID(accID string) string {
+	const (
+		prefix  = "mnt-sync-"
+		maxLen  = 64
+		hashLen = 12
+	)
+	candidate := prefix + accID
+	if len(candidate) <= maxLen {
+		return candidate
+	}
+	sum := sha256.Sum256([]byte(accID))
+	digest := hex.EncodeToString(sum[:])[:hashLen]
+	keepAccLen := maxLen - len(prefix) - 1 - hashLen
+	keep := accID[:keepAccLen]
+	for len(keep) > 0 && !utf8.ValidString(keep) {
+		keep = keep[:len(keep)-1]
+	}
+	return prefix + keep + "-" + digest
+}
+
+func (s *Server) resolveCollisionFreeSyncMountID(ctx context.Context, candidateID, accID, vfsPath string) (string, error) {
+	normVFS := normalizeBrowserVFSPath(vfsPath)
+	isSafe := func(id string) (bool, error) {
+		existing, err := s.cfg.Store.GetMount(ctx, id)
+		if errors.Is(err, errs.ErrNotFound) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return existing.AccountID == accID && normalizeBrowserVFSPath(existing.VFSPath) == normVFS, nil
+	}
+	ok, err := isSafe(candidateID)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		return candidateID, nil
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		rnd, rErr := randomHex(8)
+		if rErr != nil {
+			return "", fmt.Errorf("生成无冲突挂载 ID 失败: %w", rErr)
+		}
+		nextID := "mnt-sync-" + rnd
+		ok, err = isSafe(nextID)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return nextID, nil
+		}
+	}
+	return "", errors.New("生成无冲突挂载 ID 失败（重试 5 次仍发生冲突）")
+}
+
+func (s *Server) mergeKeepNewProxyRoutes(ctx context.Context, inc *syncmount.SyncProxyConfig, importedDrives map[string]string, preExistingAccIDs map[string]bool) bool {
+	if s.cfg.Store == nil || inc == nil || len(importedDrives) == 0 {
+		return false
+	}
+	existing, err := s.loadProxyEnvelope(ctx)
+	if err != nil || !existing.Enabled || strings.TrimSpace(existing.Host) == "" {
+		return false
+	}
+	if existing.DriveModes == nil {
+		existing.DriveModes = make(map[string]string)
+	}
+	proxiedSet := make(map[string]bool, len(existing.ProxiedDriveIDs))
+	for _, id := range existing.ProxiedDriveIDs {
+		proxiedSet[id] = true
+	}
+
+	merged := false
+	modeKeys := make([]string, 0, len(inc.DriveModes))
+	for k := range inc.DriveModes {
+		modeKeys = append(modeKeys, k)
+	}
+	sort.Strings(modeKeys)
+	for _, origID := range modeKeys {
+		targetID, imported := importedDrives[origID]
+		if !imported || targetID == "" || preExistingAccIDs[targetID] {
+			continue
+		}
+		if _, exists := existing.DriveModes[targetID]; exists {
+			continue
+		}
+		var normMode string
+		switch strings.ToLower(strings.TrimSpace(inc.DriveModes[origID])) {
+		case ProxyModeDirect:
+			normMode = ProxyModeDirect
+		case ProxyModeGlobal:
+			normMode = ProxyModeGlobal
+		case ProxyModeCustom:
+			normMode = ProxyModeCustom
+		default:
+			continue
+		}
+		existing.DriveModes[targetID] = normMode
+		merged = true
+		if normMode == ProxyModeGlobal && !proxiedSet[targetID] {
+			existing.ProxiedDriveIDs = append(existing.ProxiedDriveIDs, targetID)
+			proxiedSet[targetID] = true
+		}
+	}
+
+	for _, origID := range inc.ProxiedDriveIDs {
+		targetID, imported := importedDrives[origID]
+		if !imported || targetID == "" || preExistingAccIDs[targetID] {
+			continue
+		}
+		if _, exists := existing.DriveModes[targetID]; exists {
+			continue
+		}
+		if !proxiedSet[targetID] {
+			existing.ProxiedDriveIDs = append(existing.ProxiedDriveIDs, targetID)
+			proxiedSet[targetID] = true
+			existing.DriveModes[targetID] = ProxyModeGlobal
+			merged = true
+		}
+	}
+
+	if !merged {
+		return false
+	}
+	existing.UpdatedAt = time.Now().Unix()
+	if s.saveProxyEnvelope(ctx, existing) != nil {
+		return false
+	}
+	if s.cfg.DriverMgr != nil {
+		_ = s.cfg.DriverMgr.RefreshProxyRouting(ctx)
+	}
+	return true
+}
+
 func (s *Server) applySyncMountBundle(
 	ctx context.Context,
 	bundle syncmount.SyncMountBundle,
@@ -1818,6 +2176,15 @@ func (s *Server) applySyncMountBundle(
 	// 阶段 0：先应用全局代理、自建 OAuth 等前置配置，确保后续自动挂载依赖代理/OAuth 的网盘可直接就绪。
 	prereqApplied, proxyChanged := s.applySyncMountExtras(ctx, bundle.Extras, selectedExtras, policy, allowCrypt, syncMountExtrasPrereq, nil)
 	idRemap := make(map[string]string)
+	importedDrives := make(map[string]string)
+	preExistingAccIDs := make(map[string]bool)
+	if s.cfg.Store != nil {
+		if existingAccs, lErr := s.cfg.Store.ListAccounts(ctx); lErr == nil {
+			for _, a := range existingAccs {
+				preExistingAccIDs[a.ID] = true
+			}
+		}
+	}
 
 	type pendingMountTask struct {
 		resultIdx   int
@@ -1843,10 +2210,7 @@ func (s *Server) applySyncMountBundle(
 
 		accID := d.AccountID
 		vfsPath := normalizeBrowserVFSPath(d.VFSPath)
-		mntID := "mnt-sync-" + accID
-		if len(mntID) > 64 {
-			mntID = mntID[:64]
-		}
+		mntID := buildSyncMountID(accID)
 
 		if !allowCrypt && d.Crypt != nil && d.Crypt.Enabled {
 			skippedCount++
@@ -1881,10 +2245,7 @@ func (s *Server) applySyncMountBundle(
 				suffix, _ := randomHex(3)
 				accID = d.AccountID + "-" + suffix
 				vfsPath = vfsPath + "-" + suffix
-				mntID = "mnt-sync-" + accID
-				if len(mntID) > 64 {
-					mntID = mntID[:64]
-				}
+				mntID = buildSyncMountID(accID)
 			} else if policy == "overwrite" && pathExists {
 				_ = s.cfg.Store.DeleteMount(ctx, existingByPath.ID)
 			}
@@ -1943,10 +2304,30 @@ func (s *Server) applySyncMountBundle(
 			continue
 		}
 
-		// 清空桌面端 Windows 盘符，由本机平台层按需分配挂载槽位。
+		// 账号与凭据落库后立即登记导入与重命名映射，确保即便后续 SaveMount 失败也不丢失映射关系。
+		importedDrives[d.AccountID] = accID
+		if accID != d.AccountID {
+			idRemap[d.AccountID] = accID
+		}
+
+		// 清空桌面端 Windows 盘符，由本机平台层按需分配挂载槽位；遇无关挂载冲突时生成全新无冲突 ID。
 		existingMnt, emErr := s.cfg.Store.GetMountByPath(ctx, vfsPath)
-		if emErr == nil && existingMnt.ID != "" {
+		if emErr == nil && existingMnt.ID != "" && (existingMnt.AccountID == accID || policy == "overwrite") {
 			mntID = existingMnt.ID
+		} else {
+			resolvedID, colErr := s.resolveCollisionFreeSyncMountID(ctx, mntID, accID, vfsPath)
+			if colErr != nil {
+				failedMountCount++
+				results = append(results, SyncMountApplyDriveResultDTO{
+					AccountID:  accID,
+					Label:      d.Label,
+					VFSPath:    vfsPath,
+					Status:     "failed",
+					MountError: colErr.Error(),
+				})
+				continue
+			}
+			mntID = resolvedID
 		}
 		mnt := store.Mount{
 			ID:         mntID,
@@ -1993,9 +2374,6 @@ func (s *Server) applySyncMountBundle(
 		}
 
 		syncedCount++
-		if accID != d.AccountID {
-			idRemap[d.AccountID] = accID
-		}
 		if !autoMount || s.cfg.DriverMgr == nil {
 			msg := "已同步配置与凭证，可稍后手动挂载"
 			if autoMount && s.cfg.DriverMgr == nil {
@@ -2028,9 +2406,15 @@ func (s *Server) applySyncMountBundle(
 		})
 	}
 
-	// 阶段 1.5：网盘重命名映射就绪后，更新已保存代理配置中的账号 ID 并应用合并池、收藏夹与媒体偏好。
+	// 阶段 1.5：网盘重命名映射就绪后，更新已保存代理配置中的账号 ID（keep_new 保留本地代理端点时仅增量并入新导入盘路由），
+	// 再应用合并池、收藏夹与媒体偏好。
+	wantProxy := allowCrypt && (selectedExtras == nil || selectedExtras.GlobalProxy) && bundle.Extras != nil && bundle.Extras.GlobalProxy != nil
 	if proxyChanged && len(idRemap) > 0 {
 		s.remapSavedProxyDriveIDs(ctx, idRemap)
+	} else if !proxyChanged && policy == "keep_new" && wantProxy {
+		if s.mergeKeepNewProxyRoutes(ctx, bundle.Extras.GlobalProxy, importedDrives, preExistingAccIDs) {
+			prereqApplied = append(prereqApplied, "global_proxy")
+		}
 	}
 	postApplied, _ := s.applySyncMountExtras(ctx, bundle.Extras, selectedExtras, policy, allowCrypt, syncMountExtrasPost, idRemap)
 	extrasApplied := make([]string, 0, len(prereqApplied)+len(postApplied))
@@ -2187,13 +2571,6 @@ func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	entry, ok := s.syncMountStage.take(strings.TrimSpace(req.StagingID))
-	if !ok {
-		writeJSONErrorWithCode(w, http.StatusGone, syncmount.CodeTicketExpired, "预览会话已过期，请重新扫码")
-		return
-	}
-	defer entry.wipe()
-
 	policy := strings.ToLower(strings.TrimSpace(req.ConflictPolicy))
 	if policy == "" {
 		policy = "skip"
@@ -2207,6 +2584,30 @@ func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 		autoMount = *req.AutoMount
 	}
 
+	entry, errCode := s.syncMountStage.takeAndReserveForApply(strings.TrimSpace(req.StagingID))
+	if errCode != "" {
+		msg := "预览会话已过期，请重新扫码"
+		if errCode == syncmount.CodeTicketAlreadyUsed {
+			msg = "此同步码在本机已完成导入或正在导入中，请勿重复提交"
+		}
+		writeJSONErrorWithCode(w, http.StatusGone, errCode, msg)
+		return
+	}
+	defer entry.wipe()
+	finalized := false
+	defer func() {
+		if !finalized {
+			s.syncMountStage.releaseInflight(entry.ticketID)
+		}
+	}()
+
+	if s.isSyncMountTicketConsumed(ctx, entry.ticketID) {
+		s.syncMountStage.markApplied(entry.ticketID, entry.expiresAt)
+		finalized = true
+		writeJSONErrorWithCode(w, http.StatusGone, syncmount.CodeTicketAlreadyUsed, "此同步码在本机已完成导入并失效，如需重新同步请在桌面端刷新生成")
+		return
+	}
+
 	selectedSet := make(map[string]bool)
 	for _, id := range req.SelectedAccountIDs {
 		selectedSet[strings.TrimSpace(id)] = true
@@ -2215,8 +2616,8 @@ func (s *Server) handleApplySyncMount(w http.ResponseWriter, r *http.Request) {
 	summary := s.applySyncMountBundle(ctx, entry.bundle, selectedSet, policy, autoMount, true, req.SelectedExtras)
 
 	s.markSyncMountTicketConsumed(ctx, entry.ticketID, entry.expiresAt)
-	s.syncMountStage.deleteByTicketID(entry.ticketID)
-	s.syncMountStage.clearClientNonce(entry.ticketID)
+	s.syncMountStage.markApplied(entry.ticketID, entry.expiresAt)
+	finalized = true
 
 	if entry.mode == "lan" && entry.lanEndpoint != "" && len(entry.lanKAuth) > 0 {
 		go func(ep, sid, nonce string, kAuth []byte, cnt int) {

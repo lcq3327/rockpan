@@ -554,22 +554,30 @@ func (m *Manager) RegisterCustomDriver(accountID string, d FSDriver) error {
 	return nil
 }
 
-// ReplaceCustomDriver 在按账号串行锁与实例池锁内校验锁箱清理屏障、解锁态及当前实例所有权，
-// 仅当未处于锁箱态且池中现存实例与 expectedExisting 一致（若非 nil）时才原子替换为 replacement。
-func (m *Manager) ReplaceCustomDriver(accountID string, expectedExisting, replacement FSDriver) error {
+// ReplaceCustomDriver 在按账号串行锁与实例池锁内校验锁箱清理屏障、解锁态及当前实例所有权：
+// 处于锁箱态或原实例已被移除时返回 (nil, false, vault.ErrVaultLocked)；
+// 解锁态下若已被并发替换为另一非空实例则返回 (cur, false, nil)；
+// 否则原子写入 replacement 并返回 (replacement, true, nil)。
+func (m *Manager) ReplaceCustomDriver(accountID string, expectedExisting, replacement FSDriver) (FSDriver, bool, error) {
 	unlock := m.lockAccount(accountID)
 	defer unlock()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.lockCleanupDepth > 0 || (m.cfg.Vault != nil && !m.cfg.Vault.IsUnlocked()) {
-		return vault.ErrVaultLocked
+		return nil, false, vault.ErrVaultLocked
 	}
-	if expectedExisting != nil && m.instances[accountID] != expectedExisting {
-		return vault.ErrVaultLocked
+	if expectedExisting != nil {
+		cur, exists := m.instances[accountID]
+		if !exists || cur == nil {
+			return nil, false, vault.ErrVaultLocked
+		}
+		if cur != expectedExisting {
+			return cur, false, nil
+		}
 	}
 	m.instances[accountID] = replacement
-	return nil
+	return replacement, true, nil
 }
 
 // ResetNetworkState 关闭底层直连及代理连接池中的全部空闲连接，供网络切换或一键自愈时立即清除陈旧 TCP 会话。

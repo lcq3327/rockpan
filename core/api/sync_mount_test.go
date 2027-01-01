@@ -3,13 +3,16 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +27,7 @@ import (
 	"github.com/lcq3327/rockpan/core/syncmount"
 	"github.com/lcq3327/rockpan/core/vault"
 	"github.com/lcq3327/rockpan/core/vfs"
+	_ "modernc.org/sqlite"
 )
 
 func TestSyncMountOfflineSingleMultiFrameLANAndSecurity(t *testing.T) {
@@ -1567,5 +1571,600 @@ func TestSyncMountPreviewPreservesTrailingBase45Space(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "Base45") {
 		t.Fatalf("expected Base45 decode rejection proving trailing space was preserved (not TrimSpace'd), got %s", string(raw))
+	}
+}
+
+func TestSyncMountKeepNewLongAccountIDMountCollision(t *testing.T) {
+	ctx := context.Background()
+	sealer, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatalf("NewMemorySealer: %v", err)
+	}
+	srv, st, vl := newTestDeviceServer(t, sealer, "long-id-collision-pass")
+	defer func() { _ = srv.Close(ctx) }()
+
+	// Shared 56-byte prefix so naive "mnt-sync-" + accID truncated to 64 bytes produces identical mount IDs.
+	prefix56 := strings.Repeat("a", 56)
+	longA := prefix56 + "aaaa"
+	longB := prefix56 + "bbbb"
+	longC := prefix56 + "cccc"
+
+	// Pre-seed existing local account + mount for longA to trigger keep_new rename.
+	ca, na, _ := vl.SealCredential(longA, []byte(`{"address":"http://127.0.0.1:7001/"}`))
+	if err := st.SaveAccountWithCredential(ctx, store.Account{ID: longA, Driver: "WebDAV", Label: "LocalLongA", Status: "ok"}, store.Credential{AccountID: longA, Cipher: ca, Nonce: na}); err != nil {
+		t.Fatalf("seed longA: %v", err)
+	}
+	if err := st.SaveMount(ctx, store.Mount{ID: buildSyncMountID(longA), AccountID: longA, VFSPath: "/long-a"}); err != nil {
+		t.Fatalf("seed mount longA: %v", err)
+	}
+
+	// Pre-seed an unrelated mount occupying buildSyncMountID(longC) to verify GetMount collision random-suffix fallback.
+	cx, nx, _ := vl.SealCredential("acc-unrelated", []byte(`{"address":"http://127.0.0.1:7009/"}`))
+	_ = st.SaveAccountWithCredential(ctx, store.Account{ID: "acc-unrelated", Driver: "WebDAV", Label: "Unrelated", Status: "ok"}, store.Credential{AccountID: "acc-unrelated", Cipher: cx, Nonce: nx})
+	occupiedID := buildSyncMountID(longC)
+	if err := st.SaveMount(ctx, store.Mount{ID: occupiedID, AccountID: "acc-unrelated", VFSPath: "/unrelated"}); err != nil {
+		t.Fatalf("seed occupied mount: %v", err)
+	}
+
+	sum := srv.applySyncMountBundle(ctx, syncmount.SyncMountBundle{
+		Drives: []syncmount.DriveSyncItem{
+			{AccountID: longA, Driver: "WebDAV", Label: "IncLongA", VFSPath: "/long-a", CredentialPlain: `{"address":"http://127.0.0.1:7002/"}`},
+			{AccountID: longB, Driver: "WebDAV", Label: "IncLongB", VFSPath: "/long-b", CredentialPlain: `{"address":"http://127.0.0.1:7003/"}`},
+			{AccountID: longC, Driver: "WebDAV", Label: "IncLongC", VFSPath: "/long-c", CredentialPlain: `{"address":"http://127.0.0.1:7004/"}`},
+		},
+	}, nil, "keep_new", false, true, nil)
+
+	if sum.SyncedCount != 3 || sum.FailedMountCount != 0 {
+		t.Fatalf("expected all 3 long-ID drives synced without mount collision, got %+v", sum)
+	}
+
+	mounts, err := st.ListMounts(ctx)
+	if err != nil {
+		t.Fatalf("ListMounts: %v", err)
+	}
+	if len(mounts) != 5 {
+		t.Fatalf("expected 5 distinct mounts (LocalLongA + Unrelated + 3 imported), got %d: %+v", len(mounts), mounts)
+	}
+	seenIDs := make(map[string]string, len(mounts))
+	byAcc := make(map[string]store.Mount, len(mounts))
+	for _, m := range mounts {
+		if len(m.ID) > 64 {
+			t.Fatalf("mount ID exceeded 64 bytes: %q (len=%d)", m.ID, len(m.ID))
+		}
+		if prev, dup := seenIDs[m.ID]; dup {
+			t.Fatalf("duplicate mount ID %q shared by %s and %s", m.ID, prev, m.AccountID)
+		}
+		seenIDs[m.ID] = m.AccountID
+		byAcc[m.AccountID] = m
+	}
+	if mUnrel, ok := byAcc["acc-unrelated"]; !ok || mUnrel.ID != occupiedID {
+		t.Fatalf("unrelated mount was overwritten or missing: %+v", mUnrel)
+	}
+	if mLocalA, ok := byAcc[longA]; !ok || mLocalA.VFSPath != "/long-a" {
+		t.Fatalf("local longA mount was overwritten or missing: %+v", mLocalA)
+	}
+	if mLongC, ok := byAcc[longC]; !ok || mLongC.ID == occupiedID {
+		t.Fatalf("expected longC to receive a fresh collision-free mount ID instead of %q, got %+v", occupiedID, mLongC)
+	}
+	if mLongB, ok := byAcc[longB]; !ok || mLongB.ID == byAcc[longA].ID {
+		t.Fatalf("expected longB and longA to have distinct mount IDs, got longB=%+v longA=%+v", mLongB, byAcc[longA])
+	}
+}
+
+func TestSyncMountTicketReplayTOCTOURace(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("slow_preview_after_apply_rejected_410", func(t *testing.T) {
+		lightKDF := syncmount.KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+		prevKDF := syncMountTestKDF
+		syncMountTestKDF = &lightKDF
+		defer func() { syncMountTestKDF = prevKDF }()
+
+		sealer, _ := vault.NewMemorySealer()
+		srv, st, _ := newTestDeviceServer(t, sealer, "replay-slow-pass")
+		defer func() { _ = srv.Close(ctx) }()
+
+		srv.ensureSyncMountInfra()
+		exp := time.Now().Unix() + 180
+		const ticketID = "slow-ticket-1"
+
+		makeEntry := func(stgID string) *syncMountStagingEntry {
+			return &syncMountStagingEntry{
+				id:        stgID,
+				ticketID:  ticketID,
+				mode:      "offline",
+				expiresAt: exp,
+				bundle: syncmount.SyncMountBundle{
+					Drives: []syncmount.DriveSyncItem{{
+						AccountID:       "acc-slow-1",
+						Driver:          "WebDAV",
+						Label:           "SlowDrive",
+						VFSPath:         "/slow-1",
+						CredentialPlain: `{"address":"http://127.0.0.1:8101/"}`,
+					}},
+				},
+				createdAt: time.Now(),
+			}
+		}
+
+		// Simulate Preview #1 finishing first and staging stg-fast.
+		if !srv.syncMountStage.tryPut(makeEntry("stg-fast"), func() bool { return srv.isSyncMountTicketConsumed(ctx, ticketID) }) {
+			t.Fatal("initial tryPut should succeed")
+		}
+		// Simulate Apply consuming ticketID.
+		code, raw, _ := srv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/apply", map[string]any{
+			"staging_id": "stg-fast",
+			"auto_mount": false,
+		}, srv.handleApplySyncMount)
+		if code != http.StatusOK {
+			t.Fatalf("expected apply 200, got %d %s", code, string(raw))
+		}
+
+		// Simulate slow Preview #2 finishing AFTER Apply: tryPut must reject & wipe, leaving zero staged entries.
+		lateEntry := makeEntry("stg-late")
+		if srv.syncMountStage.tryPut(lateEntry, func() bool { return srv.isSyncMountTicketConsumed(ctx, ticketID) }) {
+			t.Fatal("late tryPut for already-consumed ticket must be rejected")
+		}
+		if lateEntry.bundle.Drives != nil {
+			t.Fatal("rejected late entry must be wiped")
+		}
+		if srv.syncMountStage.tryPut(makeEntry("stg-late-inmem"), nil) {
+			t.Fatal("late tryPut must also be rejected by in-memory consumedTickets even when dbConsumed is nil")
+		}
+		if _, errCode := srv.syncMountStage.takeAndReserveForApply("stg-fast"); errCode != syncmount.CodeTicketAlreadyUsed {
+			t.Fatalf("re-apply of stg-fast expected %s, got %q", syncmount.CodeTicketAlreadyUsed, errCode)
+		}
+		// Also test while ticket is inflight (DB not yet marked consumed).
+		srv.syncMountStage.mu.Lock()
+		srv.syncMountStage.inflightTickets["inflight-tk"] = struct{}{}
+		srv.syncMountStage.mu.Unlock()
+		inflightLate := &syncMountStagingEntry{
+			id:        "stg-inflight-late",
+			ticketID:  "inflight-tk",
+			mode:      "lan",
+			expiresAt: exp,
+			bundle:    syncmount.SyncMountBundle{Drives: []syncmount.DriveSyncItem{{AccountID: "a-in", CredentialPlain: "sec"}}},
+			createdAt: time.Now(),
+		}
+		if srv.syncMountStage.tryPut(inflightLate, nil) {
+			t.Fatal("tryPut must reject ticket currently inflight in apply")
+		}
+		if inflightLate.bundle.Drives != nil {
+			t.Fatal("rejected inflight entry must be wiped")
+		}
+		srv.syncMountStage.releaseInflight("inflight-tk")
+
+		// Verify real offline preview HTTP endpoint also rejects consumed ticket with 410 ticket_already_used.
+		bundle := syncmount.SyncMountBundle{
+			SchemaVersion: syncmount.FormatVersion,
+			SessionID:     ticketID,
+			ExportedAt:    time.Now().Unix(),
+			SourceDevice:  "Src",
+			Drives: []syncmount.DriveSyncItem{{
+				AccountID:       "acc-slow-1",
+				Driver:          "WebDAV",
+				Label:           "SlowDrive",
+				VFSPath:         "/slow-1",
+				CredentialPlain: `{"address":"http://127.0.0.1:8101/"}`,
+			}},
+		}
+		rawEnv, hdr, err := syncmount.SealOfflineEnvelope(bundle, "123456", exp, lightKDF, syncMountArgonDerive)
+		if err != nil {
+			t.Fatalf("SealOfflineEnvelope: %v", err)
+		}
+		srv.markSyncMountTicketConsumed(ctx, hdr.JTI, hdr.Exp)
+		frames, _, err := syncmount.EncodeOfflineQRFramesChecked(rawEnv, hdr.JTI)
+		if err != nil {
+			t.Fatalf("EncodeOfflineQRFramesChecked: %v", err)
+		}
+		pCode, pRaw, _ := srv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/preview", map[string]any{
+			"frames": frames,
+			"pin":    "123456",
+		}, srv.handlePreviewSyncMount)
+		if pCode != http.StatusGone || !strings.Contains(string(pRaw), syncmount.CodeTicketAlreadyUsed) {
+			t.Fatalf("expected HTTP 410 %s for consumed offline ticket preview, got %d %s", syncmount.CodeTicketAlreadyUsed, pCode, string(pRaw))
+		}
+
+		accs, _ := st.ListAccounts(ctx)
+		if len(accs) != 1 {
+			t.Fatalf("expected exactly 1 imported account, got %d", len(accs))
+		}
+	})
+
+	t.Run("concurrent_apply_same_and_distinct_staging_ids", func(t *testing.T) {
+		runRace := func(t *testing.T, distinctStagingIDs bool) {
+			t.Helper()
+			sealer, _ := vault.NewMemorySealer()
+			srv, st, _ := newTestDeviceServer(t, sealer, "replay-conc-pass")
+			defer func() { _ = srv.Close(ctx) }()
+			srv.ensureSyncMountInfra()
+
+			exp := time.Now().Unix() + 180
+			ticketID := "conc-tk-same"
+			if distinctStagingIDs {
+				ticketID = "conc-tk-distinct"
+			}
+			const workers = 6
+			stagingIDs := make([]string, workers)
+			srv.syncMountStage.mu.Lock()
+			for i := 0; i < workers; i++ {
+				stgID := "stg-conc-shared"
+				if distinctStagingIDs {
+					stgID = fmt.Sprintf("stg-conc-%d", i)
+				}
+				stagingIDs[i] = stgID
+				if i == 0 || distinctStagingIDs {
+					srv.syncMountStage.entries[stgID] = &syncMountStagingEntry{
+						id:        stgID,
+						ticketID:  ticketID,
+						mode:      "offline",
+						expiresAt: exp,
+						bundle: syncmount.SyncMountBundle{
+							Drives: []syncmount.DriveSyncItem{{
+								AccountID:       "acc-conc-1",
+								Driver:          "WebDAV",
+								Label:           "ConcDrive",
+								VFSPath:         "/conc-1",
+								CredentialPlain: `{"address":"http://127.0.0.1:8102/"}`,
+							}},
+						},
+						createdAt: time.Now(),
+					}
+				}
+			}
+			srv.syncMountStage.mu.Unlock()
+
+			type res struct {
+				code int
+				body string
+			}
+			out := make([]res, workers)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := 0; i < workers; i++ {
+				idx := i
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					c, b, _ := srv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/apply", map[string]any{
+						"staging_id":      stagingIDs[idx],
+						"conflict_policy": "keep_new",
+						"auto_mount":      false,
+					}, srv.handleApplySyncMount)
+					out[idx] = res{code: c, body: string(b)}
+				}()
+			}
+			close(start)
+			wg.Wait()
+
+			okCount := 0
+			alreadyUsedCount := 0
+			for i, r := range out {
+				if r.code == http.StatusOK {
+					okCount++
+					continue
+				}
+				if r.code == http.StatusGone && strings.Contains(r.body, syncmount.CodeTicketAlreadyUsed) {
+					alreadyUsedCount++
+					continue
+				}
+				t.Fatalf("worker #%d unexpected response: status=%d body=%s", i, r.code, r.body)
+			}
+			if okCount != 1 || alreadyUsedCount != workers-1 {
+				t.Fatalf("expected exactly 1 apply 200 and %d rejections 410 %s, got ok=%d rejected=%d",
+					workers-1, syncmount.CodeTicketAlreadyUsed, okCount, alreadyUsedCount)
+			}
+			accs, _ := st.ListAccounts(ctx)
+			if len(accs) != 1 {
+				t.Fatalf("expected exactly 1 account imported despite concurrent applies, got %d", len(accs))
+			}
+		}
+
+		t.Run("same_staging_id", func(t *testing.T) { runRace(t, false) })
+		t.Run("distinct_staging_ids_same_ticket", func(t *testing.T) { runRace(t, true) })
+	})
+}
+
+func TestSyncMountKeepNewPreservesLocalProxyAndMergesImportedRoutes(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	st, err := store.Open(ctx, filepath.Join(dir, "proxy-merge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sealer, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vl := vault.New(sealer)
+	env, err := vl.InitNew("proxy-merge-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drvMgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: dir,
+		TempDir: filepath.Join(dir, "tmp"),
+		Store:   st,
+		Vault:   vl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vl,
+		DriverMgr:  drvMgr,
+		VFS:        vfs.New(vfs.Config{StagingDir: filepath.Join(dir, "staging")}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close(ctx) }()
+
+	// Seed existing local accounts acc-1 and acc-local.
+	for _, id := range []string{"acc-1", "acc-local"} {
+		cb, nn, _ := vl.SealCredential(id, []byte(`{"address":"http://127.0.0.1:7100/"}`))
+		_ = st.SaveAccountWithCredential(ctx, store.Account{ID: id, Driver: "WebDAV", Label: id, Status: "ok"}, store.Credential{AccountID: id, Cipher: cb, Nonce: nn})
+		_ = st.SaveMount(ctx, store.Mount{ID: "mnt-" + id, AccountID: id, VFSPath: "/" + id})
+	}
+
+	// Local stub HTTP proxy so we can prove end-to-end that DriverMgr.RefreshProxyRouting routed merged drives via it.
+	var proxyHits atomic.Int32
+	var lastProxyAuth atomic.Value
+	localProxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		lastProxyAuth.Store(r.Header.Get("Proxy-Authorization"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("via-local-proxy"))
+	}))
+	defer localProxySrv.Close()
+	directTargetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("via-direct"))
+	}))
+	defer directTargetSrv.Close()
+	localProxyHost := localProxySrv.Listener.Addr().(*net.TCPAddr).IP.String()
+	localProxyPort := localProxySrv.Listener.Addr().(*net.TCPAddr).Port
+
+	// Seed local enabled proxy with auth password and local routes.
+	locC, locN, _ := vl.SealCredential(VaultProxyGlobalAAD, []byte("localpass"))
+	if err := srv.saveProxyEnvelope(ctx, driver.NetworkProxyEnvelope{
+		Enabled:           true,
+		Type:              "http",
+		Host:              localProxyHost,
+		Port:              localProxyPort,
+		Username:          "localuser",
+		AuthPassCipherB64: base64.RawStdEncoding.EncodeToString(locC),
+		AuthPassNonceB64:  base64.RawStdEncoding.EncodeToString(locN),
+		DriveModes:        map[string]string{"acc-1": ProxyModeDirect, "acc-local": ProxyModeGlobal},
+		ProxiedDriveIDs:   []string{"acc-local"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	selected := map[string]bool{"acc-1": true, "acc-2": true}
+	sum := srv.applySyncMountBundle(ctx, syncmount.SyncMountBundle{
+		Drives: []syncmount.DriveSyncItem{
+			{AccountID: "acc-1", Driver: "WebDAV", Label: "Inc1", VFSPath: "/acc-1", CredentialPlain: `{"address":"http://127.0.0.1:7201/"}`},
+			{AccountID: "acc-2", Driver: "WebDAV", Label: "Inc2", VFSPath: "/acc-2", CredentialPlain: `{"address":"http://127.0.0.1:7202/"}`},
+			{AccountID: "acc-unselected", Driver: "WebDAV", Label: "Skip", VFSPath: "/skip", CredentialPlain: `{"address":"http://127.0.0.1:7203/"}`},
+		},
+		Extras: &syncmount.SyncExtrasBundle{
+			GlobalProxy: &syncmount.SyncProxyConfig{
+				Enabled:         true,
+				Type:            "socks5",
+				Host:            "192.168.9.9",
+				Port:            7890,
+				Username:        "sender",
+				AuthPassPlain:   "senderpass",
+				ProxiedDriveIDs: []string{"acc-1", "acc-2", "acc-unselected"},
+				DriveModes: map[string]string{
+					"acc-1":          ProxyModeGlobal,
+					"acc-2":          ProxyModeGlobal,
+					"acc-unselected": ProxyModeGlobal,
+					"acc-local":      ProxyModeDirect,
+				},
+			},
+		},
+	}, selected, "keep_new", false, true, nil)
+
+	if sum.SyncedCount != 2 {
+		t.Fatalf("expected 2 synced drives, got %+v", sum)
+	}
+	renamedAcc1 := sum.Results[0].AccountID
+	if renamedAcc1 == "acc-1" || !strings.HasPrefix(renamedAcc1, "acc-1-") {
+		t.Fatalf("expected acc-1 renamed under keep_new, got %q", renamedAcc1)
+	}
+
+	gotEnv, err := srv.loadProxyEnvelope(ctx)
+	if err != nil {
+		t.Fatalf("loadProxyEnvelope: %v", err)
+	}
+	if !gotEnv.Enabled || gotEnv.Type != "http" || gotEnv.Host != localProxyHost || gotEnv.Port != localProxyPort || gotEnv.Username != "localuser" {
+		t.Fatalf("local proxy endpoint/auth metadata must stay untouched, got %+v", gotEnv)
+	}
+	pc, _ := decodeMigrationB64(gotEnv.AuthPassCipherB64)
+	pn, _ := decodeMigrationB64(gotEnv.AuthPassNonceB64)
+	gotPass, err := vl.OpenCredential(VaultProxyGlobalAAD, pc, pn)
+	if err != nil || string(gotPass) != "localpass" {
+		t.Fatalf("local proxy password must stay untouched, got %q err=%v", string(gotPass), err)
+	}
+	if gotEnv.DriveModes["acc-1"] != ProxyModeDirect || gotEnv.DriveModes["acc-local"] != ProxyModeGlobal {
+		t.Fatalf("local routes must stay untouched, got %+v", gotEnv.DriveModes)
+	}
+	if gotEnv.DriveModes[renamedAcc1] != ProxyModeGlobal || gotEnv.DriveModes["acc-2"] != ProxyModeGlobal {
+		t.Fatalf("newly imported drives must merge global route, got %+v", gotEnv.DriveModes)
+	}
+	if _, leaked := gotEnv.DriveModes["acc-unselected"]; leaked {
+		t.Fatalf("unselected drive route must not be merged, got %+v", gotEnv.DriveModes)
+	}
+	proxiedSet := make(map[string]bool, len(gotEnv.ProxiedDriveIDs))
+	for _, id := range gotEnv.ProxiedDriveIDs {
+		proxiedSet[id] = true
+	}
+	if !proxiedSet["acc-local"] || !proxiedSet[renamedAcc1] || !proxiedSet["acc-2"] || proxiedSet["acc-1"] || proxiedSet["acc-unselected"] {
+		t.Fatalf("unexpected ProxiedDriveIDs after merge: %v", gotEnv.ProxiedDriveIDs)
+	}
+
+	// Verify DriverMgr.RefreshProxyRouting actually activated the local proxy URL for merged drives.
+	pt := drvMgr.Transport()
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("localuser:localpass"))
+	for i, accID := range []string{renamedAcc1, "acc-2"} {
+		rCtx := driver.WithAccountRoute(ctx, driver.AccountRoute{AccountID: accID, DriverName: "WebDAV"})
+		req, rErr := http.NewRequestWithContext(rCtx, http.MethodGet, "http://example.invalid/"+strconv.Itoa(i), nil)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		resp, dErr := pt.RoundTrip(req)
+		if dErr != nil {
+			t.Fatalf("RoundTrip via local proxy for %s failed: %v", accID, dErr)
+		}
+		_ = resp.Body.Close()
+		if gotAuth, _ := lastProxyAuth.Load().(string); gotAuth != wantAuth {
+			t.Fatalf("expected Proxy-Authorization %q for %s, got %q", wantAuth, accID, gotAuth)
+		}
+	}
+	if got := proxyHits.Load(); got != 2 {
+		t.Fatalf("expected both merged drives routed through local proxy (2 hits), got %d", got)
+	}
+	directCtx := driver.WithAccountRoute(ctx, driver.AccountRoute{AccountID: "acc-1", DriverName: "WebDAV"})
+	directReq, err := http.NewRequestWithContext(directCtx, http.MethodGet, directTargetSrv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directResp, err := pt.RoundTrip(directReq)
+	if err != nil {
+		t.Fatalf("direct RoundTrip for local acc-1 failed: %v", err)
+	}
+	_ = directResp.Body.Close()
+	if got := proxyHits.Load(); got != 2 {
+		t.Fatalf("expected local acc-1 to remain direct (still 2 proxy hits), got %d", got)
+	}
+}
+
+func TestSyncMountKeepNewRecordsIDRemapBeforeMountFailure(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "p24.db")
+
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sealer, err := vault.NewMemorySealer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vl := vault.New(sealer)
+	env, err := vl.InitNew("p24-remap-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vl,
+		VFS:        vfs.New(vfs.Config{StagingDir: filepath.Join(t.TempDir(), "staging")}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close(ctx) }()
+
+	// Seed existing acc-p24 so keep_new renames incoming acc-p24 to acc-p24-<hex>.
+	c1, n1, _ := vl.SealCredential("acc-p24", []byte(`{"address":"http://127.0.0.1:7300/"}`))
+	_ = st.SaveAccountWithCredential(ctx, store.Account{ID: "acc-p24", Driver: "WebDAV", Label: "LocalP24", Status: "ok"}, store.Credential{AccountID: "acc-p24", Cipher: c1, Nonce: n1})
+	_ = st.SaveMount(ctx, store.Mount{ID: "mnt-local-p24", AccountID: "acc-p24", VFSPath: "/p24"})
+
+	// Attach a SQLite trigger via a separate handle to force SaveMount to fail ONLY for the renamed acc-p24-* row.
+	trigDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = trigDB.Exec(`DROP TRIGGER IF EXISTS fail_mount_p24`)
+		_ = trigDB.Close()
+	})
+	if _, err := trigDB.Exec(`
+		CREATE TRIGGER fail_mount_p24
+		BEFORE INSERT ON mount
+		WHEN NEW.account_id LIKE 'acc-p24-%'
+		BEGIN
+			SELECT RAISE(ABORT, 'injected mount save failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	incPools, _ := json.Marshal([]store.UnionPool{{
+		ID: "pool-p24", Name: "P24Pool", WritePolicy: "most_free", ReadPolicy: "all_merge",
+		Enabled: true, MembersJSON: `[{"account_id":"acc-p24","root_path":"/","priority":1}]`,
+	}})
+	incFavs, _ := json.Marshal([]QuickAccessItem{{DriveID: "acc-p24", Path: "/media", Name: "P24Fav"}})
+
+	sum := srv.applySyncMountBundle(ctx, syncmount.SyncMountBundle{
+		Drives: []syncmount.DriveSyncItem{{
+			AccountID: "acc-p24", Driver: "WebDAV", Label: "IncP24", VFSPath: "/p24",
+			CredentialPlain: `{"address":"http://127.0.0.1:7301/"}`,
+		}},
+		Extras: &syncmount.SyncExtrasBundle{
+			GlobalProxy: &syncmount.SyncProxyConfig{
+				Enabled:         true,
+				Type:            "http",
+				Host:            "192.168.5.5",
+				Port:            7890,
+				ProxiedDriveIDs: []string{"acc-p24"},
+				DriveModes:      map[string]string{"acc-p24": ProxyModeGlobal},
+			},
+			UnionPools: incPools,
+			Favorites:  incFavs,
+		},
+	}, nil, "keep_new", false, true, nil)
+
+	if len(sum.Results) != 1 || sum.Results[0].Status != "failed" {
+		t.Fatalf("expected SaveMount failure reported as failed, got %+v", sum.Results)
+	}
+	renamedID := sum.Results[0].AccountID
+	if renamedID == "acc-p24" || !strings.HasPrefix(renamedID, "acc-p24-") {
+		t.Fatalf("expected renamed acc-p24-<hex>, got %q", renamedID)
+	}
+	if _, err := st.GetAccount(ctx, renamedID); err != nil {
+		t.Fatalf("expected account %s committed before mount failure, err=%v", renamedID, err)
+	}
+
+	// Verify idRemap was recorded immediately after account commit despite SaveMount failure.
+	pool, err := st.GetUnionPool(ctx, "pool-p24")
+	if err != nil || !strings.Contains(pool.MembersJSON, renamedID) {
+		t.Fatalf("expected union pool remapped to %s despite mount failure, got %+v err=%v", renamedID, pool, err)
+	}
+	favs, _ := srv.loadQuickAccessList(ctx, PrefQuickAccessFavorites)
+	if len(favs) != 1 || favs[0].DriveID != renamedID {
+		t.Fatalf("expected favorite remapped to %s despite mount failure, got %+v", renamedID, favs)
+	}
+	proxyEnv, err := srv.loadProxyEnvelope(ctx)
+	if err != nil || proxyEnv.DriveModes[renamedID] != ProxyModeGlobal || len(proxyEnv.ProxiedDriveIDs) != 1 || proxyEnv.ProxiedDriveIDs[0] != renamedID {
+		t.Fatalf("expected proxy routes remapped to %s despite mount failure, got %+v err=%v", renamedID, proxyEnv, err)
 	}
 }

@@ -160,6 +160,7 @@ type Server struct {
 	syncMountMu         sync.Mutex
 	syncMountMgr        *syncmount.SessionManager
 	syncMountStage      *syncMountStagingStore
+	syncMountConsumedMu sync.Mutex
 	mountAllocMu        sync.Mutex
 	reservedMountSlots  map[string]map[uint64]string
 	mountAllocSeq       uint64
@@ -1955,6 +1956,9 @@ func (s *Server) openAccountWithFallback(ctx context.Context, acc store.Account)
 	if err != nil {
 		return nil, err
 	}
+	if _, alreadyFallback := primary.(*cloud189.FallbackDriver); alreadyFallback {
+		return primary, nil
+	}
 	if strings.TrimSpace(acc.BackupDriver) == "" {
 		return primary, nil
 	}
@@ -1987,11 +1991,18 @@ func (s *Server) openAccountWithFallback(ctx context.Context, acc store.Account)
 			_ = s.cfg.Store.UpdateAccountStatus(bgCtx, acc.ID, "ok")
 		}
 	})
-	if regErr := s.cfg.DriverMgr.ReplaceCustomDriver(acc.ID, primary, fb); regErr != nil {
+	actual, replaced, regErr := s.cfg.DriverMgr.ReplaceCustomDriver(acc.ID, primary, fb)
+	if regErr != nil {
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = backupDrv.Close(closeCtx)
 		closeCancel()
 		return nil, regErr
+	}
+	if !replaced {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = backupDrv.Close(closeCtx)
+		closeCancel()
+		return actual, nil
 	}
 	return fb, nil
 }
