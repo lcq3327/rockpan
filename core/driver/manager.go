@@ -655,6 +655,7 @@ func (d *managedDriver) listBaiduOAuthVideoStreams(ctx context.Context, cleanP s
 }
 
 func (d *managedDriver) fetchBaiduOAuthM3U8(ctx context.Context, cleanP, cloudPath, accessToken, streamType string) (string, string, http.Header, error) {
+	policy := HLSFetchPolicyFromContext(ctx)
 	var (
 		playlist string
 		baseURL  string
@@ -668,15 +669,28 @@ func (d *managedDriver) fetchBaiduOAuthM3U8(ctx context.Context, cleanP, cloudPa
 		q.Set("path", cloudPath)
 		q.Set("type", streamType)
 		reqURL := "https://pan.baidu.com/rest/2.0/xpan/file?" + q.Encode()
+		parsedReqURL, uErr := url.Parse(reqURL)
+		if uErr != nil {
+			return errs.WrapWithDetail(errs.ErrOutboundBlocked, d.drvName, "video_stream", "invalid_url", "HLS 上游地址非法", uErr)
+		}
+		if vErr := ValidateHLSUpstreamURL(parsedReqURL, policy.AllowLoopback); vErr != nil {
+			return vErr
+		}
+		if policy.OnInitialURL != nil {
+			policy.OnInitialURL(reqURL)
+		}
 		req, reqErr := http.NewRequestWithContext(rCtx, http.MethodGet, reqURL, nil)
 		if reqErr != nil {
 			return errs.Wrap(errs.ErrNetwork, d.drvName, "video_stream", reqErr)
 		}
 		req.Header.Set("User-Agent", "pan.baidu.com")
 		req.Header.Set("Accept-Encoding", "identity")
-		cli := NewRedirectHeaderPreservingClient(d.httpCli, ".baidu.com", ".baidupcs.com")
+		cli := NewHLSGuardedClient(rCtx, d.httpCli, ".baidu.com", ".baidupcs.com")
 		resp, doErr := cli.Do(req)
 		if doErr != nil {
+			if errors.Is(doErr, errs.ErrOutboundBlocked) {
+				return doErr
+			}
 			return errs.Wrap(errs.ErrNetwork, d.drvName, "video_stream", doErr)
 		}
 		raw, rdErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))

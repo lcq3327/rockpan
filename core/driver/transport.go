@@ -279,14 +279,16 @@ type TransportHealStats struct {
 
 // PolicyTransport 实现 D-010 第三方令牌服务拦截、云元数据 SSRF 拦截，以及 D-012/D-021 账号级动态 HTTP/SOCKS5 代理路由。
 type PolicyTransport struct {
-	mu              sync.RWMutex
-	directTransport http.RoundTripper
-	proxyTransports map[string]http.RoundTripper
-	domainFallbacks map[string]string // 域名后缀（如 "googleapis.com"）-> 兜底 proxyURL（解决无 ctx 后台刷新请求）
-	proxyResolver   ProxyResolver
-	retryBaseDelay  time.Duration
-	retries         atomic.Uint64
-	idleResets      atomic.Uint64
+	mu                sync.RWMutex
+	directTransport   http.RoundTripper
+	hlsDirectStrict   http.RoundTripper
+	hlsDirectLoopback http.RoundTripper
+	proxyTransports   map[string]http.RoundTripper
+	domainFallbacks   map[string]string // 域名后缀（如 "googleapis.com"）-> 兜底 proxyURL（解决无 ctx 后台刷新请求）
+	proxyResolver     ProxyResolver
+	retryBaseDelay    time.Duration
+	retries           atomic.Uint64
+	idleResets        atomic.Uint64
 }
 
 // Stats 返回底层传输层断线重试与空闲连接池重置计数。
@@ -383,9 +385,15 @@ func (pt *PolicyTransport) DomainFallbacks() map[string]string {
 // CloseIdleConnections 关闭底层直连及已缓存代理传输器的空闲连接，保证热切换后立即生效。
 func (pt *PolicyTransport) CloseIdleConnections() {
 	pt.mu.RLock()
-	transports := make([]http.RoundTripper, 0, 1+len(pt.proxyTransports))
+	transports := make([]http.RoundTripper, 0, 3+len(pt.proxyTransports))
 	if pt.directTransport != nil {
 		transports = append(transports, pt.directTransport)
+	}
+	if pt.hlsDirectStrict != nil {
+		transports = append(transports, pt.hlsDirectStrict)
+	}
+	if pt.hlsDirectLoopback != nil {
+		transports = append(transports, pt.hlsDirectLoopback)
 	}
 	for _, rt := range pt.proxyTransports {
 		transports = append(transports, rt)
@@ -402,7 +410,53 @@ func (pt *PolicyTransport) CloseIdleConnections() {
 	}
 }
 
+func (pt *PolicyTransport) getOrCreateHLSDirectTransport(allowLoopback bool) http.RoundTripper {
+	pt.mu.RLock()
+	var cached http.RoundTripper
+	if allowLoopback {
+		cached = pt.hlsDirectLoopback
+	} else {
+		cached = pt.hlsDirectStrict
+	}
+	pt.mu.RUnlock()
+	if cached != nil {
+		return cached
+	}
+
+	var created http.RoundTripper
+	if ht, ok := pt.directTransport.(*http.Transport); ok {
+		cloned := ht.Clone()
+		cloned.Proxy = nil
+		cloned.DialContext = NewHLSSSRFDialContext(allowLoopback, ht.DialContext)
+		created = cloned
+	} else {
+		created = pt.directTransport
+	}
+
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	if allowLoopback {
+		if pt.hlsDirectLoopback == nil {
+			pt.hlsDirectLoopback = created
+		}
+		return pt.hlsDirectLoopback
+	}
+	if pt.hlsDirectStrict == nil {
+		pt.hlsDirectStrict = created
+	}
+	return pt.hlsDirectStrict
+}
+
+// RoundTripHLS 执行带 HLS 拨号级 SSRF 守卫的策略路由请求：代理账号保留代理出口，直连路径使用带 IP 校验的拨号器。
+func (pt *PolicyTransport) RoundTripHLS(req *http.Request, allowLoopback bool) (*http.Response, error) {
+	return pt.roundTripWithDirect(req, pt.getOrCreateHLSDirectTransport(allowLoopback))
+}
+
 func (pt *PolicyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return pt.roundTripWithDirect(req, pt.directTransport)
+}
+
+func (pt *PolicyTransport) roundTripWithDirect(req *http.Request, directRT http.RoundTripper) (*http.Response, error) {
 	host := strings.ToLower(req.URL.Hostname())
 	route, hasRoute := routeFromContext(req.Context())
 	drv := route.DriverName
@@ -451,7 +505,7 @@ func (pt *PolicyTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		proxyStr = pt.matchDomainFallback(host)
 	}
 	if forceDirect || proxyStr == "" {
-		return pt.roundTripWithRetry(pt.directTransport, req)
+		return pt.roundTripWithRetry(directRT, req)
 	}
 
 	rt, err := pt.getOrCreateProxyTransport(proxyStr, drv)

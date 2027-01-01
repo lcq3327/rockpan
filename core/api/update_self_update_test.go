@@ -14,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -362,5 +364,99 @@ func TestPortableSelfUpdateRejectsBundleSelfChecksumAndURLOverride(t *testing.T)
 	task2, staged2 := waitForSelfUpdateTerminal(t, srv)
 	if task2.Status != "ready" || staged2 == nil || staged2.ChecksumSource != "release_sha256sums" {
 		t.Fatalf("正常受控下载校验期望 ready + release_sha256sums，实际 task=%+v staged=%+v", task2, staged2)
+	}
+}
+
+func TestPortableSelfUpdateConcurrentDownloadTOCTOU(t *testing.T) {
+	prevVer := version.Version
+	version.Version = "v2.15.0"
+	defer func() { version.Version = prevVer }()
+
+	prevHTTP := updateCheckAllowTestHTTP
+	updateCheckAllowTestHTTP = true
+	defer func() { updateCheckAllowTestHTTP = prevHTTP }()
+
+	exePayload := append([]byte("MZ"), []byte(strings.Repeat("PE-BODY-", 50))...)
+	goodZip, goodZipSum := buildSyntheticUpdateZip(t, exePayload, "", false)
+	assetName := "RockPan-v2.16.0-windows-amd64.zip"
+
+	releaseDownload := make(chan struct{})
+	var downloadHits atomic.Int32
+	var mockSrv *httptest.Server
+	mockSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"tag_name": "v2.16.0",
+				"html_url": "https://github.com/lcq3327/rockpan/releases/tag/v2.16.0",
+				"assets": []map[string]any{
+					{"name": assetName, "browser_download_url": mockSrv.URL + "/" + assetName, "size": len(goodZip)},
+					{"name": "SHA256SUMS.txt", "browser_download_url": mockSrv.URL + "/SHA256SUMS.txt", "size": 100},
+				},
+			})
+		case "/" + assetName:
+			downloadHits.Add(1)
+			select {
+			case <-releaseDownload:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write(goodZip)
+		case "/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", goodZipSum, assetName)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockSrv.Close()
+
+	srv := newSelfUpdateTestServer(t, nil, func(SelfUpdateApplyRequest) error { return nil })
+	cfgResp, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/config", map[string]any{
+		"release_api_url": mockSrv.URL + "/releases/latest",
+	})
+	if cfgResp.StatusCode != http.StatusOK {
+		t.Fatalf("save config failed: %d", cfgResp.StatusCode)
+	}
+	chkResp, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/check", map[string]any{})
+	if chkResp.StatusCode != http.StatusOK {
+		t.Fatalf("check failed: %d", chkResp.StatusCode)
+	}
+
+	// 双并发 POST 同时跨越起跑门闩，断言严格 1 个 202、1 个 409 且仅启动 1 次下载。
+	startGate := make(chan struct{})
+	statuses := make([]int, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+			resp, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/download", map[string]any{})
+			statuses[idx] = resp.StatusCode
+		}(i)
+	}
+	close(startGate)
+	wg.Wait()
+
+	var accepted, conflict int
+	for _, code := range statuses {
+		switch code {
+		case http.StatusAccepted:
+			accepted++
+		case http.StatusConflict:
+			conflict++
+		}
+	}
+	if accepted != 1 || conflict != 1 {
+		t.Fatalf("并发双 POST 下载期望严格 1 个 202 与 1 个 409，实际 statuses=%v", statuses)
+	}
+
+	close(releaseDownload)
+	task, staged := waitForSelfUpdateTerminal(t, srv)
+	if task.Status != "ready" || staged == nil || !staged.Verified {
+		t.Fatalf("唯一获胜下载任务应正常完成校验，实际 task=%+v staged=%+v", task, staged)
+	}
+	if got := downloadHits.Load(); got != 1 {
+		t.Fatalf("远端更新包应仅被拉取 1 次，实际 hits=%d", got)
 	}
 }

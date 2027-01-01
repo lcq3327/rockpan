@@ -737,11 +737,14 @@ func (wc *webConsoleState) handleLoginPOST(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
 		return
 	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		if !wc.isAllowedOrigin(r, origin) {
-			writeJSONError(w, http.StatusForbidden, "非法来源 Origin")
-			return
-		}
+	// 在触及登录限流器前先做同源写证明与非表单客户端头校验，阻断跨站表单/脚本恶意刷爆 429 封锁。
+	if !wc.hasSameOriginWriteProof(r) {
+		writeJSONError(w, http.StatusForbidden, "非法来源 Origin 或 Referer")
+		return
+	}
+	if !isConsoleFormContentType(r.Header.Get("Content-Type")) && !isValidRockPanClientHeader(r) {
+		writeJSONError(w, http.StatusForbidden, "缺少受保护客户端请求头")
+		return
 	}
 
 	ip := wc.clientIP(r)
@@ -813,9 +816,16 @@ func (wc *webConsoleState) handleLogoutPOST(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func parseConsolePassInput(contentType string, rawBody []byte) (passBytes []byte, isForm bool) {
+func isConsoleFormContentType(contentType string) bool {
 	ct := strings.ToLower(strings.TrimSpace(contentType))
-	if strings.Contains(ct, "application/x-www-form-urlencoded") {
+	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	return ct == "application/x-www-form-urlencoded"
+}
+
+func parseConsolePassInput(contentType string, rawBody []byte) (passBytes []byte, isForm bool) {
+	if isConsoleFormContentType(contentType) {
 		vals, err := url.ParseQuery(string(rawBody))
 		if err != nil {
 			return nil, true

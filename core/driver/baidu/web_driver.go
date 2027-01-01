@@ -780,6 +780,16 @@ func (d *webSessionDriver) ListVideoStreams(ctx context.Context, relPath string)
 }
 
 func (d *webSessionDriver) fetchStreamingM3U8(ctx context.Context, cleanRel, cloudPath, streamType string) (string, string, http.Header, error) {
+	policy := driver.HLSFetchPolicyFromContext(ctx)
+	panParsed, panErr := url.Parse(strings.TrimSpace(d.panBaseURL))
+	if panErr != nil {
+		return "", "", nil, errs.WrapWithDetail(errs.ErrOutboundBlocked, DriverName, "video_stream", "invalid_pan_base_url", "百度流媒体基础地址非法", panErr)
+	}
+	// 在发出任何网络请求（含 bdstoken 刷新）前先执行 HLS SSRF 守卫，拦截自定义内网/回环 pan_base_url。
+	if vErr := driver.ValidateHLSUpstreamURL(panParsed, policy.AllowLoopback); vErr != nil {
+		return "", "", nil, vErr
+	}
+
 	var (
 		playlist string
 		baseURL  string
@@ -801,6 +811,16 @@ func (d *webSessionDriver) fetchStreamingM3U8(ctx context.Context, cleanRel, clo
 		}
 
 		reqURL := d.panBaseURL + "/api/streaming?" + q.Encode()
+		parsedReqURL, uErr := url.Parse(reqURL)
+		if uErr != nil {
+			return errs.WrapWithDetail(errs.ErrOutboundBlocked, DriverName, "video_stream", "invalid_url", "HLS 上游地址非法", uErr)
+		}
+		if vErr := driver.ValidateHLSUpstreamURL(parsedReqURL, policy.AllowLoopback); vErr != nil {
+			return vErr
+		}
+		if policy.OnInitialURL != nil {
+			policy.OnInitialURL(reqURL)
+		}
 		req, reqErr := http.NewRequestWithContext(rCtx, http.MethodGet, reqURL, nil)
 		if reqErr != nil {
 			return errs.Wrap(errs.ErrNetwork, DriverName, "video_stream", reqErr)
@@ -812,9 +832,12 @@ func (d *webSessionDriver) fetchStreamingM3U8(ctx context.Context, cleanRel, clo
 		req.Header.Set("Accept", "application/vnd.apple.mpegurl, application/x-mpegURL, text/plain, */*")
 		req.Header.Set("Accept-Encoding", "identity")
 
-		cli := driver.NewRedirectHeaderPreservingClient(d.httpCli, ".baidu.com", ".baidupcs.com")
+		cli := driver.NewHLSGuardedClient(rCtx, d.httpCli, ".baidu.com", ".baidupcs.com")
 		resp, doErr := cli.Do(req)
 		if doErr != nil {
+			if errors.Is(doErr, errs.ErrOutboundBlocked) {
+				return doErr
+			}
 			return errs.WrapWithDetail(errs.ErrNetwork, DriverName, "video_stream", "streaming_failed", d.redactMsg(doErr.Error()), doErr)
 		}
 		raw, rdErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))

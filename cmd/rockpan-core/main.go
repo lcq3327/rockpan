@@ -445,21 +445,60 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 	var (
 		runtimeMu     sync.Mutex
 		stopping      bool
+		restoreGen    uint64
+		restoreCancel context.CancelFunc
+		restoreDone   chan struct{}
 		xferStartOnce sync.Once
 		bgWG          sync.WaitGroup
 		apiSrv        *api.Server
 	)
-	restoreUnlockedMounts := func(parentCtx context.Context) {
-		apiSrv.SetAutoMountInProgress(true)
-		defer apiSrv.SetAutoMountInProgress(false)
-		autoCtx, autoCancel := context.WithTimeout(parentCtx, 60*time.Second)
+	cancelAndWaitAutoMount := func() {
+		runtimeMu.Lock()
+		// 推进代际以阻断旧恢复协程继续挂载或清零状态，并阻塞等待其完全退出后再卸载 VFS/锁箱。
+		restoreGen++
+		cancel := restoreCancel
+		done := restoreDone
+		restoreCancel = nil
+		runtimeMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if done != nil {
+			<-done
+		}
+		runtimeMu.Lock()
+		if restoreDone == nil && apiSrv != nil {
+			apiSrv.SetAutoMountInProgress(false)
+		}
+		runtimeMu.Unlock()
+	}
+	restoreUnlockedMounts := func(runCtx context.Context, gen uint64) {
+		shouldContinue := func() bool {
+			if runCtx.Err() != nil || !v.IsUnlocked() {
+				return false
+			}
+			runtimeMu.Lock()
+			ok := !stopping && restoreGen == gen
+			runtimeMu.Unlock()
+			return ok
+		}
+		if !shouldContinue() {
+			return
+		}
+		autoCtx, autoCancel := context.WithTimeout(runCtx, 60*time.Second)
 		defer autoCancel()
 		if mounts, listErr := st.ListMounts(autoCtx); listErr == nil {
 			for _, m := range mounts {
+				if !shouldContinue() {
+					return
+				}
 				if m.AutoMount {
 					_ = apiSrv.ActivateMount(autoCtx, m)
 				}
 			}
+		}
+		if !shouldContinue() {
+			return
 		}
 		apiSrv.RestoreTempShareMounts(autoCtx)
 	}
@@ -468,23 +507,45 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 			return
 		}
 		runtimeMu.Lock()
-		if stopping || ctx.Err() != nil || !v.IsUnlocked() {
+		if stopping || ctx.Err() != nil || !v.IsUnlocked() || restoreDone != nil {
 			runtimeMu.Unlock()
 			return
 		}
 		xferStartOnce.Do(func() {
 			_ = xferEng.Start(ctx)
 		})
+		restoreGen++
+		gen := restoreGen
+		runCtx, runCancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		restoreCancel = runCancel
+		restoreDone = done
+		apiSrv.SetAutoMountInProgress(true)
+		finish := func() {
+			runCancel()
+			runtimeMu.Lock()
+			if restoreGen == gen {
+				apiSrv.SetAutoMountInProgress(false)
+				restoreCancel = nil
+				restoreDone = nil
+			} else if restoreDone == done {
+				restoreDone = nil
+			}
+			runtimeMu.Unlock()
+			close(done)
+		}
 		if !async {
 			runtimeMu.Unlock()
-			restoreUnlockedMounts(ctx)
+			defer finish()
+			restoreUnlockedMounts(runCtx, gen)
 			return
 		}
 		bgWG.Add(1)
 		runtimeMu.Unlock()
 		go func() {
 			defer bgWG.Done()
-			restoreUnlockedMounts(ctx)
+			defer finish()
+			restoreUnlockedMounts(runCtx, gen)
 		}()
 	}
 
@@ -512,6 +573,9 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		MCPOverride: cfg.MCPOverride,
 		OnVaultUnlocked: func(_ context.Context) {
 			startUnlockedRuntime(true)
+		},
+		OnVaultLocked: func(_ context.Context) {
+			cancelAndWaitAutoMount()
 		},
 	}
 	apiSrv, err = api.NewServer(apiCfg)
@@ -541,6 +605,7 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		runtimeMu.Lock()
 		stopping = true
 		runtimeMu.Unlock()
+		cancelAndWaitAutoMount()
 		bgWG.Wait()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()

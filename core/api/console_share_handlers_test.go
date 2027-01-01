@@ -283,6 +283,7 @@ func TestConsoleWebAuthRateLimitTrustedProxyAndHostWhitelist(t *testing.T) {
 		req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/console/login", bytes.NewReader(body))
 		req.Host = "nas.example.com"
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-RockPan-Client", "webview")
 		if xff != "" {
 			req.Header.Set("X-Forwarded-For", xff)
 		}
@@ -355,6 +356,7 @@ func TestConsoleWebAuthRateLimitTrustedProxyAndHostWhitelist(t *testing.T) {
 	loginReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/console/login", bytes.NewReader(loginBody))
 	loginReq.Host = "nas.example.com"
 	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("X-RockPan-Client", "webview")
 	loginReq.Header.Set("Origin", "http://nas.example.com")
 	lr, err := authedCli.Do(loginReq)
 	if err != nil {

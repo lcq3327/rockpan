@@ -9,12 +9,16 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/fakedriver"
 	webdavdrv "github.com/lcq3327/rockpan/core/driver/webdav"
 	"github.com/lcq3327/rockpan/core/errs"
@@ -300,6 +304,8 @@ func TestWebConsoleHeadlessFullStackE2ERateLimitProxyAndReadOnlyShares(t *testin
 	for i := 0; i < 5; i++ {
 		req, _ := http.NewRequest(http.MethodPost, apiBase+"/api/console/login", strings.NewReader(`{"passphrase":"wrong-attempt-000"}`))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", apiBase)
+		req.Header.Set("X-RockPan-Client", "webview")
 		// 故意每次更换伪造 X-Forwarded-For：因为 127.0.0.1 不在 TrustedProxies(10.0.0.0/8) 中，必须被忽略，仍按真实来源 IP 累计限流！
 		req.Header.Set("X-Forwarded-For", "198.51.100."+string(rune('1'+i)))
 		req.Header.Set("X-Forwarded-Proto", "https")
@@ -315,6 +321,8 @@ func TestWebConsoleHeadlessFullStackE2ERateLimitProxyAndReadOnlyShares(t *testin
 	// 第 6 次即使带正确口令与新伪造 XFF，也必须被 429 + Retry-After 拦截。
 	rateLimitedReq, _ := http.NewRequest(http.MethodPost, apiBase+"/api/console/login", strings.NewReader(`{"passphrase":"HeadlessAdminPass-2026"}`))
 	rateLimitedReq.Header.Set("Content-Type", "application/json")
+	rateLimitedReq.Header.Set("Origin", apiBase)
+	rateLimitedReq.Header.Set("X-RockPan-Client", "webview")
 	rateLimitedReq.Header.Set("X-Forwarded-For", "203.0.113.250")
 	rateLimitedResp, err := noRedirCli.Do(rateLimitedReq)
 	if err != nil {
@@ -362,6 +370,8 @@ func TestWebConsoleHeadlessFullStackE2ERateLimitProxyAndReadOnlyShares(t *testin
 	adminCli := &http.Client{Jar: jar, Timeout: 10 * time.Second}
 	loginReq, _ := http.NewRequest(http.MethodPost, apiBase+"/api/console/login", strings.NewReader(`{"passphrase":"HeadlessAdminPass-2026"}`))
 	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("Origin", apiBase)
+	loginReq.Header.Set("X-RockPan-Client", "webview")
 	loginReq.Header.Set("X-Forwarded-Proto", "https") // 127.0.0.1 非可信代理，不得设置 Secure Cookie，否则 HTTP 后续请求不会带 Cookie
 	loginResp, err := adminCli.Do(loginReq)
 	if err != nil {
@@ -731,5 +741,396 @@ func TestWebConsoleHeadlessMasterPasswordColdStartCSRFAndShareLandingDOM(t *test
 	cancelRun()
 	if rErr := <-errCh; rErr != nil {
 		t.Fatalf("无头冷启动测试退出报错: %v", rErr)
+	}
+}
+
+func TestWebConsoleLoginSameOriginGuardAndNoLockoutPoisoning(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	const adminPwd = "HeadlessLoginGuard#2026"
+	t.Setenv("ROCKPAN_VAULT_KEY_FILE", filepath.Join(dataDir, "vault.key"))
+	t.Setenv("ROCKPAN_ADMIN_PASSWORD", adminPwd)
+	t.Setenv("ROCKPAN_MASTER_PASSWORD", "")
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	readyCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runHeadless(runCtx, HeadlessConfig{
+			DataDir:    dataDir,
+			GWAddr:     "127.0.0.1:0",
+			APIAddr:    "127.0.0.1:0",
+			WebConsole: true,
+			OnReady: func(_, apiAddr string) {
+				readyCh <- apiAddr
+			},
+		})
+	}()
+
+	var apiBase string
+	select {
+	case apiAddr := <-readyCh:
+		apiBase = "http://" + apiAddr
+	case rErr := <-errCh:
+		t.Fatalf("runHeadless 启动失败: %v", rErr)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("runHeadless 就绪超时")
+	}
+
+	noRedirCli := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       10 * time.Second,
+	}
+
+	// 1. 跨站表单 POST 与空 Origin+Referer 表单 POST 连续发送 6 次：均须返回 403，且不得增加 loginLimiter 失败计数。
+	for i := 0; i < 6; i++ {
+		formBody := url.Values{"passphrase": {"wrong-pass-attempt"}}.Encode()
+		req1, _ := http.NewRequest(http.MethodPost, apiBase+"/api/console/login", strings.NewReader(formBody))
+		req1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req1.Header.Set("Origin", "https://evil.example.com")
+		resp1, err := noRedirCli.Do(req1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp1.Body.Close()
+		if resp1.StatusCode != http.StatusForbidden {
+			t.Fatalf("跨站表单登录第 %d 次期望 403，实际=%d", i+1, resp1.StatusCode)
+		}
+
+		req2, _ := http.NewRequest(http.MethodPost, apiBase+"/api/console/login", strings.NewReader(formBody))
+		req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp2, err := noRedirCli.Do(req2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp2.Body.Close()
+		if resp2.StatusCode != http.StatusForbidden {
+			t.Fatalf("空 Origin+Referer 表单登录第 %d 次期望 403，实际=%d", i+1, resp2.StatusCode)
+		}
+
+		// 2. 缺少 X-RockPan-Client 的 JSON 登录（即便带同源 Origin）也必须返回 403 且不计入限流。
+		req3, _ := http.NewRequest(http.MethodPost, apiBase+"/api/console/login", strings.NewReader(`{"passphrase":"wrong-json"}`))
+		req3.Header.Set("Content-Type", "application/json")
+		req3.Header.Set("Origin", apiBase)
+		resp3, err := noRedirCli.Do(req3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp3.Body.Close()
+		if resp3.StatusCode != http.StatusForbidden {
+			t.Fatalf("缺少 X-RockPan-Client 的 JSON 登录第 %d 次期望 403，实际=%d", i+1, resp3.StatusCode)
+		}
+	}
+
+	// 3. 前述 18 次非法请求均未污染 loginLimiter：无 JS 同源表单提交（不带 X-RockPan-Client，仅带同源 Origin）仍可一次登录成功并 303 重定向。
+	goodForm := url.Values{"passphrase": {adminPwd}}.Encode()
+	formReq, _ := http.NewRequest(http.MethodPost, apiBase+"/api/console/login", strings.NewReader(goodForm))
+	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	formReq.Header.Set("Origin", apiBase)
+	formReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+	formResp, err := noRedirCli.Do(formReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = formResp.Body.Close()
+	if formResp.StatusCode != http.StatusSeeOther || formResp.Header.Get("Location") != "/" {
+		t.Fatalf("合法同源无 JS 表单登录期望 303 -> /（未被跨站请求触发 429），实际=%d loc=%q", formResp.StatusCode, formResp.Header.Get("Location"))
+	}
+
+	// 4. 带同源 Origin + X-RockPan-Client 的 JSON 登录也可正常工作。
+	jsonReq, _ := http.NewRequest(http.MethodPost, apiBase+"/api/console/login", strings.NewReader(`{"passphrase":"`+adminPwd+`"}`))
+	jsonReq.Header.Set("Content-Type", "application/json")
+	jsonReq.Header.Set("Origin", apiBase)
+	jsonReq.Header.Set("X-RockPan-Client", "webview")
+	jsonResp, err := noRedirCli.Do(jsonReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = jsonResp.Body.Close()
+	if jsonResp.StatusCode != http.StatusOK {
+		t.Fatalf("合法 JSON 登录期望 200，实际=%d", jsonResp.StatusCode)
+	}
+
+	cancelRun()
+	if rErr := <-errCh; rErr != nil {
+		t.Fatalf("退出报错: %v", rErr)
+	}
+}
+
+func TestWebConsoleHeadlessUnlockLockAutoMountRace(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	const masterPwd = "HeadlessRaceMaster#2026"
+	const adminPwd = "HeadlessRaceAdmin#2026"
+	const gwUser = "raceuser"
+	const gwKey = "race-gateway-secret-key"
+
+	t.Setenv("ROCKPAN_VAULT_KEY_FILE", filepath.Join(dataDir, "vault.key"))
+	t.Setenv("ROCKPAN_ADMIN_PASSWORD", adminPwd)
+	t.Setenv("ROCKPAN_MASTER_PASSWORD", "")
+
+	// 1. 构造可控百度网页会话上游：Init() 同步请求 /api/quota，可精确门控首轮锁定取消与二轮再解锁。
+	var (
+		phase           atomic.Int32 // 1=首轮解锁阻塞等待取消，2=二轮解锁暂停后放行，3=自由放行
+		inFlight        atomic.Int32
+		maxInFlight     atomic.Int32
+		ctxCanceledSeen atomic.Bool
+		secondMountHits atomic.Int32
+	)
+	phase.Store(1)
+	enteredPhase1 := make(chan struct{}, 1)
+	enteredPhase2 := make(chan struct{}, 1)
+	releasePhase2 := make(chan struct{})
+
+	gatedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/m2/api/quota" {
+			secondMountHits.Add(1)
+			_, _ = w.Write([]byte(`{"errno":0,"total":1000,"used":10}`))
+			return
+		}
+		if r.URL.Path == "/m1/api/quota" {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			switch phase.Load() {
+			case 1:
+				select {
+				case enteredPhase1 <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				ctxCanceledSeen.Store(true)
+				return
+			case 2:
+				select {
+				case enteredPhase2 <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releasePhase2:
+				case <-r.Context().Done():
+					return
+				}
+				phase.Store(3)
+			}
+			_, _ = w.Write([]byte(`{"errno":0,"total":1000,"used":10}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"errno":0,"list":[]}`))
+	}))
+	defer gatedUpstream.Close()
+
+	// 2. 预置主密码 Vault 与两个 AutoMount=true 的百度网页会话账号（用于验证取消后跳过后续挂载且锁后零残留）。
+	st, err := store.Open(ctx, filepath.Join(dataDir, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vl := vault.New(nil)
+	env, err := vl.InitNew(masterPwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedBaidu := func(accID, mntID, vfsPath, basePrefix string) {
+		addRaw, _ := json.Marshal(map[string]any{
+			"auth_mode":             "web_cookie",
+			"bduss":                 "bd_" + accID,
+			"stoken":                "st_" + accID,
+			"bdstoken":              "bds_" + accID,
+			"pan_base_url":          gatedUpstream.URL + basePrefix,
+			"pcs_download_base_url": gatedUpstream.URL + basePrefix,
+			"pcs_upload_base_url":   gatedUpstream.URL + basePrefix,
+		})
+		cipherBlob, nonce, sErr := vl.SealCredential(accID, addRaw)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		if sErr := st.SaveAccountWithCredential(ctx, store.Account{
+			ID:            accID,
+			Driver:        baidu.DriverName,
+			Label:         accID,
+			PrimaryDriver: baidu.DriverName,
+			Status:        "ok",
+		}, store.Credential{
+			AccountID: accID,
+			Cipher:    cipherBlob,
+			Nonce:     nonce,
+		}); sErr != nil {
+			t.Fatal(sErr)
+		}
+		if sErr := st.SaveMount(ctx, store.Mount{
+			ID:        mntID,
+			AccountID: accID,
+			VFSPath:   vfsPath,
+			Profile:   vfs.ProfileDocs,
+			AutoMount: true,
+			LinkMode:  "proxy",
+		}); sErr != nil {
+			t.Fatal(sErr)
+		}
+	}
+	seedBaidu("acc-race-1", "mnt-race-1", "/race1", "/m1")
+	seedBaidu("acc-race-2", "mnt-race-2", "/race2", "/m2")
+	_ = st.Close()
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	type readyAddrs struct {
+		gwAddr  string
+		apiAddr string
+	}
+	readyCh := make(chan readyAddrs, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runHeadless(runCtx, HeadlessConfig{
+			DataDir:      dataDir,
+			GWAddr:       "127.0.0.1:0",
+			APIAddr:      "127.0.0.1:0",
+			WebConsole:   true,
+			BasicUser:    gwUser,
+			BasicAuthKey: gwKey,
+			OnReady: func(gwAddr, apiAddr string) {
+				readyCh <- readyAddrs{gwAddr: gwAddr, apiAddr: apiAddr}
+			},
+		})
+	}()
+
+	var gwBase, apiBase string
+	select {
+	case a := <-readyCh:
+		gwBase = "http://" + a.gwAddr
+		apiBase = "http://" + a.apiAddr
+	case rErr := <-errCh:
+		t.Fatalf("runHeadless 启动失败: %v", rErr)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("runHeadless 就绪超时")
+	}
+
+	jar, _ := cookiejar.New(nil)
+	cli := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+	postAPI := func(path, body string) (*http.Response, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, apiBase+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", apiBase)
+		req.Header.Set("X-RockPan-Client", "webview")
+		resp, dErr := cli.Do(req)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	if resp, raw := postAPI("/api/console/login", `{"passphrase":"`+adminPwd+`"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("登录失败: %d %s", resp.StatusCode, string(raw))
+	}
+
+	// (a) 首次解锁触发异步自动挂载 -> 等待确认进入恢复 -> 立即手动锁定：锁定取消并等待恢复退出，不触发后续挂载且锁后零挂载残留。
+	if resp, raw := postAPI("/api/vault/unlock", `{"password":"`+masterPwd+`"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("首次解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	select {
+	case <-enteredPhase1:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待首次自动挂载进入上游超时")
+	}
+
+	if resp, raw := postAPI("/api/vault/lock", `{}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("恢复进行中手动锁定失败: %d %s", resp.StatusCode, string(raw))
+	}
+	waitCancel := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitCancel) && !ctxCanceledSeen.Load() {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !ctxCanceledSeen.Load() {
+		t.Fatalf("OnVaultLocked 应取消在途自动挂载恢复上下文")
+	}
+	if hits := secondMountHits.Load(); hits != 0 {
+		t.Fatalf("锁定取消后恢复协程应在步骤间提前退出，不应再激活后续挂载 mnt-race-2，实际 hits=%d", hits)
+	}
+
+	// 验证锁后 WebDAV 根目录零挂载残留。
+	pfReq, _ := http.NewRequest("PROPFIND", gwBase+"/", nil)
+	pfReq.Header.Set("Depth", "1")
+	pfReq.SetBasicAuth(gwUser, gwKey)
+	pfResp, err := cli.Do(pfReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pfBody, _ := io.ReadAll(pfResp.Body)
+	_ = pfResp.Body.Close()
+	if strings.Contains(string(pfBody), "/race1") || strings.Contains(string(pfBody), "/race2") {
+		t.Fatalf("锁定后 VFS 不应残留挂载:\n%s", string(pfBody))
+	}
+
+	// (b) 再次解锁：新代际恢复暂停期间 auto_mount_in_progress 必须保持 true（无过早清零），放行后仅挂载一次且无并发重复。
+	phase.Store(2)
+	if resp, raw := postAPI("/api/vault/unlock", `{"password":"`+masterPwd+`"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("二次解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	select {
+	case <-enteredPhase2:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待二次自动挂载进入上游超时")
+	}
+
+	readAutoMountInProgress := func() bool {
+		resp, gErr := cli.Get(apiBase + "/api/drives")
+		if gErr != nil {
+			t.Fatal(gErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		var dto struct {
+			AutoMountInProgress bool `json:"auto_mount_in_progress"`
+		}
+		_ = json.Unmarshal(raw, &dto)
+		return dto.AutoMountInProgress
+	}
+	if !readAutoMountInProgress() {
+		t.Fatalf("二次解锁恢复进行中，auto_mount_in_progress 不得被过早清零")
+	}
+
+	close(releasePhase2)
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) && readAutoMountInProgress() {
+		time.Sleep(40 * time.Millisecond)
+	}
+	if readAutoMountInProgress() {
+		t.Fatalf("二次解锁恢复完成后 auto_mount_in_progress 应归零")
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("解锁->锁定->再次解锁全程不得并发重复恢复挂载，期望 maxInFlight=1，实际=%d", got)
+	}
+
+	pfResp2, err := cli.Do(pfReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pfBody2, _ := io.ReadAll(pfResp2.Body)
+	_ = pfResp2.Body.Close()
+	if !strings.Contains(string(pfBody2), "/race1") || !strings.Contains(string(pfBody2), "/race2") {
+		t.Fatalf("二次解锁完成后应成功恢复 /race1 与 /race2 挂载:\n%s", string(pfBody2))
+	}
+
+	cancelRun()
+	if rErr := <-errCh; rErr != nil {
+		t.Fatalf("退出报错: %v", rErr)
 	}
 }

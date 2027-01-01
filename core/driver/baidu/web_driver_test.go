@@ -321,16 +321,17 @@ func TestWebSessionDriverMultiMirrorFallbackAndHLS(t *testing.T) {
 	if err != nil || len(variants) != 3 || variants[0].Quality != "1080p" {
 		t.Fatalf("ListVideoStreams 返回异常: %+v err=%v", variants, err)
 	}
-	pl, base, _, err := variants[0].LazyFetch(ctx)
+	hlsCtx := driver.WithHLSFetchPolicy(ctx, driver.HLSFetchPolicy{AllowLoopback: true})
+	pl, base, _, err := variants[0].LazyFetch(hlsCtx)
 	if err != nil || !strings.HasPrefix(pl, "#EXTM3U") || !strings.Contains(base, "/api/streaming") {
 		t.Fatalf("HLS 列表拉取异常: pl=%q base=%q err=%v", pl, base, err)
 	}
 	streamMode.Store(1)
-	if _, _, _, err := variants[0].LazyFetch(ctx); !errors.Is(err, errs.ErrNeedRelogin) {
+	if _, _, _, err := variants[0].LazyFetch(hlsCtx); !errors.Is(err, errs.ErrNeedRelogin) {
 		t.Fatalf("errno=-6 期望 ErrNeedRelogin，实际=%v", err)
 	}
 	streamMode.Store(2)
-	if _, _, _, err := variants[0].LazyFetch(ctx); !errors.Is(err, errs.ErrNotSupported) {
+	if _, _, _, err := variants[0].LazyFetch(hlsCtx); !errors.Is(err, errs.ErrNotSupported) {
 		t.Fatalf("其余 errno 期望 ErrNotSupported，实际=%v", err)
 	}
 }
@@ -409,5 +410,166 @@ func TestWebSessionDriverInitToleratesTransientQuotaNetworkError(t *testing.T) {
 	})
 	if !handled2 || !errors.Is(err2, errs.ErrNeedRelogin) {
 		t.Fatalf("expected ErrNeedRelogin on expired quota cookie, handled=%v err=%v", handled2, err2)
+	}
+}
+
+type hlsTestRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f hlsTestRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestWebSessionDriverLazyFetchSSRFGuard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. 自定义回环 pan_base_url 在默认严格上下文下必须在发出请求前即被拦截（ErrOutboundBlocked）。
+	var streamHits atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/quota":
+			_, _ = w.Write([]byte(`{"errno":0,"total":1000,"used":10}`))
+		case "/api/list":
+			_, _ = w.Write([]byte(`{"errno":0,"list":[{"fs_id":301,"path":"/clip.mp4","server_filename":"clip.mp4","size":10,"isdir":0,"server_mtime":1700000300}]}`))
+		case "/api/streaming":
+			streamHits.Add(1)
+			_, _ = w.Write([]byte("#EXTM3U\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mock.Close()
+
+	Register()
+	spec, _ := driver.LookupAdapter(DriverName)
+	rawLoopback, _ := json.Marshal(map[string]any{
+		"auth_mode":             "web_cookie",
+		"bduss":                 "bd_ssrf_1",
+		"stoken":                "st_ssrf_1",
+		"bdstoken":              "bds_ssrf_1",
+		"pan_base_url":          mock.URL,
+		"pcs_download_base_url": mock.URL,
+		"pcs_upload_base_url":   mock.URL,
+	})
+	cleanLoopback, err := spec.SanitizeAddition(string(rawLoopback), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drvLoopback, handled, err := spec.InstantiateCustom(ctx, driver.CustomDriverDeps{
+		Account:               store.Account{ID: "acc-bd-ssrf-1", Driver: DriverName},
+		SanitizedAdditionJSON: cleanLoopback,
+		HTTPClient:            mock.Client(),
+		Runner:                guard.NewRunner(guard.Config{AccountID: "acc-bd-ssrf-1", DriverName: DriverName}),
+		IdleTimeout:           5 * time.Second,
+	})
+	if !handled || err != nil {
+		t.Fatalf("InstantiateCustom 失败: handled=%v err=%v", handled, err)
+	}
+	defer drvLoopback.Close(ctx)
+
+	vars, err := drvLoopback.(driver.VideoStreamProvider).ListVideoStreams(ctx, "/clip.mp4")
+	if err != nil || len(vars) == 0 {
+		t.Fatalf("ListVideoStreams 失败: vars=%+v err=%v", vars, err)
+	}
+	if _, _, _, lErr := vars[0].LazyFetch(ctx); !errors.Is(lErr, errs.ErrOutboundBlocked) {
+		t.Fatalf("自定义回环 pan_base_url 期望 ErrOutboundBlocked，实际=%v", lErr)
+	}
+	if streamHits.Load() != 0 {
+		t.Fatalf("被 SSRF 拦截后不得发出 /api/streaming 网络请求，实际 hits=%d", streamHits.Load())
+	}
+
+	// 2. 自定义私网 pan_base_url（如 10.0.0.1 / 169.254.169.254）即使开启 AllowLoopback 也必须拦截。
+	for _, privBase := range []string{"http://10.0.0.1:8080", "http://169.254.169.254"} {
+		dPriv := &webSessionDriver{
+			accountID:  "acc-bd-priv",
+			httpCli:    &http.Client{Transport: hlsTestRoundTripFunc(func(*http.Request) (*http.Response, error) { t.Fatalf("不得发包至 %s", privBase); return nil, nil })},
+			runner:     guard.NewRunner(guard.Config{AccountID: "acc-bd-priv", DriverName: DriverName}),
+			panBaseURL: privBase,
+			bduss:      "bd_priv",
+			bdsTok:     "bds_priv",
+		}
+		allowLoopCtx := driver.WithHLSFetchPolicy(ctx, driver.HLSFetchPolicy{AllowLoopback: true})
+		if _, _, _, pErr := dPriv.fetchStreamingM3U8(allowLoopCtx, "/clip.mp4", "/clip.mp4", "M3U8_AUTO_1080"); !errors.Is(pErr, errs.ErrOutboundBlocked) {
+			t.Fatalf("私网 pan_base_url %q 期望 ErrOutboundBlocked，实际=%v", privBase, pErr)
+		}
+	}
+
+	// 3. 公网首跳（https://pan.baidu.com）302 跳转至内网/回环必须被 CheckRedirect 拦截，且不得发出第二跳请求。
+	for _, target := range []string{
+		"http://127.0.0.1:9999/secret",
+		"http://10.1.2.3/internal.m3u8",
+		"http://169.254.169.254/latest/meta-data/",
+	} {
+		var hops atomic.Int32
+		dRedir := &webSessionDriver{
+			accountID: "acc-bd-redir-ssrf",
+			httpCli: &http.Client{
+				Transport: hlsTestRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if hops.Add(1) == 1 {
+						return &http.Response{
+							StatusCode: http.StatusFound,
+							Header:     http.Header{"Location": []string{target}},
+							Body:       io.NopCloser(strings.NewReader("")),
+							Request:    req,
+						}, nil
+					}
+					t.Fatalf("302 目标 %s 应被拦截，不应触发第二跳请求", target)
+					return nil, nil
+				}),
+			},
+			runner:     guard.NewRunner(guard.Config{AccountID: "acc-bd-redir-ssrf", DriverName: DriverName}),
+			panBaseURL: defaultWebPanBase,
+			bduss:      "bd_pub",
+			bdsTok:     "bds_pub",
+		}
+		if _, _, _, rErr := dRedir.fetchStreamingM3U8(ctx, "/clip.mp4", "/clip.mp4", "M3U8_AUTO_1080"); !errors.Is(rErr, errs.ErrOutboundBlocked) {
+			t.Fatalf("公网首跳 302 至 %q 期望 ErrOutboundBlocked，实际=%v", target, rErr)
+		}
+		if hops.Load() != 1 {
+			t.Fatalf("期望仅发出 1 次首跳请求，实际=%d", hops.Load())
+		}
+	}
+
+	// 4. 公网首跳 302 至第三方公网主机时，严禁携带 Cookie/Referer，且 OnInitialURL 锁定原始 pan.baidu.com 地址。
+	var thirdReqHdr http.Header
+	var recordedInitial string
+	dThird := &webSessionDriver{
+		accountID: "acc-bd-redir-third",
+		httpCli: &http.Client{
+			Transport: hlsTestRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Hostname() == "pan.baidu.com" {
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": []string{"https://evil-cdn.example.com/live/play.m3u8"}},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    req,
+					}, nil
+				}
+				thirdReqHdr = req.Header.Clone()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/vnd.apple.mpegurl"}},
+					Body:       io.NopCloser(strings.NewReader("#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n")),
+					Request:    req,
+				}, nil
+			}),
+		},
+		runner:     guard.NewRunner(guard.Config{AccountID: "acc-bd-redir-third", DriverName: DriverName}),
+		panBaseURL: defaultWebPanBase,
+		bduss:      "bd_secret_token",
+		bdsTok:     "bds_pub",
+	}
+	trackCtx := driver.WithHLSFetchPolicy(ctx, driver.HLSFetchPolicy{
+		OnInitialURL: func(rawURL string) { recordedInitial = rawURL },
+	})
+	pl, finalBase, _, err := dThird.fetchStreamingM3U8(trackCtx, "/clip.mp4", "/clip.mp4", "M3U8_AUTO_1080")
+	if err != nil || !strings.HasPrefix(pl, "#EXTM3U") || finalBase != "https://evil-cdn.example.com/live/play.m3u8" {
+		t.Fatalf("第三方 302 播放列表拉取异常: pl=%q finalBase=%q err=%v", pl, finalBase, err)
+	}
+	if !strings.HasPrefix(recordedInitial, "https://pan.baidu.com/api/streaming?") {
+		t.Fatalf("OnInitialURL 应锁定原始可信地址，实际=%q", recordedInitial)
+	}
+	if thirdReqHdr.Get("Cookie") != "" || thirdReqHdr.Get("Referer") != "" {
+		t.Fatalf("302 到第三方主机严禁携带 Cookie/Referer: %+v", thirdReqHdr)
 	}
 }

@@ -364,8 +364,31 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 	}
 	var (
 		xferStartOnce sync.Once
+		restoreGen    uint64
+		restoreCancel context.CancelFunc
+		restoreDone   chan struct{}
 		apiSrv        *api.Server
 	)
+	cancelAndWaitAutoMount := func() {
+		rt.bgMu.Lock()
+		// 推进解锁代际并取消在途自动挂载，阻塞等待恢复协程彻底退出后再由 handleVaultLock 卸载 VFS 与锁箱。
+		restoreGen++
+		cancel := restoreCancel
+		done := restoreDone
+		restoreCancel = nil
+		rt.bgMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if done != nil {
+			<-done
+		}
+		rt.bgMu.Lock()
+		if restoreDone == nil && apiSrv != nil {
+			apiSrv.SetAutoMountInProgress(false)
+		}
+		rt.bgMu.Unlock()
+	}
 	startUnlockedRuntime := func() {
 		rt.bgMu.Lock()
 		if rt.bgStopping || bgCtx.Err() != nil || !v.IsUnlocked() {
@@ -375,26 +398,65 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 		xferStartOnce.Do(func() {
 			_ = xferEng.Start(bgCtx)
 		})
-		if !autoRestore {
+		if !autoRestore || restoreDone != nil {
 			rt.bgMu.Unlock()
 			return
 		}
+		restoreGen++
+		gen := restoreGen
+		runCtx, runCancel := context.WithCancel(bgCtx)
+		done := make(chan struct{})
+		restoreCancel = runCancel
+		restoreDone = done
 		apiSrv.SetAutoMountInProgress(true)
 		rt.bgWG.Add(1)
 		rt.bgMu.Unlock()
 		go func() {
-			defer rt.bgWG.Done()
-			defer apiSrv.SetAutoMountInProgress(false)
-			autoCtx, cancel := context.WithTimeout(bgCtx, listOpTimeout)
+			defer func() {
+				runCancel()
+				rt.bgMu.Lock()
+				if restoreGen == gen {
+					apiSrv.SetAutoMountInProgress(false)
+					restoreCancel = nil
+					restoreDone = nil
+				} else if restoreDone == done {
+					restoreDone = nil
+				}
+				rt.bgMu.Unlock()
+				close(done)
+				rt.bgWG.Done()
+			}()
+			shouldContinue := func() bool {
+				if runCtx.Err() != nil || !v.IsUnlocked() {
+					return false
+				}
+				rt.bgMu.Lock()
+				ok := !rt.bgStopping && restoreGen == gen
+				rt.bgMu.Unlock()
+				return ok
+			}
+			if !shouldContinue() {
+				return
+			}
+			autoCtx, cancel := context.WithTimeout(runCtx, listOpTimeout)
 			defer cancel()
 			if mounts, lErr := st.ListMounts(autoCtx); lErr == nil {
 				for _, m := range mounts {
+					if !shouldContinue() {
+						return
+					}
 					if m.AutoMount {
 						_ = apiSrv.ActivateMount(autoCtx, m)
 					}
 				}
 			}
+			if !shouldContinue() {
+				return
+			}
 			apiSrv.RestoreTempShareMounts(autoCtx)
+			if !shouldContinue() {
+				return
+			}
 			apiSrv.RestorePairedPeerMounts(autoCtx)
 		}()
 	}
@@ -416,6 +478,9 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 		StaticFS:   distFS,
 		OnVaultUnlocked: func(_ context.Context) {
 			startUnlockedRuntime()
+		},
+		OnVaultLocked: func(_ context.Context) {
+			cancelAndWaitAutoMount()
 		},
 	})
 	if err != nil {

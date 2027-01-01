@@ -7,10 +7,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/guard"
 	"github.com/lcq3327/rockpan/core/store"
 )
@@ -90,6 +92,283 @@ type VideoStreamProvider interface {
 // VideoStreamSupportReporter 允许驱动零网络成本声明自身是否具备云端转码流能力。
 type VideoStreamSupportReporter interface {
 	SupportsVideoStreams() bool
+}
+
+// HLSFetchPolicy 控制 HLS 播放列表拉取时的 SSRF 防护策略，并可回传重定向前的原始可信基址。
+type HLSFetchPolicy struct {
+	AllowLoopback bool
+	// OnInitialURL 在发出首个网络请求前记录原始目标地址，防止 302 重定向污染 trustBaseURL。
+	OnInitialURL func(rawURL string)
+}
+
+type hlsFetchPolicyCtxKey struct{}
+
+// WithHLSFetchPolicy 将 HLS 拉取 SSRF 策略与原始基址回调注入上下文。
+func WithHLSFetchPolicy(ctx context.Context, policy HLSFetchPolicy) context.Context {
+	return context.WithValue(ctx, hlsFetchPolicyCtxKey{}, policy)
+}
+
+// HLSFetchPolicyFromContext 从上下文读取 HLS 拉取策略（默认严格拦截回环与内网地址）。
+func HLSFetchPolicyFromContext(ctx context.Context) HLSFetchPolicy {
+	if ctx == nil {
+		return HLSFetchPolicy{}
+	}
+	p, _ := ctx.Value(hlsFetchPolicyCtxKey{}).(HLSFetchPolicy)
+	return p
+}
+
+var hlsSafePlaybackHeaders = map[string]struct{}{
+	"User-Agent":        {},
+	"Accept":            {},
+	"Accept-Encoding":   {},
+	"Accept-Language":   {},
+	"Range":             {},
+	"If-Range":          {},
+	"If-None-Match":     {},
+	"If-Modified-Since": {},
+}
+
+// IsBlockedHLSIP 判断目标 IP 是否属于禁止 HLS 代理访问的回环、私网、链路本地、云元数据或 CGNAT 网段。
+func IsBlockedHLSIP(ip net.IP, allowLoopback bool) bool {
+	if ip == nil {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() {
+		return true
+	}
+	if ip.IsLoopback() && !allowLoopback {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return true
+	}
+	return false
+}
+
+// ValidateHLSUpstreamURL 校验 HLS 播放列表及分片上游地址安全性，在发包前拦截非 HTTP(S)、本机保留域名与私网/回环 IP。
+func ValidateHLSUpstreamURL(u *url.URL, allowLoopback bool) error {
+	if u == nil || strings.TrimSpace(u.Host) == "" {
+		return errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "invalid_url", "HLS 上游地址非法", nil)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "bad_scheme", "HLS 仅允许 HTTP/HTTPS 协议", nil)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "empty_host", "HLS 上游主机名为空", nil)
+	}
+	if !allowLoopback {
+		if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+			return errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "local_host", "禁止 HLS 代理访问本机或内网保留域名", nil)
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil && IsBlockedHLSIP(ip, allowLoopback) {
+		return errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "blocked_ip", "禁止 HLS 代理访问回环、私网、链路本地或云元数据 IP", nil)
+	}
+	return nil
+}
+
+// NewHLSSSRFDialContext 构造带 DNS 解析后 IP 校验的拨号器，防止域名解析或 DNS 重绑定命中内网/回环/元数据地址。
+func NewHLSSSRFDialContext(allowLoopback bool, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if baseDial == nil {
+		baseDial = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		cleanHost := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+		if !allowLoopback {
+			if cleanHost == "localhost" || strings.HasSuffix(cleanHost, ".localhost") || strings.HasSuffix(cleanHost, ".local") || strings.HasSuffix(cleanHost, ".internal") {
+				return nil, errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "local_host", "禁止 HLS 代理拨号本机或内网保留域名", nil)
+			}
+		}
+		var ips []net.IP
+		if parsed := net.ParseIP(cleanHost); parsed != nil {
+			ips = []net.IP{parsed}
+		} else {
+			resolved, rErr := net.DefaultResolver.LookupIP(ctx, "ip", cleanHost)
+			if rErr != nil {
+				return nil, rErr
+			}
+			ips = resolved
+		}
+		for _, ip := range ips {
+			if IsBlockedHLSIP(ip, allowLoopback) {
+				return nil, errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "blocked_ip", "禁止 HLS 代理连接回环、私网、链路本地或云元数据 IP", nil)
+			}
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, dErr := baseDial(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dErr == nil {
+				return conn, nil
+			}
+			lastErr = dErr
+		}
+		if lastErr == nil {
+			lastErr = errors.New("未解析到可用目标 IP")
+		}
+		return nil, lastErr
+	}
+}
+
+func effectiveHLSURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func isSameOriginHLSURL(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectiveHLSURLPort(a) == effectiveHLSURLPort(b)
+}
+
+func isTrustedHLSTarget(trustBaseURL, targetURL string, allowedDomains []string) bool {
+	targetU, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || targetU.Hostname() == "" {
+		return false
+	}
+	var baseU *url.URL
+	if strings.TrimSpace(trustBaseURL) != "" {
+		baseU, _ = url.Parse(strings.TrimSpace(trustBaseURL))
+	}
+	if baseU != nil && isSameOriginHLSURL(baseU, targetU) {
+		return true
+	}
+	if matchesDomainSuffix(strings.ToLower(strings.TrimSpace(targetU.Hostname())), allowedDomains) {
+		// 禁止 HTTPS 可信基址向明文 HTTP 允许域降级透传敏感头。
+		if baseU == nil || !strings.EqualFold(baseU.Scheme, "https") || strings.EqualFold(targetU.Scheme, "https") {
+			return true
+		}
+	}
+	return false
+}
+
+// FilterHLSHeader 按原始可信基址过滤 HLS 请求头：非可信目标仅保留播放必需安全头，剥离 Referer 及所有凭据/非白名单头。
+func FilterHLSHeader(trustBaseURL, targetURL string, hdr http.Header, allowedDomains []string) http.Header {
+	if len(hdr) == 0 {
+		return nil
+	}
+	if isTrustedHLSTarget(trustBaseURL, targetURL, allowedDomains) {
+		return hdr.Clone()
+	}
+	out := make(http.Header)
+	for k, vals := range hdr {
+		canon := http.CanonicalHeaderKey(k)
+		if _, safe := hlsSafePlaybackHeaders[canon]; !safe {
+			continue
+		}
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		out[canon] = cp
+	}
+	return out
+}
+
+// NewHLSRedirectClient 构造专用 HLS 重定向客户端：每跳执行 SSRF 校验，并按原始 trustBaseURL 过滤敏感头与 Referer、禁止 HTTPS 降级携带凭据。
+func NewHLSRedirectClient(base *http.Client, trustBaseURL string, initialHdr http.Header, allowLoopback bool, allowedDomains ...string) *http.Client {
+	var cli http.Client
+	if base != nil {
+		cli = *base
+	}
+	cli.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("HLS 上游重定向次数过多")
+		}
+		if err := ValidateHLSUpstreamURL(req.URL, allowLoopback); err != nil {
+			return err
+		}
+		effectiveTrust := strings.TrimSpace(trustBaseURL)
+		if effectiveTrust == "" && len(via) > 0 && via[0].URL != nil {
+			effectiveTrust = via[0].URL.String()
+		}
+		baseHdr := initialHdr
+		if len(baseHdr) == 0 && len(via) > 0 {
+			baseHdr = via[0].Header
+		}
+		// 发生 HTTPS -> HTTP 降级时一律按非可信目标剥离凭据与 Referer，避免经中间跳降级外泄。
+		downgraded := len(via) > 0 && via[len(via)-1].URL != nil &&
+			strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
+			strings.EqualFold(req.URL.Scheme, "http")
+		var filtered http.Header
+		if downgraded {
+			filtered = FilterHLSHeader("", req.URL.String(), baseHdr, nil)
+		} else {
+			filtered = FilterHLSHeader(effectiveTrust, req.URL.String(), baseHdr, allowedDomains)
+		}
+		if filtered == nil {
+			filtered = make(http.Header)
+		}
+		if len(via) > 0 {
+			if rng := via[0].Header.Get("Range"); rng != "" && filtered.Get("Range") == "" {
+				filtered.Set("Range", rng)
+			}
+		}
+		req.Header = filtered
+		return nil
+	}
+	return &cli
+}
+
+type hlsSSRFTransport struct {
+	base          http.RoundTripper
+	allowLoopback bool
+}
+
+func (t *hlsSSRFTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := ValidateHLSUpstreamURL(req.URL, t.allowLoopback); err != nil {
+		return nil, err
+	}
+	if pt, ok := t.base.(*PolicyTransport); ok {
+		return pt.RoundTripHLS(req, t.allowLoopback)
+	}
+	return t.base.RoundTrip(req)
+}
+
+// NewHLSGuardedClient 为驱动内 HLS 播放列表拉取构造带 URL/拨号/重定向三层 SSRF 守卫的客户端，同时兼容账号级代理路由。
+func NewHLSGuardedClient(ctx context.Context, base *http.Client, allowedDomains ...string) *http.Client {
+	policy := HLSFetchPolicyFromContext(ctx)
+	var cli http.Client
+	if base != nil {
+		cli = *base
+	}
+	var rt http.RoundTripper
+	switch tr := cli.Transport.(type) {
+	case *PolicyTransport:
+		rt = tr
+	case *http.Transport:
+		cloned := tr.Clone()
+		cloned.DisableKeepAlives = true
+		cloned.DialContext = NewHLSSSRFDialContext(policy.AllowLoopback, tr.DialContext)
+		rt = cloned
+	case nil:
+		rt = &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+			DialContext:       NewHLSSSRFDialContext(policy.AllowLoopback, nil),
+		}
+	default:
+		rt = tr
+	}
+	cli.Transport = &hlsSSRFTransport{
+		base:          rt,
+		allowLoopback: policy.AllowLoopback,
+	}
+	return NewHLSRedirectClient(&cli, "", nil, policy.AllowLoopback, allowedDomains...)
 }
 
 // NewRedirectHeaderPreservingClient 构造在跨域名 302 重定向时保留关键流媒体请求头的 HTTP 客户端副本。

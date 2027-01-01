@@ -8,14 +8,17 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lcq3327/rockpan/core/driver"
+	"github.com/lcq3327/rockpan/core/driver/baidu"
 	"github.com/lcq3327/rockpan/core/driver/fakedriver"
 	"github.com/lcq3327/rockpan/core/platform"
 	"github.com/lcq3327/rockpan/core/store"
@@ -893,5 +896,228 @@ func TestAndroidMasterPasswordColdStartLockedThenUnlock(t *testing.T) {
 	accResp, accRaw := doNative(http.MethodGet, "/api/accounts", "")
 	if accResp.StatusCode != http.StatusOK {
 		t.Fatalf("解锁后访问 /api/accounts 期望 200，实际=%d body=%s", accResp.StatusCode, string(accRaw))
+	}
+}
+
+func TestAndroidUnlockLockAutoMountRace(t *testing.T) {
+	vault.ClearAndroidHardwareKEK()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	cacheDir := filepath.Join(tmp, "cache")
+	seedB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x6B}, 32))
+	const masterPwd = "AndroidRaceMaster#2026"
+
+	// 1. 构造可控百度网页会话上游：Init() 同步请求 /api/quota，用于确定性验证“恢复中锁定”与“解锁->锁定->再解锁”。
+	var (
+		phase           atomic.Int32
+		inFlight        atomic.Int32
+		maxInFlight     atomic.Int32
+		ctxCanceledSeen atomic.Bool
+		secondMountHits atomic.Int32
+	)
+	phase.Store(1)
+	enteredPhase1 := make(chan struct{}, 1)
+	enteredPhase2 := make(chan struct{}, 1)
+	releasePhase2 := make(chan struct{})
+
+	gatedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/m2/api/quota" {
+			secondMountHits.Add(1)
+			_, _ = w.Write([]byte(`{"errno":0,"total":1000,"used":10}`))
+			return
+		}
+		if r.URL.Path == "/m1/api/quota" {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			switch phase.Load() {
+			case 1:
+				select {
+				case enteredPhase1 <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				ctxCanceledSeen.Store(true)
+				return
+			case 2:
+				select {
+				case enteredPhase2 <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releasePhase2:
+				case <-r.Context().Done():
+					return
+				}
+				phase.Store(3)
+			}
+			_, _ = w.Write([]byte(`{"errno":0,"total":1000,"used":10}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"errno":0,"list":[]}`))
+	}))
+	defer gatedUpstream.Close()
+
+	// 2. 初始化带主密码与两个 AutoMount=true 账号的 Android 运行库，随后停止进入锁定冷启动。
+	rt1 := NewRuntime()
+	t.Cleanup(func() {
+		_ = rt1.Stop()
+		vault.ClearAndroidHardwareKEK()
+	})
+	autoFalse := false
+	if _, err := rt1.Start(StartConfig{
+		DataDir:           dataDir,
+		CacheDir:          cacheDir,
+		KeystoreSeedB64:   seedB64,
+		MasterPassphrase:  masterPwd,
+		AutoRestoreMounts: &autoFalse,
+	}); err != nil {
+		t.Fatalf("初始化 Android Runtime 失败: %v", err)
+	}
+	seedBaidu := func(accID, mntID, vfsPath, basePrefix string) {
+		addRaw, _ := json.Marshal(map[string]any{
+			"auth_mode":             "web_cookie",
+			"bduss":                 "bd_" + accID,
+			"stoken":                "st_" + accID,
+			"bdstoken":              "bds_" + accID,
+			"pan_base_url":          gatedUpstream.URL + basePrefix,
+			"pcs_download_base_url": gatedUpstream.URL + basePrefix,
+			"pcs_upload_base_url":   gatedUpstream.URL + basePrefix,
+		})
+		cipherBlob, nonce, sErr := rt1.vlt.SealCredential(accID, addRaw)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		if sErr := rt1.Store().SaveAccountWithCredential(ctx, store.Account{
+			ID:            accID,
+			Driver:        baidu.DriverName,
+			Label:         accID,
+			PrimaryDriver: baidu.DriverName,
+			Status:        "ok",
+		}, store.Credential{
+			AccountID: accID,
+			Cipher:    cipherBlob,
+			Nonce:     nonce,
+		}); sErr != nil {
+			t.Fatal(sErr)
+		}
+		if sErr := rt1.Store().SaveMount(ctx, store.Mount{
+			ID:        mntID,
+			AccountID: accID,
+			VFSPath:   vfsPath,
+			Profile:   vfs.ProfileDocs,
+			AutoMount: true,
+			LinkMode:  "proxy",
+		}); sErr != nil {
+			t.Fatal(sErr)
+		}
+	}
+	seedBaidu("acc-and-race-1", "mnt-and-race-1", "/andrace1", "/m1")
+	seedBaidu("acc-and-race-2", "mnt-and-race-2", "/andrace2", "/m2")
+	if err := rt1.Stop(); err != nil {
+		t.Fatalf("停止初始 Runtime 失败: %v", err)
+	}
+
+	// 3. 锁定态冷启动，启用自动挂载恢复。
+	rt2 := NewRuntime()
+	t.Cleanup(func() { _ = rt2.Stop() })
+	snap, err := rt2.Start(StartConfig{
+		DataDir:         dataDir,
+		CacheDir:        cacheDir,
+		KeystoreSeedB64: seedB64,
+	})
+	if err != nil {
+		t.Fatalf("Android 锁定冷启动失败: %v", err)
+	}
+	apiBase, _ := snap["api_base_url"].(string)
+	apiToken, _ := snap["api_token"].(string)
+	httpCli := &http.Client{Timeout: 10 * time.Second}
+	doNative := func(method, path, body string) (*http.Response, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, rErr := http.NewRequest(method, apiBase+path, rdr)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		req.Header.Set("X-RockPan-Client", "android-native")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, dErr := httpCli.Do(req)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	// (a) 首次解锁进入异步恢复 -> 立即触发手动锁定：锁定取消并等待恢复退出，跳过后续挂载且锁后 VFS 零挂载残留。
+	if resp, raw := doNative(http.MethodPost, "/api/vault/unlock", fmt.Sprintf(`{"password":%q}`, masterPwd)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("首次解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	select {
+	case <-enteredPhase1:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待首次自动挂载进入上游超时")
+	}
+	if resp, raw := doNative(http.MethodPost, "/api/vault/lock", `{}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("恢复进行中手动锁定失败: %d %s", resp.StatusCode, string(raw))
+	}
+	waitCancel := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitCancel) && !ctxCanceledSeen.Load() {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !ctxCanceledSeen.Load() {
+		t.Fatalf("Android OnVaultLocked 应取消在途自动挂载恢复上下文")
+	}
+	if hits := secondMountHits.Load(); hits != 0 {
+		t.Fatalf("锁定取消后不应继续激活后续挂载 mnt-and-race-2，实际 hits=%d", hits)
+	}
+	if mounts := rt2.VFS().ListMounts(); len(mounts) != 0 {
+		t.Fatalf("锁定后 VFS 应零挂载残留，实际=%d", len(mounts))
+	}
+	if rt2.apiSrv.IsAutoMountInProgress() {
+		t.Fatalf("锁定后 autoMountInProgress 必须为 false")
+	}
+
+	// (b) 二次解锁：恢复暂停期间 autoMountInProgress 保持 true，放行后仅挂载 1 次且无并发重复。
+	phase.Store(2)
+	if resp, raw := doNative(http.MethodPost, "/api/vault/unlock", fmt.Sprintf(`{"password":%q}`, masterPwd)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("二次解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	select {
+	case <-enteredPhase2:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待二次自动挂载进入上游超时")
+	}
+	if !rt2.apiSrv.IsAutoMountInProgress() {
+		t.Fatalf("二次解锁恢复进行中，autoMountInProgress 不得过早清零")
+	}
+
+	close(releasePhase2)
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) && rt2.apiSrv.IsAutoMountInProgress() {
+		time.Sleep(40 * time.Millisecond)
+	}
+	if rt2.apiSrv.IsAutoMountInProgress() {
+		t.Fatalf("二次解锁恢复完成后 autoMountInProgress 应归零")
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("解锁->锁定->再解锁不得并发重复挂载，期望 maxInFlight=1，实际=%d", got)
+	}
+	if mounts := rt2.VFS().ListMounts(); len(mounts) != 2 {
+		t.Fatalf("二次解锁后期望恢复 2 个挂载，实际=%+v", mounts)
 	}
 }

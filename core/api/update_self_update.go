@@ -515,99 +515,125 @@ func (s *Server) handleDownloadSelfUpdate(w http.ResponseWriter, r *http.Request
 	}
 
 	cfg := s.loadUpdateCheckConfig(r.Context())
-	s.selfUpdateMu.Lock()
-	cand := s.lastCheckedUpdate
-	if s.selfUpdateState.Status == "downloading" || s.selfUpdateState.Status == "verifying" || s.selfUpdateState.Status == "applying" {
-		s.selfUpdateMu.Unlock()
-		writeJSONError(w, http.StatusConflict, "已有正在进行的更新任务，请稍候")
-		return
-	}
-	s.selfUpdateMu.Unlock()
 
-	if cand == nil {
-		writeJSONError(w, http.StatusBadRequest, "尚未检测到可下载的更新包候选，请先点击「检查更新」")
-		return
-	}
+	var (
+		taskCtx           context.Context
+		targetVer         string
+		assetName         string
+		cleanAssetURL     string
+		assetSHA          string
+		cleanChecksumsURL string
+		useProxy          bool
+		initState         SelfUpdateStateDTO
+		errStatus         int
+		errMsg            string
+	)
 
-	// 安全校验：下载与校验源必须严格取自最近一次受控更新检查候选结果，拒绝请求体传入未匹配或任意外部覆盖。
-	if v := strings.TrimSpace(req.AssetURL); v != "" && v != cand.AssetURL {
-		writeJSONError(w, http.StatusBadRequest, "安全拦截：禁止覆盖更新包下载地址，请重新点击「检查更新」")
-		return
-	}
-	if v := strings.TrimSpace(req.ChecksumsURL); v != "" && v != cand.ChecksumsURL {
-		writeJSONError(w, http.StatusBadRequest, "安全拦截：禁止覆盖校验文件地址，请重新点击「检查更新」")
-		return
-	}
-	if v := strings.TrimSpace(req.AssetSHA256); v != "" {
-		norm := normalizeHexSHA256(v)
-		if norm == "" || norm != cand.AssetSHA256 {
-			writeJSONError(w, http.StatusBadRequest, "安全拦截：禁止覆盖更新包校验摘要，请重新点击「检查更新」")
+	// 将空闲态判定、受控候选校验与占位写入收拢进同一个临界区，消除并发 POST 的 TOCTOU 竞态。
+	func() {
+		s.selfUpdateMu.Lock()
+		defer s.selfUpdateMu.Unlock()
+
+		if s.selfUpdateState.Status == "downloading" || s.selfUpdateState.Status == "verifying" || s.selfUpdateState.Status == "applying" {
+			errStatus = http.StatusConflict
+			errMsg = "已有正在进行的更新任务，请稍候"
 			return
 		}
-	}
-	if v := strings.TrimSpace(req.TargetVersion); v != "" && v != cand.TargetVersion {
-		writeJSONError(w, http.StatusBadRequest, "更新版本号与最近一次检查结果不匹配，请重新点击「检查更新」")
-		return
-	}
-	if v := strings.TrimSpace(req.AssetName); v != "" && v != cand.AssetName {
-		writeJSONError(w, http.StatusBadRequest, "更新包文件名与最近一次检查结果不匹配，请重新点击「检查更新」")
-		return
-	}
-
-	targetVer := cand.TargetVersion
-	assetName := cand.AssetName
-	assetURL := cand.AssetURL
-	assetSHA := cand.AssetSHA256
-	checksumsURL := cand.ChecksumsURL
-	useProxy := cand.UseProxy
-	if req.UseProxy != nil {
-		useProxy = *req.UseProxy
-	} else if !useProxy {
-		useProxy = cfg.UseProxy
-	}
-
-	cleanAssetURL, err := validateUpdateSourceURL(assetURL)
-	if err != nil || cleanAssetURL == "" {
-		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-		} else {
-			writeJSONError(w, http.StatusBadRequest, "尚未检测到可下载的更新包地址，请先点击「检查更新」")
-		}
-		return
-	}
-	var cleanChecksumsURL string
-	if checksumsURL != "" {
-		cleanChecksumsURL, err = validateUpdateSourceURL(checksumsURL)
-		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+		cand := s.lastCheckedUpdate
+		if cand == nil {
+			errStatus = http.StatusBadRequest
+			errMsg = "尚未检测到可下载的更新包候选，请先点击「检查更新」"
 			return
 		}
-	}
-	if targetVer == "" {
-		targetVer = "latest"
-	}
-	assetName = sanitizeSafeFilename(assetName, "")
-	if assetName == "" || !strings.HasSuffix(strings.ToLower(assetName), ".zip") {
-		assetName = sanitizeSafeFilename(cleanAssetURL, "RockPan-windows-amd64.zip")
-		if !strings.HasSuffix(strings.ToLower(assetName), ".zip") {
-			assetName += ".zip"
+
+		// 安全校验：下载与校验源必须严格取自最近一次受控更新检查候选结果，拒绝请求体传入未匹配或任意外部覆盖。
+		if v := strings.TrimSpace(req.AssetURL); v != "" && v != cand.AssetURL {
+			errStatus = http.StatusBadRequest
+			errMsg = "安全拦截：禁止覆盖更新包下载地址，请重新点击「检查更新」"
+			return
 		}
-	}
+		if v := strings.TrimSpace(req.ChecksumsURL); v != "" && v != cand.ChecksumsURL {
+			errStatus = http.StatusBadRequest
+			errMsg = "安全拦截：禁止覆盖校验文件地址，请重新点击「检查更新」"
+			return
+		}
+		if v := strings.TrimSpace(req.AssetSHA256); v != "" {
+			norm := normalizeHexSHA256(v)
+			if norm == "" || norm != cand.AssetSHA256 {
+				errStatus = http.StatusBadRequest
+				errMsg = "安全拦截：禁止覆盖更新包校验摘要，请重新点击「检查更新」"
+				return
+			}
+		}
+		if v := strings.TrimSpace(req.TargetVersion); v != "" && v != cand.TargetVersion {
+			errStatus = http.StatusBadRequest
+			errMsg = "更新版本号与最近一次检查结果不匹配，请重新点击「检查更新」"
+			return
+		}
+		if v := strings.TrimSpace(req.AssetName); v != "" && v != cand.AssetName {
+			errStatus = http.StatusBadRequest
+			errMsg = "更新包文件名与最近一次检查结果不匹配，请重新点击「检查更新」"
+			return
+		}
 
-	taskCtx, taskCancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	initState := SelfUpdateStateDTO{
-		Status:        "downloading",
-		TargetVersion: targetVer,
-		AssetName:     assetName,
-		Message:       fmt.Sprintf("正在下载 %s 更新包…", targetVer),
-		UpdatedAt:     time.Now().Unix(),
-	}
+		targetVer = cand.TargetVersion
+		assetName = cand.AssetName
+		assetSHA = cand.AssetSHA256
+		useProxy = cand.UseProxy
+		if req.UseProxy != nil {
+			useProxy = *req.UseProxy
+		} else if !useProxy {
+			useProxy = cfg.UseProxy
+		}
 
-	s.selfUpdateMu.Lock()
-	s.selfUpdateCancel = taskCancel
-	s.stagedUpdate = nil
-	s.selfUpdateState = initState
-	s.selfUpdateMu.Unlock()
+		var vErr error
+		cleanAssetURL, vErr = validateUpdateSourceURL(cand.AssetURL)
+		if vErr != nil || cleanAssetURL == "" {
+			errStatus = http.StatusBadRequest
+			if vErr != nil {
+				errMsg = vErr.Error()
+			} else {
+				errMsg = "尚未检测到可下载的更新包地址，请先点击「检查更新」"
+			}
+			return
+		}
+		if cand.ChecksumsURL != "" {
+			cleanChecksumsURL, vErr = validateUpdateSourceURL(cand.ChecksumsURL)
+			if vErr != nil {
+				errStatus = http.StatusBadRequest
+				errMsg = vErr.Error()
+				return
+			}
+		}
+		if targetVer == "" {
+			targetVer = "latest"
+		}
+		assetName = sanitizeSafeFilename(assetName, "")
+		if assetName == "" || !strings.HasSuffix(strings.ToLower(assetName), ".zip") {
+			assetName = sanitizeSafeFilename(cleanAssetURL, "RockPan-windows-amd64.zip")
+			if !strings.HasSuffix(strings.ToLower(assetName), ".zip") {
+				assetName += ".zip"
+			}
+		}
+
+		var taskCancel context.CancelFunc
+		taskCtx, taskCancel = context.WithTimeout(context.Background(), 10*time.Minute)
+		initState = SelfUpdateStateDTO{
+			Status:        "downloading",
+			TargetVersion: targetVer,
+			AssetName:     assetName,
+			Message:       fmt.Sprintf("正在下载 %s 更新包…", targetVer),
+			UpdatedAt:     time.Now().Unix(),
+		}
+		s.selfUpdateCancel = taskCancel
+		s.stagedUpdate = nil
+		s.selfUpdateState = initState
+	}()
+
+	if errStatus != 0 {
+		writeJSONError(w, errStatus, errMsg)
+		return
+	}
 
 	go s.runSelfUpdateDownloadAndStage(taskCtx, targetVer, assetName, cleanAssetURL, assetSHA, cleanChecksumsURL, useProxy)
 	writeJSON(w, http.StatusAccepted, initState)

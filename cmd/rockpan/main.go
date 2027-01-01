@@ -274,40 +274,107 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths 
 		probeSched    *driver.ProbeScheduler
 		xferStartOnce sync.Once
 		runtimeMu     sync.Mutex
+		stopping      bool
+		restoreGen    uint64
+		restoreCancel context.CancelFunc
+		restoreDone   chan struct{}
 		bgWg          sync.WaitGroup
 	)
+	cancelAndWaitAutoMount := func() {
+		runtimeMu.Lock()
+		restoreGen++
+		cancel := restoreCancel
+		done := restoreDone
+		restoreCancel = nil
+		runtimeMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if done != nil {
+			<-done
+		}
+		runtimeMu.Lock()
+		if restoreDone == nil && apiSrv != nil {
+			apiSrv.SetAutoMountInProgress(false)
+		}
+		runtimeMu.Unlock()
+	}
 	startUnlockedRuntime := func() {
 		if smokeTest {
 			return
 		}
 		runtimeMu.Lock()
-		defer runtimeMu.Unlock()
-		if !v.IsUnlocked() || appCtx.Err() != nil {
+		if stopping || !v.IsUnlocked() || appCtx.Err() != nil {
+			runtimeMu.Unlock()
 			return
 		}
 		xferStartOnce.Do(func() {
 			_ = xferEng.Start(appCtx)
 		})
-		apiSrv.SetAutoMountInProgress(true)
-		bgWg.Add(1)
-		go func() {
-			defer bgWg.Done()
-			defer apiSrv.SetAutoMountInProgress(false)
-			autoCtx, cancel := context.WithTimeout(appCtx, 60*time.Second)
-			defer cancel()
-			apiSrv.RestoreLANGateway(autoCtx)
-			mounts, listErr := st.ListMounts(autoCtx)
-			if listErr != nil {
-				logger.Warn("startup list mounts failed", "error", listErr)
-			} else {
-				runParallelAutoMount(autoCtx, mounts, 4, 25*time.Second, apiSrv.ActivateMount, logger)
-			}
-			apiSrv.RestoreTempShareMounts(autoCtx)
-			apiSrv.RestorePairedPeerMounts(autoCtx)
-		}()
 		if probeSched != nil {
 			probeSched.Start(appCtx)
 		}
+		if restoreDone != nil {
+			runtimeMu.Unlock()
+			return
+		}
+		restoreGen++
+		gen := restoreGen
+		runCtx, runCancel := context.WithCancel(appCtx)
+		done := make(chan struct{})
+		restoreCancel = runCancel
+		restoreDone = done
+		apiSrv.SetAutoMountInProgress(true)
+		bgWg.Add(1)
+		runtimeMu.Unlock()
+		go func() {
+			defer func() {
+				runCancel()
+				runtimeMu.Lock()
+				if restoreGen == gen {
+					apiSrv.SetAutoMountInProgress(false)
+					restoreCancel = nil
+					restoreDone = nil
+				} else if restoreDone == done {
+					restoreDone = nil
+				}
+				runtimeMu.Unlock()
+				close(done)
+				bgWg.Done()
+			}()
+			shouldContinue := func() bool {
+				if runCtx.Err() != nil || !v.IsUnlocked() {
+					return false
+				}
+				runtimeMu.Lock()
+				ok := !stopping && restoreGen == gen
+				runtimeMu.Unlock()
+				return ok
+			}
+			if !shouldContinue() {
+				return
+			}
+			autoCtx, cancel := context.WithTimeout(runCtx, 60*time.Second)
+			defer cancel()
+			apiSrv.RestoreLANGateway(autoCtx)
+			if !shouldContinue() {
+				return
+			}
+			mounts, listErr := st.ListMounts(autoCtx)
+			if listErr != nil {
+				logger.Warn("startup list mounts failed", "error", listErr)
+			} else if shouldContinue() {
+				runParallelAutoMount(autoCtx, mounts, 4, 25*time.Second, apiSrv.ActivateMount, logger)
+			}
+			if !shouldContinue() {
+				return
+			}
+			apiSrv.RestoreTempShareMounts(autoCtx)
+			if !shouldContinue() {
+				return
+			}
+			apiSrv.RestorePairedPeerMounts(autoCtx)
+		}()
 	}
 
 	defaultData := defaultDesktopDataDir()
@@ -351,6 +418,7 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths 
 			startUnlockedRuntime()
 		},
 		OnVaultLocked: func(_ context.Context) {
+			cancelAndWaitAutoMount()
 			if probeSched != nil {
 				probeSched.Stop()
 			}
@@ -377,7 +445,11 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths 
 	}
 
 	defer func() {
+		runtimeMu.Lock()
+		stopping = true
+		runtimeMu.Unlock()
 		appCancel()
+		cancelAndWaitAutoMount()
 		if probeSched != nil {
 			probeSched.Stop()
 		}
