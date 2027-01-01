@@ -125,7 +125,9 @@ func TestManagerConcurrentCloseAccountSingleDropAndRetryOnFailure(t *testing.T) 
 			return nil
 		},
 	}
-	mgr.RegisterCustomDriver("acc-double-close", drv1)
+	if err := mgr.RegisterCustomDriver("acc-double-close", drv1); err != nil {
+		t.Fatalf("RegisterCustomDriver 失败: %v", err)
+	}
 
 	errCh := make(chan error, 2)
 	go func() { errCh <- mgr.CloseAccount(ctx, "acc-double-close") }()
@@ -163,7 +165,9 @@ func TestManagerConcurrentCloseAccountSingleDropAndRetryOnFailure(t *testing.T) 
 			return nil
 		},
 	}
-	mgr.RegisterCustomDriver("acc-retry-close", drv2)
+	if err := mgr.RegisterCustomDriver("acc-retry-close", drv2); err != nil {
+		t.Fatalf("RegisterCustomDriver 失败: %v", err)
+	}
 	if err := mgr.CloseAccount(ctx, "acc-retry-close"); err == nil {
 		t.Fatalf("首次 CloseAccount 应返回错误")
 	}
@@ -307,5 +311,83 @@ func TestManagerOpenCloseSerializationAndLockCleanupBarrier(t *testing.T) {
 	wg.Wait()
 	if err := mgr.CloseAccount(ctx, "acc-barrier-open"); err != nil {
 		t.Fatalf("收尾 CloseAccount 失败: %v", err)
+	}
+}
+
+func TestManagerRegisterAndReplaceCustomDriverBarrierAndOwnership(t *testing.T) {
+	mgr, st, vl := setupManagerLockTestEnv(t)
+	ctx := context.Background()
+
+	// 1. BeginLockCleanup 屏障期间（即使 Vault 仍解锁），RegisterCustomDriver 与 ReplaceCustomDriver 必须返回 ErrVaultLocked。
+	primary := &stubAccountDriver{accountID: "acc-custom-1", driverName: "MockCustom"}
+	if err := mgr.RegisterCustomDriver("acc-custom-1", primary); err != nil {
+		t.Fatalf("正常态 RegisterCustomDriver 期望 nil，实际=%v", err)
+	}
+
+	endCleanup := mgr.BeginLockCleanup()
+	blockedDrv := &stubAccountDriver{accountID: "acc-custom-blocked", driverName: "MockCustom"}
+	if err := mgr.RegisterCustomDriver("acc-custom-blocked", blockedDrv); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("BeginLockCleanup 期间 RegisterCustomDriver 期望 ErrVaultLocked，实际=%v", err)
+	}
+	replDuringBarrier := &stubAccountDriver{accountID: "acc-custom-1", driverName: "MockCustom"}
+	if err := mgr.ReplaceCustomDriver("acc-custom-1", primary, replDuringBarrier); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("BeginLockCleanup 期间 ReplaceCustomDriver 期望 ErrVaultLocked，实际=%v", err)
+	}
+	endCleanup()
+
+	// 确认屏障期间未被污染，且原实例所有权仍在。
+	if ids := mgr.ActiveAccountIDs(); len(ids) != 1 || ids[0] != "acc-custom-1" {
+		t.Fatalf("屏障拒绝后实例池状态异常，实际=%v", ids)
+	}
+
+	// 2. 所有权校验：expectedExisting 与池中当前实例一致时允许替换；不一致或已被关闭移除时即使 Vault 解锁且无清理屏障也必须拒绝。
+	fb1 := &stubAccountDriver{accountID: "acc-custom-1", driverName: "MockFallback"}
+	if err := mgr.ReplaceCustomDriver("acc-custom-1", primary, fb1); err != nil {
+		t.Fatalf("expectedExisting 匹配时 ReplaceCustomDriver 期望 nil，实际=%v", err)
+	}
+	// 使用陈旧的 primary 再次替换必须失败。
+	fbStale := &stubAccountDriver{accountID: "acc-custom-1", driverName: "MockFallbackStale"}
+	if err := mgr.ReplaceCustomDriver("acc-custom-1", primary, fbStale); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("expectedExisting 不匹配时 ReplaceCustomDriver 期望 ErrVaultLocked，实际=%v", err)
+	}
+	// 关闭账号移除实例后，即便 lockCleanupDepth==0 且 Vault 未锁，带非空 expectedExisting 替换也必须拒绝。
+	if err := mgr.CloseAccount(ctx, "acc-custom-1"); err != nil {
+		t.Fatalf("CloseAccount 失败: %v", err)
+	}
+	if fb1.closeCalls.Load() != 1 || primary.closeCalls.Load() != 0 {
+		t.Fatalf("CloseAccount 仅应关闭当前池中实例 fb1，实际 fb1=%d primary=%d", fb1.closeCalls.Load(), primary.closeCalls.Load())
+	}
+	if err := mgr.ReplaceCustomDriver("acc-custom-1", fb1, fbStale); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("原实例已从池中移除后 ReplaceCustomDriver 期望 ErrVaultLocked，实际=%v", err)
+	}
+	if ids := mgr.ActiveAccountIDs(); len(ids) != 0 {
+		t.Fatalf("被拒后实例池必须保持为空，实际=%v", ids)
+	}
+
+	// 3. Vault.Lock() 后（lockCleanupDepth == 0），RegisterCustomDriver、ReplaceCustomDriver 与 OpenAccount 均必须返回 ErrVaultLocked。
+	seedManagerTestAccount(t, st, vl, "acc-vault-locked", "MockVaultLockedDrv")
+	cachedDrv := &stubAccountDriver{accountID: "acc-vault-locked", driverName: "MockVaultLockedDrv"}
+	if err := mgr.RegisterCustomDriver("acc-vault-locked", cachedDrv); err != nil {
+		t.Fatalf("锁箱前预注册驱动失败: %v", err)
+	}
+
+	vl.Lock()
+	if err := mgr.RegisterCustomDriver("acc-after-lock", &stubAccountDriver{accountID: "acc-after-lock"}); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("Vault 锁定后 RegisterCustomDriver 期望 ErrVaultLocked，实际=%v", err)
+	}
+	if err := mgr.ReplaceCustomDriver("acc-vault-locked", cachedDrv, &stubAccountDriver{accountID: "acc-vault-locked"}); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("Vault 锁定后 ReplaceCustomDriver 期望 ErrVaultLocked，实际=%v", err)
+	}
+	if _, err := mgr.OpenAccount(ctx, "acc-vault-locked"); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("Vault 锁定后 OpenAccount 命中缓存分支亦期望 ErrVaultLocked，实际=%v", err)
+	}
+	if _, err := mgr.OpenAccount(ctx, "acc-not-cached"); !errors.Is(err, vault.ErrVaultLocked) {
+		t.Fatalf("Vault 锁定后 OpenAccount 未缓存分支期望 ErrVaultLocked，实际=%v", err)
+	}
+	if err := mgr.CloseAccount(ctx, "acc-vault-locked"); err != nil {
+		t.Fatalf("锁箱后仍应允许 CloseAccount 清理残留句柄: %v", err)
+	}
+	if ids := mgr.ActiveAccountIDs(); len(ids) != 0 {
+		t.Fatalf("清理后实例池应为空，实际=%v", ids)
 	}
 }

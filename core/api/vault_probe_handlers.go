@@ -156,8 +156,14 @@ func (s *Server) isVaultLocked() bool {
 // SetProbeScheduler 将后台探针调度器挂载到 API 服务，供锁定停止与手动巡检复用。
 func (s *Server) SetProbeScheduler(p *driver.ProbeScheduler) {
 	s.probeSchedMu.Lock()
+	defer s.probeSchedMu.Unlock()
+	if s.probeClosed {
+		if p != nil {
+			p.MarkClosed()
+		}
+		return
+	}
 	s.probeSched = p
-	s.probeSchedMu.Unlock()
 }
 
 func (s *Server) cachedProbeScheduler() *driver.ProbeScheduler {
@@ -165,6 +171,30 @@ func (s *Server) cachedProbeScheduler() *driver.ProbeScheduler {
 	p := s.probeSched
 	s.probeSchedMu.Unlock()
 	return p
+}
+
+func (s *Server) newDefaultProbeSchedulerLocked() *driver.ProbeScheduler {
+	return driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
+		Store:             s.cfg.Store,
+		Vault:             s.cfg.Vault,
+		Manager:           s.cfg.DriverMgr,
+		DisableStagger:    true,
+		AuthFailThreshold: 1,
+		ProbeFunc:         s.ProbeAccount,
+		OnAccountEvent:    s.HandleProbeEvent,
+	})
+}
+
+func (s *Server) closeProbeScheduler(ctx context.Context) error {
+	s.probeSchedMu.Lock()
+	s.probeClosed = true
+	if s.probeSched == nil {
+		s.probeSched = s.newDefaultProbeSchedulerLocked()
+	}
+	sched := s.probeSched
+	sched.MarkClosed()
+	s.probeSchedMu.Unlock()
+	return sched.CloseContext(ctx)
 }
 
 // ProbeAccount 执行单账号轻量根目录探活，并联动检测天翼主备降级包装器状态。
@@ -615,15 +645,10 @@ func (s *Server) activeProbeScheduler() *driver.ProbeScheduler {
 	s.probeSchedMu.Lock()
 	defer s.probeSchedMu.Unlock()
 	if s.probeSched == nil {
-		s.probeSched = driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
-			Store:             s.cfg.Store,
-			Vault:             s.cfg.Vault,
-			Manager:           s.cfg.DriverMgr,
-			DisableStagger:    true,
-			AuthFailThreshold: 1,
-			ProbeFunc:         s.ProbeAccount,
-			OnAccountEvent:    s.HandleProbeEvent,
-		})
+		s.probeSched = s.newDefaultProbeSchedulerLocked()
+	}
+	if s.probeClosed {
+		s.probeSched.MarkClosed()
 	}
 	return s.probeSched
 }

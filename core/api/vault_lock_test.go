@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/driver/fakedriver"
+	webdavdrv "github.com/lcq3327/rockpan/core/driver/webdav"
 	"github.com/lcq3327/rockpan/core/share"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vault"
@@ -522,4 +524,479 @@ func TestHandleVaultLockLazyCachedProbeSchedulerAndActiveAccountCleanup(t *testi
 	if ids := drvMgr.ActiveAccountIDs(); len(ids) != 0 {
 		t.Fatalf("锁箱完成后 DriverMgr.ActiveAccountIDs 应为空，实际=%v", ids)
 	}
+}
+
+type countingProbeDriver struct {
+	*fakedriver.FakeDriver
+	listCalls  atomic.Int32
+	closeCalls atomic.Int32
+}
+
+func (d *countingProbeDriver) List(ctx context.Context, dirPath string) ([]driver.Entry, error) {
+	d.listCalls.Add(1)
+	return d.FakeDriver.List(ctx, dirPath)
+}
+
+func (d *countingProbeDriver) Close(ctx context.Context) error {
+	d.closeCalls.Add(1)
+	return d.FakeDriver.Close(ctx)
+}
+
+func TestServerCloseSealsLazyAndLateSetProbeScheduler(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	st, err := store.Open(ctx, filepath.Join(dir, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	vl := vault.New(nil)
+	if _, err := vl.InitNew(""); err != nil {
+		t.Fatal(err)
+	}
+	cipherBlob, nonce, err := vl.SealCredential("acc-closed-probe", []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-closed-probe",
+		Driver:        "Fake",
+		Label:         "关停封门测试盘",
+		PrimaryDriver: "Fake",
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: "acc-closed-probe",
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	drvMgr, err := driver.NewManager(driver.ManagerConfig{
+		DataDir: dir,
+		TempDir: filepath.Join(dir, "tmp"),
+		Store:   st,
+		Vault:   vl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cntDrv := &countingProbeDriver{FakeDriver: fakedriver.New("acc-closed-probe", "Fake", nil)}
+	if err := drvMgr.RegisterCustomDriver("acc-closed-probe", cntDrv); err != nil {
+		t.Fatal(err)
+	}
+
+	// 刻意不调用 SetProbeScheduler（模拟无头/Android），先 Close 再并发懒获取与注入新调度器。
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+		Vault:      vl,
+		DriverMgr:  drvMgr,
+		VFS:        vfs.New(vfs.Config{StagingDir: filepath.Join(dir, "staging")}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := srv.Close(ctx); err != nil {
+		t.Fatalf("srv.Close 失败: %v", err)
+	}
+
+	var newSchedCalls atomic.Int32
+	newSched := driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
+		Store:          st,
+		Vault:          vl,
+		InitialDelay:   5 * time.Millisecond,
+		Interval:       5 * time.Millisecond,
+		DisableStagger: true,
+		ProbeFunc: func(_ context.Context, _ store.Account) (bool, error) {
+			newSchedCalls.Add(1)
+			return false, nil
+		},
+	})
+
+	// 并发调用 activeProbeScheduler 与 SetProbeScheduler(newSched)，在 -race 下验证均返回已永久关闭实例。
+	const workers = 8
+	gotScheds := make([]*driver.ProbeScheduler, workers)
+	var wg sync.WaitGroup
+	startGate := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			gotScheds[idx] = srv.activeProbeScheduler()
+		}()
+	}
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-startGate
+		srv.SetProbeScheduler(newSched)
+	}()
+	go func() {
+		defer wg.Done()
+		<-startGate
+		srv.SetProbeScheduler(nil)
+	}()
+	close(startGate)
+	wg.Wait()
+
+	// 先在 Store 仍开启时调用 Start/RunNow/RunAccount，确认绝不启动循环且绝不触碰 Driver/ProbeFunc。
+	baseSched := gotScheds[0]
+	if baseSched == nil {
+		t.Fatalf("Close 后 activeProbeScheduler 不应返回 nil")
+	}
+	for i, s := range gotScheds {
+		if s != baseSched {
+			t.Fatalf("worker #%d 拿到不同调度器实例，说明 SetProbeScheduler 发生了越权替换", i)
+		}
+		if s == newSched {
+			t.Fatalf("Close 后 SetProbeScheduler 严禁替换 s.probeSched")
+		}
+	}
+
+	baseSched.Start(ctx)
+	newSched.Start(ctx)
+	time.Sleep(25 * time.Millisecond)
+
+	// 关闭 Store 后再次验证 RunNow / RunAccount 仍直接返回 vault.ErrVaultLocked（证明完全未触碰 Store）。
+	_ = st.Close()
+	for name, sched := range map[string]*driver.ProbeScheduler{
+		"activeProbeScheduler": baseSched,
+		"lateSetProbeScheduler": newSched,
+	} {
+		if _, err := sched.RunNow(ctx); !errors.Is(err, vault.ErrVaultLocked) {
+			t.Fatalf("%s.RunNow 期望 ErrVaultLocked，实际=%v", name, err)
+		}
+		if _, err := sched.RunAccount(ctx, "acc-closed-probe"); !errors.Is(err, vault.ErrVaultLocked) {
+			t.Fatalf("%s.RunAccount 期望 ErrVaultLocked，实际=%v", name, err)
+		}
+	}
+	if cntDrv.listCalls.Load() != 0 || newSchedCalls.Load() != 0 {
+		t.Fatalf("关停后的调度器绝不应触碰 Driver 或 ProbeFunc，实际 driverList=%d newSchedCalls=%d",
+			cntDrv.listCalls.Load(), newSchedCalls.Load())
+	}
+}
+
+func TestOpenAccountWithFallbackLockRaceNoResurrectionNoDoubleDrop(t *testing.T) {
+	runScenario := func(t *testing.T, abortLock bool) {
+		t.Helper()
+		ctx := context.Background()
+		dir := t.TempDir()
+
+		st, err := store.Open(ctx, filepath.Join(dir, "rockpan.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		vl := vault.New(nil)
+		env, err := vl.InitNew("Vault-Fallback-Race-2026!")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+			HasMasterPwd: env.HasMasterPwd,
+			WrappedDEK:   env.WrappedDEK,
+			Nonce:        env.Nonce,
+			Salt:         env.Salt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		suffix := "full"
+		if abortLock {
+			suffix = "abort"
+			// 制造配对列表 JSON 损坏：handleVaultLock 会照常关闭 primary 并移除实例，但因清理出错返回 500 并回退保留解锁态。
+			if err := st.SetPref(ctx, prefMobilePairedPeers, "{bad-json"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		accID := "acc-fb-race-" + suffix
+		primaryDrvName := "MockFBPrimary_" + suffix
+		backupDrvName := "MockFBBackup_" + suffix
+
+		primaryDrv := &countingProbeDriver{FakeDriver: fakedriver.New(accID, primaryDrvName, nil)}
+		backupDrv := &countingProbeDriver{FakeDriver: fakedriver.New(accID+"#backup", backupDrvName, nil)}
+
+		backupEntered := make(chan struct{}, 1)
+		backupRelease := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockBackup := func() { releaseOnce.Do(func() { close(backupRelease) }) }
+		defer unblockBackup()
+
+		driver.RegisterAdapter(driver.AdapterSpec{
+			DriverName: primaryDrvName,
+			InstantiateCustom: func(_ context.Context, _ driver.CustomDriverDeps) (driver.FSDriver, bool, error) {
+				return primaryDrv, true, nil
+			},
+		})
+		driver.RegisterAdapter(driver.AdapterSpec{
+			DriverName: backupDrvName,
+			InstantiateCustom: func(_ context.Context, _ driver.CustomDriverDeps) (driver.FSDriver, bool, error) {
+				select {
+				case backupEntered <- struct{}{}:
+				default:
+				}
+				<-backupRelease
+				return backupDrv, true, nil
+			},
+		})
+
+		cipherBlob, nonce, err := vl.SealCredential(accID, []byte(`{"token":"mock"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		acc := store.Account{
+			ID:            accID,
+			Driver:        primaryDrvName,
+			Label:         "天翼竞态测试",
+			PrimaryDriver: primaryDrvName,
+			BackupDriver:  backupDrvName,
+			Status:        "ok",
+		}
+		if err := st.SaveAccountWithCredential(ctx, acc, store.Credential{
+			AccountID: accID,
+			Cipher:    cipherBlob,
+			Nonce:     nonce,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		drvMgr, err := driver.NewManager(driver.ManagerConfig{
+			DataDir: dir,
+			TempDir: filepath.Join(dir, "tmp"),
+			Store:   st,
+			Vault:   vl,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		srv, err := NewServer(Config{
+			ListenAddr:           "127.0.0.1:0",
+			Store:                st,
+			Vault:                vl,
+			DriverMgr:            drvMgr,
+			VFS:                  vfs.New(vfs.Config{StagingDir: filepath.Join(dir, "staging")}),
+			VaultLockWaitTimeout: 200 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close(ctx)
+
+		type openRes struct {
+			drv driver.FSDriver
+			err error
+		}
+		openCh := make(chan openRes, 1)
+		go func() {
+			d, oErr := srv.openAccountWithFallback(ctx, acc)
+			openCh <- openRes{drv: d, err: oErr}
+		}()
+
+		select {
+		case <-backupEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("等待 openAccountWithFallback 进入备用驱动实例化超时")
+		}
+
+		// 触发锁箱流程：完成 CloseAccount(primary) + ActiveAccountIDs() 快照 + (Vault.Lock 或出错中止回退)。
+		req, rErr := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/vault/lock", strings.NewReader(`{}`))
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+srv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		if abortLock {
+			if resp.StatusCode != http.StatusInternalServerError {
+				t.Fatalf("中止场景期望 500，实际=%d body=%s", resp.StatusCode, string(bodyBytes))
+			}
+			if !vl.IsUnlocked() {
+				t.Fatalf("中止场景下 Vault 应保持解锁态")
+			}
+		} else {
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("完整锁箱场景期望 200，实际=%d body=%s", resp.StatusCode, string(bodyBytes))
+			}
+			if vl.IsUnlocked() {
+				t.Fatalf("完整锁箱场景下 Vault 应已锁定")
+			}
+		}
+		if got := primaryDrv.closeCalls.Load(); got != 1 {
+			t.Fatalf("锁箱清理阶段应恰好关闭 primary 1 次，实际=%d", got)
+		}
+		if ids := drvMgr.ActiveAccountIDs(); len(ids) != 0 {
+			t.Fatalf("锁箱清理阶段结束后实例池应为空，实际=%v", ids)
+		}
+
+		// 放行延迟到来的备用驱动构造，验证 ReplaceCustomDriver 拒绝写回且绝不对 primary 二次 Drop。
+		unblockBackup()
+		res := <-openCh
+		if res.drv != nil || !errors.Is(res.err, vault.ErrVaultLocked) {
+			t.Fatalf("延迟回来的 openAccountWithFallback 期望 (nil, ErrVaultLocked)，实际 drv=%v err=%v", res.drv, res.err)
+		}
+		if got := backupDrv.closeCalls.Load(); got != 1 {
+			t.Fatalf("被拒后必须恰好关闭本次新建 backupDrv 1 次，实际=%d", got)
+		}
+		if got := primaryDrv.closeCalls.Load(); got != 1 {
+			t.Fatalf("严禁关闭 fb 或对 Manager 拥有的 primary 二次 Drop，期望 primary.Close=1 实际=%d", got)
+		}
+		if ids := drvMgr.ActiveAccountIDs(); len(ids) != 0 {
+			t.Fatalf("拒绝发布后实例池必须零残留，实际=%v", ids)
+		}
+	}
+
+	t.Run("full_lock", func(t *testing.T) {
+		runScenario(t, false)
+	})
+	t.Run("aborted_lock_primary_evicted", func(t *testing.T) {
+		runScenario(t, true)
+	})
+}
+
+func TestMountPairedPeerLockBarrierAndVaultLockedRace(t *testing.T) {
+	origSpec, hadOrig := driver.LookupAdapter(webdavdrv.DriverName)
+	t.Cleanup(func() {
+		if hadOrig {
+			driver.RegisterAdapter(origSpec)
+		} else {
+			driver.RegisterAdapter(webdavdrv.Spec())
+		}
+	})
+
+	runCase := func(t *testing.T, useVaultLock bool) {
+		t.Helper()
+		ctx := context.Background()
+		dir := t.TempDir()
+
+		st, err := store.Open(ctx, filepath.Join(dir, "rockpan.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		vl := vault.New(nil)
+		if _, err := vl.InitNew("Vault-Pair-Race-2026!"); err != nil {
+			t.Fatal(err)
+		}
+
+		peerID := "pair-race-barrier"
+		if useVaultLock {
+			peerID = "pair-race-locked"
+		}
+		peerDrv := &countingProbeDriver{FakeDriver: fakedriver.New(peerID, webdavdrv.DriverName, nil)}
+
+		instEntered := make(chan struct{}, 1)
+		instRelease := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockInst := func() { releaseOnce.Do(func() { close(instRelease) }) }
+		defer unblockInst()
+
+		driver.RegisterAdapter(driver.AdapterSpec{
+			DriverName: webdavdrv.DriverName,
+			InstantiateCustom: func(_ context.Context, _ driver.CustomDriverDeps) (driver.FSDriver, bool, error) {
+				select {
+				case instEntered <- struct{}{}:
+				default:
+				}
+				<-instRelease
+				return peerDrv, true, nil
+			},
+		})
+
+		cBlob, nonce, err := vl.SealCredential(pairCredAADPrefix+peerID, []byte("paired-secret-passphrase"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := PairedPeerRecord{
+			ID:        peerID,
+			Label:     "配对竞态节点",
+			WebDAVURL: "http://192.168.1.50:8730/",
+			Username:  "rockpan",
+			VFSPath:   "/" + peerID,
+			ReadOnly:  true,
+			CipherB64: base64.StdEncoding.EncodeToString(cBlob),
+			NonceB64:  base64.StdEncoding.EncodeToString(nonce),
+			PairedAt:  time.Now().Unix(),
+		}
+
+		drvMgr, err := driver.NewManager(driver.ManagerConfig{
+			DataDir: dir,
+			TempDir: filepath.Join(dir, "tmp"),
+			Store:   st,
+			Vault:   vl,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		vfsInst := vfs.New(vfs.Config{StagingDir: filepath.Join(dir, "staging")})
+		srv, err := NewServer(Config{
+			ListenAddr: "127.0.0.1:0",
+			Store:      st,
+			Vault:      vl,
+			DriverMgr:  drvMgr,
+			VFS:        vfsInst,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.mountPairedPeer(ctx, rec)
+		}()
+
+		select {
+		case <-instEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("等待 mountPairedPeer 进入驱动实例化超时")
+		}
+
+		if useVaultLock {
+			vl.Lock()
+		} else {
+			endCleanup := drvMgr.BeginLockCleanup()
+			defer endCleanup()
+		}
+
+		unblockInst()
+		if err := <-errCh; !errors.Is(err, vault.ErrVaultLocked) {
+			t.Fatalf("配对节点延迟注册期望 ErrVaultLocked，实际=%v", err)
+		}
+		if got := peerDrv.closeCalls.Load(); got != 1 {
+			t.Fatalf("被拒后必须恰好关闭本次自建 drv 1 次，实际=%d", got)
+		}
+		if ids := drvMgr.ActiveAccountIDs(); len(ids) != 0 {
+			t.Fatalf("被拒后 DriverMgr 实例池必须零残留，实际=%v", ids)
+		}
+		if mounts := vfsInst.ListMounts(); len(mounts) != 0 {
+			t.Fatalf("RegisterCustomDriver 失败后严禁继续执行 VFS.Mount，实际 mounts=%d", len(mounts))
+		}
+	}
+
+	t.Run("begin_lock_cleanup_barrier", func(t *testing.T) {
+		runCase(t, false)
+	})
+	t.Run("vault_locked", func(t *testing.T) {
+		runCase(t, true)
+	})
 }

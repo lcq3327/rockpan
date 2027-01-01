@@ -288,11 +288,34 @@ func (s *ProbeScheduler) PauseAndStop(ctx context.Context) (func(), error) {
 	return resume, nil
 }
 
-// CloseContext 永久关闭探针调度器（拒绝后续所有新探活与后台循环启动）并有界等待既有任务退出。
-func (s *ProbeScheduler) CloseContext(ctx context.Context) error {
+// MarkClosed 非阻塞标记调度器永久关闭，并立即取消后台循环与全部在途探活（不等待退出）。
+// 供上层在持有外层互斥锁（如 probeSchedMu）时瞬间封门，随后在锁外调用 CloseContext 排空等待。
+func (s *ProbeScheduler) MarkClosed() {
+	if s == nil {
+		return
+	}
 	s.lifecycleMu.Lock()
 	s.closed = true
+	loopCancel := s.cancel
+	cancels := make([]context.CancelFunc, 0, len(s.activeCancels))
+	for _, c := range s.activeCancels {
+		if c != nil {
+			cancels = append(cancels, c)
+		}
+	}
 	s.lifecycleMu.Unlock()
+
+	if loopCancel != nil {
+		loopCancel()
+	}
+	for _, c := range cancels {
+		c()
+	}
+}
+
+// CloseContext 永久关闭探针调度器（拒绝后续所有新探活与后台循环启动）并有界等待既有任务退出。
+func (s *ProbeScheduler) CloseContext(ctx context.Context) error {
+	s.MarkClosed()
 	return s.drainActive(ctx)
 }
 

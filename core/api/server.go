@@ -114,6 +114,7 @@ type Server struct {
 	vaultPwdLimiter *masterPasswordRateLimiter
 	probeSchedMu    sync.Mutex
 	probeSched      *driver.ProbeScheduler
+	probeClosed     bool
 	statusNotes   sync.Map
 	scanSessions  sync.Map
 	smsSessions   sync.Map
@@ -330,9 +331,7 @@ func (s *Server) Close(ctx context.Context) error {
 	s.cancelAllDedupeScans()
 	s.cancelAllEmptyDirScans()
 	s.cancelSelfUpdateTask()
-	if sched := s.cachedProbeScheduler(); sched != nil {
-		_ = sched.CloseContext(ctx)
-	}
+	_ = s.closeProbeScheduler(ctx)
 	if s.httpSrv == nil {
 		return nil
 	}
@@ -1988,7 +1987,12 @@ func (s *Server) openAccountWithFallback(ctx context.Context, acc store.Account)
 			_ = s.cfg.Store.UpdateAccountStatus(bgCtx, acc.ID, "ok")
 		}
 	})
-	s.cfg.DriverMgr.RegisterCustomDriver(acc.ID, fb)
+	if regErr := s.cfg.DriverMgr.ReplaceCustomDriver(acc.ID, primary, fb); regErr != nil {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = backupDrv.Close(closeCtx)
+		closeCancel()
+		return nil, regErr
+	}
 	return fb, nil
 }
 

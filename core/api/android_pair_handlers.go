@@ -846,10 +846,17 @@ func (s *Server) mountPairedPeer(ctx context.Context, rec PairedPeerRecord) erro
 		return err
 	}
 	if ctx.Err() != nil {
-		_ = drv.Close(context.Background())
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = drv.Close(closeCtx)
+		closeCancel()
 		return ctx.Err()
 	}
-	s.cfg.DriverMgr.RegisterCustomDriver(rec.ID, drv)
+	if regErr := s.cfg.DriverMgr.RegisterCustomDriver(rec.ID, drv); regErr != nil {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = drv.Close(closeCtx)
+		closeCancel()
+		return regErr
+	}
 
 	return s.cfg.VFS.Mount(store.Mount{
 		ID:        rec.ID,
