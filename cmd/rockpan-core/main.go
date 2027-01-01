@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -390,6 +391,9 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		}
 	} else if err != nil {
 		return err
+	} else if cfg.WebConsole && !cfg.SmokeTest && vm.HasMasterPwd && masterPwd == "" {
+		// D-017：无头 Web 控制台启用主密码且未注入环境变量时以锁定态启动，等待前端通过 /api/vault/unlock 解锁。
+		logger.Info("vault locked at startup; waiting for master password unlock", "op", "startup")
 	} else {
 		if unlockErr := v.Unlock(vault.Envelope{
 			HasMasterPwd: vm.HasMasterPwd,
@@ -417,7 +421,6 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		Store: st,
 		VFS:   vfsInst,
 	})
-	_ = xferEng.Start(bootCtx)
 
 	gwAddr := strings.TrimSpace(cfg.GWAddr)
 	if gwAddr == "" {
@@ -439,6 +442,52 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		return err
 	}
 
+	var (
+		runtimeMu     sync.Mutex
+		stopping      bool
+		xferStartOnce sync.Once
+		bgWG          sync.WaitGroup
+		apiSrv        *api.Server
+	)
+	restoreUnlockedMounts := func(parentCtx context.Context) {
+		apiSrv.SetAutoMountInProgress(true)
+		defer apiSrv.SetAutoMountInProgress(false)
+		autoCtx, autoCancel := context.WithTimeout(parentCtx, 60*time.Second)
+		defer autoCancel()
+		if mounts, listErr := st.ListMounts(autoCtx); listErr == nil {
+			for _, m := range mounts {
+				if m.AutoMount {
+					_ = apiSrv.ActivateMount(autoCtx, m)
+				}
+			}
+		}
+		apiSrv.RestoreTempShareMounts(autoCtx)
+	}
+	startUnlockedRuntime := func(async bool) {
+		if cfg.SmokeTest {
+			return
+		}
+		runtimeMu.Lock()
+		if stopping || ctx.Err() != nil || !v.IsUnlocked() {
+			runtimeMu.Unlock()
+			return
+		}
+		xferStartOnce.Do(func() {
+			_ = xferEng.Start(ctx)
+		})
+		if !async {
+			runtimeMu.Unlock()
+			restoreUnlockedMounts(ctx)
+			return
+		}
+		bgWG.Add(1)
+		runtimeMu.Unlock()
+		go func() {
+			defer bgWG.Done()
+			restoreUnlockedMounts(ctx)
+		}()
+	}
+
 	distFS, _ := uiassets.DistFS()
 	wcCfg := api.WebConsoleConfig{
 		Enabled:           cfg.WebConsole,
@@ -449,19 +498,23 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		TrustedProxyCIDRs: cfg.TrustedProxies,
 		GatewayAddr:       gwSrv.Addr(),
 	}
-	apiSrv, err := api.NewServer(api.Config{
-		ListenAddr: apiAddr,
-		Store:      st,
-		Vault:      v,
-		DriverMgr:  drvMgr,
-		VFS:        vfsInst,
-		Xfer:       xferEng,
-		Gateway:    gwSrv,
-		Platform:   plat,
+	apiCfg := api.Config{
+		ListenAddr:  apiAddr,
+		Store:       st,
+		Vault:       v,
+		DriverMgr:   drvMgr,
+		VFS:         vfsInst,
+		Xfer:        xferEng,
+		Gateway:     gwSrv,
+		Platform:    plat,
 		StaticFS:    distFS,
 		WebConsole:  wcCfg,
 		MCPOverride: cfg.MCPOverride,
-	})
+		OnVaultUnlocked: func(_ context.Context) {
+			startUnlockedRuntime(true)
+		},
+	}
+	apiSrv, err = api.NewServer(apiCfg)
 	if err != nil {
 		_ = gwSrv.Close(bootCtx)
 		xferEng.Close()
@@ -469,25 +522,15 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 	}
 	if err := apiSrv.Start(); err != nil && !apiAllowLAN && apiAddr == defaultHeadlessAPIAddr {
 		// 默认 8731 已被本机桌面端实例占用时，无头核心自动回退随机回环端口避免冲突。
-		apiSrv, err = api.NewServer(api.Config{
-			ListenAddr:  "127.0.0.1:0",
-			Store:       st,
-			Vault:       v,
-			DriverMgr:   drvMgr,
-			VFS:         vfsInst,
-			Xfer:        xferEng,
-			Gateway:     gwSrv,
-			Platform:    plat,
-			StaticFS:    distFS,
-			WebConsole:  wcCfg,
-			MCPOverride: cfg.MCPOverride,
-		})
+		apiCfg.ListenAddr = "127.0.0.1:0"
+		apiSrv, err = api.NewServer(apiCfg)
 		if err == nil {
 			err = apiSrv.Start()
 		}
 	}
 	adminPass = ""
 	wcCfg.AdminPassphrase = ""
+	apiCfg.WebConsole.AdminPassphrase = ""
 	if err != nil {
 		_ = gwSrv.Close(bootCtx)
 		xferEng.Close()
@@ -495,6 +538,10 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 	}
 
 	defer func() {
+		runtimeMu.Lock()
+		stopping = true
+		runtimeMu.Unlock()
+		bgWG.Wait()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		xferEng.Close()
@@ -505,20 +552,13 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		_ = gwSrv.Close(shutCtx)
 	}()
 
-	// 恢复数据库中已启用 AutoMount 的网盘挂载与有效期内的只读临时分享视图。
-	if !cfg.SmokeTest {
-		apiSrv.SetAutoMountInProgress(true)
-		autoCtx, autoCancel := context.WithTimeout(ctx, 60*time.Second)
-		if mounts, listErr := st.ListMounts(autoCtx); listErr == nil {
-			for _, m := range mounts {
-				if m.AutoMount {
-					_ = apiSrv.ActivateMount(autoCtx, m)
-				}
-			}
-		}
-		apiSrv.RestoreTempShareMounts(autoCtx)
-		autoCancel()
-		apiSrv.SetAutoMountInProgress(false)
+	// 恢复数据库中已启用 AutoMount 的网盘挂载与有效期内的只读临时分享视图（锁定态则待解锁后延迟激活）。
+	if cfg.SmokeTest {
+		xferStartOnce.Do(func() {
+			_ = xferEng.Start(bootCtx)
+		})
+	} else if v.IsUnlocked() {
+		startUnlockedRuntime(false)
 	}
 
 	// 若通过 --mount 指定了全局挂载目录/盘符，立即执行系统级挂载。

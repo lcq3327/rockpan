@@ -48,7 +48,7 @@ type StagedUpdateDTO struct {
 	ExeSHA256      string `json:"exe_sha256"`
 	StagedAt       int64  `json:"staged_at"`
 	Verified       bool   `json:"verified"`
-	ChecksumSource string `json:"checksum_source"` // release_sha256sums | manifest_sha256 | bundle_sha256sums
+	ChecksumSource string `json:"checksum_source"` // release_sha256sums | manifest_sha256
 }
 
 // SelfUpdateStateDTO 描述应用内下载与校验更新任务的实时进度。
@@ -524,35 +524,46 @@ func (s *Server) handleDownloadSelfUpdate(w http.ResponseWriter, r *http.Request
 	}
 	s.selfUpdateMu.Unlock()
 
-	targetVer := strings.TrimSpace(req.TargetVersion)
-	assetName := strings.TrimSpace(req.AssetName)
-	assetURL := strings.TrimSpace(req.AssetURL)
-	assetSHA := normalizeHexSHA256(req.AssetSHA256)
-	checksumsURL := strings.TrimSpace(req.ChecksumsURL)
-	useProxy := cfg.UseProxy
-	if req.UseProxy != nil {
-		useProxy = *req.UseProxy
+	if cand == nil {
+		writeJSONError(w, http.StatusBadRequest, "尚未检测到可下载的更新包候选，请先点击「检查更新」")
+		return
 	}
 
-	if cand != nil {
-		if targetVer == "" {
-			targetVer = cand.TargetVersion
+	// 安全校验：下载与校验源必须严格取自最近一次受控更新检查候选结果，拒绝请求体传入未匹配或任意外部覆盖。
+	if v := strings.TrimSpace(req.AssetURL); v != "" && v != cand.AssetURL {
+		writeJSONError(w, http.StatusBadRequest, "安全拦截：禁止覆盖更新包下载地址，请重新点击「检查更新」")
+		return
+	}
+	if v := strings.TrimSpace(req.ChecksumsURL); v != "" && v != cand.ChecksumsURL {
+		writeJSONError(w, http.StatusBadRequest, "安全拦截：禁止覆盖校验文件地址，请重新点击「检查更新」")
+		return
+	}
+	if v := strings.TrimSpace(req.AssetSHA256); v != "" {
+		norm := normalizeHexSHA256(v)
+		if norm == "" || norm != cand.AssetSHA256 {
+			writeJSONError(w, http.StatusBadRequest, "安全拦截：禁止覆盖更新包校验摘要，请重新点击「检查更新」")
+			return
 		}
-		if assetName == "" {
-			assetName = cand.AssetName
-		}
-		if assetURL == "" {
-			assetURL = cand.AssetURL
-		}
-		if assetSHA == "" {
-			assetSHA = cand.AssetSHA256
-		}
-		if checksumsURL == "" {
-			checksumsURL = cand.ChecksumsURL
-		}
-		if req.UseProxy == nil {
-			useProxy = cand.UseProxy
-		}
+	}
+	if v := strings.TrimSpace(req.TargetVersion); v != "" && v != cand.TargetVersion {
+		writeJSONError(w, http.StatusBadRequest, "更新版本号与最近一次检查结果不匹配，请重新点击「检查更新」")
+		return
+	}
+	if v := strings.TrimSpace(req.AssetName); v != "" && v != cand.AssetName {
+		writeJSONError(w, http.StatusBadRequest, "更新包文件名与最近一次检查结果不匹配，请重新点击「检查更新」")
+		return
+	}
+
+	targetVer := cand.TargetVersion
+	assetName := cand.AssetName
+	assetURL := cand.AssetURL
+	assetSHA := cand.AssetSHA256
+	checksumsURL := cand.ChecksumsURL
+	useProxy := cand.UseProxy
+	if req.UseProxy != nil {
+		useProxy = *req.UseProxy
+	} else if !useProxy {
+		useProxy = cfg.UseProxy
 	}
 
 	cleanAssetURL, err := validateUpdateSourceURL(assetURL)
@@ -790,18 +801,16 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, a
 		}
 	}
 
-	exePath, exeSHA, bundleDir, innerVerified, exErr := extractPortableUpdateZip(zipPath, stageDir, !updateCheckAllowTestHTTP)
+	if checksumSource == "" {
+		cleanupDir()
+		s.setSelfUpdateError(targetVer, assetName, "更新源缺少独立的官方 SHA-256 摘要，已中止自动升级以保障安全", errors.New("missing external checksum"), start)
+		return
+	}
+
+	exePath, exeSHA, bundleDir, _, exErr := extractPortableUpdateZip(zipPath, stageDir, !updateCheckAllowTestHTTP)
 	if exErr != nil {
 		cleanupDir()
 		s.setSelfUpdateError(targetVer, assetName, exErr.Error(), exErr, start)
-		return
-	}
-	if checksumSource == "" && innerVerified {
-		checksumSource = "bundle_sha256sums"
-	}
-	if checksumSource == "" {
-		cleanupDir()
-		s.setSelfUpdateError(targetVer, assetName, "更新包缺少可校验的 SHA-256 摘要文件，已中止自动升级以保障安全", errors.New("missing checksum"), start)
 		return
 	}
 	_ = os.Remove(zipPath)

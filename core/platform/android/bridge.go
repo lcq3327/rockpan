@@ -146,6 +146,8 @@ type Runtime struct {
 	powerKnown bool
 	charging   bool
 	batteryPct int
+	bgMu       sync.Mutex
+	bgStopping bool
 	bgCancel   context.CancelFunc
 	bgWG       sync.WaitGroup
 }
@@ -297,6 +299,9 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 	} else if err != nil {
 		_ = st.Close()
 		return nil, err
+	} else if vm.HasMasterPwd && cfg.MasterPassphrase == "" {
+		// D-017：启用主密码且未传入明文口令时以锁定态拉起核心，等待客户端通过 /api/vault/unlock 解锁。
+		logger.Info("vault locked at startup; waiting for master password unlock")
 	} else {
 		if unlockErr := v.Unlock(vault.Envelope{
 			HasMasterPwd: vm.HasMasterPwd,
@@ -326,7 +331,6 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 		Store: st,
 		VFS:   vfsInst,
 	})
-	_ = xferEng.Start(bootCtx)
 
 	gwAddr := strings.TrimSpace(cfg.GatewayAddr)
 	if gwAddr == "" {
@@ -353,12 +357,54 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 	}
 	platMgr := NewManager(hints)
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	autoRestore := true
+	if cfg.AutoRestoreMounts != nil {
+		autoRestore = *cfg.AutoRestoreMounts
+	}
+	var (
+		xferStartOnce sync.Once
+		apiSrv        *api.Server
+	)
+	startUnlockedRuntime := func() {
+		rt.bgMu.Lock()
+		if rt.bgStopping || bgCtx.Err() != nil || !v.IsUnlocked() {
+			rt.bgMu.Unlock()
+			return
+		}
+		xferStartOnce.Do(func() {
+			_ = xferEng.Start(bgCtx)
+		})
+		if !autoRestore {
+			rt.bgMu.Unlock()
+			return
+		}
+		apiSrv.SetAutoMountInProgress(true)
+		rt.bgWG.Add(1)
+		rt.bgMu.Unlock()
+		go func() {
+			defer rt.bgWG.Done()
+			defer apiSrv.SetAutoMountInProgress(false)
+			autoCtx, cancel := context.WithTimeout(bgCtx, listOpTimeout)
+			defer cancel()
+			if mounts, lErr := st.ListMounts(autoCtx); lErr == nil {
+				for _, m := range mounts {
+					if m.AutoMount {
+						_ = apiSrv.ActivateMount(autoCtx, m)
+					}
+				}
+			}
+			apiSrv.RestoreTempShareMounts(autoCtx)
+			apiSrv.RestorePairedPeerMounts(autoCtx)
+		}()
+	}
+
 	distFS, _ := uiassets.DistFS()
 	apiAddr := strings.TrimSpace(cfg.APIAddr)
 	if apiAddr == "" {
 		apiAddr = "127.0.0.1:0"
 	}
-	apiSrv, err := api.NewServer(api.Config{
+	apiSrv, err = api.NewServer(api.Config{
 		ListenAddr: apiAddr,
 		Store:      st,
 		Vault:      v,
@@ -368,14 +414,19 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 		Gateway:    gwSrv,
 		Platform:   platMgr,
 		StaticFS:   distFS,
+		OnVaultUnlocked: func(_ context.Context) {
+			startUnlockedRuntime()
+		},
 	})
 	if err != nil {
+		bgCancel()
 		_ = gwSrv.Close(bootCtx)
 		xferEng.Close()
 		_ = st.Close()
 		return nil, err
 	}
 	if err := apiSrv.Start(); err != nil {
+		bgCancel()
 		_ = gwSrv.Close(bootCtx)
 		xferEng.Close()
 		_ = st.Close()
@@ -395,31 +446,13 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 	rt.platMgr = platMgr
 	rt.proxyFD = NewProxyFDManager(vfsInst, ProxyFDConfig{})
 
-	bgCtx, bgCancel := context.WithCancel(context.Background())
+	rt.bgMu.Lock()
+	rt.bgStopping = false
 	rt.bgCancel = bgCancel
+	rt.bgMu.Unlock()
 
-	autoRestore := true
-	if cfg.AutoRestoreMounts != nil {
-		autoRestore = *cfg.AutoRestoreMounts
-	}
-	if autoRestore {
-		apiSrv.SetAutoMountInProgress(true)
-		rt.bgWG.Add(1)
-		go func() {
-			defer rt.bgWG.Done()
-			defer apiSrv.SetAutoMountInProgress(false)
-			autoCtx, cancel := context.WithTimeout(bgCtx, listOpTimeout)
-			defer cancel()
-			if mounts, lErr := st.ListMounts(autoCtx); lErr == nil {
-				for _, m := range mounts {
-					if m.AutoMount {
-						_ = apiSrv.ActivateMount(autoCtx, m)
-					}
-				}
-			}
-			apiSrv.RestoreTempShareMounts(autoCtx)
-			apiSrv.RestorePairedPeerMounts(autoCtx)
-		}()
+	if v.IsUnlocked() {
+		startUnlockedRuntime()
 	}
 
 	return rt.endpointsSnapshotLocked(), nil
@@ -441,8 +474,13 @@ func (rt *Runtime) Stop() error {
 	if !rt.started {
 		return nil
 	}
-	if rt.bgCancel != nil {
-		rt.bgCancel()
+	rt.bgMu.Lock()
+	rt.bgStopping = true
+	cancelBg := rt.bgCancel
+	rt.bgCancel = nil
+	rt.bgMu.Unlock()
+	if cancelBg != nil {
+		cancelBg()
 	}
 	rt.bgWG.Wait()
 
@@ -481,7 +519,6 @@ func (rt *Runtime) Stop() error {
 	rt.apiSrv = nil
 	rt.platMgr = nil
 	rt.proxyFD = nil
-	rt.bgCancel = nil
 
 	rt.powerMu.Lock()
 	rt.powerKnown = false

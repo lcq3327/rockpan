@@ -283,12 +283,16 @@ func TestConsoleWebAuthRateLimitTrustedProxyAndHostWhitelist(t *testing.T) {
 		req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/console/login", bytes.NewReader(body))
 		req.Host = "nas.example.com"
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Origin", "https://nas.example.com")
 		if xff != "" {
 			req.Header.Set("X-Forwarded-For", xff)
 		}
 		if xfProto != "" {
 			req.Header.Set("X-Forwarded-Proto", xfProto)
+		}
+		if strings.EqualFold(xfProto, "https") {
+			req.Header.Set("Origin", "https://nas.example.com")
+		} else {
+			req.Header.Set("Origin", "http://nas.example.com")
 		}
 		resp, doErr := noRedirectCli.Do(req)
 		if doErr != nil {
@@ -351,7 +355,7 @@ func TestConsoleWebAuthRateLimitTrustedProxyAndHostWhitelist(t *testing.T) {
 	loginReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/console/login", bytes.NewReader(loginBody))
 	loginReq.Host = "nas.example.com"
 	loginReq.Header.Set("Content-Type", "application/json")
-	loginReq.Header.Set("Origin", "https://nas.example.com")
+	loginReq.Header.Set("Origin", "http://nas.example.com")
 	lr, err := authedCli.Do(loginReq)
 	if err != nil {
 		t.Fatal(err)
@@ -392,6 +396,7 @@ func TestConsoleWebAuthRateLimitTrustedProxyAndHostWhitelist(t *testing.T) {
 
 	evilOriginReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/console/shares", strings.NewReader(`{}`))
 	evilOriginReq.Host = "nas.example.com"
+	evilOriginReq.Header.Set("X-RockPan-Client", "webview")
 	evilOriginReq.Header.Set("Origin", "https://evil.example.com")
 	evilOriginResp, _ := authedCli.Do(evilOriginReq)
 	_ = evilOriginResp.Body.Close()
@@ -399,8 +404,39 @@ func TestConsoleWebAuthRateLimitTrustedProxyAndHostWhitelist(t *testing.T) {
 		t.Fatalf("WebConsole 会话携带非法 Origin 期望 401，实际=%d", evilOriginResp.StatusCode)
 	}
 
+	// 同主机不同端口 Origin、缺少 X-RockPan-Client、以及空 Origin+Referer 写请求均必须拦截（401）。
+	crossPortReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/console/shares", strings.NewReader(`{}`))
+	crossPortReq.Host = "nas.example.com"
+	crossPortReq.Header.Set("X-RockPan-Client", "webview")
+	crossPortReq.Header.Set("Origin", "http://nas.example.com:3000")
+	crossPortResp, _ := authedCli.Do(crossPortReq)
+	_ = crossPortResp.Body.Close()
+	if crossPortResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("同主机不同端口 Origin 期望 401，实际=%d", crossPortResp.StatusCode)
+	}
+
+	noClientHdrReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/console/shares", strings.NewReader(`{}`))
+	noClientHdrReq.Host = "nas.example.com"
+	noClientHdrReq.Header.Set("Origin", "http://nas.example.com")
+	noClientHdrResp, _ := authedCli.Do(noClientHdrReq)
+	_ = noClientHdrResp.Body.Close()
+	if noClientHdrResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("缺少 X-RockPan-Client 的写请求期望 401，实际=%d", noClientHdrResp.StatusCode)
+	}
+
+	noOriginRefReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/console/shares", strings.NewReader(`{}`))
+	noOriginRefReq.Host = "nas.example.com"
+	noOriginRefReq.Header.Set("X-RockPan-Client", "webview")
+	noOriginRefResp, _ := authedCli.Do(noOriginRefReq)
+	_ = noOriginRefResp.Body.Close()
+	if noOriginRefResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("空 Origin 且空 Referer 的写请求期望 401，实际=%d", noOriginRefResp.StatusCode)
+	}
+
 	logoutReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/console/logout", nil)
 	logoutReq.Host = "nas.example.com"
+	logoutReq.Header.Set("Origin", "http://nas.example.com")
+	logoutReq.Header.Set("X-RockPan-Client", "webview")
 	logoutResp, _ := authedCli.Do(logoutReq)
 	_ = logoutResp.Body.Close()
 	if logoutResp.StatusCode != http.StatusOK {

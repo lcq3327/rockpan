@@ -2731,7 +2731,7 @@ export interface StagedUpdateDTO {
   exe_sha256: string
   staged_at: number
   verified: boolean
-  checksum_source: 'release_sha256sums' | 'manifest_sha256' | 'bundle_sha256sums' | string
+  checksum_source: 'release_sha256sums' | 'manifest_sha256' | string
 }
 
 export interface SelfUpdateStateDTO {

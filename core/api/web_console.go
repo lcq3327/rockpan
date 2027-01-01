@@ -533,20 +533,56 @@ func splitHostPortClean(hostPort string) (host string, port string, ok bool) {
 	return host, "", true
 }
 
+func defaultPortForScheme(scheme string) string {
+	if strings.EqualFold(scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func (wc *webConsoleState) effectiveRequestTarget(r *http.Request) (scheme, host, port string, ok bool) {
+	if r == nil {
+		return "", "", "", false
+	}
+	rawHost := strings.TrimSpace(r.Host)
+	if wc != nil && wc.isTrustedProxyRemote(r) {
+		if xfh := strings.TrimSpace(firstCSVValue(r.Header.Get("X-Forwarded-Host"))); xfh != "" {
+			rawHost = xfh
+		}
+	}
+	host, port, ok = splitHostPortClean(rawHost)
+	if !ok || host == "" {
+		return "", "", "", false
+	}
+	scheme = "http"
+	if wc.isHTTPSRequest(r) {
+		scheme = "https"
+	}
+	if port == "" {
+		port = defaultPortForScheme(scheme)
+	}
+	return scheme, host, port, true
+}
+
 func (wc *webConsoleState) isAllowedHostValue(hostPort string) bool {
 	host, port, ok := splitHostPortClean(hostPort)
 	if !ok {
 		return false
 	}
-	if isLoopbackHostPort(hostPort) {
-		return true
-	}
 	if wc != nil && wc.listenAddrFn != nil {
 		if lh, lp, lOK := splitHostPortClean(wc.listenAddrFn()); lOK && lh != "" {
-			if strings.EqualFold(host, lh) && (port == "" || lp == "" || port == lp) {
+			if strings.EqualFold(host, lh) && (lp == "" || port == lp || (port == "" && (lp == "80" || lp == "443"))) {
 				return true
 			}
 		}
+	}
+	if isLoopbackHostPort(hostPort) {
+		if wc != nil && wc.listenAddrFn != nil {
+			if _, lp, lOK := splitHostPortClean(wc.listenAddrFn()); lOK && lp != "" {
+				return port == lp || (port == "" && (lp == "80" || lp == "443"))
+			}
+		}
+		return true
 	}
 	if wc == nil {
 		return false
@@ -576,6 +612,7 @@ func (wc *webConsoleState) isAllowedRequestHost(r *http.Request) bool {
 	return true
 }
 
+// isAllowedOrigin 严格校验 Origin 或退化 Referer 与当前请求目标协议、主机及端口完全一致，阻止跨端口同站 CSRF。
 func (wc *webConsoleState) isAllowedOrigin(r *http.Request, origin string) bool {
 	raw := strings.TrimSpace(origin)
 	if raw == "" || strings.EqualFold(raw, "null") {
@@ -585,11 +622,38 @@ func (wc *webConsoleState) isAllowedOrigin(r *http.Request, origin string) bool 
 	if err != nil || u.Host == "" || u.User != nil {
 		return false
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
+	origScheme := strings.ToLower(u.Scheme)
+	if origScheme != "http" && origScheme != "https" {
+		return false
+	}
+	origHost, origPort, ok := splitHostPortClean(u.Host)
+	if !ok || origHost == "" {
+		return false
+	}
+	if origPort == "" {
+		origPort = defaultPortForScheme(origScheme)
+	}
+	reqScheme, reqHost, reqPort, reqOK := wc.effectiveRequestTarget(r)
+	if !reqOK {
+		return false
+	}
+	if origScheme != reqScheme || !strings.EqualFold(origHost, reqHost) || origPort != reqPort {
 		return false
 	}
 	return wc.isAllowedHostValue(u.Host)
+}
+
+func (wc *webConsoleState) hasSameOriginWriteProof(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		return wc.isAllowedOrigin(r, origin)
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		return wc.isAllowedOrigin(r, ref)
+	}
+	return false
 }
 
 func (wc *webConsoleState) createSession(clientIP string) (string, error) {
@@ -732,11 +796,9 @@ func (wc *webConsoleState) handleLogoutPOST(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
 		return
 	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		if !wc.isAllowedOrigin(r, origin) {
-			writeJSONError(w, http.StatusForbidden, "非法来源 Origin")
-			return
-		}
+	if !isValidRockPanClientHeader(r) || !wc.hasSameOriginWriteProof(r) {
+		writeJSONError(w, http.StatusForbidden, "非法来源或缺少受保护客户端请求头")
+		return
 	}
 	wc.deleteSession(r)
 	http.SetCookie(w, &http.Cookie{
@@ -1434,20 +1496,30 @@ async function loadDir(p) {
   var nav = document.getElementById('nav');
   if (!resp.ok) {
     var e = await resp.json().catch(function(){return {};});
-    ul.innerHTML = '<li>' + (e.error || '加载失败') + '</li>';
+    ul.textContent = '';
+    var errLi = document.createElement('li');
+    errLi.textContent = e.error || '加载失败';
+    ul.appendChild(errLi);
     return;
   }
   var data = await resp.json();
-  nav.innerHTML = '当前路径: ' + data.path + (curPath !== '/' ? ' <button class="btn" id="up-btn">返回上级</button>' : '');
-  var upBtn = document.getElementById('up-btn');
-  if (upBtn) {
+  nav.textContent = '';
+  nav.appendChild(document.createTextNode('当前路径: ' + (data.path || '/')));
+  if (curPath !== '/') {
+    var upBtn = document.createElement('button');
+    upBtn.className = 'btn';
+    upBtn.id = 'up-btn';
+    upBtn.type = 'button';
+    upBtn.textContent = '返回上级';
     upBtn.onclick = function() {
       var segs = curPath.split('/').filter(Boolean);
       segs.pop();
       loadDir('/' + segs.join('/'));
     };
+    nav.appendChild(document.createTextNode(' '));
+    nav.appendChild(upBtn);
   }
-  ul.innerHTML = '';
+  ul.textContent = '';
   (data.entries || []).forEach(function(item) {
     var li = document.createElement('li');
     var nameSpan = document.createElement('span');
@@ -1456,6 +1528,7 @@ async function loadDir(p) {
     if (item.is_dir) {
       var openBtn = document.createElement('button');
       openBtn.className = 'btn';
+      openBtn.type = 'button';
       openBtn.textContent = '进入';
       openBtn.onclick = function() { loadDir(item.rel_path); };
       li.appendChild(openBtn);
@@ -1469,7 +1542,9 @@ async function loadDir(p) {
     ul.appendChild(li);
   });
   if ((data.entries || []).length === 0) {
-    ul.innerHTML = '<li>空目录</li>';
+    var emptyLi = document.createElement('li');
+    emptyLi.textContent = '空目录';
+    ul.appendChild(emptyLi);
   }
 }
 loadDir('/');
@@ -1581,7 +1656,7 @@ document.getElementById('login-form').addEventListener('submit', async function(
     var resp = await fetch('/api/console/login', {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-RockPan-Client': 'webview' },
       body: JSON.stringify({ passphrase: inputEl.value })
     });
     if (resp.ok) {

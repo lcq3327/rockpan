@@ -48,7 +48,10 @@ type HLSCacheStats struct {
 	Retries    uint64 `json:"retries"`
 }
 
-var reM3U8AttrURI = regexp.MustCompile(`URI="([^"]+)"`)
+var (
+	reM3U8AttrURI         = regexp.MustCompile(`URI="([^"]+)"`)
+	hlsAllowedAuthDomains = []string{".baidu.com", ".baidupcs.com"}
+)
 
 type hlsSegEntry struct {
 	targetURL string
@@ -105,9 +108,160 @@ func newHLSProxyState(allowLoopback bool) *hlsProxyState {
 		flights:       make(map[string]*hlsSegFlight),
 		prefetchSem:   make(chan struct{}, 2),
 		maxBytes:      defaultHLSCacheMaxBytes,
-		httpCli:       &http.Client{Timeout: 60 * time.Second},
+		httpCli:       newHLSHTTPClient(allowLoopback),
 		allowLoopback: allowLoopback,
 	}
+}
+
+func validateHLSUpstreamURL(u *url.URL, allowLoopback bool) error {
+	if u == nil || strings.TrimSpace(u.Host) == "" {
+		return errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "invalid_url", "HLS 上游地址非法", nil)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "bad_scheme", "HLS 仅允许 HTTP/HTTPS 协议", nil)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "empty_host", "HLS 上游主机名为空", nil)
+	}
+	if !allowLoopback {
+		if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+			return errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "local_host", "禁止 HLS 代理访问本机或内网保留域名", nil)
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil && isBlockedRedirectIP(ip, allowLoopback) {
+		return errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "blocked_ip", "禁止 HLS 代理访问回环、私网、链路本地或云元数据 IP", nil)
+	}
+	return nil
+}
+
+func newHLSHTTPClient(allowLoopback bool) *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	tr := &http.Transport{
+		Proxy:                 nil,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			cleanHost := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+			if !allowLoopback {
+				if cleanHost == "localhost" || strings.HasSuffix(cleanHost, ".localhost") || strings.HasSuffix(cleanHost, ".local") || strings.HasSuffix(cleanHost, ".internal") {
+					return nil, errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "local_host", "禁止 HLS 代理拨号本机或内网保留域名", nil)
+				}
+			}
+			var ips []net.IP
+			if parsed := net.ParseIP(cleanHost); parsed != nil {
+				ips = []net.IP{parsed}
+			} else {
+				resolved, rErr := net.DefaultResolver.LookupIP(ctx, "ip", cleanHost)
+				if rErr != nil {
+					return nil, rErr
+				}
+				ips = resolved
+			}
+			for _, ip := range ips {
+				if isBlockedRedirectIP(ip, allowLoopback) {
+					return nil, errs.WrapWithDetail(errs.ErrOutboundBlocked, "gw", "hls_ssrf", "blocked_ip", "禁止 HLS 代理连接回环、私网、链路本地或云元数据 IP", nil)
+				}
+			}
+			var lastErr error
+			for _, ip := range ips {
+				conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if dErr == nil {
+					return conn, nil
+				}
+				lastErr = dErr
+			}
+			if lastErr == nil {
+				lastErr = errors.New("未解析到可用目标 IP")
+			}
+			return nil, lastErr
+		},
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   60 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("HLS 上游重定向次数过多")
+			}
+			return validateHLSUpstreamURL(req.URL, allowLoopback)
+		},
+	}
+}
+
+func effectiveURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func isSameOriginURL(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectiveURLPort(a) == effectiveURLPort(b)
+}
+
+func matchesHLSDomainSuffix(host string, allowed []string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
+	}
+	for _, raw := range allowed {
+		bare := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), ".")
+		if bare == "" {
+			continue
+		}
+		if h == bare || strings.HasSuffix(h, "."+bare) {
+			return true
+		}
+	}
+	return false
+}
+
+// filterHLSSegmentHeader 仅在与播放列表同源或显式允许域名后缀匹配时保留 Cookie/Authorization 等敏感头，防止 M3U8 指向任意第三方主机时外泄凭据。
+func filterHLSSegmentHeader(baseURL, targetURL string, hdr http.Header, allowedDomains []string) http.Header {
+	if len(hdr) == 0 {
+		return nil
+	}
+	out := hdr.Clone()
+	allowSensitive := false
+	if targetU, err := url.Parse(strings.TrimSpace(targetURL)); err == nil && targetU.Hostname() != "" {
+		var baseU *url.URL
+		if strings.TrimSpace(baseURL) != "" {
+			baseU, _ = url.Parse(strings.TrimSpace(baseURL))
+		}
+		if baseU != nil && isSameOriginURL(baseU, targetU) {
+			allowSensitive = true
+		} else if matchesHLSDomainSuffix(targetU.Hostname(), allowedDomains) {
+			// 禁止 HTTPS 播放列表向明文 HTTP 允许域降级透传敏感头。
+			if baseU == nil || !strings.EqualFold(baseU.Scheme, "https") || strings.EqualFold(targetU.Scheme, "https") {
+				allowSensitive = true
+			}
+		}
+	}
+	if !allowSensitive {
+		out.Del("Cookie")
+		out.Del("Authorization")
+		out.Del("Proxy-Authorization")
+	}
+	return out
 }
 
 func (h *hlsProxyState) linkNextSegment(prevTok, nextTok string) {
@@ -240,7 +394,7 @@ func (h *hlsProxyState) stats() HLSCacheStats {
 }
 
 func isRetryableHLSErr(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errs.ErrOutboundBlocked) {
 		return false
 	}
 	if errors.Is(err, io.EOF) ||
@@ -633,8 +787,11 @@ func (s *Server) resolveVariantPlaylist(r *http.Request, v driver.VideoStreamVar
 		return "", "", nil, errs.Wrap(errs.ErrNotFound, "gw", "hls_variant", nil)
 	}
 	u, err := url.Parse(strings.TrimSpace(v.URL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil {
 		return "", "", nil, errs.Wrap(errs.ErrOutboundBlocked, "gw", "hls_variant", err)
+	}
+	if vErr := validateHLSUpstreamURL(u, s.hlsState.allowLoopback); vErr != nil {
+		return "", "", nil, vErr
 	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -648,7 +805,7 @@ func (s *Server) resolveVariantPlaylist(r *http.Request, v driver.VideoStreamVar
 	if req.Header.Get("Accept-Encoding") == "" {
 		req.Header.Set("Accept-Encoding", "identity")
 	}
-	cli := driver.NewRedirectHeaderPreservingClient(s.hlsState.httpCli, ".baidu.com", ".baidupcs.com")
+	cli := driver.NewRedirectHeaderPreservingClient(s.hlsState.httpCli, hlsAllowedAuthDomains...)
 	resp, err := s.hlsState.doRequestWithRetry(r.Context(), cli, req, 2)
 	if err != nil {
 		return "", "", nil, err
@@ -671,7 +828,8 @@ func (s *Server) resolveVariantPlaylist(r *http.Request, v driver.VideoStreamVar
 func (s *Server) rewriteAndChainPlaylist(playlist, baseURL string, hdr http.Header) string {
 	var prevTok string
 	return RewriteM3U8Playlist(playlist, baseURL, func(absURL string) string {
-		tok := s.hlsState.registerSegment(absURL, hdr)
+		segHdr := filterHLSSegmentHeader(baseURL, absURL, hdr, hlsAllowedAuthDomains)
+		tok := s.hlsState.registerSegment(absURL, segHdr)
 		isPlaylist := false
 		if parsed, err := url.Parse(absURL); err == nil {
 			isPlaylist = strings.Contains(strings.ToLower(parsed.Path), ".m3u8")
@@ -698,7 +856,7 @@ func (s *Server) spawnHLSSegmentPrefetch(token string) {
 		return
 	}
 	u, err := url.Parse(entry.targetURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.Contains(strings.ToLower(u.Path), ".m3u8") {
+	if err != nil || validateHLSUpstreamURL(u, s.hlsState.allowLoopback) != nil || strings.Contains(strings.ToLower(u.Path), ".m3u8") {
 		return
 	}
 
@@ -740,7 +898,7 @@ func (s *Server) spawnHLSSegmentPrefetch(token string) {
 			if req.Header.Get("Accept-Encoding") == "" {
 				req.Header.Set("Accept-Encoding", "identity")
 			}
-			cli := driver.NewRedirectHeaderPreservingClient(s.hlsState.httpCli, ".baidu.com", ".baidupcs.com")
+			cli := driver.NewRedirectHeaderPreservingClient(s.hlsState.httpCli, hlsAllowedAuthDomains...)
 			resp, dErr := s.hlsState.doRequestWithRetry(ctx, cli, req, 2)
 			if dErr != nil {
 				fErr = dErr
@@ -789,6 +947,10 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 	u, err := url.Parse(entry.targetURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		http.Error(w, "Bad Segment URL", http.StatusBadRequest)
+		return
+	}
+	if vErr := validateHLSUpstreamURL(u, s.hlsState.allowLoopback); vErr != nil {
+		http.Error(w, vErr.Error(), http.StatusForbidden)
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -855,9 +1017,13 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 		req.Header.Set("Range", rng)
 	}
 
-	cli := driver.NewRedirectHeaderPreservingClient(s.hlsState.httpCli, ".baidu.com", ".baidupcs.com")
+	cli := driver.NewRedirectHeaderPreservingClient(s.hlsState.httpCli, hlsAllowedAuthDomains...)
 	resp, err := s.hlsState.doRequestWithRetry(r.Context(), cli, req, 2)
 	if err != nil {
+		if errors.Is(err, errs.ErrOutboundBlocked) {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}

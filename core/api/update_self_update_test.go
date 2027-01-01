@@ -250,3 +250,117 @@ func TestPortableSelfUpdateEndToEndAndTamperRejection(t *testing.T) {
 		t.Fatalf("expected 400 unwritable message, got %d %s", roResp.StatusCode, string(roRaw))
 	}
 }
+
+func TestPortableSelfUpdateRejectsBundleSelfChecksumAndURLOverride(t *testing.T) {
+	prevVer := version.Version
+	version.Version = "v2.15.0"
+	defer func() { version.Version = prevVer }()
+
+	prevHTTP := updateCheckAllowTestHTTP
+	updateCheckAllowTestHTTP = true
+	defer func() { updateCheckAllowTestHTTP = prevHTTP }()
+
+	exePayload := append([]byte("MZ"), []byte(strings.Repeat("PE-BODY-", 50))...)
+	goodZip, goodZipSum := buildSyntheticUpdateZip(t, exePayload, "", false)
+	assetName := "RockPan-v2.16.0-windows-amd64.zip"
+
+	var mockSrv *httptest.Server
+	mockSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/no-checksum":
+			// 仅返回压缩包资产，不提供独立的 SHA256SUMS.txt 或 asset_sha256（即使压缩包内自带 SHA256SUMS.txt 也不得放行）。
+			writeJSON(w, http.StatusOK, map[string]any{
+				"tag_name": "v2.16.0",
+				"html_url": "https://github.com/lcq3327/rockpan/releases/tag/v2.16.0",
+				"assets": []map[string]any{
+					{"name": assetName, "browser_download_url": mockSrv.URL + "/" + assetName, "size": len(goodZip)},
+				},
+			})
+		case "/releases/with-checksum":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"tag_name": "v2.16.0",
+				"html_url": "https://github.com/lcq3327/rockpan/releases/tag/v2.16.0",
+				"assets": []map[string]any{
+					{"name": assetName, "browser_download_url": mockSrv.URL + "/" + assetName, "size": len(goodZip)},
+					{"name": "SHA256SUMS.txt", "browser_download_url": mockSrv.URL + "/SHA256SUMS.txt", "size": 100},
+				},
+			})
+		case "/" + assetName:
+			_, _ = w.Write(goodZip)
+		case "/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", goodZipSum, assetName)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockSrv.Close()
+
+	srv := newSelfUpdateTestServer(t, nil, func(SelfUpdateApplyRequest) error { return nil })
+
+	// 1. 未执行受控更新检查前，拒绝请求体传入任意下载地址。
+	noCandResp, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/download", map[string]any{
+		"asset_url":     mockSrv.URL + "/" + assetName,
+		"checksums_url": mockSrv.URL + "/SHA256SUMS.txt",
+	})
+	if noCandResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("未先检查更新时直接传 asset_url 期望 400，实际=%d", noCandResp.StatusCode)
+	}
+
+	// 2. 缺少独立外部摘要时，必须拒绝用压缩包内 SHA256SUMS.txt 自证放行。
+	cfgResp, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/config", map[string]any{
+		"release_api_url": mockSrv.URL + "/releases/no-checksum",
+	})
+	if cfgResp.StatusCode != http.StatusOK {
+		t.Fatalf("save config failed: %d", cfgResp.StatusCode)
+	}
+	chkResp, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/check", map[string]any{})
+	if chkResp.StatusCode != http.StatusOK {
+		t.Fatalf("check failed: %d", chkResp.StatusCode)
+	}
+	dlResp, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/download", map[string]any{})
+	if dlResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("download start failed: %d", dlResp.StatusCode)
+	}
+	task, staged := waitForSelfUpdateTerminal(t, srv)
+	if task.Status != "error" || staged != nil {
+		t.Fatalf("缺少独立外部摘要时不得用包内 SHA256SUMS.txt 放行，实际 task=%+v staged=%+v", task, staged)
+	}
+
+	// 3. 已有受控更新检查候选结果时，拒绝请求体覆盖 asset_url / checksums_url / asset_sha256。
+	cfgResp2, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/config", map[string]any{
+		"release_api_url": mockSrv.URL + "/releases/with-checksum",
+	})
+	if cfgResp2.StatusCode != http.StatusOK {
+		t.Fatalf("save config 2 failed: %d", cfgResp2.StatusCode)
+	}
+	chkResp2, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/check", map[string]any{})
+	if chkResp2.StatusCode != http.StatusOK {
+		t.Fatalf("check 2 failed: %d", chkResp2.StatusCode)
+	}
+
+	for name, body := range map[string]map[string]any{
+		"override_asset_url":     {"asset_url": "https://evil.example.com/RockPan.zip"},
+		"override_checksums_url": {"checksums_url": "https://evil.example.com/SHA256SUMS.txt"},
+		"override_asset_sha256":  {"asset_sha256": goodZipSum},
+	} {
+		resp, raw := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/download", body)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("用例 %s 期望 400 拒绝覆盖，实际=%d body=%s", name, resp.StatusCode, string(raw))
+		}
+	}
+
+	// 4. 传入与候选完全一致的参数（模拟现有前端调用契约）应正常放行并完成校验。
+	okResp, okRaw := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/download", map[string]any{
+		"target_version": "v2.16.0",
+		"asset_name":     assetName,
+		"asset_url":      mockSrv.URL + "/" + assetName,
+		"checksums_url":  mockSrv.URL + "/SHA256SUMS.txt",
+	})
+	if okResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("传入与受控候选一致的参数期望 202，实际=%d body=%s", okResp.StatusCode, string(okRaw))
+	}
+	task2, staged2 := waitForSelfUpdateTerminal(t, srv)
+	if task2.Status != "ready" || staged2 == nil || staged2.ChecksumSource != "release_sha256sums" {
+		t.Fatalf("正常受控下载校验期望 ready + release_sha256sums，实际 task=%+v staged=%+v", task2, staged2)
+	}
+}

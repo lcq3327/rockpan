@@ -396,3 +396,188 @@ func TestHLSSegmentTransientDropRetriesAndInvalidatePooledLinks(t *testing.T) {
 		t.Fatalf("expected HLSCacheStats.Retries >= 1, got %+v", st)
 	}
 }
+
+func TestHLSProxySSRFBlockingAndSensitiveHeaderIsolation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 默认关闭 AllowTestRedirectHTTP 时，必须拦截回环、私网、链路本地/云元数据与保留域名（播放列表与分片均拦截）。
+	loopbackTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write([]byte("SHOULD-NOT-BE-REACHED"))
+	}))
+	defer loopbackTarget.Close()
+
+	vStrict := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	fdStrict := fakedriver.New("acc-ssrf", "BaiduNetdisk", nil)
+	_ = fdStrict.Put(ctx, "/", "ssrf.mp4", strings.NewReader("video"), 5, time.Now())
+	drvStrict := &hlsFakeDriver{
+		FakeDriver: fdStrict,
+		variants: []driver.VideoStreamVariant{
+			{
+				Quality: "1080p",
+				Format:  "hls",
+				URL:     loopbackTarget.URL + "/playlist.m3u8",
+			},
+		},
+	}
+	if err := vStrict.Mount(store.Mount{ID: "m-ssrf", AccountID: "acc-ssrf", VFSPath: "/strict", Profile: vfs.ProfileStream}, drvStrict); err != nil {
+		t.Fatal(err)
+	}
+	strictSrv, err := NewServer(Config{ListenAddr: "127.0.0.1:0", VFS: vStrict})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := strictSrv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer strictSrv.Close(ctx)
+
+	cli := &http.Client{Timeout: 5 * time.Second}
+	// 1a. 播放列表指向回环地址必须被拦截（403）。
+	plURL := strictSrv.SignHLSURL("/strict/ssrf.mp4", "1080p", time.Hour)
+	plResp, err := cli.Get(plURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = plResp.Body.Close()
+	if plResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("默认配置下播放列表拉取回环地址期望 403，实际=%d", plResp.StatusCode)
+	}
+
+	// 1b. 分片代理指向回环、私网、云元数据、CGNAT、localhost 均必须返回 403。
+	for _, blockedURL := range []string{
+		loopbackTarget.URL + "/seg.ts",
+		"http://127.0.0.1:8080/seg.ts",
+		"http://[::1]:8080/seg.ts",
+		"http://localhost:8080/seg.ts",
+		"http://10.0.0.1/seg.ts",
+		"http://192.168.1.10/seg.ts",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://100.64.0.1/seg.ts",
+		"http://[::ffff:169.254.169.254]/latest/meta-data/",
+	} {
+		tok := strictSrv.hlsState.registerSegment(blockedURL, nil)
+		resp, gErr := cli.Get(strictSrv.BaseURL() + "/s-hls-seg/" + tok)
+		if gErr != nil {
+			t.Fatalf("请求受禁分片 %q 失败: %v", blockedURL, gErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("受禁地址 %q 期望 403，实际=%d", blockedURL, resp.StatusCode)
+		}
+	}
+
+	// 2. 302 跳转至内网/云元数据地址必须被 CheckRedirect 拦截（403）。
+	redirUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/to-meta.ts":
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+		case "/to-private.ts":
+			http.Redirect(w, r, "http://10.1.2.3/internal.ts", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer redirUpstream.Close()
+
+	// 3. 跨第三方主机不泄漏 Cookie / Authorization，同源与显式允许后缀保留敏感头。
+	var thirdPartyCookie, thirdPartyAuth, thirdPartyUA string
+	thirdParty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		thirdPartyCookie = r.Header.Get("Cookie")
+		thirdPartyAuth = r.Header.Get("Authorization")
+		thirdPartyUA = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write([]byte("THIRD-PARTY-SEG"))
+	}))
+	defer thirdParty.Close()
+
+	var sameOriginCookie, sameOriginAuth string
+	sameOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sameOriginCookie = r.Header.Get("Cookie")
+		sameOriginAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write([]byte("SAME-ORIGIN-SEG"))
+	}))
+	defer sameOrigin.Close()
+
+	vTest := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	testSrv, err := NewServer(Config{
+		ListenAddr:            "127.0.0.1:0",
+		VFS:                   vTest,
+		AllowTestRedirectHTTP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := testSrv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer testSrv.Close(ctx)
+
+	for _, redirPath := range []string{"/to-meta.ts", "/to-private.ts"} {
+		tok := testSrv.hlsState.registerSegment(redirUpstream.URL+redirPath, nil)
+		resp, gErr := cli.Get(testSrv.BaseURL() + "/s-hls-seg/" + tok)
+		if gErr != nil {
+			t.Fatalf("请求重定向分片 %s 失败: %v", redirPath, gErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("302 跳转内网/元数据 %s 期望 403，实际=%d", redirPath, resp.StatusCode)
+		}
+	}
+
+	sensitiveHdr := make(http.Header)
+	sensitiveHdr.Set("Cookie", "BDUSS=secret_cookie_token")
+	sensitiveHdr.Set("Authorization", "Bearer secret_bearer_token")
+	sensitiveHdr.Set("Proxy-Authorization", "Basic c2VjcmV0")
+	sensitiveHdr.Set("User-Agent", "RockPanPlayer/1.0")
+
+	m3u8 := "#EXTM3U\n#EXTINF:4,\n" + sameOrigin.URL + "/ok.ts\n#EXTINF:4,\n" + thirdParty.URL + "/leak.ts\n#EXT-X-ENDLIST\n"
+	rewritten := testSrv.rewriteAndChainPlaylist(m3u8, sameOrigin.URL+"/master.m3u8", sensitiveHdr)
+	var segURLs []string
+	for _, ln := range strings.Split(rewritten, "\n") {
+		if strings.HasPrefix(ln, testSrv.BaseURL()+"/s-hls-seg/") {
+			segURLs = append(segURLs, strings.TrimSpace(ln))
+		}
+	}
+	if len(segURLs) != 2 {
+		t.Fatalf("期望改写出 2 个分片代理 URL，实际=%d", len(segURLs))
+	}
+
+	rSame, err := cli.Get(segURLs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(rSame.Body)
+	_ = rSame.Body.Close()
+	if sameOriginCookie != "BDUSS=secret_cookie_token" || sameOriginAuth != "Bearer secret_bearer_token" {
+		t.Fatalf("同源分片应保留 Cookie/Authorization，实际 cookie=%q auth=%q", sameOriginCookie, sameOriginAuth)
+	}
+
+	rThird, err := cli.Get(segURLs[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(rThird.Body)
+	_ = rThird.Body.Close()
+	if thirdPartyCookie != "" || thirdPartyAuth != "" {
+		t.Fatalf("跨第三方主机严禁泄漏 Cookie/Authorization，实际 cookie=%q auth=%q", thirdPartyCookie, thirdPartyAuth)
+	}
+	if thirdPartyUA != "RockPanPlayer/1.0" {
+		t.Fatalf("非敏感 User-Agent 应正常保留，实际=%q", thirdPartyUA)
+	}
+
+	// 验证显式允许域名后缀（HTTPS）可保留，但 HTTPS -> HTTP 降级与非白名单第三方域必须剥离敏感头。
+	allowedHdr := filterHLSSegmentHeader("https://pan.baidu.com/m.m3u8", "https://d1.baidupcs.com/s.ts", sensitiveHdr, hlsAllowedAuthDomains)
+	if allowedHdr.Get("Cookie") == "" || allowedHdr.Get("Authorization") == "" {
+		t.Fatalf("显式允许后缀域名（同为 HTTPS）应保留敏感头")
+	}
+	downgradeHdr := filterHLSSegmentHeader("https://pan.baidu.com/m.m3u8", "http://d1.baidupcs.com/s.ts", sensitiveHdr, hlsAllowedAuthDomains)
+	if downgradeHdr.Get("Cookie") != "" || downgradeHdr.Get("Authorization") != "" {
+		t.Fatalf("HTTPS 播放列表降级到 HTTP 分片不应携带敏感头")
+	}
+	evilHdr := filterHLSSegmentHeader("https://pan.baidu.com/m.m3u8", "https://evil.example.com/s.ts", sensitiveHdr, hlsAllowedAuthDomains)
+	if evilHdr.Get("Cookie") != "" || evilHdr.Get("Authorization") != "" || evilHdr.Get("Proxy-Authorization") != "" {
+		t.Fatalf("任意第三方域名必须剥离 Cookie/Authorization/Proxy-Authorization")
+	}
+}

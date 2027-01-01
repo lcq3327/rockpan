@@ -465,10 +465,20 @@ func (s *Server) hasValidSession(r *http.Request) bool {
 	return false
 }
 
+func isValidRockPanClientHeader(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	clientHdr := strings.TrimSpace(r.Header.Get("X-RockPan-Client"))
+	return clientHdr == "webview" || clientHdr == "android-native"
+}
+
 func (s *Server) checkAPIAuth(r *http.Request) bool {
-	clientHdr := r.Header.Get("X-RockPan-Client")
-	if s.hasValidSession(r) && (clientHdr == "webview" || clientHdr == "android-native") {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+	isValidClient := isValidRockPanClientHeader(r)
+	isSafeMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
+
+	if s.hasValidSession(r) && isValidClient {
+		if !isSafeMethod {
 			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 				if s.webConsoleEnabled() {
 					return s.webConsole.isAllowedOrigin(r, origin)
@@ -481,16 +491,14 @@ func (s *Server) checkAPIAuth(r *http.Request) bool {
 		return true
 	}
 	if s.webConsoleEnabled() && s.webConsole.hasValidSession(r) {
-		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			if !s.webConsole.isAllowedOrigin(r, origin) {
+		if !isSafeMethod {
+			if !isValidClient {
 				return false
 			}
-		} else if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
-				if !s.webConsole.isAllowedOrigin(r, ref) {
-					return false
-				}
-			}
+			return s.webConsole.hasSameOriginWriteProof(r)
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			return s.webConsole.isAllowedOrigin(r, origin)
 		}
 		return true
 	}

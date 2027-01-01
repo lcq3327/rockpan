@@ -793,3 +793,105 @@ func TestEnsureProcessTempDirSetsEnvWhenForced(t *testing.T) {
 		t.Fatalf("环境变量未正确写入: TMPDIR=%q SQLITE_TMPDIR=%q", os.Getenv("TMPDIR"), os.Getenv("SQLITE_TMPDIR"))
 	}
 }
+
+func TestAndroidMasterPasswordColdStartLockedThenUnlock(t *testing.T) {
+	vault.ClearAndroidHardwareKEK()
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	cacheDir := filepath.Join(tmp, "cache")
+	seedB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x5A}, 32))
+	const masterPwd = "AndroidMasterPwd#2026"
+
+	// 1. 首次启动初始化带主密码的 Vault 并写入持久化 SQLite。
+	rt1 := NewRuntime()
+	t.Cleanup(func() {
+		_ = rt1.Stop()
+		vault.ClearAndroidHardwareKEK()
+	})
+	if _, err := rt1.Start(StartConfig{
+		DataDir:          dataDir,
+		CacheDir:         cacheDir,
+		KeystoreSeedB64:  seedB64,
+		MasterPassphrase: masterPwd,
+	}); err != nil {
+		t.Fatalf("首次初始化带主密码 Android 核心失败: %v", err)
+	}
+	if err := rt1.Stop(); err != nil {
+		t.Fatalf("停止首次运行栈失败: %v", err)
+	}
+
+	// 2. 模拟冷启动：不传 MasterPassphrase，必须保持锁定态而非启动失败。
+	rt2 := NewRuntime()
+	t.Cleanup(func() {
+		_ = rt2.Stop()
+	})
+	snap, err := rt2.Start(StartConfig{
+		DataDir:         dataDir,
+		CacheDir:        cacheDir,
+		KeystoreSeedB64: seedB64,
+	})
+	if err != nil {
+		t.Fatalf("开启主密码后不传密码冷启动不应失败: %v", err)
+	}
+	apiBase, _ := snap["api_base_url"].(string)
+	apiToken, _ := snap["api_token"].(string)
+	if apiBase == "" || apiToken == "" {
+		t.Fatalf("冷启动锁定态应正常返回本机 API 端点: %+v", snap)
+	}
+
+	httpCli := &http.Client{Timeout: 5 * time.Second}
+	doNative := func(method, path, body string) (*http.Response, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, rErr := http.NewRequest(method, apiBase+path, rdr)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		req.Header.Set("X-RockPan-Client", "android-native")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, dErr := httpCli.Do(req)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	// 锁定态下 /api/vault/status 返回 locked=true，业务接口返回 423 Locked。
+	stResp, stRaw := doNative(http.MethodGet, "/api/vault/status", "")
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("锁定态 /api/vault/status 期望 200，实际=%d body=%s", stResp.StatusCode, string(stRaw))
+	}
+	var stDTO struct {
+		HasMasterPassword bool `json:"has_master_password"`
+		Unlocked          bool `json:"unlocked"`
+		Locked            bool `json:"locked"`
+	}
+	if err := json.Unmarshal(stRaw, &stDTO); err != nil || !stDTO.HasMasterPassword || !stDTO.Locked || stDTO.Unlocked {
+		t.Fatalf("冷启动期望锁定态且 has_master_password=true，实际=%+v raw=%s", stDTO, string(stRaw))
+	}
+	lockedResp, _ := doNative(http.MethodGet, "/api/accounts", "")
+	if lockedResp.StatusCode != http.StatusLocked {
+		t.Fatalf("锁定态访问业务接口期望 423，实际=%d", lockedResp.StatusCode)
+	}
+
+	// 3. 调用 /api/vault/unlock 输入正确主密码后成功解锁，业务接口恢复 200。
+	ulResp, ulRaw := doNative(http.MethodPost, "/api/vault/unlock", fmt.Sprintf(`{"password":%q}`, masterPwd))
+	if ulResp.StatusCode != http.StatusOK {
+		t.Fatalf("/api/vault/unlock 解锁期望 200，实际=%d body=%s", ulResp.StatusCode, string(ulRaw))
+	}
+	if err := json.Unmarshal(ulRaw, &stDTO); err != nil || !stDTO.Unlocked || stDTO.Locked {
+		t.Fatalf("解锁后期望 unlocked=true locked=false，实际=%+v raw=%s", stDTO, string(ulRaw))
+	}
+	accResp, accRaw := doNative(http.MethodGet, "/api/accounts", "")
+	if accResp.StatusCode != http.StatusOK {
+		t.Fatalf("解锁后访问 /api/accounts 期望 200，实际=%d body=%s", accResp.StatusCode, string(accRaw))
+	}
+}
