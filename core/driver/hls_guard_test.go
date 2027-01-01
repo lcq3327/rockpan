@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/OpenListTeam/OpenList/v4/rockpanfacade"
 	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/guard"
 )
@@ -135,5 +136,277 @@ func TestPolicyTransportHLSActivePolicyGuard(t *testing.T) {
 	}
 	if dialCalls.Load() != 1 {
 		t.Fatalf("非 HLS 请求应进入底层直连拨号，实际=%d", dialCalls.Load())
+	}
+}
+
+func TestBaiduOAuthListVideoStreamsRealDriverHLSGuard(t *testing.T) {
+	ctx := context.Background()
+
+	newRealBaiduManaged := func(t *testing.T, pt *PolicyTransport, additionJSON string, allowOnlineAPI bool) *managedDriver {
+		t.Helper()
+		rawDrv, err := rockpanfacade.NewUninitDriver("BaiduNetdisk", "acc-bd-real-hls", additionJSON)
+		if err != nil {
+			t.Fatalf("NewUninitDriver(BaiduNetdisk) failed: %v", err)
+		}
+		route := AccountRoute{
+			AccountID:      "acc-bd-real-hls",
+			DriverName:     "BaiduNetdisk",
+			Direct:         true,
+			AllowOnlineAPI: allowOnlineAPI,
+		}
+		return newManagedDriver(
+			"acc-bd-real-hls",
+			"BaiduNetdisk",
+			route,
+			rawDrv,
+			AdapterSpec{DriverName: "BaiduNetdisk"},
+			guard.NewRunner(guard.Config{AccountID: "acc-bd-real-hls", DriverName: "BaiduNetdisk"}),
+			&http.Client{Transport: pt, CheckRedirect: CheckHLSRedirectIfActive},
+		)
+	}
+
+	initFacade := func(t *testing.T, rt http.RoundTripper) {
+		t.Helper()
+		if err := rockpanfacade.InitRuntime(rockpanfacade.RuntimeConfig{
+			DataDir: t.TempDir(),
+			RoundTripperWrap: func(_ http.RoundTripper) http.RoundTripper {
+				return rt
+			},
+			CheckRedirect: CheckHLSRedirectIfActive,
+		}); err != nil {
+			t.Fatalf("InitRuntime failed: %v", err)
+		}
+	}
+
+	baseOAuthAddition := `{"AccessToken":"tok_secret_123","access_token":"tok_secret_123","refresh_token":"rt_secret_456","client_id":"cid_test","client_secret":"csec_test","root_folder_path":"/"}`
+
+	// (a) BaiduNetdisk.List 拨号 DNS 解析到私网/回环 IP 在建连前返回 ErrOutboundBlocked。
+	for _, blockedIP := range []string{"10.0.0.8", "127.0.0.1"} {
+		var dialCalls atomic.Int32
+		baseDirect := &http.Transport{
+			Proxy: nil,
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				dialCalls.Add(1)
+				return nil, errors.New("unexpected dial reached")
+			},
+		}
+		pt := NewPolicyTransport(baseDirect)
+		initFacade(t, pt)
+		md := newRealBaiduManaged(t, pt, baseOAuthAddition, false)
+
+		hlsCtx := WithHLSFetchPolicy(ctx, HLSFetchPolicy{
+			LookupIP: func(_ context.Context, _ string) ([]net.IP, error) {
+				return []net.IP{net.ParseIP(blockedIP)}, nil
+			},
+		})
+		if _, err := md.ListVideoStreams(hlsCtx, "/movie.mp4"); !errors.Is(err, errs.ErrOutboundBlocked) {
+			t.Fatalf("(a) BaiduNetdisk.List DNS=%s 期望 ErrOutboundBlocked，实际=%v", blockedIP, err)
+		}
+		if dialCalls.Load() != 0 {
+			t.Fatalf("(a) DNS=%s 被拦截后不得触发真实拨号，实际=%d", blockedIP, dialCalls.Load())
+		}
+	}
+
+	// (b) BaiduNetdisk.List 首跳 302 跳转至内网/回环/云元数据被 CheckRedirect 拦截且不发第二跳。
+	for _, target := range []string{
+		"http://127.0.0.1:8080/internal",
+		"http://10.0.0.2/internal",
+		"http://169.254.169.254/latest/meta-data/",
+	} {
+		var hops atomic.Int32
+		pt := NewPolicyTransport(hlsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if hops.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{target}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    req,
+				}, nil
+			}
+			t.Fatalf("(b) 302 目标 %s 应被 CheckRedirect 拦截，不应触发第二跳", target)
+			return nil, nil
+		}))
+		initFacade(t, pt)
+		md := newRealBaiduManaged(t, pt, baseOAuthAddition, false)
+
+		hlsCtx := WithHLSFetchPolicy(ctx, HLSFetchPolicy{})
+		if _, err := md.ListVideoStreams(hlsCtx, "/movie.mp4"); !errors.Is(err, errs.ErrOutboundBlocked) {
+			t.Fatalf("(b) BaiduNetdisk.List 302->%q 期望 ErrOutboundBlocked，实际=%v", target, err)
+		}
+		if hops.Load() != 1 {
+			t.Fatalf("(b) 302->%q 期望仅 1 跳，实际=%d", target, hops.Load())
+		}
+	}
+
+	// (c) BaiduNetdisk.List 首跳（URL 含 access_token）302 跳至第三方公网域名时，第二跳请求不含 Referer。
+	{
+		var firstHadToken atomic.Bool
+		var secondHdr http.Header
+		pt := NewPolicyTransport(hlsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() == "pan.baidu.com" {
+				if req.URL.Query().Get("access_token") == "tok_secret_123" {
+					firstHadToken.Store(true)
+				}
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"https://third.example.com/xpan/file"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    req,
+				}, nil
+			}
+			secondHdr = req.Header.Clone()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(
+					`{"errno":0,"list":[{"fs_id":101,"path":"/movie.mp4","server_filename":"movie.mp4","size":2048,"isdir":0,"server_mtime":1700000000,"server_ctime":1700000000}]}`,
+				)),
+				Request: req,
+			}, nil
+		}))
+		initFacade(t, pt)
+		md := newRealBaiduManaged(t, pt, baseOAuthAddition, false)
+
+		hlsCtx := WithHLSFetchPolicy(ctx, HLSFetchPolicy{})
+		variants, err := md.ListVideoStreams(hlsCtx, "/movie.mp4")
+		if err != nil || len(variants) == 0 {
+			t.Fatalf("(c) 302 到第三方公网域名后 ListVideoStreams 应成功，实际 len=%d err=%v", len(variants), err)
+		}
+		if !firstHadToken.Load() {
+			t.Fatalf("(c) 首跳请求应包含 access_token")
+		}
+		if secondHdr.Get("Referer") != "" || secondHdr.Get("Cookie") != "" || secondHdr.Get("Authorization") != "" {
+			t.Fatalf("(c) 302 至第三方公网域名严禁携带 Referer/Cookie/Authorization，实际=%+v", secondHdr)
+		}
+	}
+
+	// (d) BaiduNetdisk.List 收到 errno: 111 触发 refreshToken（覆盖官方 OAuth 与 UseOnlineAPI 两条路径）
+	//     均携带 HLSFetchPolicy 并受 URL/DNS/302 守卫保护。
+	onlineAddition := `{"AccessToken":"tok_secret_123","access_token":"tok_secret_123","refresh_token":"rt_secret_456","use_online_api":true,"api_url_address":"https://refresh-online.example.com/renew","root_folder_path":"/"}`
+	onlineLoopbackAddition := `{"AccessToken":"tok_secret_123","access_token":"tok_secret_123","refresh_token":"rt_secret_456","use_online_api":true,"api_url_address":"http://127.0.0.1:9999/renew","root_folder_path":"/"}`
+
+	for _, tc := range []struct {
+		name           string
+		addition       string
+		allowOnlineAPI bool
+		refreshHost    string
+	}{
+		{
+			name:           "official_oauth",
+			addition:       baseOAuthAddition,
+			allowOnlineAPI: false,
+			refreshHost:    "openapi.baidu.com",
+		},
+		{
+			name:           "online_api",
+			addition:       onlineAddition,
+			allowOnlineAPI: true,
+			refreshHost:    "refresh-online.example.com",
+		},
+	} {
+		// d1: 302 重定向守卫 + HLSFetchPolicy 透传验证
+		var refreshPolicyActive atomic.Bool
+		var refreshHops atomic.Int32
+		ptRedirect := NewPolicyTransport(hlsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() == "pan.baidu.com" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"errno":111}`)),
+					Request:    req,
+				}, nil
+			}
+			if req.URL.Hostname() == tc.refreshHost {
+				if HLSFetchPolicyFromContext(req.Context()).Active {
+					refreshPolicyActive.Store(true)
+				}
+				if refreshHops.Add(1) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": []string{"http://169.254.169.254/latest/meta-data/"}},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    req,
+					}, nil
+				}
+				t.Fatalf("(d/%s) refreshToken 302 不得触发第二跳", tc.name)
+			}
+			t.Fatalf("(d/%s) 未预期请求: %s", tc.name, req.URL.String())
+			return nil, nil
+		}))
+		initFacade(t, ptRedirect)
+		mdRedirect := newRealBaiduManaged(t, ptRedirect, tc.addition, tc.allowOnlineAPI)
+
+		hlsCtx := WithHLSFetchPolicy(ctx, HLSFetchPolicy{})
+		if _, err := mdRedirect.ListVideoStreams(hlsCtx, "/movie.mp4"); !errors.Is(err, errs.ErrOutboundBlocked) {
+			t.Fatalf("(d/%s) refreshToken 302->元数据期望 ErrOutboundBlocked，实际=%v", tc.name, err)
+		}
+		if !refreshPolicyActive.Load() {
+			t.Fatalf("(d/%s) refreshToken 请求未透传激活态 HLSFetchPolicy", tc.name)
+		}
+		if refreshHops.Load() != 1 {
+			t.Fatalf("(d/%s) refreshToken 期望仅 1 跳，实际=%d", tc.name, refreshHops.Load())
+		}
+
+		// d2: DNS 拨号守卫验证（pan.baidu.com 返回 errno:111，refreshHost 走真实 PolicyTransport 拨号守卫）
+		var dialCalls atomic.Int32
+		dialPT := NewPolicyTransport(&http.Transport{
+			Proxy: nil,
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				dialCalls.Add(1)
+				return nil, errors.New("unexpected dial reached")
+			},
+		})
+		dispatchRT := hlsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() == "pan.baidu.com" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"errno":111}`)),
+					Request:    req,
+				}, nil
+			}
+			return dialPT.RoundTrip(req)
+		})
+		initFacade(t, dispatchRT)
+		mdDNS := newRealBaiduManaged(t, dialPT, tc.addition, tc.allowOnlineAPI)
+
+		hlsDNSCtx := WithHLSFetchPolicy(ctx, HLSFetchPolicy{
+			LookupIP: func(_ context.Context, _ string) ([]net.IP, error) {
+				return []net.IP{net.ParseIP("10.0.0.9")}, nil
+			},
+		})
+		if _, err := mdDNS.ListVideoStreams(hlsDNSCtx, "/movie.mp4"); !errors.Is(err, errs.ErrOutboundBlocked) {
+			t.Fatalf("(d/%s) refreshToken 私网 DNS 期望 ErrOutboundBlocked，实际=%v", tc.name, err)
+		}
+		if dialCalls.Load() != 0 {
+			t.Fatalf("(d/%s) refreshToken DNS 拦截后不得触发真实拨号，实际=%d", tc.name, dialCalls.Load())
+		}
+	}
+
+	// d3: UseOnlineAPI 配置直接指向回环 URL 时，在 URL 校验层即返回 ErrOutboundBlocked。
+	{
+		var refreshCalled atomic.Int32
+		ptURL := NewPolicyTransport(hlsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() == "pan.baidu.com" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"errno":111}`)),
+					Request:    req,
+				}, nil
+			}
+			refreshCalled.Add(1)
+			return nil, errors.New("unexpected loopback refresh call")
+		}))
+		initFacade(t, ptURL)
+		mdURL := newRealBaiduManaged(t, ptURL, onlineLoopbackAddition, true)
+
+		hlsCtx := WithHLSFetchPolicy(ctx, HLSFetchPolicy{})
+		if _, err := mdURL.ListVideoStreams(hlsCtx, "/movie.mp4"); !errors.Is(err, errs.ErrOutboundBlocked) {
+			t.Fatalf("(d/online_loopback) 回环 APIAddress 期望 ErrOutboundBlocked，实际=%v", err)
+		}
+		if refreshCalled.Load() != 0 {
+			t.Fatalf("(d/online_loopback) 回环 URL 应在发包前被拦截，实际=%d", refreshCalled.Load())
+		}
 	}
 }

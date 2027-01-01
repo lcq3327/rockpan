@@ -89,12 +89,17 @@ type ProbeScheduler struct {
 	logger *slog.Logger
 	nowFn  func() time.Time
 
-	lifecycleMu sync.Mutex
-	running     bool
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
+	lifecycleMu   sync.Mutex
+	running       bool
+	cancel        context.CancelFunc
+	loopDone      chan struct{}
+	inFlightRuns  int
+	inFlightZero  chan struct{}
+	nextRunSeq    uint64
+	activeCancels map[uint64]context.CancelFunc
 
-	runMu sync.Mutex
+	runSemOnce sync.Once
+	runSem     chan struct{}
 
 	stateMu   sync.RWMutex
 	states    map[string]ProbeAccountSnapshot
@@ -132,16 +137,58 @@ func NewProbeScheduler(cfg ProbeSchedulerConfig) *ProbeScheduler {
 		logger = logx.NewLogger(nil, slog.LevelInfo)
 	}
 	s := &ProbeScheduler{
-		cfg:       cfg,
-		logger:    logger,
-		nowFn:     nowFn,
-		states:    make(map[string]ProbeAccountSnapshot),
-		resetDone: make(map[string]bool),
+		cfg:           cfg,
+		logger:        logger,
+		nowFn:         nowFn,
+		runSem:        make(chan struct{}, 1),
+		activeCancels: make(map[uint64]context.CancelFunc),
+		states:        make(map[string]ProbeAccountSnapshot),
+		resetDone:     make(map[string]bool),
 	}
 	if s.cfg.ProbeFunc == nil {
 		s.cfg.ProbeFunc = s.defaultProbeAccount
 	}
 	return s
+}
+
+func (s *ProbeScheduler) getRunSem() chan struct{} {
+	s.runSemOnce.Do(func() {
+		if s.runSem == nil {
+			s.runSem = make(chan struct{}, 1)
+		}
+	})
+	return s.runSem
+}
+
+func (s *ProbeScheduler) beginRun(ctx context.Context) (context.Context, func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	s.lifecycleMu.Lock()
+	if s.activeCancels == nil {
+		s.activeCancels = make(map[uint64]context.CancelFunc)
+	}
+	s.nextRunSeq++
+	id := s.nextRunSeq
+	s.activeCancels[id] = cancel
+	if s.inFlightRuns == 0 {
+		s.inFlightZero = make(chan struct{})
+	}
+	s.inFlightRuns++
+	s.lifecycleMu.Unlock()
+
+	return runCtx, func() {
+		cancel()
+		s.lifecycleMu.Lock()
+		delete(s.activeCancels, id)
+		s.inFlightRuns--
+		if s.inFlightRuns == 0 && s.inFlightZero != nil {
+			close(s.inFlightZero)
+			s.inFlightZero = nil
+		}
+		s.lifecycleMu.Unlock()
+	}
 }
 
 func (s *ProbeScheduler) isVaultUnlocked() bool {
@@ -159,27 +206,75 @@ func (s *ProbeScheduler) Start(ctx context.Context) {
 		return
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	s.cancel = cancel
+	s.loopDone = done
 	s.running = true
-	s.wg.Add(1)
-	go s.loop(runCtx)
+	go s.loop(runCtx, done)
 }
 
-// Stop 取消后台探针协程并等待退出，确保关闭数据库前无残留读写。
-func (s *ProbeScheduler) Stop() {
-	s.lifecycleMu.Lock()
-	cancel := s.cancel
-	s.cancel = nil
-	if cancel != nil {
-		cancel()
+// StopContext 取消后台探针循环与全部在途手动探活，并在 ctx 期限内有界等待其退出。
+// 超时仅返回 ctx.Err()，绝不提前改写 running 状态以便后续继续等待。
+func (s *ProbeScheduler) StopContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	s.wg.Wait()
-	s.running = false
-	s.lifecycleMu.Unlock()
+	for {
+		s.lifecycleMu.Lock()
+		loopCancel := s.cancel
+		done := s.loopDone
+		zeroCh := s.inFlightZero
+		cancels := make([]context.CancelFunc, 0, len(s.activeCancels))
+		for _, c := range s.activeCancels {
+			if c != nil {
+				cancels = append(cancels, c)
+			}
+		}
+		s.lifecycleMu.Unlock()
+
+		if loopCancel != nil {
+			loopCancel()
+		}
+		for _, c := range cancels {
+			c()
+		}
+		if done == nil && zeroCh == nil {
+			return nil
+		}
+		if done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			continue
+		}
+		if zeroCh != nil {
+			select {
+			case <-zeroCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
 }
 
-func (s *ProbeScheduler) loop(ctx context.Context) {
-	defer s.wg.Done()
+// Stop 取消后台探针协程及在途手动探活并等待退出，确保关闭数据库前无残留读写。
+func (s *ProbeScheduler) Stop() {
+	_ = s.StopContext(context.Background())
+}
+
+func (s *ProbeScheduler) loop(ctx context.Context, done chan struct{}) {
+	defer func() {
+		s.lifecycleMu.Lock()
+		if s.loopDone == done {
+			s.running = false
+			s.cancel = nil
+			s.loopDone = nil
+		}
+		s.lifecycleMu.Unlock()
+		close(done)
+	}()
 
 	initTimer := time.NewTimer(s.cfg.InitialDelay)
 	select {
@@ -210,8 +305,16 @@ func (s *ProbeScheduler) loop(ctx context.Context) {
 
 // RunNow 立即按错峰顺序对全部非禁用账号执行一轮健康探活。
 func (s *ProbeScheduler) RunNow(ctx context.Context) ([]ProbeAccountSnapshot, error) {
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
+	runCtx, finishRun := s.beginRun(ctx)
+	defer finishRun()
+
+	sem := s.getRunSem()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-runCtx.Done():
+		return nil, runCtx.Err()
+	}
 
 	if !s.isVaultUnlocked() {
 		return nil, vault.ErrVaultLocked
@@ -220,7 +323,7 @@ func (s *ProbeScheduler) RunNow(ctx context.Context) ([]ProbeAccountSnapshot, er
 		return nil, nil
 	}
 
-	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	listCtx, cancel := context.WithTimeout(runCtx, 10*time.Second)
 	accounts, err := s.cfg.Store.ListAccounts(listCtx)
 	cancel()
 	if err != nil {
@@ -237,19 +340,19 @@ func (s *ProbeScheduler) RunNow(ctx context.Context) ([]ProbeAccountSnapshot, er
 
 	out := make([]ProbeAccountSnapshot, 0, len(active))
 	for i, acc := range active {
-		if ctx.Err() != nil {
-			break
+		if runCtx.Err() != nil {
+			return out, runCtx.Err()
 		}
 		if i > 0 && s.cfg.Stagger > 0 {
 			t := time.NewTimer(s.cfg.Stagger)
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				t.Stop()
-				return out, ctx.Err()
+				return out, runCtx.Err()
 			case <-t.C:
 			}
 		}
-		snap, pErr := s.probeOne(ctx, acc)
+		snap, pErr := s.probeOne(runCtx, acc)
 		if pErr == nil {
 			out = append(out, snap)
 		}
@@ -259,8 +362,16 @@ func (s *ProbeScheduler) RunNow(ctx context.Context) ([]ProbeAccountSnapshot, er
 
 // RunAccount 对指定单个账号立即执行一次探活并落库更新状态。
 func (s *ProbeScheduler) RunAccount(ctx context.Context, accountID string) (ProbeAccountSnapshot, error) {
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
+	runCtx, finishRun := s.beginRun(ctx)
+	defer finishRun()
+
+	sem := s.getRunSem()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-runCtx.Done():
+		return ProbeAccountSnapshot{}, runCtx.Err()
+	}
 
 	if !s.isVaultUnlocked() {
 		return ProbeAccountSnapshot{}, vault.ErrVaultLocked
@@ -269,13 +380,13 @@ func (s *ProbeScheduler) RunAccount(ctx context.Context, accountID string) (Prob
 		return ProbeAccountSnapshot{}, errs.WrapWithDetail(errs.ErrNotSupported, "probe", "run", "no_store", "存储层未就绪", nil)
 	}
 
-	getCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	getCtx, cancel := context.WithTimeout(runCtx, 10*time.Second)
 	acc, err := s.cfg.Store.GetAccount(getCtx, accountID)
 	cancel()
 	if err != nil {
 		return ProbeAccountSnapshot{}, err
 	}
-	return s.probeOne(ctx, acc)
+	return s.probeOne(runCtx, acc)
 }
 
 func (s *ProbeScheduler) defaultProbeAccount(ctx context.Context, acc store.Account) (bool, error) {

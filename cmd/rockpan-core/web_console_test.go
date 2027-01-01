@@ -1371,8 +1371,28 @@ func TestHeadlessVaultLockBoundedWaitAndAbortOnTimeout(t *testing.T) {
 		t.Fatalf("锁定中止后 Vault 必须保持未锁态（严禁假锁定）")
 	}
 
-	// (c) 解除卡死后再次锁定成功，随后再解锁正常恢复挂载。
+	// (c) 503 超时后直接释放卡死且不先重试锁定，旧恢复协程退出必须主动将 auto_mount_in_progress 归零，随后再锁定成功并再解锁恢复挂载。
 	unblock2()
+	readAutoMountInProgress := func() bool {
+		resp, gErr := cli.Get(apiBase + "/api/drives")
+		if gErr != nil {
+			t.Fatal(gErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		var dto struct {
+			AutoMountInProgress bool `json:"auto_mount_in_progress"`
+		}
+		_ = json.Unmarshal(raw, &dto)
+		return dto.AutoMountInProgress
+	}
+	inProgDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(inProgDeadline) && readAutoMountInProgress() {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if readAutoMountInProgress() {
+		t.Fatalf("503 超时后释放旧恢复协程退出，未重试锁定前无头端 auto_mount_in_progress 应回归 false")
+	}
 	if resp, raw := postAPI("/api/vault/lock", `{}`); resp.StatusCode != http.StatusOK {
 		t.Fatalf("卡死恢复退出后再次锁定应返回 200，实际=%d %s", resp.StatusCode, string(raw))
 	}

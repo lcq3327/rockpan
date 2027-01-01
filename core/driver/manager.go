@@ -77,6 +77,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		RoundTripperWrap: func(_ http.RoundTripper) http.RoundTripper {
 			return pt
 		},
+		CheckRedirect:  CheckHLSRedirectIfActive,
 		OnSaveAddition: m.handleSaveAddition,
 		OnGetSetting: func(_ string) (string, bool) {
 			return "", false
@@ -491,16 +492,21 @@ func (m *Manager) TransportStats() TransportHealStats {
 }
 
 func (m *Manager) closeAccountOnly(ctx context.Context, accountID string) error {
-	m.mu.Lock()
+	m.mu.RLock()
 	d, ok := m.instances[accountID]
-	if ok {
-		delete(m.instances, accountID)
-	}
-	m.mu.Unlock()
+	m.mu.RUnlock()
 	if !ok {
 		return nil
 	}
-	return d.Close(ctx)
+	if err := d.Close(ctx); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if m.instances[accountID] == d {
+		delete(m.instances, accountID)
+	}
+	m.mu.Unlock()
+	return nil
 }
 
 // CloseAccount 卸载并关闭指定账号驱动实例，同时按最新账号与全局代理配置重算域兜底代理表。
@@ -1479,6 +1485,9 @@ func cleanRelPath(p string) string {
 func mapDriverErr(drvName, op string, spec AdapterSpec, err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, errs.ErrOutboundBlocked) {
+		return err
 	}
 	var existing *errs.RockError
 	if errors.As(err, &existing) {

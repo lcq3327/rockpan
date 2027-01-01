@@ -184,13 +184,11 @@ func (c *desktopAutoMountCoordinator) StartUnlocked() {
 		defer func() {
 			runCancel()
 			c.mu.Lock()
-			if c.restoreGen == gen {
+			if c.restoreGen == gen || c.restoreDone == done {
 				if c.cfg.OnSetInProgress != nil {
 					c.cfg.OnSetInProgress(false)
 				}
 				c.restoreCancel = nil
-				c.restoreDone = nil
-			} else if c.restoreDone == done {
 				c.restoreDone = nil
 			}
 			c.mu.Unlock()

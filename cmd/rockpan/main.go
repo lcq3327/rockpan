@@ -350,7 +350,9 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths 
 				return err
 			}
 			if probeSched != nil {
-				probeSched.Stop()
+				if err := probeSched.StopContext(waitCtx); err != nil {
+					return err
+				}
 			}
 			return nil
 		},
@@ -379,10 +381,10 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths 
 		appCancel()
 		stopWaitCtx, stopWaitCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = autoCoord.Stop(stopWaitCtx)
-		stopWaitCancel()
 		if probeSched != nil {
-			probeSched.Stop()
+			_ = probeSched.StopContext(stopWaitCtx)
 		}
+		stopWaitCancel()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		xferEng.Close()

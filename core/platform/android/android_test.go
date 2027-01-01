@@ -1320,8 +1320,15 @@ func TestAndroidVaultLockBoundedWaitAndAbortOnTimeout(t *testing.T) {
 		t.Fatalf("锁定超时中止后 Android Vault 必须保持未锁态")
 	}
 
-	// (c) 释放卡死后再次锁定成功，再解锁正常恢复挂载。
+	// (c) 503 超时后直接释放卡死且不先重试锁定，旧恢复协程退出必须主动将 autoMountInProgress 归零，随后再次锁定成功并可正常再解锁。
 	unblock2()
+	inProgDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(inProgDeadline) && rt2.apiSrv.IsAutoMountInProgress() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if rt2.apiSrv.IsAutoMountInProgress() {
+		t.Fatalf("503 超时后释放旧恢复协程退出，未重试锁定前 autoMountInProgress 应回归 false")
+	}
 	if resp, raw := doNative(http.MethodPost, "/api/vault/lock", `{}`); resp.StatusCode != http.StatusOK {
 		t.Fatalf("卡死解除后再次锁定应成功，实际=%d %s", resp.StatusCode, string(raw))
 	}
@@ -1339,5 +1346,123 @@ func TestAndroidVaultLockBoundedWaitAndAbortOnTimeout(t *testing.T) {
 	}
 	if len(rt2.VFS().ListMounts()) != 1 {
 		t.Fatalf("再解锁后期望恢复 1 个挂载，实际=%d", len(rt2.VFS().ListMounts()))
+	}
+}
+
+func TestAndroidRuntimeStopTimeoutAbortsAndRetriesCleanly(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	cacheDir := t.TempDir()
+	seedB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x7c}, 32))
+
+	// 1. 预置一条 AutoMount=true 的挂载记录（无主密码，冷启动直接解锁并进入后台恢复）。
+	rtSeed := NewRuntime()
+	t.Cleanup(func() {
+		_ = rtSeed.Stop()
+		vault.ClearAndroidHardwareKEK()
+	})
+	autoFalse := false
+	if _, err := rtSeed.Start(StartConfig{
+		DataDir:           dataDir,
+		CacheDir:          cacheDir,
+		KeystoreSeedB64:   seedB64,
+		AutoRestoreMounts: &autoFalse,
+	}); err != nil {
+		t.Fatalf("初始化种子 Runtime 失败: %v", err)
+	}
+	cipherBlob, nonce, err := rtSeed.vlt.SealCredential("acc-stop-retry", []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rtSeed.Store().SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-stop-retry",
+		Driver:        "Fake",
+		Label:         "Stop重试测试盘",
+		PrimaryDriver: "Fake",
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: "acc-stop-retry",
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rtSeed.Store().SaveMount(ctx, store.Mount{
+		ID:        "mnt-stop-retry",
+		AccountID: "acc-stop-retry",
+		VFSPath:   "/stopretry",
+		Profile:   vfs.ProfileDocs,
+		AutoMount: true,
+		LinkMode:  "proxy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rtSeed.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 启动运行态并在 activateMountHook 内阻塞，使首次 Stop() 触发等待超时。
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+	rt := NewRuntime()
+	defer func() {
+		unblock()
+		_ = rt.Stop()
+	}()
+
+	if _, err := rt.Start(StartConfig{
+		DataDir:         dataDir,
+		CacheDir:        cacheDir,
+		KeystoreSeedB64: seedB64,
+		stopWaitTimeout: 150 * time.Millisecond,
+		activateMountHook: func(callCtx context.Context, _ store.Mount, _ func(context.Context, store.Mount) error) error {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			return callCtx.Err()
+		},
+	}); err != nil {
+		t.Fatalf("启动 Android Runtime 失败: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待后台自动挂载进入钩子超时")
+	}
+
+	// 3. 首次 Stop() 等待超时：必须返回超时错误且完整保留运行态、Vault 解锁态、Store 与 bgCancelAutoMount。
+	stopErr := rt.Stop()
+	if stopErr == nil || !strings.Contains(stopErr.Error(), context.DeadlineExceeded.Error()) {
+		t.Fatalf("恢复阻塞期间首次 Stop() 期望返回超时错误，实际=%v", stopErr)
+	}
+	rt.mu.RLock()
+	stillStarted := rt.started
+	vltRef := rt.vlt
+	stRef := rt.st
+	apiRef := rt.apiSrv
+	rt.mu.RUnlock()
+	rt.bgMu.Lock()
+	hasCancelAuto := rt.bgCancelAutoMount != nil
+	rt.bgMu.Unlock()
+	if !stillStarted || vltRef == nil || !vltRef.IsUnlocked() || stRef == nil || apiRef == nil || !hasCancelAuto {
+		t.Fatalf("Stop() 超时中止后不得销毁运行态或锁箱: started=%v unlocked=%v hasStore=%v hasAPI=%v hasCancelAuto=%v",
+			stillStarted, vltRef != nil && vltRef.IsUnlocked(), stRef != nil, apiRef != nil, hasCancelAuto)
+	}
+
+	// 4. 释放阻塞后二次 Stop() 必须顺利完成等待退出、销毁资源并锁定 Vault。
+	unblock()
+	if err := rt.Stop(); err != nil {
+		t.Fatalf("释放阻塞后二次 Stop() 期望 nil，实际=%v", err)
+	}
+	rt.mu.RLock()
+	stopped := !rt.started && rt.st == nil && rt.vlt == nil && rt.apiSrv == nil
+	rt.mu.RUnlock()
+	if !stopped || vltRef.IsUnlocked() {
+		t.Fatalf("二次 Stop() 后应完成完整销毁并锁箱: stopped=%v unlocked=%v", stopped, vltRef.IsUnlocked())
 	}
 }

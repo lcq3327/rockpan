@@ -383,7 +383,6 @@ func TestPortableSelfUpdateConcurrentDownloadTOCTOU(t *testing.T) {
 	releaseDownload := make(chan struct{})
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releaseDownload) }) }
-	t.Cleanup(release)
 	var downloadHits atomic.Int32
 	var mockSrv *httptest.Server
 	mockSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -412,6 +411,7 @@ func TestPortableSelfUpdateConcurrentDownloadTOCTOU(t *testing.T) {
 		}
 	}))
 	defer mockSrv.Close()
+	defer release()
 
 	srv := newSelfUpdateTestServer(t, nil, func(SelfUpdateApplyRequest) error { return nil })
 	cfgResp, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/config", map[string]any{
@@ -482,7 +482,6 @@ func TestPortableSelfUpdateOldTaskDeferDoesNotCancelNewTask(t *testing.T) {
 	releaseTask2 := make(chan struct{})
 	var releaseTask2Once sync.Once
 	unblockTask2 := func() { releaseTask2Once.Do(func() { close(releaseTask2) }) }
-	t.Cleanup(unblockTask2)
 
 	var task2Canceled atomic.Bool
 	var mockSrv *httptest.Server
@@ -520,21 +519,27 @@ func TestPortableSelfUpdateOldTaskDeferDoesNotCancelNewTask(t *testing.T) {
 		}
 	}))
 	defer mockSrv.Close()
+	defer unblockTask2()
 
 	srv := newSelfUpdateTestServer(t, nil, func(SelfUpdateApplyRequest) error { return nil })
 	task1AtTerminal := make(chan struct{})
 	allowTask1Defer := make(chan struct{})
-	task1DeferReleased := make(chan struct{})
+	task1DeferDone := make(chan struct{})
 	var releaseTask1Once sync.Once
 	unblockTask1 := func() { releaseTask1Once.Do(func() { close(allowTask1Defer) }) }
-	t.Cleanup(unblockTask1)
+	defer unblockTask1()
+	var task1DeferDoneOnce sync.Once
 
 	srv.selfUpdateMu.Lock()
 	srv.selfUpdateOnTerminalHook = func(taskID uint64) {
 		if taskID == 1 {
 			close(task1AtTerminal)
 			<-allowTask1Defer
-			close(task1DeferReleased)
+		}
+	}
+	srv.selfUpdateOnDeferDoneHook = func(taskID uint64) {
+		if taskID == 1 {
+			task1DeferDoneOnce.Do(func() { close(task1DeferDone) })
 		}
 	}
 	srv.selfUpdateMu.Unlock()
@@ -568,10 +573,13 @@ func TestPortableSelfUpdateOldTaskDeferDoesNotCancelNewTask(t *testing.T) {
 		t.Fatalf("等待任务 2 进入下载阻塞超时")
 	}
 
-	// 3. 放行任务 1 执行 defer，确认其既不取消任务 2 也不清空全局 selfUpdateCancel。
+	// 3. 放行任务 1 执行 defer，等待确定性钩子确认其 defer 执行完毕，且既不取消任务 2 也不清空全局 selfUpdateCancel。
 	unblockTask1()
-	<-task1DeferReleased
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-task1DeferDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待任务 1 defer 完成超时")
+	}
 
 	srv.selfUpdateMu.Lock()
 	cancelStillSet := srv.selfUpdateCancel != nil

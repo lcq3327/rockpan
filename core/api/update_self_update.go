@@ -678,7 +678,11 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, taskID uint6
 		if s.selfUpdateTaskID == taskID {
 			s.selfUpdateCancel = nil
 		}
+		deferDoneHook := s.selfUpdateOnDeferDoneHook
 		s.selfUpdateMu.Unlock()
+		if deferDoneHook != nil {
+			deferDoneHook(taskID)
+		}
 	}()
 
 	var proxyURL string

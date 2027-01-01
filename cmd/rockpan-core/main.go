@@ -535,11 +535,9 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		finish := func() {
 			runCancel()
 			runtimeMu.Lock()
-			if restoreGen == gen {
+			if restoreGen == gen || restoreDone == done {
 				apiSrv.SetAutoMountInProgress(false)
 				restoreCancel = nil
-				restoreDone = nil
-			} else if restoreDone == done {
 				restoreDone = nil
 			}
 			runtimeMu.Unlock()

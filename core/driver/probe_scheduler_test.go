@@ -365,3 +365,88 @@ func TestProbeSchedulerInstantAuthAlertAndProactiveExpiry(t *testing.T) {
 		t.Fatalf("25 天百度网页会话应产出 proactive expiring_soon 建议且不误报 AlertActive: %+v", byID["acc-bd-aged"])
 	}
 }
+
+func TestProbeSchedulerStopContextBoundedAndRetryable(t *testing.T) {
+	st, v := setupProbeTestStoreAndVault(t)
+	ctx := context.Background()
+
+	seedProbeAccount(t, st, v, store.Account{
+		ID:            "acc-block-1",
+		Driver:        "Quark",
+		Label:         "阻塞探活测试",
+		PrimaryDriver: "Quark",
+		Status:        "ok",
+	})
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	var probeCanceled atomic.Bool
+	sched := driver.NewProbeScheduler(driver.ProbeSchedulerConfig{
+		Store:          st,
+		Vault:          v,
+		InitialDelay:   10 * time.Millisecond,
+		Interval:       time.Hour,
+		DisableStagger: true,
+		ProbeFunc: func(callCtx context.Context, _ store.Account) (bool, error) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			// 刻意等待测试门闩，模拟驱动未即时响应 ctx 取消的场景。
+			<-release
+			if callCtx.Err() != nil {
+				probeCanceled.Store(true)
+				return false, callCtx.Err()
+			}
+			return false, nil
+		},
+	})
+
+	// 1. 手动 RunNow 进入阻塞态；同时启动后台 loop 覆盖双路协同停止。
+	runDone := make(chan error, 1)
+	go func() {
+		_, err := sched.RunNow(ctx)
+		runDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待手动 RunNow 进入 ProbeFunc 超时")
+	}
+	sched.Start(ctx)
+
+	// 2. 第二个等待 runSem 的 RunAccount 必须可被自身 ctx 取消唤醒，不得死等锁。
+	waiterCtx, cancelWaiter := context.WithTimeout(ctx, 60*time.Millisecond)
+	defer cancelWaiter()
+	if _, err := sched.RunAccount(waiterCtx, "acc-block-1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("等待 runSem 的 RunAccount 期望 DeadlineExceeded，实际=%v", err)
+	}
+
+	// 3. StopContext 在阻塞未解除时应按有界超时返回 DeadlineExceeded，且不得提前清空运行态。
+	shortCtx, shortCancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer shortCancel()
+	if err := sched.StopContext(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("阻塞期间 StopContext 期望 DeadlineExceeded，实际=%v", err)
+	}
+
+	// 4. 释放阻塞后，手动 RunNow 感知取消退出，二次 StopContext 正常归零返回 nil。
+	unblock()
+	select {
+	case <-runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("释放门闩后 RunNow 应及时退出")
+	}
+	if !probeCanceled.Load() {
+		t.Fatalf("StopContext 应已取消在途 RunNow 的上下文")
+	}
+
+	retryCtx, retryCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer retryCancel()
+	if err := sched.StopContext(retryCtx); err != nil {
+		t.Fatalf("释放阻塞后二次 StopContext 期望 nil，实际=%v", err)
+	}
+}

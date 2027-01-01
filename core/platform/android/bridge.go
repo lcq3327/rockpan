@@ -83,6 +83,7 @@ type StartConfig struct {
 	Hints                RuntimeHints `json:"hints,omitempty"`
 	AutoRestoreMounts    *bool        `json:"auto_restore_mounts,omitempty"`
 	vaultLockWaitTimeout time.Duration
+	stopWaitTimeout      time.Duration
 	activateMountHook    func(ctx context.Context, m store.Mount, next func(context.Context, store.Mount) error) error
 }
 
@@ -152,6 +153,7 @@ type Runtime struct {
 	bgStopping        bool
 	bgCancel          context.CancelFunc
 	bgCancelAutoMount func(context.Context) error
+	stopWaitTimeout   time.Duration
 	bgWG              sync.WaitGroup
 }
 
@@ -423,11 +425,9 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 			defer func() {
 				runCancel()
 				rt.bgMu.Lock()
-				if restoreGen == gen {
+				if restoreGen == gen || restoreDone == done {
 					apiSrv.SetAutoMountInProgress(false)
 					restoreCancel = nil
-					restoreDone = nil
-				} else if restoreDone == done {
 					restoreDone = nil
 				}
 				rt.bgMu.Unlock()
@@ -528,6 +528,7 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 	rt.bgStopping = false
 	rt.bgCancel = bgCancel
 	rt.bgCancelAutoMount = cancelAndWaitAutoMount
+	rt.stopWaitTimeout = cfg.stopWaitTimeout
 	rt.bgMu.Unlock()
 
 	if v.IsUnlocked() {
@@ -556,22 +557,29 @@ func (rt *Runtime) Stop() error {
 	rt.bgMu.Lock()
 	rt.bgStopping = true
 	cancelBg := rt.bgCancel
-	rt.bgCancel = nil
 	cancelAuto := rt.bgCancelAutoMount
-	rt.bgCancelAutoMount = nil
+	waitTimeout := rt.stopWaitTimeout
 	rt.bgMu.Unlock()
 	if cancelBg != nil {
 		cancelBg()
 	}
-	var waitErr error
 	if cancelAuto != nil {
-		stopWaitCtx, stopWaitCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		waitErr = cancelAuto(stopWaitCtx)
+		if waitTimeout <= 0 {
+			waitTimeout = 5 * time.Second
+		}
+		stopWaitCtx, stopWaitCancel := context.WithTimeout(context.Background(), waitTimeout)
+		waitErr := cancelAuto(stopWaitCtx)
 		stopWaitCancel()
+		if waitErr != nil {
+			// 恢复协程尚未退出时严禁继续销毁运行期资源或清空引用，保留运行态供重试 Stop()。
+			return fmt.Errorf("等待后台自动挂载恢复退出超时，已中止销毁核心，请重试 Stop: %w", waitErr)
+		}
 	}
-	if waitErr == nil {
-		rt.bgWG.Wait()
-	}
+	rt.bgWG.Wait()
+	rt.bgMu.Lock()
+	rt.bgCancel = nil
+	rt.bgCancelAutoMount = nil
+	rt.bgMu.Unlock()
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()

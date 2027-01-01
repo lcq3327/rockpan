@@ -490,11 +490,11 @@ func (s *Server) handleVaultLock(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	waitTimeout := s.cfg.VaultLockWaitTimeout
+	if waitTimeout <= 0 || waitTimeout > 10*time.Second {
+		waitTimeout = 10 * time.Second
+	}
 	if s.cfg.OnVaultLocked != nil {
-		waitTimeout := s.cfg.VaultLockWaitTimeout
-		if waitTimeout <= 0 || waitTimeout > 10*time.Second {
-			waitTimeout = 10 * time.Second
-		}
 		waitCtx, waitCancel := context.WithTimeout(r.Context(), waitTimeout)
 		err := s.cfg.OnVaultLocked(waitCtx)
 		waitCancel()
@@ -505,19 +505,33 @@ func (s *Server) handleVaultLock(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.probeSched != nil {
-		s.probeSched.Stop()
+		probeWaitCtx, probeWaitCancel := context.WithTimeout(r.Context(), waitTimeout)
+		err := s.probeSched.StopContext(probeWaitCtx)
+		probeWaitCancel()
+		if err != nil {
+			// 探活任务未在有界时间内退出时中止锁箱，保留解锁态供重试。
+			writeJSONError(w, http.StatusServiceUnavailable, "后台健康探活任务尚未安全退出，已中止锁定，请稍后重试")
+			return
+		}
 	}
 
-	// 确认恢复已退出后改用独立有界上下文完成卸载与账号关闭，防止原请求接近超时导致跳过清理。
+	// 确认恢复与探活均已退出后改用独立有界上下文完成卸载与账号关闭，防止原请求接近超时导致跳过清理。
 	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cleanCancel()
 
+	var cleanupErrs []error
 	if s.cfg.Gateway != nil {
-		_ = s.cfg.Gateway.DisableLocalDAV(cleanCtx)
-		_ = s.cfg.Gateway.DisableLAN(cleanCtx)
+		if err := s.cfg.Gateway.DisableLocalDAV(cleanCtx); err != nil {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("disable_local_dav: %w", err))
+		}
+		if err := s.cfg.Gateway.DisableLAN(cleanCtx); err != nil {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("disable_lan: %w", err))
+		}
 	}
 	if s.cfg.Platform != nil {
-		_ = s.cfg.Platform.UnmountAll(cleanCtx)
+		if err := s.cfg.Platform.UnmountAll(cleanCtx); err != nil {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("unmount_all: %w", err))
+		}
 	}
 	if s.cfg.VFS != nil {
 		for _, b := range s.cfg.VFS.ListMounts() {
@@ -528,15 +542,36 @@ func (s *Server) handleVaultLock(w http.ResponseWriter, r *http.Request) {
 		accs, err := s.cfg.Store.ListAccounts(cleanCtx)
 		if err != nil {
 			// 查询账号失败时不得静默跳过 CloseAccount 并继续擦除 DEK，避免已激活会话滞留内存。
-			writeJSONError(w, http.StatusInternalServerError, "查询已登录网盘账号失败，已中止锁定以防止内存会话残留")
-			return
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("list_accounts: %w", err))
+		} else {
+			for _, a := range accs {
+				if cErr := s.cfg.DriverMgr.CloseAccount(cleanCtx, a.ID); cErr != nil {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("close_account(%s): %w", a.ID, cErr))
+				}
+			}
 		}
-		for _, a := range accs {
-			_ = s.cfg.DriverMgr.CloseAccount(cleanCtx, a.ID)
+		peers, pErr := s.loadPairedPeersStrict(cleanCtx)
+		if pErr != nil {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("load_paired_peers: %w", pErr))
+		} else {
+			for _, peer := range peers {
+				if cErr := s.cfg.DriverMgr.CloseAccount(cleanCtx, peer.ID); cErr != nil {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("close_peer(%s): %w", peer.ID, cErr))
+				}
+			}
 		}
-		for _, peer := range s.loadPairedPeers(cleanCtx) {
-			_ = s.cfg.DriverMgr.CloseAccount(cleanCtx, peer.ID)
+	}
+	if err := cleanCtx.Err(); err != nil {
+		cleanupErrs = append(cleanupErrs, fmt.Errorf("cleanup_ctx: %w", err))
+	}
+	if len(cleanupErrs) > 0 {
+		joined := errors.Join(cleanupErrs...)
+		status := http.StatusInternalServerError
+		if cleanCtx.Err() != nil || errors.Is(joined, context.DeadlineExceeded) || errors.Is(joined, context.Canceled) {
+			status = http.StatusServiceUnavailable
 		}
+		writeJSONError(w, status, "锁定前清理资源失败，已中止锁定并保留解锁态，请重试："+vault.Redact(joined.Error()))
+		return
 	}
 	s.cfg.Vault.Lock()
 	s.RecordAuditEvent("", "vault", "vault_lock", "/", 0, nil, "locked")

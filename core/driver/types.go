@@ -293,6 +293,63 @@ func FilterHLSHeader(trustBaseURL, targetURL string, hdr http.Header, allowedDom
 	return out
 }
 
+func checkHLSRedirect(req *http.Request, via []*http.Request, trustBaseURL string, initialHdr http.Header, allowLoopback bool, allowedDomains []string) error {
+	if len(via) >= 10 {
+		return errors.New("HLS 上游重定向次数过多")
+	}
+	if err := ValidateHLSUpstreamURL(req.URL, allowLoopback); err != nil {
+		return err
+	}
+	effectiveTrust := strings.TrimSpace(trustBaseURL)
+	if effectiveTrust == "" && len(via) > 0 && via[0].URL != nil {
+		effectiveTrust = via[0].URL.String()
+	}
+	baseHdr := initialHdr
+	if len(baseHdr) == 0 && len(via) > 0 {
+		baseHdr = via[0].Header
+	}
+	// 发生 HTTPS -> HTTP 降级时一律按非可信目标剥离凭据与 Referer，避免经中间跳降级外泄。
+	downgraded := len(via) > 0 && via[len(via)-1].URL != nil &&
+		strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
+		strings.EqualFold(req.URL.Scheme, "http")
+	var filtered http.Header
+	if downgraded {
+		filtered = FilterHLSHeader("", req.URL.String(), baseHdr, nil)
+	} else {
+		filtered = FilterHLSHeader(effectiveTrust, req.URL.String(), baseHdr, allowedDomains)
+	}
+	if filtered == nil {
+		filtered = make(http.Header)
+	}
+	if len(via) > 0 {
+		if rng := via[0].Header.Get("Range"); rng != "" && filtered.Get("Range") == "" {
+			filtered.Set("Range", rng)
+		}
+	}
+	req.Header = filtered
+	return nil
+}
+
+// CheckHLSRedirectIfActive 供共享 HTTP/Resty 客户端注入重定向策略：
+// 未激活 HLSFetchPolicy 时保持标准 Go 10 跳默认语义；激活时执行 HLS SSRF 与跨第三方去 Referer/凭据守卫。
+func CheckHLSRedirectIfActive(req *http.Request, via []*http.Request) error {
+	policy := HLSFetchPolicyFromContext(req.Context())
+	if !policy.Active {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	var allowedDomains []string
+	if route, ok := routeFromContext(req.Context()); ok {
+		switch route.DriverName {
+		case "BaiduNetdisk":
+			allowedDomains = []string{".baidu.com", ".baidupcs.com"}
+		}
+	}
+	return checkHLSRedirect(req, via, "", nil, policy.AllowLoopback, allowedDomains)
+}
+
 // NewHLSRedirectClient 构造专用 HLS 重定向客户端：每跳执行 SSRF 校验，并按原始 trustBaseURL 过滤敏感头与 Referer、禁止 HTTPS 降级携带凭据。
 func NewHLSRedirectClient(base *http.Client, trustBaseURL string, initialHdr http.Header, allowLoopback bool, allowedDomains ...string) *http.Client {
 	var cli http.Client
@@ -300,40 +357,7 @@ func NewHLSRedirectClient(base *http.Client, trustBaseURL string, initialHdr htt
 		cli = *base
 	}
 	cli.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 10 {
-			return errors.New("HLS 上游重定向次数过多")
-		}
-		if err := ValidateHLSUpstreamURL(req.URL, allowLoopback); err != nil {
-			return err
-		}
-		effectiveTrust := strings.TrimSpace(trustBaseURL)
-		if effectiveTrust == "" && len(via) > 0 && via[0].URL != nil {
-			effectiveTrust = via[0].URL.String()
-		}
-		baseHdr := initialHdr
-		if len(baseHdr) == 0 && len(via) > 0 {
-			baseHdr = via[0].Header
-		}
-		// 发生 HTTPS -> HTTP 降级时一律按非可信目标剥离凭据与 Referer，避免经中间跳降级外泄。
-		downgraded := len(via) > 0 && via[len(via)-1].URL != nil &&
-			strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
-			strings.EqualFold(req.URL.Scheme, "http")
-		var filtered http.Header
-		if downgraded {
-			filtered = FilterHLSHeader("", req.URL.String(), baseHdr, nil)
-		} else {
-			filtered = FilterHLSHeader(effectiveTrust, req.URL.String(), baseHdr, allowedDomains)
-		}
-		if filtered == nil {
-			filtered = make(http.Header)
-		}
-		if len(via) > 0 {
-			if rng := via[0].Header.Get("Range"); rng != "" && filtered.Get("Range") == "" {
-				filtered.Set("Range", rng)
-			}
-		}
-		req.Header = filtered
-		return nil
+		return checkHLSRedirect(req, via, trustBaseURL, initialHdr, allowLoopback, allowedDomains)
 	}
 	return &cli
 }

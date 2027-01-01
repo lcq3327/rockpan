@@ -146,13 +146,14 @@ type Server struct {
 	startedAt           time.Time
 	winfspMu            sync.Mutex
 	winfspState         winfspRuntimeState
-	selfUpdateMu             sync.Mutex
-	selfUpdateState          SelfUpdateStateDTO
-	stagedUpdate             *stagedPortableUpdate
-	lastCheckedUpdate        *cachedUpdateCandidate
-	selfUpdateCancel         context.CancelFunc
-	selfUpdateTaskID         uint64
-	selfUpdateOnTerminalHook func(taskID uint64)
+	selfUpdateMu              sync.Mutex
+	selfUpdateState           SelfUpdateStateDTO
+	stagedUpdate              *stagedPortableUpdate
+	lastCheckedUpdate         *cachedUpdateCandidate
+	selfUpdateCancel          context.CancelFunc
+	selfUpdateTaskID          uint64
+	selfUpdateOnTerminalHook  func(taskID uint64)
+	selfUpdateOnDeferDoneHook func(taskID uint64)
 	mcpState            mcpRuntimeState
 	syncMountMu         sync.Mutex
 	syncMountMgr        *syncmount.SessionManager
@@ -329,7 +330,7 @@ func (s *Server) Close(ctx context.Context) error {
 	s.cancelAllEmptyDirScans()
 	s.cancelSelfUpdateTask()
 	if s.probeSched != nil {
-		s.probeSched.Stop()
+		_ = s.probeSched.StopContext(ctx)
 	}
 	if s.httpSrv == nil {
 		return nil

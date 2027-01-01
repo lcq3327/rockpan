@@ -863,16 +863,32 @@ func (s *Server) mountPairedPeer(ctx context.Context, rec PairedPeerRecord) erro
 	}, drv)
 }
 
-func (s *Server) loadPairedPeers(ctx context.Context) []PairedPeerRecord {
+func (s *Server) loadPairedPeersStrict(ctx context.Context) ([]PairedPeerRecord, error) {
 	if s.cfg.Store == nil {
-		return nil
+		return nil, nil
 	}
 	raw, err := s.cfg.Store.GetPref(ctx, prefMobilePairedPeers)
-	if err != nil || strings.TrimSpace(raw) == "" {
-		return nil
+	if err != nil {
+		if errors.Is(err, errs.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
 	}
 	var list []PairedPeerRecord
-	_ = json.Unmarshal([]byte(raw), &list)
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func (s *Server) loadPairedPeers(ctx context.Context) []PairedPeerRecord {
+	list, err := s.loadPairedPeersStrict(ctx)
+	if err != nil {
+		return nil
+	}
 	return list
 }
 
