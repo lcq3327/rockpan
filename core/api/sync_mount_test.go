@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -477,6 +479,51 @@ func TestDiscoverPrivateLANInterfaceRanking(t *testing.T) {
 		if v.Kind != "virtual" || v.Preferred {
 			t.Fatalf("expected virtual NICs ranked last and non-preferred, got %+v", v)
 		}
+	}
+
+	// P2-1: within tier 0, named physical NIC (10.x Ethernet) must beat unrecognized adapter (192.168.137.1);
+	// common TUN/hotspot/Clash names must classify as virtual without false-matching utun3 or Local Area Connection.
+	ranked2 := rankPrivateLANInterfaces([]rawLANInterface{
+		{Name: "CustomAdapter", IP: netip.MustParseAddr("192.168.137.1")},
+		{Name: "Ethernet", IP: netip.MustParseAddr("10.0.0.8")},
+		{Name: "Local Area Connection", IP: netip.MustParseAddr("192.168.1.20")},
+		{Name: "utun3", IP: netip.MustParseAddr("100.64.0.12")},
+		{Name: "wintun", IP: netip.MustParseAddr("198.18.0.1")},
+		{Name: "Clash", IP: netip.MustParseAddr("172.20.10.2")},
+		{Name: "mihomo", IP: netip.MustParseAddr("172.20.10.3")},
+		{Name: "sing-tun", IP: netip.MustParseAddr("172.19.0.1")},
+		{Name: "Local Area Connection* 10", IP: netip.MustParseAddr("192.168.137.2")},
+		{Name: "tun0", IP: netip.MustParseAddr("10.8.0.2")},
+		{Name: "tap0", IP: netip.MustParseAddr("10.9.0.2")},
+		{Name: "TAP-Windows Adapter V9", IP: netip.MustParseAddr("10.10.0.2")},
+	})
+	if len(ranked2) < 2 || ranked2[0].IP != "10.0.0.8" || ranked2[0].Name != "Ethernet" {
+		t.Fatalf("expected physical Ethernet 10.0.0.8 first ahead of unrecognized 192.168.137.1, got %+v", ranked2)
+	}
+	byName := make(map[string]LANInterfaceInfoDTO, len(ranked2))
+	for _, item := range ranked2 {
+		byName[item.Name] = item
+	}
+	if got, ok := byName["Local Area Connection"]; !ok || got.Kind != "lan" {
+		t.Fatalf("expected Local Area Connection to stay lan, got ok=%v item=%+v", ok, got)
+	}
+	if got, ok := byName["utun3"]; !ok || got.Kind != "cgnat" {
+		t.Fatalf("expected utun3 to stay cgnat, got ok=%v item=%+v", ok, got)
+	}
+	for _, vName := range []string{"Clash", "mihomo", "sing-tun", "Local Area Connection* 10", "tun0", "tap0", "TAP-Windows Adapter V9"} {
+		got, ok := byName[vName]
+		if !ok || got.Kind != "virtual" || got.Preferred {
+			t.Fatalf("expected %s to classify as virtual (preferred=false), got ok=%v item=%+v", vName, ok, got)
+		}
+	}
+	if _, leaked := byName["wintun"]; leaked {
+		t.Fatalf("expected non-private wintun 198.18.0.1 filtered out, got %+v", byName["wintun"])
+	}
+	if !isVirtualInterfaceName("wintun") || !isVirtualInterfaceName("Meta TUN") {
+		t.Fatal("expected wintun and Meta TUN to match isVirtualInterfaceName")
+	}
+	if isVirtualInterfaceName("utun3") || isVirtualInterfaceName("Local Area Connection") || isVirtualInterfaceName("Ethernet") {
+		t.Fatal("isVirtualInterfaceName false-matched physical or utun interface")
 	}
 }
 
@@ -1017,5 +1064,508 @@ func TestBuildSyncMountBundleWipesPlaintextOnError(t *testing.T) {
 	}
 	if len(b2.Drives) != 0 || b2.Extras != nil || b2.SessionID != "" {
 		t.Fatalf("expected wiped empty bundle on extras error, got %+v", b2)
+	}
+}
+
+func TestSyncMountLANStagingReuseConcurrentRace(t *testing.T) {
+	st := newSyncMountStagingStore()
+	makeEntry := func(id, ticketID, mode string) *syncMountStagingEntry {
+		return &syncMountStagingEntry{
+			id:        id,
+			ticketID:  ticketID,
+			mode:      mode,
+			expiresAt: time.Now().Unix() + 180,
+			bundle: syncmount.SyncMountBundle{
+				SourceDevice: "Race-Desktop",
+				Drives: []syncmount.DriveSyncItem{{
+					AccountID:       "acc-race",
+					Driver:          "WebDAV",
+					Label:           "RaceNAS",
+					VFSPath:         "/race",
+					CredentialPlain: `{"user":"secret-user"}`,
+				}},
+				Extras: &syncmount.SyncExtrasBundle{
+					GlobalProxy: &syncmount.SyncProxyConfig{
+						Enabled:       true,
+						Type:          "http",
+						Host:          "192.168.1.9",
+						Port:          7890,
+						AuthPassPlain: "race-proxy-val",
+					},
+					MediaPrefs: json.RawMessage(`{"playback_rate":1.25}`),
+				},
+			},
+			lanKAuth:  []byte("0123456789abcdef0123456789abcdef"),
+			createdAt: time.Now(),
+		}
+	}
+
+	st.put(makeEntry("init-1", "lan-race-sid", "lan"))
+
+	var wg sync.WaitGroup
+	for r := 0; r < 8; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 150; i++ {
+				snap, ok := st.findActiveLANPreviewSnapshot("lan-race-sid")
+				if !ok {
+					continue
+				}
+				if snap.TicketID != "lan-race-sid" || snap.Mode != "lan" || len(snap.Drives) != 1 || snap.Drives[0].AccountID == "" {
+					t.Errorf("invalid snapshot: %+v", snap)
+					return
+				}
+				if snap.ExtrasPreview == nil || !snap.ExtrasPreview.HasGlobalProxy {
+					t.Errorf("expected extras preview in snapshot, got %+v", snap.ExtrasPreview)
+					return
+				}
+			}
+		}()
+	}
+
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 80; i++ {
+				st.put(makeEntry(fmt.Sprintf("lan-%d-%d", worker, i), "lan-race-sid", "lan"))
+				for ev := 0; ev < syncMountMaxStaging+1; ev++ {
+					st.put(makeEntry(fmt.Sprintf("ev-%d-%d-%d", worker, i, ev), fmt.Sprintf("other-%d-%d-%d", worker, i, ev), "lan"))
+				}
+			}
+		}(w)
+	}
+
+	for tk := 0; tk < 2; tk++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 80; i++ {
+				if e, ok := st.take(fmt.Sprintf("lan-%d-%d", worker, i)); ok {
+					e.wipe()
+				}
+				if i%10 == 0 {
+					st.deleteByTicketID("lan-race-sid")
+				}
+			}
+		}(tk)
+	}
+	wg.Wait()
+	st.closeAll()
+}
+
+func TestSyncMountLANClientsDisableRedirects(t *testing.T) {
+	lightKDF := syncmount.KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+	prevKDF := syncMountTestKDF
+	syncMountTestKDF = &lightKDF
+	defer func() { syncMountTestKDF = prevKDF }()
+
+	ctx := context.Background()
+	var canaryHits atomic.Int64
+	canary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		canaryHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer canary.Close()
+
+	var pingMode atomic.Int32
+	var infoMode atomic.Int32
+	var ackHits atomic.Int64
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sync/v1/ping":
+			if pingMode.Load() == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+				return
+			}
+		case "/sync/v1/receive-info":
+			if infoMode.Load() == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				salt := base64.RawURLEncoding.EncodeToString([]byte("0123456789abcdef"))
+				_, _ = fmt.Fprintf(w, `{"ok":true,"sid":"push-sid-redir","target_device":"TV","dfp":"dfp","allow_crypt":false,"expires_at":%d,"server_time":%d,"kdf":{"t":1,"m":8192,"p":1},"salt":"%s"}`,
+					time.Now().Unix()+180, time.Now().Unix(), salt)
+				return
+			}
+		case "/sync/v1/ack":
+			ackHits.Add(1)
+		}
+		http.Redirect(w, r, canary.URL+"/canary", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+	redirEP := redirectSrv.Listener.Addr().String()
+
+	// 1. Direct helper check
+	resp, err := newSyncMountLANHTTPClient(2 * time.Second).Get(redirectSrv.URL + "/sync/v1/ping")
+	if err != nil {
+		t.Fatalf("helper GET failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 ErrUseLastResponse, got %d", resp.StatusCode)
+	}
+
+	sealer, _ := vault.NewMemorySealer()
+	srv, st, vl := newTestDeviceServer(t, sealer, "redir-master-pass")
+	defer func() { _ = srv.Close(ctx) }()
+	c1, n1, _ := vl.SealCredential("acc-r1", []byte(`{"address":"http://127.0.0.1:9100/"}`))
+	_ = st.SaveAccountWithCredential(ctx, store.Account{ID: "acc-r1", Driver: "WebDAV", Label: "R1", Status: "ok"}, store.Credential{AccountID: "acc-r1", Cipher: c1, Nonce: n1})
+	_ = st.SaveMount(ctx, store.Mount{ID: "mnt-r1", AccountID: "acc-r1", VFSPath: "/r1"})
+
+	// 2. probePushReceiver receive-info 302
+	code, _, _ := srv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/push-probe", map[string]any{
+		"endpoint": redirEP,
+	}, srv.handleProbeSyncMountPush)
+	if code != http.StatusFound {
+		t.Fatalf("expected probe 302, got %d", code)
+	}
+
+	// 3. handlePreviewLANSyncMount ping 302, then ping 200 + pull 302
+	masterKey := make([]byte, 32)
+	_, _ = rand.Read(masterKey)
+	sid, _ := syncmount.GenerateRandomID()
+	exp := time.Now().Unix() + 180
+	lanURI, err := syncmount.EncodeLANTicketURI(syncmount.LANTicket{
+		V: syncmount.FormatVersion, SID: sid, Endpoints: []string{redirEP},
+		Key: masterKey, Exp: exp, Cnt: 1, DeviceFP: syncmount.DeriveDeviceFingerprint("R1"),
+	})
+	if err != nil {
+		t.Fatalf("EncodeLANTicketURI: %v", err)
+	}
+	code, _, _ = srv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/preview", map[string]any{
+		"qr_uri": lanURI,
+	}, srv.handlePreviewSyncMount)
+	if code != http.StatusFound {
+		t.Fatalf("expected ping 302, got %d", code)
+	}
+	pingMode.Store(1)
+	code, _, _ = srv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/preview", map[string]any{
+		"qr_uri": lanURI,
+	}, srv.handlePreviewSyncMount)
+	if code != http.StatusFound {
+		t.Fatalf("expected pull 302, got %d", code)
+	}
+
+	// 4. handlePushSyncMountToPeer receive-info 200 + push 302
+	infoMode.Store(1)
+	code, _, _ = srv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/push", map[string]any{
+		"endpoint":  redirEP,
+		"pin":       "123456",
+		"drive_ids": []string{"acc-r1"},
+	}, srv.handlePushSyncMountToPeer)
+	if code != http.StatusFound {
+		t.Fatalf("expected push 302, got %d", code)
+	}
+
+	// 5. handleApplySyncMount async ack 302
+	srv.ensureSyncMountInfra()
+	srv.syncMountStage.put(&syncMountStagingEntry{
+		id:        "stg-ack-redir",
+		ticketID:  "tid-ack-redir",
+		mode:      "lan",
+		expiresAt: exp,
+		bundle: syncmount.SyncMountBundle{
+			Drives: []syncmount.DriveSyncItem{{
+				AccountID:       "acc-ack",
+				Driver:          "WebDAV",
+				Label:           "Ack",
+				VFSPath:         "/ack",
+				CredentialPlain: `{"address":"http://127.0.0.1:9101/"}`,
+			}},
+		},
+		lanEndpoint: redirEP,
+		lanNonce:    "n-ack",
+		lanKAuth:    make([]byte, 32),
+		createdAt:   time.Now(),
+	})
+	code, _, _ = srv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/apply", map[string]any{
+		"staging_id": "stg-ack-redir",
+		"auto_mount": false,
+	}, srv.handleApplySyncMount)
+	if code != http.StatusOK {
+		t.Fatalf("expected apply 200, got %d", code)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && ackHits.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if ackHits.Load() == 0 {
+		t.Fatal("expected async ack request to reach redirectSrv")
+	}
+
+	if canaryHits.Load() != 0 {
+		t.Fatalf("expected zero redirect follows to canary, got %d", canaryHits.Load())
+	}
+}
+
+func TestSyncMountKeepNewExtrasPreserveRemapAndProxyValidation(t *testing.T) {
+	ctx := context.Background()
+
+	// Case A: existing local drive + all 5 extras preserved under keep_new, favorites merged + remapped, new union pool remapped.
+	sealerA, _ := vault.NewMemorySealer()
+	srvA, stA, vlA := newTestDeviceServer(t, sealerA, "keepnew-pass-1")
+	defer func() { _ = srvA.Close(ctx) }()
+
+	c1, n1, _ := vlA.SealCredential("acc-1", []byte(`{"address":"http://127.0.0.1:1001/"}`))
+	_ = stA.SaveAccountWithCredential(ctx, store.Account{ID: "acc-1", Driver: "WebDAV", Label: "Local1", Status: "ok"}, store.Credential{AccountID: "acc-1", Cipher: c1, Nonce: n1})
+	_ = stA.SaveMount(ctx, store.Mount{ID: "mnt-local-1", AccountID: "acc-1", VFSPath: "/local1"})
+
+	_ = srvA.saveProxyEnvelope(ctx, driver.NetworkProxyEnvelope{Enabled: true, Type: "http", Host: "10.1.1.1", Port: 8080})
+	locOAuth, _ := json.Marshal(oauthAppSealedPayload{ClientID: "local-cid", ClientSecret: "local-csec"})
+	loC, loN, _ := vlA.SealCredential(VaultOAuthAppAADPrefix+"BaiduNetdisk", locOAuth)
+	loPref, _ := json.Marshal(oauthAppPrefEnvelope{
+		Driver: "BaiduNetdisk", ClientIDMask: maskOAuthClientID("local-cid"),
+		CipherB64: base64.RawStdEncoding.EncodeToString(loC),
+		NonceB64:  base64.RawStdEncoding.EncodeToString(loN),
+	})
+	_ = stA.SetPref(ctx, PrefOAuthAppPrefix+"BaiduNetdisk", string(loPref))
+	_, _ = stA.CreateUnionPool(ctx, store.UnionPool{
+		ID: "pool-local", Name: "LocalPool", WritePolicy: "most_free", ReadPolicy: "all_merge",
+		Enabled: true, MembersJSON: `[{"account_id":"acc-1","root_path":"/","priority":1}]`,
+	})
+	_ = srvA.saveQuickAccessList(ctx, PrefQuickAccessFavorites, []QuickAccessItem{{DriveID: "acc-1", Path: "/local", Name: "LocalFav"}})
+	_ = stA.SetPref(ctx, store.PrefMediaPrefs, `{"playback_rate":1.0}`)
+
+	incPools, _ := json.Marshal([]store.UnionPool{
+		{
+			ID: "pool-local", Name: "OverwriteAttempt", WritePolicy: "most_free", ReadPolicy: "all_merge",
+			Enabled: true, MembersJSON: `[{"account_id":"acc-1","root_path":"/","priority":1}]`,
+		},
+		{
+			ID: "pool-new", Name: "NewPool", WritePolicy: "most_free", ReadPolicy: "all_merge",
+			Enabled: true, MembersJSON: `[{"account_id":"acc-1","root_path":"/","priority":1}]`,
+		},
+	})
+	incFavs, _ := json.Marshal([]QuickAccessItem{{DriveID: "acc-1", Path: "/incoming", Name: "IncomingFav"}})
+
+	sumA := srvA.applySyncMountBundle(ctx, syncmount.SyncMountBundle{
+		Drives: []syncmount.DriveSyncItem{{
+			AccountID: "acc-1", Driver: "WebDAV", Label: "Inc1", VFSPath: "/local1",
+			CredentialPlain: `{"address":"http://127.0.0.1:2002/"}`,
+		}},
+		Extras: &syncmount.SyncExtrasBundle{
+			GlobalProxy: &syncmount.SyncProxyConfig{Enabled: true, Type: "socks5", Host: "192.168.9.9", Port: 7890, AuthPassPlain: " inc-pass "},
+			OAuthApps:   []syncmount.SyncOAuthAppItem{{Driver: "BaiduNetdisk", ClientID: "inc-cid", ClientSecret: "inc-csec"}},
+			UnionPools:  incPools,
+			Favorites:   incFavs,
+			MediaPrefs:  json.RawMessage(`{"playback_rate":2.0}`),
+		},
+	}, nil, "keep_new", false, true, nil)
+
+	if sumA.SyncedCount != 1 || len(sumA.Results) != 1 {
+		t.Fatalf("expected 1 synced renamed drive, got %+v", sumA)
+	}
+	renamedID := sumA.Results[0].AccountID
+	if renamedID == "acc-1" || !strings.HasPrefix(renamedID, "acc-1-") {
+		t.Fatalf("expected keep_new renamed ID acc-1-<hex>, got %q", renamedID)
+	}
+	if gotProxy, err := srvA.loadProxyEnvelope(ctx); err != nil || gotProxy.Host != "10.1.1.1" || gotProxy.Port != 8080 {
+		t.Fatalf("keep_new overwrote existing proxy: %+v err=%v", gotProxy, err)
+	}
+	oaEnv, ok := srvA.loadOAuthAppEnvelope(ctx, "BaiduNetdisk")
+	if !ok {
+		t.Fatal("missing local OAuth app")
+	}
+	oaC, _ := decodeMigrationB64(oaEnv.CipherB64)
+	oaN, _ := decodeMigrationB64(oaEnv.NonceB64)
+	oaPlain, _ := vlA.OpenCredential(VaultOAuthAppAADPrefix+"BaiduNetdisk", oaC, oaN)
+	if !strings.Contains(string(oaPlain), "local-cid") {
+		t.Fatalf("keep_new overwrote local OAuth app: %q", string(oaPlain))
+	}
+	if rawMP, _ := stA.GetPref(ctx, store.PrefMediaPrefs); !strings.Contains(rawMP, "1.0") {
+		t.Fatalf("keep_new overwrote local media_prefs: %q", rawMP)
+	}
+	localPool, err := stA.GetUnionPool(ctx, "pool-local")
+	if err != nil || localPool.Name != "LocalPool" {
+		t.Fatalf("keep_new overwrote existing union pool: %+v err=%v", localPool, err)
+	}
+	newPool, err := stA.GetUnionPool(ctx, "pool-new")
+	if err != nil || !strings.Contains(newPool.MembersJSON, renamedID) {
+		t.Fatalf("expected new union pool remapped to %s, got %+v err=%v", renamedID, newPool, err)
+	}
+	favs, _ := srvA.loadQuickAccessList(ctx, PrefQuickAccessFavorites)
+	if len(favs) != 2 {
+		t.Fatalf("expected 2 merged favorites, got %+v", favs)
+	}
+	hasLocalFav, hasRemappedFav := false, false
+	for _, f := range favs {
+		if f.DriveID == "acc-1" && f.Path == "/local" {
+			hasLocalFav = true
+		}
+		if f.DriveID == renamedID && f.Path == "/incoming" {
+			hasRemappedFav = true
+		}
+	}
+	if !hasLocalFav || !hasRemappedFav {
+		t.Fatalf("expected local + remapped (%s) favorites, got %+v", renamedID, favs)
+	}
+
+	// Case B: no existing local proxy -> keep_new saves incoming proxy preserving leading/trailing spaces & remaps drive IDs.
+	sealerB, _ := vault.NewMemorySealer()
+	srvB, stB, vlB := newTestDeviceServer(t, sealerB, "keepnew-pass-2")
+	defer func() { _ = srvB.Close(ctx) }()
+
+	cb1, nb1, _ := vlB.SealCredential("acc-1", []byte(`{"address":"http://127.0.0.1:1001/"}`))
+	_ = stB.SaveAccountWithCredential(ctx, store.Account{ID: "acc-1", Driver: "WebDAV", Label: "Local1", Status: "ok"}, store.Credential{AccountID: "acc-1", Cipher: cb1, Nonce: nb1})
+	_ = stB.SaveMount(ctx, store.Mount{ID: "mnt-local-1", AccountID: "acc-1", VFSPath: "/local1"})
+
+	sumB := srvB.applySyncMountBundle(ctx, syncmount.SyncMountBundle{
+		Drives: []syncmount.DriveSyncItem{{
+			AccountID: "acc-1", Driver: "WebDAV", Label: "Inc1", VFSPath: "/local1",
+			CredentialPlain: `{"address":"http://127.0.0.1:2002/"}`,
+		}},
+		Extras: &syncmount.SyncExtrasBundle{
+			GlobalProxy: &syncmount.SyncProxyConfig{
+				Enabled:         true,
+				Type:            "http",
+				Host:            "192.168.2.2",
+				Port:            1080,
+				AuthPassPlain:   " lead-trail ",
+				ProxiedDriveIDs: []string{"acc-1"},
+				DriveModes:      map[string]string{"acc-1": ProxyModeGlobal},
+			},
+		},
+	}, nil, "keep_new", false, true, nil)
+	renamedB := sumB.Results[0].AccountID
+	if renamedB == "acc-1" {
+		t.Fatalf("expected renamed account in Case B, got %s", renamedB)
+	}
+	envB, err := srvB.loadProxyEnvelope(ctx)
+	if err != nil {
+		t.Fatalf("load proxy B failed: %v", err)
+	}
+	pcB, _ := decodeMigrationB64(envB.AuthPassCipherB64)
+	pnB, _ := decodeMigrationB64(envB.AuthPassNonceB64)
+	passB, err := vlB.OpenCredential(VaultProxyGlobalAAD, pcB, pnB)
+	if err != nil || string(passB) != " lead-trail " {
+		t.Fatalf("expected verbatim proxy password with spaces, got %q err=%v", string(passB), err)
+	}
+	if len(envB.ProxiedDriveIDs) != 1 || envB.ProxiedDriveIDs[0] != renamedB {
+		t.Fatalf("expected ProxiedDriveIDs remapped to [%s], got %v", renamedB, envB.ProxiedDriveIDs)
+	}
+	if envB.DriveModes[renamedB] != ProxyModeGlobal {
+		t.Fatalf("expected DriveModes[%s]=%s, got %v", renamedB, ProxyModeGlobal, envB.DriveModes)
+	}
+	if _, oldPresent := envB.DriveModes["acc-1"]; oldPresent {
+		t.Fatalf("expected old key acc-1 removed from DriveModes, got %v", envB.DriveModes)
+	}
+
+	// Case C: reject port > 65535 and port <= 0; abort saving proxy when Vault locked (SealCredential fails).
+	sealerC, _ := vault.NewMemorySealer()
+	srvC, stC, vlC := newTestDeviceServer(t, sealerC, "keepnew-pass-3")
+	defer func() { _ = srvC.Close(ctx) }()
+
+	for _, badPort := range []int{0, 70000} {
+		applied, changed := srvC.applySyncMountExtras(ctx, &syncmount.SyncExtrasBundle{
+			GlobalProxy: &syncmount.SyncProxyConfig{Enabled: true, Type: "http", Host: "127.0.0.1", Port: badPort},
+		}, nil, "overwrite", true, syncMountExtrasPrereq, nil)
+		if len(applied) != 0 || changed {
+			t.Fatalf("expected invalid port %d rejected, got applied=%v changed=%v", badPort, applied, changed)
+		}
+	}
+	if rawProxy, _ := stC.GetPref(ctx, PrefNetworkProxy); strings.TrimSpace(rawProxy) != "" {
+		t.Fatalf("invalid port proxy must not be saved, got %q", rawProxy)
+	}
+
+	vlC.Lock()
+	applied, changed := srvC.applySyncMountExtras(ctx, &syncmount.SyncExtrasBundle{
+		GlobalProxy: &syncmount.SyncProxyConfig{Enabled: true, Type: "http", Host: "127.0.0.1", Port: 7890, AuthPassPlain: "must-not-drop"},
+	}, nil, "overwrite", true, syncMountExtrasPrereq, nil)
+	if len(applied) != 0 || changed {
+		t.Fatalf("expected proxy aborted when SealCredential fails (vault locked), got applied=%v changed=%v", applied, changed)
+	}
+	if rawProxy, _ := stC.GetPref(ctx, PrefNetworkProxy); strings.TrimSpace(rawProxy) != "" {
+		t.Fatalf("proxy with failed password seal must not be persisted, got %q", rawProxy)
+	}
+}
+
+func TestSyncMountStagingDedupAndClientNonceCap(t *testing.T) {
+	st := newSyncMountStagingStore()
+	makeEntry := func(id, ticketID string) *syncMountStagingEntry {
+		return &syncMountStagingEntry{
+			id:        id,
+			ticketID:  ticketID,
+			mode:      "lan",
+			expiresAt: time.Now().Unix() + 180,
+			bundle: syncmount.SyncMountBundle{
+				Drives: []syncmount.DriveSyncItem{{AccountID: "a1", CredentialPlain: "secret"}},
+			},
+			createdAt: time.Now(),
+		}
+	}
+
+	// Duplicate ticketID wipes & removes old entry before inserting new entry.
+	e1 := makeEntry("stg-1", "t-dup")
+	e2 := makeEntry("stg-2", "t-dup")
+	st.put(e1)
+	st.put(e2)
+	if _, ok := st.take("stg-1"); ok {
+		t.Fatal("expected superseded staging entry stg-1 removed")
+	}
+	if e1.bundle.Drives != nil {
+		t.Fatal("expected superseded staging entry stg-1 wiped")
+	}
+	if len(st.entries) != 1 {
+		t.Fatalf("expected exactly 1 entry for duplicate ticket, got %d", len(st.entries))
+	}
+	if got, ok := st.take("stg-2"); !ok || got.id != "stg-2" {
+		t.Fatalf("expected stg-2 present, got ok=%v", ok)
+	}
+
+	// deleteByTicketID removes and wipes all matching residual entries.
+	e3 := makeEntry("stg-3", "t-rem")
+	e4 := makeEntry("stg-4", "t-rem")
+	st.put(e3)
+	st.put(e4)
+	st.deleteByTicketID("t-rem")
+	if e3.bundle.Drives != nil || e4.bundle.Drives != nil || len(st.entries) != 0 {
+		t.Fatalf("expected all t-rem entries wiped and deleted, got len=%d", len(st.entries))
+	}
+
+	// getOrCreateClientNonce clamps far-future expUnix and caps map at syncMountMaxClientNonces.
+	now := time.Now().Unix()
+	_ = st.getOrCreateClientNonce("far-ticket", now+99999)
+	maxAllowedExp := now + syncmount.MaxTTLSec + syncmount.ClockSkewToleranceSec + 2
+	if gotExp := st.clientNonces["far-ticket"].expiresAt; gotExp > maxAllowedExp {
+		t.Fatalf("expected far-future nonce exp clamped <= %d, got %d", maxAllowedExp, gotExp)
+	}
+	st.clearClientNonce("far-ticket")
+
+	for i := 0; i < syncMountMaxClientNonces+5; i++ {
+		st.getOrCreateClientNonce(fmt.Sprintf("tk-%03d", i), now+60+int64(i))
+	}
+	if len(st.clientNonces) != syncMountMaxClientNonces {
+		t.Fatalf("expected clientNonces capped at %d, got %d", syncMountMaxClientNonces, len(st.clientNonces))
+	}
+	for i := 0; i < 5; i++ {
+		if _, ok := st.clientNonces[fmt.Sprintf("tk-%03d", i)]; ok {
+			t.Fatalf("expected earliest-expiring ticket tk-%03d evicted", i)
+		}
+	}
+	newest := fmt.Sprintf("tk-%03d", syncMountMaxClientNonces+4)
+	if _, ok := st.clientNonces[newest]; !ok {
+		t.Fatalf("expected newest ticket %s retained", newest)
+	}
+}
+
+func TestSyncMountPreviewPreservesTrailingBase45Space(t *testing.T) {
+	ctx := context.Background()
+	sealer, _ := vault.NewMemorySealer()
+	srv, _, _ := newTestDeviceServer(t, sealer, "space-test-pass")
+	defer func() { _ = srv.Close(ctx) }()
+
+	// "00 " is valid 3-char Base45 ONLY if TrimSpace strips the trailing space (mutating it to []byte{0}).
+	// Preserving trailing space ensures ParseFountainFrame rejects the corrupted Base45 payload instead of mutating it.
+	code, raw, _ := srv.invokeInternalHandler(ctx, http.MethodPost, "/api/sync-mount/preview", map[string]any{
+		"qr_uri": "RPSF2:AABBCCDD:1:0:00 \r\n",
+	}, srv.handlePreviewSyncMount)
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for trailing Base45 space frame, got %d %s", code, string(raw))
+	}
+	if !strings.Contains(string(raw), "Base45") {
+		t.Fatalf("expected Base45 decode rejection proving trailing space was preserved (not TrimSpace'd), got %s", string(raw))
 	}
 }

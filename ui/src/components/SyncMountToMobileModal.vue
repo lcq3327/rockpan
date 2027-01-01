@@ -904,7 +904,7 @@ onUnmounted(() => {
 
             <div v-if="session.frame_count > 1" class="rp-sm-frame-block">
               <div class="rp-sm-frame-ctrl">
-                <button type="button" class="rp-btn rp-btn--secondary rp-btn--sm" @click="stepFrame(-1)">
+                <button type="button" class="rp-btn rp-btn--secondary rp-btn--sm" aria-label="上一帧" @click="stepFrame(-1)">
                   <ChevronLeft :size="14" />
                 </button>
                 <span class="rp-sm-frame-label rp-tabular">
@@ -913,7 +913,7 @@ onUnmounted(() => {
                     （{{ session.source_blocks }} 源块 + {{ session.redundant_frames || 0 }} 冗余帧）
                   </template>
                 </span>
-                <button type="button" class="rp-btn rp-btn--secondary rp-btn--sm" @click="stepFrame(1)">
+                <button type="button" class="rp-btn rp-btn--secondary rp-btn--sm" aria-label="下一帧" @click="stepFrame(1)">
                   <ChevronRight :size="14" />
                 </button>
                 <button
@@ -1762,7 +1762,7 @@ onUnmounted(() => {
 
 /* 独立纯白光学静区：无论深浅色主题，始终保持纯白底色与 16px 静区 */
 .rp-sm-qr-frame {
-  padding: 1rem;
+  padding: var(--space-4);
   background-color: var(--color-accent-contrast);
   border-radius: var(--radius-md);
   border: 1px solid var(--color-separator-strong);
@@ -1776,7 +1776,7 @@ onUnmounted(() => {
 .rp-sm-qr-img {
   display: block;
   width: 22.5rem;
-  height: 22.5rem;
+  height: auto;
   max-width: 100%;
   aspect-ratio: 1 / 1;
   border-radius: 0;
@@ -1897,7 +1897,7 @@ onUnmounted(() => {
   }
   .rp-sm-qr-img {
     width: 18rem;
-    height: 18rem;
+    height: auto;
   }
 }
 </style>

@@ -69,6 +69,7 @@ import kotlinx.coroutines.delay
 import zxingcpp.BarcodeReader
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
@@ -117,10 +118,13 @@ internal fun QrCameraScannerView(
 
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+    val isDisposed = remember { AtomicBoolean(false) }
+    val cameraProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+    val analysisRef = remember { AtomicReference<ImageAnalysis?>(null) }
     var torchEnabled by remember { mutableStateOf(false) }
     var zoomRatio by remember { mutableFloatStateOf(1.0f) }
     var minZoom by remember { mutableFloatStateOf(1.0f) }
-    var maxZoom by remember { mutableFloatStateOf(3.0f) }
+    var maxZoom by remember { mutableFloatStateOf(1.0f) }
     var showExposureBar by remember { mutableStateOf(false) }
     var exposureIndex by remember { mutableIntStateOf(0) }
     var exposureMin by remember { mutableIntStateOf(0) }
@@ -139,6 +143,12 @@ internal fun QrCameraScannerView(
 
     DisposableEffect(Unit) {
         onDispose {
+            isDisposed.set(true)
+            runCatching { cameraRef?.cameraControl?.enableTorch(false) }
+            runCatching { analysisRef.getAndSet(null)?.clearAnalyzer() }
+            runCatching { cameraProviderRef.getAndSet(null)?.unbindAll() }
+            cameraRef = null
+            previewViewRef = null
             executor.shutdown()
         }
     }
@@ -168,12 +178,15 @@ internal fun QrCameraScannerView(
                 detectTapGestures { tapOffset ->
                     val pv = previewViewRef ?: return@detectTapGestures
                     val cam = cameraRef ?: return@detectTapGestures
-                    focusIndicator = tapOffset
+                    if (pv.width <= 0 || pv.height <= 0) return@detectTapGestures
                     val point = pv.meteringPointFactory.createPoint(tapOffset.x, tapOffset.y)
                     val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
                         .setAutoCancelDuration(3, TimeUnit.SECONDS)
                         .build()
-                    cam.cameraControl.startFocusAndMetering(action)
+                    if (cam.cameraInfo.isFocusMeteringSupported(action)) {
+                        focusIndicator = tapOffset
+                        runCatching { cam.cameraControl.startFocusAndMetering(action) }
+                    }
                 }
             }
     ) {
@@ -186,7 +199,9 @@ internal fun QrCameraScannerView(
                 previewViewRef = previewView
                 val providerFuture = ProcessCameraProvider.getInstance(ctx)
                 providerFuture.addListener({
+                    if (isDisposed.get()) return@addListener
                     val provider = runCatching { providerFuture.get() }.getOrNull() ?: return@addListener
+                    if (isDisposed.get()) return@addListener
                     val resolutionSelector = ResolutionSelector.Builder()
                         .setResolutionStrategy(
                             ResolutionStrategy(
@@ -214,6 +229,7 @@ internal fun QrCameraScannerView(
 
                     analysis.setAnalyzer(executor) { imageProxy ->
                         try {
+                            if (isDisposed.get()) return@setAnalyzer
                             val w = imageProxy.width
                             val h = imageProxy.height
                             if (w <= 0 || h <= 0) return@setAnalyzer
@@ -248,7 +264,9 @@ internal fun QrCameraScannerView(
                                     lastText.set(txt)
                                     lastEmitMs.set(now)
                                     ContextCompat.getMainExecutor(ctx).execute {
-                                        latestOnQrDetected(txt)
+                                        if (!isDisposed.get()) {
+                                            latestOnQrDetected(txt)
+                                        }
                                     }
                                 }
                             }
@@ -258,6 +276,9 @@ internal fun QrCameraScannerView(
                     }
 
                     runCatching {
+                        if (isDisposed.get()) return@addListener
+                        cameraProviderRef.set(provider)
+                        analysisRef.set(analysis)
                         provider.unbindAll()
                         val bound = provider.bindToLifecycle(
                             lifecycleOwner,
@@ -265,6 +286,13 @@ internal fun QrCameraScannerView(
                             preview,
                             analysis
                         )
+                        if (isDisposed.get()) {
+                            runCatching { bound.cameraControl.enableTorch(false) }
+                            runCatching { analysisRef.getAndSet(null)?.clearAnalyzer() }
+                            runCatching { cameraProviderRef.getAndSet(null)?.unbindAll() }
+                            cameraRef = null
+                            return@addListener
+                        }
                         cameraRef = bound
                         val zState = bound.cameraInfo.zoomState.value
                         if (zState != null) {

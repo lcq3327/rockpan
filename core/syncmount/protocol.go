@@ -488,6 +488,9 @@ func checkExpiry(expUnix, nowUnix int64) error {
 	if nowUnix > expUnix+ClockSkewToleranceSec {
 		return newSyncErr(CodeTicketExpired, "该同步二维码已过期，请在桌面端重新生成后重试", nil)
 	}
+	if expUnix > nowUnix+MaxTTLSec+ClockSkewToleranceSec {
+		return newSyncErr(CodeInvalidQRFormat, "同步票据有效期超出允许上限，请重新生成二维码", nil)
+	}
 	return nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -615,4 +616,158 @@ func intToStr(v int64) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+func TestExpiryUpperBoundRejectedAcrossFormats(t *testing.T) {
+	now := time.Now()
+	nowUnix := now.Unix()
+	maxValidExp := nowUnix + MaxTTLSec + ClockSkewToleranceSec
+	farFutureExp := maxValidExp + 10
+	lightKDF := KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1}
+	pin := "482917"
+
+	bundle := SyncMountBundle{
+		SourceDevice: "Win-Dev",
+		Drives: []DriveSyncItem{{
+			AccountID:       "acc-exp",
+			Driver:          "WebDAV",
+			Label:           "NAS",
+			VFSPath:         "/nas",
+			CredentialPlain: `{"user":"u"}`,
+		}},
+	}
+
+	assertInvalidQR := func(label string, err error) {
+		t.Helper()
+		var se *SyncError
+		if !errors.As(err, &se) || se.Code != CodeInvalidQRFormat {
+			t.Fatalf("%s expected SyncError(%s), got %v", label, CodeInvalidQRFormat, err)
+		}
+	}
+
+	// Offline envelope: boundary accepted, far-future rejected by both header parse and open.
+	rawValid, _, err := SealOfflineEnvelope(bundle, pin, maxValidExp, lightKDF, testArgon)
+	if err != nil {
+		t.Fatalf("SealOfflineEnvelope valid: %v", err)
+	}
+	if _, err := ParseOfflineEnvelopeHeader(rawValid, now); err != nil {
+		t.Fatalf("expected boundary exp accepted in header, got %v", err)
+	}
+	if _, _, err := OpenOfflineEnvelope(rawValid, pin, now, testArgon); err != nil {
+		t.Fatalf("expected boundary exp accepted in open, got %v", err)
+	}
+	rawFar, _, err := SealOfflineEnvelope(bundle, pin, farFutureExp, lightKDF, testArgon)
+	if err != nil {
+		t.Fatalf("SealOfflineEnvelope far: %v", err)
+	}
+	_, err = ParseOfflineEnvelopeHeader(rawFar, now)
+	assertInvalidQR("ParseOfflineEnvelopeHeader(far)", err)
+	_, _, err = OpenOfflineEnvelope(rawFar, pin, now, testArgon)
+	assertInvalidQR("OpenOfflineEnvelope(far)", err)
+
+	// LAN ticket URI: boundary accepted, far-future rejected.
+	masterKey, _ := randBytes(32)
+	sid, _ := GenerateRandomID()
+	dfp := DeriveDeviceFingerprint("Win-Dev")
+	lanValidURI, err := EncodeLANTicketURI(LANTicket{
+		V: FormatVersion, SID: sid, Endpoints: []string{"192.168.1.10:50000"},
+		Key: masterKey, Exp: maxValidExp, Cnt: 1, DeviceFP: dfp,
+	})
+	if err != nil {
+		t.Fatalf("EncodeLANTicketURI valid: %v", err)
+	}
+	if _, err := ParseAndVerifyLANTicketURI(lanValidURI, now); err != nil {
+		t.Fatalf("expected boundary LAN exp accepted, got %v", err)
+	}
+	lanFarURI, err := EncodeLANTicketURI(LANTicket{
+		V: FormatVersion, SID: sid, Endpoints: []string{"192.168.1.10:50000"},
+		Key: masterKey, Exp: farFutureExp, Cnt: 1, DeviceFP: dfp,
+	})
+	if err != nil {
+		t.Fatalf("EncodeLANTicketURI far: %v", err)
+	}
+	_, err = ParseAndVerifyLANTicketURI(lanFarURI, now)
+	assertInvalidQR("ParseAndVerifyLANTicketURI(far)", err)
+
+	// Push ticket URI: boundary accepted, far-future rejected.
+	pushValidURI, err := EncodePushTicketURI(PushTicket{
+		V: FormatVersion, SID: sid, Endpoints: []string{"192.168.1.10:50001"},
+		Key: masterKey, Exp: maxValidExp, DeviceFP: dfp, AllowCrypt: false,
+	})
+	if err != nil {
+		t.Fatalf("EncodePushTicketURI valid: %v", err)
+	}
+	if _, err := ParseAndVerifyPushTicketURI(pushValidURI, now); err != nil {
+		t.Fatalf("expected boundary push exp accepted, got %v", err)
+	}
+	pushFarURI, err := EncodePushTicketURI(PushTicket{
+		V: FormatVersion, SID: sid, Endpoints: []string{"192.168.1.10:50001"},
+		Key: masterKey, Exp: farFutureExp, DeviceFP: dfp, AllowCrypt: false,
+	})
+	if err != nil {
+		t.Fatalf("EncodePushTicketURI far: %v", err)
+	}
+	_, err = ParseAndVerifyPushTicketURI(pushFarURI, now)
+	assertInvalidQR("ParseAndVerifyPushTicketURI(far)", err)
+}
+
+func TestFountainDecoderTotalBytesAndPendingCap(t *testing.T) {
+	assertTooLarge := func(label string, err error) {
+		t.Helper()
+		var se *SyncError
+		if !errors.As(err, &se) || se.Code != CodePayloadTooLarge {
+			t.Fatalf("%s expected SyncError(%s), got %v", label, CodePayloadTooLarge, err)
+		}
+	}
+
+	// 1. Oversized decoded block size rejected by both ParseFountainFrame and AddFrame.
+	oversizedLen := int(maxFountainTotalBytes/MaxFountainBlocks) + 2
+	oversizedData := make([]byte, oversizedLen)
+	overRaw := "RPSF2:AABBCCDD:" + intToStr(MaxFountainBlocks) + ":0:" + EncodeBase45(oversizedData)
+	_, err := ParseFountainFrame(overRaw)
+	assertTooLarge("ParseFountainFrame(oversized)", err)
+
+	decOver := NewFountainDecoder()
+	_, _, err = decOver.AddFrame(FountainFrame{
+		SID8: "AABBCCDD",
+		K:    MaxFountainBlocks,
+		Seed: 0,
+		Data: oversizedData,
+	})
+	assertTooLarge("AddFrame(oversized)", err)
+
+	// 2. Pending droplet queue capped at MaxFountainPending (256) using degree >= 3 parity droplets.
+	dec := NewFountainDecoder()
+	const k = MaxFountainBlocks
+	added := 0
+	hitLimit := false
+	for seed := uint32(k); seed < uint32(k)+5000 && !hitLimit; seed++ {
+		if len(FountainBlockIndices(k, seed)) < 3 {
+			continue
+		}
+		_, complete, addErr := dec.AddFrame(FountainFrame{
+			SID8: "DEADBEEF",
+			K:    k,
+			Seed: seed,
+			Data: []byte{1, 2, 3, 4},
+		})
+		if addErr != nil {
+			assertTooLarge("AddFrame(pending cap)", addErr)
+			if added != MaxFountainPending {
+				t.Fatalf("expected limit hit after exactly %d pending droplets, got %d", MaxFountainPending, added)
+			}
+			hitLimit = true
+			break
+		}
+		if complete {
+			t.Fatalf("unexpected completion with empty solved set at added=%d", added)
+		}
+		added++
+	}
+	if !hitLimit {
+		t.Fatalf("expected to hit MaxFountainPending=%d, added=%d", MaxFountainPending, added)
+	}
+	if len(dec.pending) > MaxFountainPending {
+		t.Fatalf("pending len %d exceeds MaxFountainPending %d", len(dec.pending), MaxFountainPending)
+	}
 }

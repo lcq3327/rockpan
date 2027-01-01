@@ -15,6 +15,9 @@ const (
 	FountainBlockSize = 300
 	// MaxFountainBlocks 为编解码两端统一强制校验的最大源块数量上限（防止内存滥用与解码越界）。
 	MaxFountainBlocks = 128
+	// MaxFountainPending 为喷泉码解码器待消元液滴队列上限（高于合法最大帧数 192 并与 Android 端 256 对齐）。
+	MaxFountainPending    = 256
+	maxFountainTotalBytes = int64(MaxBundleBytes) + 4 + int64(MaxFountainBlocks)
 )
 
 // FountainFrame 表示单帧解析后的 RPSF2 喷泉码液滴。
@@ -199,6 +202,9 @@ func ParseFountainFrame(text string) (FountainFrame, error) {
 	if err != nil || len(data) == 0 {
 		return FountainFrame{}, newSyncErr(CodeInvalidQRFormat, "喷泉码 Base45 载荷损坏", err)
 	}
+	if int64(k)*int64(len(data)) > maxFountainTotalBytes {
+		return FountainFrame{}, newSyncErr(CodePayloadTooLarge, "喷泉码载荷总长度超过安全上限", nil)
+	}
 	return FountainFrame{
 		SID8: sid8,
 		K:    k,
@@ -257,6 +263,9 @@ func (d *FountainDecoder) AddFrame(f FountainFrame) (assembled []byte, complete 
 	if f.K < 1 || f.K > MaxFountainBlocks || len(f.SID8) != 8 || len(f.Data) == 0 {
 		return nil, false, newSyncErr(CodeInvalidQRFormat, "喷泉码帧参数非法", nil)
 	}
+	if int64(f.K)*int64(len(f.Data)) > maxFountainTotalBytes {
+		return nil, false, newSyncErr(CodePayloadTooLarge, "喷泉码载荷总长度超过安全上限", nil)
+	}
 	if d.sid8 == "" {
 		d.sid8 = f.SID8
 		d.k = f.K
@@ -302,6 +311,10 @@ func (d *FountainDecoder) AddFrame(f FountainFrame) (assembled []byte, complete 
 			queue = append(queue, solvedPair{idx: onlyIdx, data: buf})
 		}
 	default:
+		if len(d.pending) >= MaxFountainPending {
+			delete(d.seenSeeds, f.Seed)
+			return nil, false, newSyncErr(CodePayloadTooLarge, "喷泉码待消元队列已达安全上限，请重新扫码", nil)
+		}
 		d.pending = append(d.pending, &fountainDroplet{
 			neighbors: neighbors,
 			data:      buf,

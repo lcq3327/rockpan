@@ -1045,6 +1045,11 @@ var virtualInterfaceNameHints = []string{
 	"teredo",
 	"isatap",
 	"hamachi",
+	"wintun",
+	"clash",
+	"mihomo",
+	"sing-tun",
+	"local area connection*",
 }
 
 var physicalLANNameHints = []string{
@@ -1079,6 +1084,29 @@ func isVirtualInterfaceName(name string) bool {
 	for _, hint := range virtualInterfaceNameHints {
 		if strings.Contains(lower, hint) {
 			return true
+		}
+	}
+	// 安全词元匹配 tun/tap（支持 tun、tap、tun0、tap1、TAP-Windows），避免误伤 utun3 或物理网卡名。
+	tokens := strings.FieldsFunc(lower, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+	for _, tok := range tokens {
+		if tok == "tun" || tok == "tap" {
+			return true
+		}
+		for _, pfx := range []string{"tun", "tap"} {
+			if strings.HasPrefix(tok, pfx) && len(tok) > len(pfx) {
+				allDigits := true
+				for i := len(pfx); i < len(tok); i++ {
+					if tok[i] < '0' || tok[i] > '9' {
+						allDigits = false
+						break
+					}
+				}
+				if allDigits {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -1192,6 +1220,9 @@ func rankPrivateLANInterfaces(raw []rawLANInterface) []LANInterfaceInfoDTO {
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].tier != items[j].tier {
 			return items[i].tier < items[j].tier
+		}
+		if items[i].tier == 0 && items[i].nameHint != items[j].nameHint {
+			return items[i].nameHint < items[j].nameHint
 		}
 		if items[i].subRank != items[j].subRank {
 			return items[i].subRank < items[j].subRank

@@ -448,13 +448,15 @@ fun SyncMountScreen(
         }
     }
 
-    fun resetToScan() {
+    fun resetToScan(preservePauseState: Boolean = false) {
         fountainCollector.reset()
         chunkCollector.reset()
         chunkCollected = 0
         chunkTotal = 0
         fountainReceivedFrames = 0
-        scanPauseState = SyncMountScanPauseState.NONE
+        if (!preservePauseState) {
+            scanPauseState = SyncMountScanPauseState.NONE
+        }
         lastAttemptedQrText = null
         lastAttemptedFrames = null
         lastErrorCode = null
@@ -742,7 +744,7 @@ fun SyncMountScreen(
                                 if (lastErrorCode == "lan_unreachable") {
                                     Button(
                                         onClick = {
-                                            resetToScan()
+                                            resetToScan(preservePauseState = true)
                                             onFeedback("请在电脑端点击「切换离线二维码」，然后直接对准新二维码扫描")
                                         },
                                         enabled = !busy
