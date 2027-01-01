@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/errs"
 )
 
@@ -36,23 +37,5 @@ func ValidateRedirectURL(rawURL string, allowHTTPForTest bool) error {
 }
 
 func isBlockedRedirectIP(ip net.IP, allowLoopbackForTest bool) bool {
-	if ip == nil {
-		return true
-	}
-	if ip4 := ip.To4(); ip4 != nil {
-		ip = ip4
-	}
-	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() {
-		return true
-	}
-	if ip.IsLoopback() && !allowLoopbackForTest {
-		return true
-	}
-	// 拦截 RFC 6598 运营商级 NAT 地址段 100.64.0.0/10。
-	if ip4 := ip.To4(); ip4 != nil {
-		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-			return true
-		}
-	}
-	return false
+	return driver.IsBlockedHLSIP(ip, allowLoopbackForTest)
 }

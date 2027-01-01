@@ -396,11 +396,17 @@ func (s *Server) saveTempShareMountList(ctx context.Context, list []share.TempSh
 
 // RestoreTempShareMounts 在进程启动时自动清理超过 7 天的过期临时分享挂载，并重新激活未过期挂载。
 func (s *Server) RestoreTempShareMounts(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	list, err := s.loadAndSweepTempShareMounts(ctx)
 	if err != nil {
 		return
 	}
 	for _, meta := range list {
+		if ctx.Err() != nil {
+			return
+		}
 		_ = s.activateTempShareMount(ctx, meta)
 	}
 }
@@ -435,10 +441,17 @@ func (s *Server) activateTempShareMount(ctx context.Context, meta share.TempShar
 		LinkMode:  "proxy",
 		CreatedAt: meta.CreatedAt,
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err := s.cfg.VFS.Mount(m, shareDrv); err != nil {
 		return err
 	}
 	if s.cfg.Platform != nil && s.cfg.Gateway != nil && meta.Letter != "" {
+		if ctx.Err() != nil {
+			s.cfg.VFS.Unmount(meta.VFSPath)
+			return ctx.Err()
+		}
 		user, key := s.cfg.Gateway.Credentials()
 		if _, err := s.cfg.Platform.Mount(ctx, platform.MountRequest{
 			MountID:          meta.ID,

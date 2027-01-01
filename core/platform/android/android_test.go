@@ -1121,3 +1121,223 @@ func TestAndroidUnlockLockAutoMountRace(t *testing.T) {
 		t.Fatalf("二次解锁后期望恢复 2 个挂载，实际=%+v", mounts)
 	}
 }
+
+func TestAndroidVaultLockBoundedWaitAndAbortOnTimeout(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	cacheDir := t.TempDir()
+	seedB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x4b}, 32))
+	const masterPwd = "Android-LockWait-2026!"
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/quota":
+			_, _ = w.Write([]byte(`{"errno":0,"total":1000,"used":10}`))
+		default:
+			_, _ = w.Write([]byte(`{"errno":0,"list":[]}`))
+		}
+	}))
+	defer upstream.Close()
+
+	rt1 := NewRuntime()
+	t.Cleanup(func() {
+		_ = rt1.Stop()
+		vault.ClearAndroidHardwareKEK()
+	})
+	autoFalse := false
+	if _, err := rt1.Start(StartConfig{
+		DataDir:           dataDir,
+		CacheDir:          cacheDir,
+		KeystoreSeedB64:   seedB64,
+		MasterPassphrase:  masterPwd,
+		AutoRestoreMounts: &autoFalse,
+	}); err != nil {
+		t.Fatalf("初始化 Android Runtime 失败: %v", err)
+	}
+	addRaw, _ := json.Marshal(map[string]any{
+		"auth_mode":             "web_cookie",
+		"bduss":                 "bd_and_wait",
+		"stoken":                "st_and_wait",
+		"bdstoken":              "bds_and_wait",
+		"pan_base_url":          upstream.URL,
+		"pcs_download_base_url": upstream.URL,
+		"pcs_upload_base_url":   upstream.URL,
+	})
+	cipherBlob, nonce, err := rt1.vlt.SealCredential("acc-and-wait-1", addRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt1.Store().SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-and-wait-1",
+		Driver:        baidu.DriverName,
+		Label:         "acc-and-wait-1",
+		PrimaryDriver: baidu.DriverName,
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: "acc-and-wait-1",
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt1.Store().SaveMount(ctx, store.Mount{
+		ID:        "mnt-and-wait-1",
+		AccountID: "acc-and-wait-1",
+		VFSPath:   "/andwait1",
+		Profile:   vfs.ProfileDocs,
+		AutoMount: true,
+		LinkMode:  "proxy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt1.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	var phase atomic.Int32
+	phase.Store(1)
+
+	entered1 := make(chan struct{}, 1)
+	release1 := make(chan struct{})
+	var release1Once sync.Once
+	unblock1 := func() { release1Once.Do(func() { close(release1) }) }
+	t.Cleanup(unblock1)
+	var exited1 atomic.Bool
+
+	entered2 := make(chan struct{}, 1)
+	release2 := make(chan struct{})
+	var release2Once sync.Once
+	unblock2 := func() { release2Once.Do(func() { close(release2) }) }
+	t.Cleanup(unblock2)
+
+	rt2 := NewRuntime()
+	t.Cleanup(func() { _ = rt2.Stop() })
+	snap, err := rt2.Start(StartConfig{
+		DataDir:              dataDir,
+		CacheDir:             cacheDir,
+		KeystoreSeedB64:      seedB64,
+		vaultLockWaitTimeout: 180 * time.Millisecond,
+		activateMountHook: func(callCtx context.Context, m store.Mount, next func(context.Context, store.Mount) error) error {
+			switch phase.Load() {
+			case 1:
+				select {
+				case entered1 <- struct{}{}:
+				default:
+				}
+				<-release1
+				exited1.Store(true)
+				return callCtx.Err()
+			case 2:
+				select {
+				case entered2 <- struct{}{}:
+				default:
+				}
+				<-release2
+				return callCtx.Err()
+			default:
+				return next(callCtx, m)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Android 锁定冷启动失败: %v", err)
+	}
+	apiBase, _ := snap["api_base_url"].(string)
+	apiToken, _ := snap["api_token"].(string)
+	httpCli := &http.Client{Timeout: 10 * time.Second}
+	doNative := func(method, path, body string) (*http.Response, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, rErr := http.NewRequest(method, apiBase+path, rdr)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		req.Header.Set("X-RockPan-Client", "android-native")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, dErr := httpCli.Do(req)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	// (a) 旧恢复未退出前 /api/vault/lock 不得提前返回；释放退出后才锁箱并清理挂载。
+	if resp, raw := doNative(http.MethodPost, "/api/vault/unlock", fmt.Sprintf(`{"password":%q}`, masterPwd)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("阶段 1 解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	select {
+	case <-entered1:
+	case <-time.After(5 * time.Second):
+		ms, lErr := rt2.Store().ListMounts(ctx)
+		t.Fatalf("等待阶段 1 进入激活钩子超时 (unlocked=%v inProg=%v mounts=%d lErr=%v)", rt2.vlt.IsUnlocked(), rt2.apiSrv.IsAutoMountInProgress(), len(ms), lErr)
+	}
+
+	lockDone1 := make(chan int, 1)
+	go func() {
+		resp, _ := doNative(http.MethodPost, "/api/vault/lock", `{}`)
+		lockDone1 <- resp.StatusCode
+	}()
+	select {
+	case code := <-lockDone1:
+		t.Fatalf("旧恢复未退出前 /api/vault/lock 不得提前返回，实际=%d", code)
+	case <-time.After(70 * time.Millisecond):
+	}
+	unblock1()
+	select {
+	case code := <-lockDone1:
+		if code != http.StatusOK {
+			t.Fatalf("释放恢复后 /api/vault/lock 期望 200，实际=%d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待阶段 1 /api/vault/lock 返回超时")
+	}
+	if !exited1.Load() || rt2.vlt.IsUnlocked() {
+		t.Fatalf("锁定完成后期望恢复已退出且 Vault 已锁定: exited=%v unlocked=%v", exited1.Load(), rt2.vlt.IsUnlocked())
+	}
+
+	// (b) 恢复卡死超出等待上限时，/api/vault/lock 返回 503 且保持未锁态（无假锁定）。
+	phase.Store(2)
+	if resp, raw := doNative(http.MethodPost, "/api/vault/unlock", fmt.Sprintf(`{"password":%q}`, masterPwd)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("阶段 2 解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	select {
+	case <-entered2:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待阶段 2 进入激活钩子超时")
+	}
+	if resp, raw := doNative(http.MethodPost, "/api/vault/lock", `{}`); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("等待超时时 Android /api/vault/lock 期望 503，实际=%d %s", resp.StatusCode, string(raw))
+	}
+	if !rt2.vlt.IsUnlocked() {
+		t.Fatalf("锁定超时中止后 Android Vault 必须保持未锁态")
+	}
+
+	// (c) 释放卡死后再次锁定成功，再解锁正常恢复挂载。
+	unblock2()
+	if resp, raw := doNative(http.MethodPost, "/api/vault/lock", `{}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("卡死解除后再次锁定应成功，实际=%d %s", resp.StatusCode, string(raw))
+	}
+	if rt2.vlt.IsUnlocked() || len(rt2.VFS().ListMounts()) != 0 {
+		t.Fatalf("锁定后期望 Vault 已锁且零挂载，实际 unlocked=%v mounts=%d", rt2.vlt.IsUnlocked(), len(rt2.VFS().ListMounts()))
+	}
+
+	phase.Store(3)
+	if resp, raw := doNative(http.MethodPost, "/api/vault/unlock", fmt.Sprintf(`{"password":%q}`, masterPwd)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("再解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && len(rt2.VFS().ListMounts()) == 0 {
+		time.Sleep(30 * time.Millisecond)
+	}
+	if len(rt2.VFS().ListMounts()) != 1 {
+		t.Fatalf("再解锁后期望恢复 1 个挂载，实际=%d", len(rt2.VFS().ListMounts()))
+	}
+}

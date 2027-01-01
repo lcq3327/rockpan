@@ -790,10 +790,13 @@ func (s *Server) handleDeletePairedPeer(w http.ResponseWriter, r *http.Request, 
 
 // RestorePairedPeerMounts 在核心启动或解锁后自动将已保存的局域网配对节点经 WebDav 驱动挂入本机 VFS（/peer-<id>）。
 func (s *Server) RestorePairedPeerMounts(ctx context.Context) {
-	if s.cfg.Store == nil || s.cfg.Vault == nil || !s.cfg.Vault.IsUnlocked() {
+	if ctx.Err() != nil || s.cfg.Store == nil || s.cfg.Vault == nil || !s.cfg.Vault.IsUnlocked() {
 		return
 	}
 	for _, rec := range s.loadPairedPeers(ctx) {
+		if ctx.Err() != nil {
+			return
+		}
 		_ = s.mountPairedPeer(ctx, rec)
 	}
 }
@@ -841,6 +844,10 @@ func (s *Server) mountPairedPeer(ctx context.Context, rec PairedPeerRecord) erro
 	}, string(addJSON))
 	if err != nil {
 		return err
+	}
+	if ctx.Err() != nil {
+		_ = drv.Close(context.Background())
+		return ctx.Err()
 	}
 	s.cfg.DriverMgr.RegisterCustomDriver(rec.ID, drv)
 

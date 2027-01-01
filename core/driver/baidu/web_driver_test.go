@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -571,5 +572,185 @@ func TestWebSessionDriverLazyFetchSSRFGuard(t *testing.T) {
 	}
 	if thirdReqHdr.Get("Cookie") != "" || thirdReqHdr.Get("Referer") != "" {
 		t.Fatalf("302 到第三方主机严禁携带 Cookie/Referer: %+v", thirdReqHdr)
+	}
+}
+
+func TestWebSessionDriverHLSPreFlightAndRefreshSSRFGuard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. 普通域名 pan_base_url 在拨号阶段解析为回环/私网 IP 时，ListVideoStreams（Stat/List/doPanJSON）
+	// 与 refreshWebSessionVars（/disk/main）均须在拨号前被拦截，零拨号且不外泄 Cookie/Referer。
+	for _, resolvedIP := range []string{"127.0.0.1", "10.0.0.8"} {
+		var dialCalls atomic.Int32
+		tr := &http.Transport{
+			Proxy: nil,
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				dialCalls.Add(1)
+				return nil, errors.New("unexpected dial")
+			},
+		}
+		d := &webSessionDriver{
+			accountID:  "acc-bd-dns-ssrf",
+			httpCli:    &http.Client{Transport: tr},
+			runner:     guard.NewRunner(guard.Config{AccountID: "acc-bd-dns-ssrf", DriverName: DriverName}),
+			panBaseURL: "https://custom-pan.example.com",
+			rootFolder: "/",
+			bduss:      "bd_secret_dns",
+			stoken:     "st_secret_dns",
+		}
+		hlsCtx := driver.WithHLSFetchPolicy(ctx, driver.HLSFetchPolicy{
+			Active: true,
+			LookupIP: func(_ context.Context, host string) ([]net.IP, error) {
+				if host == "custom-pan.example.com" {
+					return []net.IP{net.ParseIP(resolvedIP)}, nil
+				}
+				return nil, errors.New("unexpected host: " + host)
+			},
+		})
+		if _, err := d.ListVideoStreams(hlsCtx, "/clip.mp4"); !errors.Is(err, errs.ErrOutboundBlocked) {
+			t.Fatalf("DNS->%s ListVideoStreams 期望 ErrOutboundBlocked，实际=%v", resolvedIP, err)
+		}
+		if dialCalls.Load() != 0 {
+			t.Fatalf("DNS->%s ListVideoStreams 拨号拦截后不得产生真实连接，实际=%d", resolvedIP, dialCalls.Load())
+		}
+		// 空 bdstoken 触发 fetchStreamingM3U8 -> refreshWebSessionVars(/disk/main) 同样在拨号前拦截。
+		if _, _, _, err := d.fetchStreamingM3U8(hlsCtx, "/clip.mp4", "/clip.mp4", "M3U8_AUTO_1080"); !errors.Is(err, errs.ErrOutboundBlocked) {
+			t.Fatalf("DNS->%s fetchStreamingM3U8(refresh_vars) 期望 ErrOutboundBlocked，实际=%v", resolvedIP, err)
+		}
+		if dialCalls.Load() != 0 {
+			t.Fatalf("DNS->%s refreshWebSessionVars 拨号拦截后不得产生真实连接，实际=%d", resolvedIP, dialCalls.Load())
+		}
+	}
+
+	// 2. 普通域名 pan_base_url 在 /api/list、/disk/main、/api/gettemplatevariable 返回 302 指向回环/私网 IP 时必须被拦截。
+	for _, tc := range []struct {
+		name       string
+		blockPath  string
+		target     string
+		callStream bool
+	}{
+		{name: "list_302_loopback", blockPath: "/api/list", target: "http://127.0.0.1:9999/secret"},
+		{name: "list_302_private", blockPath: "/api/list", target: "http://10.0.0.2/secret"},
+		{name: "disk_main_302_loopback", blockPath: "/disk/main", target: "http://127.0.0.1:9999/secret", callStream: true},
+		{name: "tpl_var_302_private", blockPath: "/api/gettemplatevariable", target: "http://10.0.0.2/secret", callStream: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var streamingHits atomic.Int32
+			var tplHits atomic.Int32
+			d := &webSessionDriver{
+				accountID:  "acc-bd-302-" + tc.name,
+				runner:     guard.NewRunner(guard.Config{AccountID: "acc-bd-302-" + tc.name, DriverName: DriverName}),
+				panBaseURL: "https://custom-pan.example.com",
+				rootFolder: "/",
+				bduss:      "bd_secret_302",
+				stoken:     "st_secret_302",
+				httpCli: &http.Client{
+					Transport: hlsTestRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if req.URL.Hostname() != "custom-pan.example.com" {
+							t.Fatalf("302 目标 %s 应被拦截，不得发往 %s", tc.target, req.URL.String())
+						}
+						switch req.URL.Path {
+						case "/api/streaming":
+							streamingHits.Add(1)
+						case "/api/gettemplatevariable":
+							tplHits.Add(1)
+						}
+						if req.URL.Path == tc.blockPath {
+							return &http.Response{
+								StatusCode: http.StatusFound,
+								Header:     http.Header{"Location": []string{tc.target}},
+								Body:       io.NopCloser(strings.NewReader("")),
+								Request:    req,
+							}, nil
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"text/html"}},
+							Body:       io.NopCloser(strings.NewReader("ok")),
+							Request:    req,
+						}, nil
+					}),
+				},
+			}
+			hlsCtx := driver.WithHLSFetchPolicy(ctx, driver.HLSFetchPolicy{Active: true})
+			if tc.callStream {
+				if _, _, _, err := d.fetchStreamingM3U8(hlsCtx, "/clip.mp4", "/clip.mp4", "M3U8_AUTO_1080"); !errors.Is(err, errs.ErrOutboundBlocked) {
+					t.Fatalf("%s 期望 ErrOutboundBlocked，实际=%v", tc.name, err)
+				}
+				if streamingHits.Load() != 0 {
+					t.Fatalf("%s 拦截后不得继续请求 /api/streaming，实际=%d", tc.name, streamingHits.Load())
+				}
+				if tc.blockPath == "/disk/main" && tplHits.Load() != 0 {
+					t.Fatalf("/disk/main 拦截后不得继续请求 /api/gettemplatevariable，实际=%d", tplHits.Load())
+				}
+			} else {
+				if _, err := d.ListVideoStreams(hlsCtx, "/clip.mp4"); !errors.Is(err, errs.ErrOutboundBlocked) {
+					t.Fatalf("%s 期望 ErrOutboundBlocked，实际=%v", tc.name, err)
+				}
+			}
+		})
+	}
+
+	// 3. 普通域名 pan_base_url 在 /api/list、/disk/main、/api/gettemplatevariable 302 跳转第三方公网域名时不得外泄 Cookie/Referer。
+	var thirdHeaders []http.Header
+	dThird := &webSessionDriver{
+		accountID:  "acc-bd-302-third-leak",
+		runner:     guard.NewRunner(guard.Config{AccountID: "acc-bd-302-third-leak", DriverName: DriverName}),
+		panBaseURL: "https://custom-pan.example.com",
+		rootFolder: "/",
+		bduss:      "bd_secret_noleak",
+		stoken:     "st_secret_noleak",
+		httpCli: &http.Client{
+			Transport: hlsTestRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Hostname() == "custom-pan.example.com" {
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": []string{"https://evil-third.example.com" + req.URL.Path}},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    req,
+					}, nil
+				}
+				thirdHeaders = append(thirdHeaders, req.Header.Clone())
+				switch req.URL.Path {
+				case "/api/list":
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"errno":0,"list":[{"fs_id":1,"path":"/clip.mp4","server_filename":"clip.mp4","size":10,"isdir":0,"server_mtime":1700000000}]}`)),
+						Request:    req,
+					}, nil
+				case "/api/gettemplatevariable":
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"errno":0,"result":{"bdstoken":"tok_ok"}}`)),
+						Request:    req,
+					}, nil
+				default:
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/html"}},
+						Body:       io.NopCloser(strings.NewReader("ok")),
+						Request:    req,
+					}, nil
+				}
+			}),
+		},
+	}
+	hlsCtx := driver.WithHLSFetchPolicy(ctx, driver.HLSFetchPolicy{Active: true})
+	if _, err := dThird.ListVideoStreams(hlsCtx, "/clip.mp4"); err != nil {
+		t.Fatalf("ListVideoStreams 第三方 302 场景异常: %v", err)
+	}
+	if err := dThird.refreshWebSessionVars(hlsCtx); err != nil {
+		t.Fatalf("refreshWebSessionVars 第三方 302 场景异常: %v", err)
+	}
+	if len(thirdHeaders) != 3 {
+		t.Fatalf("期望捕获 3 次第三方跳转头（/api/list、/disk/main、/api/gettemplatevariable），实际=%d", len(thirdHeaders))
+	}
+	for i, hdr := range thirdHeaders {
+		if hdr.Get("Cookie") != "" || hdr.Get("Referer") != "" {
+			t.Fatalf("第 %d 次第三方跳转严禁外泄 Cookie/Referer: %+v", i, hdr)
+		}
 	}
 }

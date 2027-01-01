@@ -381,6 +381,9 @@ func TestPortableSelfUpdateConcurrentDownloadTOCTOU(t *testing.T) {
 	assetName := "RockPan-v2.16.0-windows-amd64.zip"
 
 	releaseDownload := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseDownload) }) }
+	t.Cleanup(release)
 	var downloadHits atomic.Int32
 	var mockSrv *httptest.Server
 	mockSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -451,12 +454,137 @@ func TestPortableSelfUpdateConcurrentDownloadTOCTOU(t *testing.T) {
 		t.Fatalf("并发双 POST 下载期望严格 1 个 202 与 1 个 409，实际 statuses=%v", statuses)
 	}
 
-	close(releaseDownload)
+	release()
 	task, staged := waitForSelfUpdateTerminal(t, srv)
 	if task.Status != "ready" || staged == nil || !staged.Verified {
 		t.Fatalf("唯一获胜下载任务应正常完成校验，实际 task=%+v staged=%+v", task, staged)
 	}
 	if got := downloadHits.Load(); got != 1 {
 		t.Fatalf("远端更新包应仅被拉取 1 次，实际 hits=%d", got)
+	}
+}
+
+func TestPortableSelfUpdateOldTaskDeferDoesNotCancelNewTask(t *testing.T) {
+	prevVer := version.Version
+	version.Version = "v2.15.0"
+	defer func() { version.Version = prevVer }()
+
+	prevHTTP := updateCheckAllowTestHTTP
+	updateCheckAllowTestHTTP = true
+	defer func() { updateCheckAllowTestHTTP = prevHTTP }()
+
+	exePayload := append([]byte("MZ"), []byte(strings.Repeat("PE-GEN-", 50))...)
+	goodZip, goodZipSum := buildSyntheticUpdateZip(t, exePayload, "", false)
+	assetName := "RockPan-v2.16.0-windows-amd64.zip"
+
+	var attempt atomic.Int32
+	task2Entered := make(chan struct{}, 1)
+	releaseTask2 := make(chan struct{})
+	var releaseTask2Once sync.Once
+	unblockTask2 := func() { releaseTask2Once.Do(func() { close(releaseTask2) }) }
+	t.Cleanup(unblockTask2)
+
+	var task2Canceled atomic.Bool
+	var mockSrv *httptest.Server
+	mockSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"tag_name": "v2.16.0",
+				"html_url": "https://github.com/lcq3327/rockpan/releases/tag/v2.16.0",
+				"assets": []map[string]any{
+					{"name": assetName, "browser_download_url": mockSrv.URL + "/" + assetName, "size": len(goodZip)},
+					{"name": "SHA256SUMS.txt", "browser_download_url": mockSrv.URL + "/SHA256SUMS.txt", "size": 100},
+				},
+			})
+		case "/" + assetName:
+			if attempt.Add(1) == 1 {
+				// 第 1 次下载快速失败进入终态 error，验证其 defer 在第 2 次任务启动后执行时不误杀新任务。
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			select {
+			case task2Entered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseTask2:
+				_, _ = w.Write(goodZip)
+			case <-r.Context().Done():
+				task2Canceled.Store(true)
+			}
+		case "/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", goodZipSum, assetName)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockSrv.Close()
+
+	srv := newSelfUpdateTestServer(t, nil, func(SelfUpdateApplyRequest) error { return nil })
+	task1AtTerminal := make(chan struct{})
+	allowTask1Defer := make(chan struct{})
+	task1DeferReleased := make(chan struct{})
+	var releaseTask1Once sync.Once
+	unblockTask1 := func() { releaseTask1Once.Do(func() { close(allowTask1Defer) }) }
+	t.Cleanup(unblockTask1)
+
+	srv.selfUpdateMu.Lock()
+	srv.selfUpdateOnTerminalHook = func(taskID uint64) {
+		if taskID == 1 {
+			close(task1AtTerminal)
+			<-allowTask1Defer
+			close(task1DeferReleased)
+		}
+	}
+	srv.selfUpdateMu.Unlock()
+
+	if resp, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/config", map[string]any{
+		"release_api_url": mockSrv.URL + "/releases/latest",
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("save config failed: %d", resp.StatusCode)
+	}
+	if resp, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/check", map[string]any{}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("check failed: %d", resp.StatusCode)
+	}
+
+	// 1. 启动任务 1，等待其写入终态 error 但尚未执行 defer。
+	if resp, _ := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/download", map[string]any{}); resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("task 1 start failed: %d", resp.StatusCode)
+	}
+	select {
+	case <-task1AtTerminal:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待任务 1 到达终态钩子超时")
+	}
+
+	// 2. 立即启动任务 2，等待任务 2 进入下载请求阻塞态。
+	if resp, raw := doUpdateJSONReq(t, srv, http.MethodPost, "/api/settings/update/download", map[string]any{}); resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("task 2 start failed: %d %s", resp.StatusCode, string(raw))
+	}
+	select {
+	case <-task2Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待任务 2 进入下载阻塞超时")
+	}
+
+	// 3. 放行任务 1 执行 defer，确认其既不取消任务 2 也不清空全局 selfUpdateCancel。
+	unblockTask1()
+	<-task1DeferReleased
+	time.Sleep(30 * time.Millisecond)
+
+	srv.selfUpdateMu.Lock()
+	cancelStillSet := srv.selfUpdateCancel != nil
+	curTaskID := srv.selfUpdateTaskID
+	srv.selfUpdateMu.Unlock()
+	if !cancelStillSet || curTaskID != 2 || task2Canceled.Load() {
+		t.Fatalf("任务 1 的 defer 不得误取消任务 2: cancelStillSet=%v taskID=%d canceled=%v", cancelStillSet, curTaskID, task2Canceled.Load())
+	}
+
+	// 4. 放行任务 2 下载并验证成功校验就绪。
+	unblockTask2()
+	task, staged := waitForSelfUpdateTerminal(t, srv)
+	if task.Status != "ready" || staged == nil || !staged.Verified {
+		t.Fatalf("任务 2 应不受任务 1 defer 干扰并顺利就绪，实际 task=%+v staged=%+v", task, staged)
 	}
 }

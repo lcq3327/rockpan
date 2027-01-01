@@ -2,15 +2,23 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/lcq3327/rockpan/core/api"
+	"github.com/lcq3327/rockpan/core/driver/fakedriver"
 	"github.com/lcq3327/rockpan/core/store"
+	"github.com/lcq3327/rockpan/core/vault"
+	"github.com/lcq3327/rockpan/core/vfs"
 )
 
 func TestSingleInstanceKeys(t *testing.T) {
@@ -332,5 +340,245 @@ func TestTrayHealthTooltipAndMenuSummary(t *testing.T) {
 	}
 	if got := formatTrayHealMenuLabel(trayHealthStats{}); got != "全盘连接自愈与巡检" {
 		t.Fatalf("unexpected healthy heal label: %q", got)
+	}
+}
+
+func TestDesktopAutoMountVaultLockLifecycleAndTimeout(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	const masterPwd = "Desktop-LockWait-2026!"
+
+	st, err := store.Open(ctx, filepath.Join(dataDir, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	vl := vault.New(nil)
+	env, err := vl.InitNew(masterPwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cipherBlob, nonce, err := vl.SealCredential("acc-desk-1", []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-desk-1",
+		Driver:        "Fake",
+		Label:         "acc-desk-1",
+		PrimaryDriver: "Fake",
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: "acc-desk-1",
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMount(ctx, store.Mount{
+		ID:        "mnt-desk-1",
+		AccountID: "acc-desk-1",
+		VFSPath:   "/desk1",
+		Profile:   vfs.ProfileDocs,
+		AutoMount: true,
+		LinkMode:  "proxy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 初始以锁定态启动，完整验证桌面端 解锁 -> 锁定(等待/超时) -> 再解锁 生命周期。
+	vl.Lock()
+
+	vfsInst := vfs.New(vfs.Config{StagingDir: filepath.Join(dataDir, "staging")})
+	appCtx, appCancel := context.WithCancel(ctx)
+	defer appCancel()
+
+	var phase atomic.Int32
+	phase.Store(1)
+
+	entered1 := make(chan struct{}, 1)
+	release1 := make(chan struct{})
+	var release1Once sync.Once
+	unblock1 := func() { release1Once.Do(func() { close(release1) }) }
+	t.Cleanup(unblock1)
+	var exited1 atomic.Bool
+
+	entered2 := make(chan struct{}, 1)
+	release2 := make(chan struct{})
+	var release2Once sync.Once
+	unblock2 := func() { release2Once.Do(func() { close(release2) }) }
+	t.Cleanup(unblock2)
+
+	var apiSrv *api.Server
+	autoCoord := newDesktopAutoMountCoordinator(desktopAutoMountConfig{
+		AppCtx:     appCtx,
+		IsUnlocked: vl.IsUnlocked,
+		ListMounts: st.ListMounts,
+		OnSetInProgress: func(inProgress bool) {
+			if apiSrv != nil {
+				apiSrv.SetAutoMountInProgress(inProgress)
+			}
+		},
+		ActivateMount: func(callCtx context.Context, m store.Mount) error {
+			switch phase.Load() {
+			case 1:
+				select {
+				case entered1 <- struct{}{}:
+				default:
+				}
+				<-release1
+				exited1.Store(true)
+				return callCtx.Err()
+			case 2:
+				select {
+				case entered2 <- struct{}{}:
+				default:
+				}
+				<-release2
+				return callCtx.Err()
+			default:
+				return vfsInst.Mount(m, fakedriver.New(m.AccountID, "Fake", nil))
+			}
+		},
+	})
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = autoCoord.Stop(stopCtx)
+		stopCancel()
+	}()
+
+	apiSrv, err = api.NewServer(api.Config{
+		ListenAddr:           "127.0.0.1:0",
+		Store:                st,
+		Vault:                vl,
+		VFS:                  vfsInst,
+		VaultLockWaitTimeout: 180 * time.Millisecond,
+		OnVaultUnlocked: func(_ context.Context) {
+			autoCoord.StartUnlocked()
+		},
+		OnVaultLocked: func(waitCtx context.Context) error {
+			return autoCoord.CancelAndWait(waitCtx)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := apiSrv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer apiSrv.Close(ctx)
+
+	httpCli := &http.Client{Timeout: 10 * time.Second}
+	postAPI := func(path, body string) (*http.Response, []byte) {
+		t.Helper()
+		req, rErr := http.NewRequest(http.MethodPost, apiSrv.BaseURL()+path, strings.NewReader(body))
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+apiSrv.AuthKey())
+		req.Header.Set("X-RockPan-Client", "webview")
+		req.Header.Set("Content-Type", "application/json")
+		resp, dErr := httpCli.Do(req)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	// (a) 首次解锁进入阻塞恢复；未退出前 /api/vault/lock 不得提前返回，释放后才锁定并清零进度。
+	if resp, raw := postAPI("/api/vault/unlock", `{"password":"`+masterPwd+`"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("桌面端首次解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	select {
+	case <-entered1:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待桌面端阶段 1 进入激活钩子超时")
+	}
+
+	lockDone1 := make(chan int, 1)
+	go func() {
+		resp, _ := postAPI("/api/vault/lock", `{}`)
+		lockDone1 <- resp.StatusCode
+	}()
+	select {
+	case code := <-lockDone1:
+		t.Fatalf("旧恢复未退出前 /api/vault/lock 不得提前返回，实际=%d", code)
+	case <-time.After(70 * time.Millisecond):
+	}
+	unblock1()
+	select {
+	case code := <-lockDone1:
+		if code != http.StatusOK {
+			t.Fatalf("释放恢复后 /api/vault/lock 期望 200，实际=%d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待桌面端阶段 1 锁定完成超时")
+	}
+	if !exited1.Load() || vl.IsUnlocked() || apiSrv.IsAutoMountInProgress() {
+		t.Fatalf("锁箱后状态异常: exited=%v unlocked=%v inProgress=%v", exited1.Load(), vl.IsUnlocked(), apiSrv.IsAutoMountInProgress())
+	}
+
+	// (b) 恢复卡死超出等待上限时返回 503 且保持未锁态（无假锁定）。
+	phase.Store(2)
+	if resp, raw := postAPI("/api/vault/unlock", `{"password":"`+masterPwd+`"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("桌面端阶段 2 解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	select {
+	case <-entered2:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待桌面端阶段 2 进入激活钩子超时")
+	}
+	if resp, raw := postAPI("/api/vault/lock", `{}`); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("桌面端等待超时时 /api/vault/lock 期望 503，实际=%d %s", resp.StatusCode, string(raw))
+	}
+	if !vl.IsUnlocked() {
+		t.Fatalf("锁定超时中止后桌面端 Vault 必须保持未锁态")
+	}
+
+	// (c) 释放卡死后再次锁定成功，随后再解锁正常挂载。
+	unblock2()
+	if resp, raw := postAPI("/api/vault/lock", `{}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("解除卡死后再次锁定应返回 200，实际=%d %s", resp.StatusCode, string(raw))
+	}
+	if vl.IsUnlocked() {
+		t.Fatalf("二次锁定后桌面端 Vault 应处于锁定态")
+	}
+
+	phase.Store(3)
+	if resp, raw := postAPI("/api/vault/unlock", `{"password":"`+masterPwd+`"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("桌面端再解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && (len(vfsInst.ListMounts()) == 0 || apiSrv.IsAutoMountInProgress()) {
+		time.Sleep(30 * time.Millisecond)
+	}
+	var statusResp struct {
+		Unlocked bool `json:"unlocked"`
+	}
+	req, _ := http.NewRequest(http.MethodGet, apiSrv.BaseURL()+"/api/vault/status", nil)
+	req.Header.Set("Authorization", "Bearer "+apiSrv.AuthKey())
+	req.Header.Set("X-RockPan-Client", "webview")
+	stResp, err := httpCli.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSt, _ := io.ReadAll(stResp.Body)
+	_ = stResp.Body.Close()
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("查询保险箱状态失败: %d %s", stResp.StatusCode, string(rawSt))
+	}
+	_ = json.Unmarshal(rawSt, &statusResp)
+	if !statusResp.Unlocked || len(vfsInst.ListMounts()) != 1 || apiSrv.IsAutoMountInProgress() {
+		t.Fatalf("再解锁后期望已解锁且恢复 1 个挂载: unlocked=%v mounts=%d inProgress=%v", statusResp.Unlocked, len(vfsInst.ListMounts()), apiSrv.IsAutoMountInProgress())
 	}
 }

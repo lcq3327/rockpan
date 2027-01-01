@@ -246,18 +246,40 @@ func (d *webSessionDriver) redactMsg(raw string) string {
 	return vault.Redact(out)
 }
 
-func (d *webSessionDriver) currentBDSToken(ctx context.Context) string {
+func (d *webSessionDriver) resolveBDSToken(ctx context.Context) (string, error) {
 	d.credMu.RLock()
 	tok := d.bdsTok
 	d.credMu.RUnlock()
 	if tok != "" {
-		return tok
+		return tok, nil
 	}
-	_ = d.refreshWebSessionVars(ctx)
+	if err := d.refreshWebSessionVars(ctx); err != nil {
+		return "", err
+	}
 	d.credMu.RLock()
 	tok = d.bdsTok
 	d.credMu.RUnlock()
+	return tok, nil
+}
+
+func (d *webSessionDriver) currentBDSToken(ctx context.Context) string {
+	tok, _ := d.resolveBDSToken(ctx)
 	return tok
+}
+
+func (d *webSessionDriver) httpClientForURL(ctx context.Context, rawURL string) (*http.Client, error) {
+	policy := driver.HLSFetchPolicyFromContext(ctx)
+	if !policy.Active {
+		return d.httpCli, nil
+	}
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, errs.WrapWithDetail(errs.ErrOutboundBlocked, DriverName, "hls_ssrf", "invalid_url", "HLS 上游地址非法", err)
+	}
+	if vErr := driver.ValidateHLSUpstreamURL(parsed, policy.AllowLoopback); vErr != nil {
+		return nil, vErr
+	}
+	return driver.NewHLSGuardedClient(ctx, d.httpCli, ".baidu.com", ".baidupcs.com"), nil
 }
 
 func (d *webSessionDriver) Init(ctx context.Context) error {
@@ -298,11 +320,16 @@ func (d *webSessionDriver) formatHTTPError(op string, err error) error {
 func (d *webSessionDriver) refreshWebSessionVars(ctx context.Context) error {
 	return d.runner.DoMeta(ctx, "refresh_vars", "/", func(callCtx context.Context) error {
 		rCtx := driver.WithAccountRoute(callCtx, d.currentRoute())
-		mainReq, err := http.NewRequestWithContext(rCtx, http.MethodGet, d.panBaseURL+"/disk/main", nil)
+		mainURL := d.panBaseURL + "/disk/main"
+		mainCli, err := d.httpClientForURL(rCtx, mainURL)
+		if err != nil {
+			return err
+		}
+		mainReq, err := http.NewRequestWithContext(rCtx, http.MethodGet, mainURL, nil)
 		if err == nil {
 			mainReq.Header.Set("User-Agent", webQRBrowserUA)
 			mainReq.Header.Set("Cookie", d.sessionCookieHeader())
-			if mainResp, mErr := d.httpCli.Do(mainReq); mErr == nil {
+			if mainResp, mErr := mainCli.Do(mainReq); mErr == nil {
 				for _, ck := range mainResp.Cookies() {
 					if strings.EqualFold(ck.Name, "STOKEN") && strings.TrimSpace(ck.Value) != "" {
 						d.credMu.Lock()
@@ -312,20 +339,30 @@ func (d *webSessionDriver) refreshWebSessionVars(ctx context.Context) error {
 				}
 				_, _ = io.Copy(io.Discard, io.LimitReader(mainResp.Body, 64*1024))
 				_ = mainResp.Body.Close()
+			} else if errors.Is(mErr, errs.ErrOutboundBlocked) {
+				return mErr
 			}
 		}
 
 		q := url.Values{}
 		q.Set("fields", `["bdstoken","username","uk"]`)
-		tplReq, err := http.NewRequestWithContext(rCtx, http.MethodGet, d.panBaseURL+"/api/gettemplatevariable?"+q.Encode(), nil)
+		tplURL := d.panBaseURL + "/api/gettemplatevariable?" + q.Encode()
+		tplCli, err := d.httpClientForURL(rCtx, tplURL)
+		if err != nil {
+			return err
+		}
+		tplReq, err := http.NewRequestWithContext(rCtx, http.MethodGet, tplURL, nil)
 		if err != nil {
 			return errs.Wrap(errs.ErrNetwork, DriverName, "refresh_vars", err)
 		}
 		tplReq.Header.Set("User-Agent", webQRBrowserUA)
 		tplReq.Header.Set("Referer", d.panBaseURL+"/disk/main")
 		tplReq.Header.Set("Cookie", d.sessionCookieHeader())
-		tplResp, err := d.httpCli.Do(tplReq)
+		tplResp, err := tplCli.Do(tplReq)
 		if err != nil {
+			if errors.Is(err, errs.ErrOutboundBlocked) {
+				return err
+			}
 			return d.formatHTTPError("refresh_vars", err)
 		}
 		raw, rErr := io.ReadAll(io.LimitReader(tplResp.Body, baiduWebMaxJSONBytes))
@@ -402,6 +439,10 @@ func cleanBaiduRelPath(p string) string {
 func (d *webSessionDriver) doPanJSON(ctx context.Context, op, pathForLog, method, fullURL string, form url.Values, out any) error {
 	return d.runner.DoMeta(ctx, op, pathForLog, func(callCtx context.Context) error {
 		rCtx := driver.WithAccountRoute(callCtx, d.currentRoute())
+		cli, err := d.httpClientForURL(rCtx, fullURL)
+		if err != nil {
+			return err
+		}
 		var bodyRdr io.Reader
 		if form != nil {
 			bodyRdr = strings.NewReader(form.Encode())
@@ -418,8 +459,11 @@ func (d *webSessionDriver) doPanJSON(ctx context.Context, op, pathForLog, method
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
 		}
 
-		resp, err := d.httpCli.Do(req)
+		resp, err := cli.Do(req)
 		if err != nil {
+			if errors.Is(err, errs.ErrOutboundBlocked) {
+				return err
+			}
 			return d.formatHTTPError(op, err)
 		}
 		raw, rErr := io.ReadAll(io.LimitReader(resp.Body, baiduWebMaxJSONBytes))
@@ -781,6 +825,11 @@ func (d *webSessionDriver) ListVideoStreams(ctx context.Context, relPath string)
 
 func (d *webSessionDriver) fetchStreamingM3U8(ctx context.Context, cleanRel, cloudPath, streamType string) (string, string, http.Header, error) {
 	policy := driver.HLSFetchPolicyFromContext(ctx)
+	if !policy.Active {
+		// 确保直接调用 fetchStreamingM3U8 时，其内部 bdstoken 刷新同样处于 HLS SSRF 守卫之下。
+		ctx = driver.WithHLSFetchPolicy(ctx, policy)
+		policy = driver.HLSFetchPolicyFromContext(ctx)
+	}
 	panParsed, panErr := url.Parse(strings.TrimSpace(d.panBaseURL))
 	if panErr != nil {
 		return "", "", nil, errs.WrapWithDetail(errs.ErrOutboundBlocked, DriverName, "video_stream", "invalid_pan_base_url", "百度流媒体基础地址非法", panErr)
@@ -806,7 +855,11 @@ func (d *webSessionDriver) fetchStreamingM3U8(ctx context.Context, cleanRel, clo
 		q.Set("clienttype", "0")
 		q.Set("channel", "chunlei")
 		q.Set("web", "1")
-		if tok := d.currentBDSToken(rCtx); tok != "" {
+		tok, tokErr := d.resolveBDSToken(rCtx)
+		if tokErr != nil && errors.Is(tokErr, errs.ErrOutboundBlocked) {
+			return tokErr
+		}
+		if tok != "" {
 			q.Set("bdstoken", tok)
 		}
 

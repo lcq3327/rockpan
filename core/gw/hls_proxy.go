@@ -610,7 +610,13 @@ func (s *Server) handleSignedHLSPlaylist(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	variants, _, err := s.cfg.VFS.ResolveVideoStreams(r.Context(), cleanVFSPath)
+	existingPolicy := driver.HLSFetchPolicyFromContext(r.Context())
+	hlsCtx := driver.WithHLSFetchPolicy(r.Context(), driver.HLSFetchPolicy{
+		Active:        true,
+		AllowLoopback: s.hlsState.allowLoopback,
+		LookupIP:      existingPolicy.LookupIP,
+	})
+	variants, _, err := s.cfg.VFS.ResolveVideoStreams(hlsCtx, cleanVFSPath)
 	if err != nil {
 		http.Error(w, err.Error(), errs.HTTPStatus(err))
 		return
@@ -667,8 +673,11 @@ func (s *Server) resolveVariantPlaylist(r *http.Request, v driver.VideoStreamVar
 	}
 	if v.LazyFetch != nil {
 		var initialURL string
+		existingPolicy := driver.HLSFetchPolicyFromContext(r.Context())
 		fetchCtx := driver.WithHLSFetchPolicy(r.Context(), driver.HLSFetchPolicy{
+			Active:        true,
 			AllowLoopback: s.hlsState.allowLoopback,
+			LookupIP:      existingPolicy.LookupIP,
 			OnInitialURL: func(rawURL string) {
 				if initialURL == "" {
 					initialURL = rawURL

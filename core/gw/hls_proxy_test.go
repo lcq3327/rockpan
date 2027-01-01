@@ -14,7 +14,6 @@ import (
 
 	"github.com/lcq3327/rockpan/core/driver"
 	"github.com/lcq3327/rockpan/core/driver/fakedriver"
-	"github.com/lcq3327/rockpan/core/errs"
 	"github.com/lcq3327/rockpan/core/store"
 	"github.com/lcq3327/rockpan/core/vfs"
 )
@@ -22,12 +21,16 @@ import (
 type hlsFakeDriver struct {
 	*fakedriver.FakeDriver
 	variants  []driver.VideoStreamVariant
+	listFn    func(ctx context.Context, relPath string) ([]driver.VideoStreamVariant, error)
 	linkCalls atomic.Int32
 }
 
 func (d *hlsFakeDriver) SupportsVideoStreams() bool { return true }
 
-func (d *hlsFakeDriver) ListVideoStreams(_ context.Context, _ string) ([]driver.VideoStreamVariant, error) {
+func (d *hlsFakeDriver) ListVideoStreams(ctx context.Context, relPath string) ([]driver.VideoStreamVariant, error) {
+	if d.listFn != nil {
+		return d.listFn(ctx, relPath)
+	}
 	return d.variants, nil
 }
 
@@ -941,5 +944,59 @@ func TestHLSProxyLazyFetchSSRFGuardAndTrustBaseIsolation(t *testing.T) {
 	if thirdSegHdr.Get("User-Agent") != "BaiduLazyUA/1.0" {
 		t.Fatalf("应保留安全播放头 User-Agent，实际=%q", thirdSegHdr.Get("User-Agent"))
 	}
-	_ = errs.ErrOutboundBlocked
+}
+
+func TestHLSProxyInjectsPolicyBeforeResolveVideoStreams(t *testing.T) {
+	ctx := context.Background()
+
+	var loopbackHits atomic.Int32
+	loopbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		loopbackHits.Add(1)
+		_, _ = w.Write([]byte(`{"errno":0,"list":[]}`))
+	}))
+	defer loopbackSrv.Close()
+
+	var policyActiveSeen atomic.Bool
+	v := vfs.New(vfs.Config{StagingDir: t.TempDir()})
+	fd := fakedriver.New("acc-preflight-ssrf", "BaiduNetdisk", nil)
+	_ = fd.Put(ctx, "/", "pre.mp4", strings.NewReader("v"), 1, time.Now())
+	drv := &hlsFakeDriver{
+		FakeDriver: fd,
+		listFn: func(callCtx context.Context, _ string) ([]driver.VideoStreamVariant, error) {
+			p := driver.HLSFetchPolicyFromContext(callCtx)
+			policyActiveSeen.Store(p.Active)
+			cli := driver.NewHLSGuardedClient(callCtx, loopbackSrv.Client(), ".baidu.com")
+			req, _ := http.NewRequestWithContext(callCtx, http.MethodGet, loopbackSrv.URL+"/api/list", nil)
+			resp, err := cli.Do(req)
+			if err != nil {
+				return nil, err
+			}
+			_ = resp.Body.Close()
+			return nil, nil
+		},
+	}
+	if err := v.Mount(store.Mount{ID: "m-pre", AccountID: "acc-preflight-ssrf", VFSPath: "/pre", Profile: vfs.ProfileStream}, drv); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(Config{ListenAddr: "127.0.0.1:0", VFS: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+
+	cli := &http.Client{Timeout: 5 * time.Second}
+	resp, err := cli.Get(srv.SignHLSURL("/pre/pre.mp4", "1080p", time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !policyActiveSeen.Load() {
+		t.Fatalf("handleSignedHLSPlaylist 调用 ResolveVideoStreams 前必须已激活 HLSFetchPolicy")
+	}
+	if resp.StatusCode != http.StatusForbidden || loopbackHits.Load() != 0 {
+		t.Fatalf("前置元数据 SSRF 期望返回 403 且 0 次发包，实际 status=%d hits=%d", resp.StatusCode, loopbackHits.Load())
+	}
 }

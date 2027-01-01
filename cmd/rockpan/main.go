@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -270,112 +269,41 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths 
 
 	appCtx, appCancel := context.WithCancel(context.Background())
 	var (
-		apiSrv        *api.Server
-		probeSched    *driver.ProbeScheduler
-		xferStartOnce sync.Once
-		runtimeMu     sync.Mutex
-		stopping      bool
-		restoreGen    uint64
-		restoreCancel context.CancelFunc
-		restoreDone   chan struct{}
-		bgWg          sync.WaitGroup
+		apiSrv     *api.Server
+		probeSched *driver.ProbeScheduler
 	)
-	cancelAndWaitAutoMount := func() {
-		runtimeMu.Lock()
-		restoreGen++
-		cancel := restoreCancel
-		done := restoreDone
-		restoreCancel = nil
-		runtimeMu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
-		if done != nil {
-			<-done
-		}
-		runtimeMu.Lock()
-		if restoreDone == nil && apiSrv != nil {
-			apiSrv.SetAutoMountInProgress(false)
-		}
-		runtimeMu.Unlock()
-	}
-	startUnlockedRuntime := func() {
-		if smokeTest {
-			return
-		}
-		runtimeMu.Lock()
-		if stopping || !v.IsUnlocked() || appCtx.Err() != nil {
-			runtimeMu.Unlock()
-			return
-		}
-		xferStartOnce.Do(func() {
+	autoCoord := newDesktopAutoMountCoordinator(desktopAutoMountConfig{
+		AppCtx:     appCtx,
+		IsUnlocked: v.IsUnlocked,
+		ListMounts: st.ListMounts,
+		Logger:     logger,
+		SmokeTest:  smokeTest,
+		OnStartOnce: func() {
 			_ = xferEng.Start(appCtx)
-		})
-		if probeSched != nil {
-			probeSched.Start(appCtx)
-		}
-		if restoreDone != nil {
-			runtimeMu.Unlock()
-			return
-		}
-		restoreGen++
-		gen := restoreGen
-		runCtx, runCancel := context.WithCancel(appCtx)
-		done := make(chan struct{})
-		restoreCancel = runCancel
-		restoreDone = done
-		apiSrv.SetAutoMountInProgress(true)
-		bgWg.Add(1)
-		runtimeMu.Unlock()
-		go func() {
-			defer func() {
-				runCancel()
-				runtimeMu.Lock()
-				if restoreGen == gen {
-					apiSrv.SetAutoMountInProgress(false)
-					restoreCancel = nil
-					restoreDone = nil
-				} else if restoreDone == done {
-					restoreDone = nil
-				}
-				runtimeMu.Unlock()
-				close(done)
-				bgWg.Done()
-			}()
-			shouldContinue := func() bool {
-				if runCtx.Err() != nil || !v.IsUnlocked() {
-					return false
-				}
-				runtimeMu.Lock()
-				ok := !stopping && restoreGen == gen
-				runtimeMu.Unlock()
-				return ok
+		},
+		OnProbeStart: func() {
+			if probeSched != nil {
+				probeSched.Start(appCtx)
 			}
-			if !shouldContinue() {
-				return
+		},
+		OnSetInProgress: func(inProgress bool) {
+			if apiSrv != nil {
+				apiSrv.SetAutoMountInProgress(inProgress)
 			}
-			autoCtx, cancel := context.WithTimeout(runCtx, 60*time.Second)
-			defer cancel()
-			apiSrv.RestoreLANGateway(autoCtx)
-			if !shouldContinue() {
-				return
-			}
-			mounts, listErr := st.ListMounts(autoCtx)
-			if listErr != nil {
-				logger.Warn("startup list mounts failed", "error", listErr)
-			} else if shouldContinue() {
-				runParallelAutoMount(autoCtx, mounts, 4, 25*time.Second, apiSrv.ActivateMount, logger)
-			}
-			if !shouldContinue() {
-				return
-			}
-			apiSrv.RestoreTempShareMounts(autoCtx)
-			if !shouldContinue() {
-				return
-			}
-			apiSrv.RestorePairedPeerMounts(autoCtx)
-		}()
-	}
+		},
+		RestoreLAN: func(ctx context.Context) {
+			apiSrv.RestoreLANGateway(ctx)
+		},
+		ActivateMount: func(ctx context.Context, m store.Mount) error {
+			return apiSrv.ActivateMount(ctx, m)
+		},
+		RestoreTempShares: func(ctx context.Context) {
+			apiSrv.RestoreTempShareMounts(ctx)
+		},
+		RestorePairedPeers: func(ctx context.Context) {
+			apiSrv.RestorePairedPeerMounts(ctx)
+		},
+	})
 
 	defaultData := defaultDesktopDataDir()
 	apiSrv, err = api.NewServer(api.Config{
@@ -415,13 +343,16 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths 
 			}
 		},
 		OnVaultUnlocked: func(_ context.Context) {
-			startUnlockedRuntime()
+			autoCoord.StartUnlocked()
 		},
-		OnVaultLocked: func(_ context.Context) {
-			cancelAndWaitAutoMount()
+		OnVaultLocked: func(waitCtx context.Context) error {
+			if err := autoCoord.CancelAndWait(waitCtx); err != nil {
+				return err
+			}
 			if probeSched != nil {
 				probeSched.Stop()
 			}
+			return nil
 		},
 	})
 	if err != nil {
@@ -445,15 +376,13 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths 
 	}
 
 	defer func() {
-		runtimeMu.Lock()
-		stopping = true
-		runtimeMu.Unlock()
 		appCancel()
-		cancelAndWaitAutoMount()
+		stopWaitCtx, stopWaitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = autoCoord.Stop(stopWaitCtx)
+		stopWaitCancel()
 		if probeSched != nil {
 			probeSched.Stop()
 		}
-		bgWg.Wait()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		xferEng.Close()
@@ -466,7 +395,7 @@ func runApp(dataDir, gwAddr string, smokeTest, startMinimized bool, uploadPaths 
 
 	// 仅在保险箱已解锁时启动自动挂载恢复与后台温和探针；锁定态则等待前端解锁后激活。
 	if !smokeTest && v.IsUnlocked() {
-		startUnlockedRuntime()
+		autoCoord.StartUnlocked()
 	}
 
 	if smokeTest {

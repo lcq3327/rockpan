@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -94,5 +95,45 @@ func TestManagedDriverFetchBaiduOAuthM3U8SSRFAndTrustBase(t *testing.T) {
 	}
 	if thirdHdr.Get("Referer") != "" || thirdHdr.Get("Cookie") != "" || thirdHdr.Get("Authorization") != "" {
 		t.Fatalf("OAuth 302 至第三方严禁携带 Referer/Cookie/Authorization: %+v", thirdHdr)
+	}
+}
+
+func TestPolicyTransportHLSActivePolicyGuard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var dialCalls atomic.Int32
+	baseDirect := &http.Transport{
+		Proxy: nil,
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			dialCalls.Add(1)
+			return nil, errors.New("sentinel dial reached")
+		},
+	}
+	pt := NewPolicyTransport(baseDirect)
+
+	// 1. 激活 HLS 策略时，普通域名解析为回环/私网 IP 须在拨号阶段被拦截（覆盖 OAuth ListVideoStreams 前置调用）。
+	hlsCtx := WithHLSFetchPolicy(ctx, HLSFetchPolicy{
+		Active: true,
+		LookupIP: func(_ context.Context, _ string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("10.0.0.5")}, nil
+		},
+	})
+	req, _ := http.NewRequestWithContext(hlsCtx, http.MethodGet, "https://custom-oauth.example.com/rest/2.0/xpan/file", nil)
+	if _, err := pt.RoundTrip(req); !errors.Is(err, errs.ErrOutboundBlocked) {
+		t.Fatalf("激活 HLS 策略时私网 DNS 期望 ErrOutboundBlocked，实际=%v", err)
+	}
+	if dialCalls.Load() != 0 {
+		t.Fatalf("拨号守卫拦截后不得触发底层拨号，实际=%d", dialCalls.Load())
+	}
+
+	// 2. 普通非 HLS 上下文不受 HLS 策略影响，应正常走直连拨号。
+	normalReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:1/normal", nil)
+	_, normalErr := pt.RoundTrip(normalReq)
+	if errors.Is(normalErr, errs.ErrOutboundBlocked) {
+		t.Fatalf("非 HLS 上下文不应触发 HLS SSRF 拦截: %v", normalErr)
+	}
+	if dialCalls.Load() != 1 {
+		t.Fatalf("非 HLS 请求应进入底层直连拨号，实际=%d", dialCalls.Load())
 	}
 }

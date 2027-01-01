@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1127,6 +1128,287 @@ func TestWebConsoleHeadlessUnlockLockAutoMountRace(t *testing.T) {
 	_ = pfResp2.Body.Close()
 	if !strings.Contains(string(pfBody2), "/race1") || !strings.Contains(string(pfBody2), "/race2") {
 		t.Fatalf("二次解锁完成后应成功恢复 /race1 与 /race2 挂载:\n%s", string(pfBody2))
+	}
+
+	cancelRun()
+	if rErr := <-errCh; rErr != nil {
+		t.Fatalf("退出报错: %v", rErr)
+	}
+}
+
+func TestHeadlessVaultLockBoundedWaitAndAbortOnTimeout(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	const (
+		adminPwd  = "Admin-LockWait-2026!"
+		masterPwd = "Master-LockWait-2026!"
+		gwUser    = "rockpan"
+		gwKey     = "gw-lockwait-secret-key"
+	)
+	t.Setenv("ROCKPAN_VAULT_KEY_FILE", filepath.Join(dataDir, "vault.key"))
+	t.Setenv(adminPassEnvName, adminPwd)
+	t.Setenv("ROCKPAN_MASTER_PASSWORD", "")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/quota":
+			_, _ = w.Write([]byte(`{"errno":0,"total":1000,"used":10}`))
+		default:
+			_, _ = w.Write([]byte(`{"errno":0,"list":[]}`))
+		}
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(ctx, filepath.Join(dataDir, "rockpan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vl := vault.New(nil)
+	env, err := vl.InitNew(masterPwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveVaultMeta(ctx, store.VaultMeta{
+		HasMasterPwd: env.HasMasterPwd,
+		WrappedDEK:   env.WrappedDEK,
+		Nonce:        env.Nonce,
+		Salt:         env.Salt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	addRaw, _ := json.Marshal(map[string]any{
+		"auth_mode":             "web_cookie",
+		"bduss":                 "bd_wait",
+		"stoken":                "st_wait",
+		"bdstoken":              "bds_wait",
+		"pan_base_url":          upstream.URL,
+		"pcs_download_base_url": upstream.URL,
+		"pcs_upload_base_url":   upstream.URL,
+	})
+	cipherBlob, nonce, err := vl.SealCredential("acc-wait-1", addRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAccountWithCredential(ctx, store.Account{
+		ID:            "acc-wait-1",
+		Driver:        baidu.DriverName,
+		Label:         "acc-wait-1",
+		PrimaryDriver: baidu.DriverName,
+		Status:        "ok",
+	}, store.Credential{
+		AccountID: "acc-wait-1",
+		Cipher:    cipherBlob,
+		Nonce:     nonce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMount(ctx, store.Mount{
+		ID:        "mnt-wait-1",
+		AccountID: "acc-wait-1",
+		VFSPath:   "/wait1",
+		Profile:   vfs.ProfileDocs,
+		AutoMount: true,
+		LinkMode:  "proxy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	var phase atomic.Int32
+	phase.Store(1)
+
+	entered1 := make(chan struct{}, 1)
+	release1 := make(chan struct{})
+	var release1Once sync.Once
+	unblock1 := func() { release1Once.Do(func() { close(release1) }) }
+	t.Cleanup(unblock1)
+	var exited1 atomic.Bool
+
+	entered2 := make(chan struct{}, 1)
+	release2 := make(chan struct{})
+	var release2Once sync.Once
+	unblock2 := func() { release2Once.Do(func() { close(release2) }) }
+	t.Cleanup(unblock2)
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	type readyAddrs struct {
+		gwAddr  string
+		apiAddr string
+	}
+	readyCh := make(chan readyAddrs, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runHeadless(runCtx, HeadlessConfig{
+			DataDir:              dataDir,
+			GWAddr:               "127.0.0.1:0",
+			APIAddr:              "127.0.0.1:0",
+			WebConsole:           true,
+			BasicUser:            gwUser,
+			BasicAuthKey:         gwKey,
+			vaultLockWaitTimeout: 180 * time.Millisecond,
+			activateMountHook: func(callCtx context.Context, m store.Mount, next func(context.Context, store.Mount) error) error {
+				switch phase.Load() {
+				case 1:
+					select {
+					case entered1 <- struct{}{}:
+					default:
+					}
+					// 刻意等待测试门闩释放，验证未退出前 /api/vault/lock 不得提前返回。
+					<-release1
+					exited1.Store(true)
+					return callCtx.Err()
+				case 2:
+					select {
+					case entered2 <- struct{}{}:
+					default:
+					}
+					// 模拟卡死驱动忽略 ctx 取消，验证等待超时后 /api/vault/lock 返回 503 且保持未锁态。
+					<-release2
+					return callCtx.Err()
+				default:
+					return next(callCtx, m)
+				}
+			},
+			OnReady: func(gwAddr, apiAddr string) {
+				readyCh <- readyAddrs{gwAddr: gwAddr, apiAddr: apiAddr}
+			},
+		})
+	}()
+
+	var gwBase, apiBase string
+	select {
+	case a := <-readyCh:
+		gwBase = "http://" + a.gwAddr
+		apiBase = "http://" + a.apiAddr
+	case rErr := <-errCh:
+		t.Fatalf("runHeadless 启动失败: %v", rErr)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("runHeadless 就绪超时")
+	}
+
+	jar, _ := cookiejar.New(nil)
+	cli := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+	postAPI := func(path, body string) (*http.Response, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, apiBase+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", apiBase)
+		req.Header.Set("X-RockPan-Client", "webview")
+		resp, dErr := cli.Do(req)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+	isVaultUnlocked := func() bool {
+		resp, gErr := cli.Get(apiBase + "/api/vault/status")
+		if gErr != nil {
+			t.Fatal(gErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		var dto struct {
+			Unlocked bool `json:"unlocked"`
+		}
+		_ = json.Unmarshal(raw, &dto)
+		return dto.Unlocked
+	}
+
+	if resp, raw := postAPI("/api/console/login", `{"passphrase":"`+adminPwd+`"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("登录失败: %d %s", resp.StatusCode, string(raw))
+	}
+
+	// (a) 旧恢复未退出前 /api/vault/lock 不得提前返回；释放退出后才完成锁箱与清理。
+	if resp, raw := postAPI("/api/vault/unlock", `{"password":"`+masterPwd+`"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("阶段 1 解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	select {
+	case <-entered1:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待阶段 1 进入激活钩子超时")
+	}
+
+	lockDone1 := make(chan int, 1)
+	go func() {
+		resp, _ := postAPI("/api/vault/lock", `{}`)
+		lockDone1 <- resp.StatusCode
+	}()
+	select {
+	case code := <-lockDone1:
+		t.Fatalf("旧恢复协程尚未退出前 /api/vault/lock 不得提前返回，实际提前返回 status=%d", code)
+	case <-time.After(70 * time.Millisecond):
+	}
+	unblock1()
+	select {
+	case code := <-lockDone1:
+		if code != http.StatusOK {
+			t.Fatalf("释放恢复后 /api/vault/lock 期望 200，实际=%d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("释放恢复后等待 /api/vault/lock 完成超时")
+	}
+	if !exited1.Load() || isVaultUnlocked() {
+		t.Fatalf("锁定返回后应确认恢复已退出且 Vault 已锁定: exited=%v unlocked=%v", exited1.Load(), isVaultUnlocked())
+	}
+
+	// (b) 恢复卡死超出等待上限时，/api/vault/lock 必须中止并返回 503 且保持未锁态（无假锁定）。
+	phase.Store(2)
+	if resp, raw := postAPI("/api/vault/unlock", `{"password":"`+masterPwd+`"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("阶段 2 解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	select {
+	case <-entered2:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待阶段 2 进入激活钩子超时")
+	}
+	if resp, raw := postAPI("/api/vault/lock", `{}`); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("恢复超时未退出时 /api/vault/lock 期望 503，实际=%d body=%s", resp.StatusCode, string(raw))
+	}
+	if !isVaultUnlocked() {
+		t.Fatalf("锁定中止后 Vault 必须保持未锁态（严禁假锁定）")
+	}
+
+	// (c) 解除卡死后再次锁定成功，随后再解锁正常恢复挂载。
+	unblock2()
+	if resp, raw := postAPI("/api/vault/lock", `{}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("卡死恢复退出后再次锁定应返回 200，实际=%d %s", resp.StatusCode, string(raw))
+	}
+	if isVaultUnlocked() {
+		t.Fatalf("二次锁定后 Vault 应处于锁定态")
+	}
+	phase.Store(3)
+	if resp, raw := postAPI("/api/vault/unlock", `{"password":"`+masterPwd+`"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("再解锁失败: %d %s", resp.StatusCode, string(raw))
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		pfReq, _ := http.NewRequest("PROPFIND", gwBase+"/", nil)
+		pfReq.Header.Set("Depth", "1")
+		pfReq.SetBasicAuth(gwUser, gwKey)
+		pfResp, pErr := cli.Do(pfReq)
+		if pErr == nil {
+			body, _ := io.ReadAll(pfResp.Body)
+			_ = pfResp.Body.Close()
+			if strings.Contains(string(body), "/wait1") {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	pfReq, _ := http.NewRequest("PROPFIND", gwBase+"/", nil)
+	pfReq.Header.Set("Depth", "1")
+	pfReq.SetBasicAuth(gwUser, gwKey)
+	pfResp, err := cli.Do(pfReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pfBody, _ := io.ReadAll(pfResp.Body)
+	_ = pfResp.Body.Close()
+	if !strings.Contains(string(pfBody), "/wait1") {
+		t.Fatalf("再解锁后期望恢复 /wait1 挂载:\n%s", string(pfBody))
 	}
 
 	cancelRun()

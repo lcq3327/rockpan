@@ -76,8 +76,10 @@ type HeadlessConfig struct {
 	MountRO         bool
 	CleanupStale    bool
 	SmokeTest       bool
-	MCPOverride     api.MCPRuntimeOverride
-	OnReady         func(gwAddr, apiAddr string)
+	MCPOverride          api.MCPRuntimeOverride
+	OnReady              func(gwAddr, apiAddr string)
+	vaultLockWaitTimeout time.Duration
+	activateMountHook    func(ctx context.Context, m store.Mount, next func(context.Context, store.Mount) error) error
 }
 
 func registerAllAdapters() {
@@ -452,9 +454,9 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		bgWG          sync.WaitGroup
 		apiSrv        *api.Server
 	)
-	cancelAndWaitAutoMount := func() {
+	cancelAndWaitAutoMount := func(waitCtx context.Context) error {
 		runtimeMu.Lock()
-		// 推进代际以阻断旧恢复协程继续挂载或清零状态，并阻塞等待其完全退出后再卸载 VFS/锁箱。
+		// 推进代际以阻断旧恢复协程继续挂载或清零状态，并在有界超时内等待其退出后再卸载 VFS/锁箱。
 		restoreGen++
 		cancel := restoreCancel
 		done := restoreDone
@@ -464,13 +466,18 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 			cancel()
 		}
 		if done != nil {
-			<-done
+			select {
+			case <-done:
+			case <-waitCtx.Done():
+				return waitCtx.Err()
+			}
 		}
 		runtimeMu.Lock()
 		if restoreDone == nil && apiSrv != nil {
 			apiSrv.SetAutoMountInProgress(false)
 		}
 		runtimeMu.Unlock()
+		return nil
 	}
 	restoreUnlockedMounts := func(runCtx context.Context, gen uint64) {
 		shouldContinue := func() bool {
@@ -493,7 +500,11 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 					return
 				}
 				if m.AutoMount {
-					_ = apiSrv.ActivateMount(autoCtx, m)
+					if cfg.activateMountHook != nil {
+						_ = cfg.activateMountHook(autoCtx, m, apiSrv.ActivateMount)
+					} else {
+						_ = apiSrv.ActivateMount(autoCtx, m)
+					}
 				}
 			}
 		}
@@ -574,9 +585,10 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		OnVaultUnlocked: func(_ context.Context) {
 			startUnlockedRuntime(true)
 		},
-		OnVaultLocked: func(_ context.Context) {
-			cancelAndWaitAutoMount()
+		OnVaultLocked: func(waitCtx context.Context) error {
+			return cancelAndWaitAutoMount(waitCtx)
 		},
+		VaultLockWaitTimeout: cfg.vaultLockWaitTimeout,
 	}
 	apiSrv, err = api.NewServer(apiCfg)
 	if err != nil {
@@ -605,8 +617,12 @@ func runHeadlessInner(ctx context.Context, cfg HeadlessConfig) error {
 		runtimeMu.Lock()
 		stopping = true
 		runtimeMu.Unlock()
-		cancelAndWaitAutoMount()
-		bgWG.Wait()
+		stopWaitCtx, stopWaitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		waitErr := cancelAndWaitAutoMount(stopWaitCtx)
+		stopWaitCancel()
+		if waitErr == nil {
+			bgWG.Wait()
+		}
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		xferEng.Close()

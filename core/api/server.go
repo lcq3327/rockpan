@@ -88,8 +88,9 @@ type Config struct {
 	OAuthHTTPClient    *http.Client
 	ExtraDiagLogsFn    func() []string
 	ProbeScheduler     *driver.ProbeScheduler
-	OnVaultUnlocked     func(ctx context.Context)
-	OnVaultLocked       func(ctx context.Context)
+	OnVaultUnlocked      func(ctx context.Context)
+	OnVaultLocked        func(ctx context.Context) error
+	VaultLockWaitTimeout time.Duration
 	ProxyDetectFn       func(ctx context.Context) auth.ProxyDetectResult
 	BaiduDeviceEndpoint string
 	BaiduTokenEndpoint  string
@@ -145,11 +146,13 @@ type Server struct {
 	startedAt           time.Time
 	winfspMu            sync.Mutex
 	winfspState         winfspRuntimeState
-	selfUpdateMu        sync.Mutex
-	selfUpdateState     SelfUpdateStateDTO
-	stagedUpdate        *stagedPortableUpdate
-	lastCheckedUpdate   *cachedUpdateCandidate
-	selfUpdateCancel    context.CancelFunc
+	selfUpdateMu             sync.Mutex
+	selfUpdateState          SelfUpdateStateDTO
+	stagedUpdate             *stagedPortableUpdate
+	lastCheckedUpdate        *cachedUpdateCandidate
+	selfUpdateCancel         context.CancelFunc
+	selfUpdateTaskID         uint64
+	selfUpdateOnTerminalHook func(taskID uint64)
 	mcpState            mcpRuntimeState
 	syncMountMu         sync.Mutex
 	syncMountMgr        *syncmount.SessionManager

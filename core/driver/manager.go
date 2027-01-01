@@ -579,6 +579,9 @@ func (d *managedDriver) ListVideoStreams(ctx context.Context, relPath string) ([
 			Method: "video_preview",
 		})
 		if oErr != nil {
+			if errors.Is(oErr, errs.ErrOutboundBlocked) {
+				return oErr
+			}
 			return nil
 		}
 		out = ParseVideoPreviewVariants(res)

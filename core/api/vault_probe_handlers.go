@@ -473,8 +473,8 @@ func (s *Server) handleVaultMasterPassword(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleVaultLock(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
+	reqCtx, reqCancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer reqCancel()
 
 	s.vaultOpMu.Lock()
 	defer s.vaultOpMu.Unlock()
@@ -484,24 +484,40 @@ func (s *Server) handleVaultLock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.cfg.Store != nil {
-		if vm, err := s.cfg.Store.GetVaultMeta(ctx); err == nil && !vm.HasMasterPwd {
+		if vm, err := s.cfg.Store.GetVaultMeta(reqCtx); err == nil && !vm.HasMasterPwd {
 			writeJSONError(w, http.StatusBadRequest, "请先开启主密码双因子保护，再执行手动锁定")
 			return
 		}
 	}
 
+	if s.cfg.OnVaultLocked != nil {
+		waitTimeout := s.cfg.VaultLockWaitTimeout
+		if waitTimeout <= 0 || waitTimeout > 10*time.Second {
+			waitTimeout = 10 * time.Second
+		}
+		waitCtx, waitCancel := context.WithTimeout(r.Context(), waitTimeout)
+		err := s.cfg.OnVaultLocked(waitCtx)
+		waitCancel()
+		if err != nil {
+			// 未确认后台自动挂载恢复退出前绝不继续锁箱，避免产生半清理/假锁定竞态。
+			writeJSONError(w, http.StatusServiceUnavailable, "后台自动挂载恢复尚未安全退出，已中止锁定，请稍后重试")
+			return
+		}
+	}
 	if s.probeSched != nil {
 		s.probeSched.Stop()
 	}
-	if s.cfg.OnVaultLocked != nil {
-		s.cfg.OnVaultLocked(ctx)
-	}
+
+	// 确认恢复已退出后改用独立有界上下文完成卸载与账号关闭，防止原请求接近超时导致跳过清理。
+	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cleanCancel()
+
 	if s.cfg.Gateway != nil {
-		_ = s.cfg.Gateway.DisableLocalDAV(ctx)
-		_ = s.cfg.Gateway.DisableLAN(ctx)
+		_ = s.cfg.Gateway.DisableLocalDAV(cleanCtx)
+		_ = s.cfg.Gateway.DisableLAN(cleanCtx)
 	}
 	if s.cfg.Platform != nil {
-		_ = s.cfg.Platform.UnmountAll(ctx)
+		_ = s.cfg.Platform.UnmountAll(cleanCtx)
 	}
 	if s.cfg.VFS != nil {
 		for _, b := range s.cfg.VFS.ListMounts() {
@@ -509,18 +525,22 @@ func (s *Server) handleVaultLock(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.cfg.DriverMgr != nil && s.cfg.Store != nil {
-		if accs, err := s.cfg.Store.ListAccounts(ctx); err == nil {
-			for _, a := range accs {
-				_ = s.cfg.DriverMgr.CloseAccount(ctx, a.ID)
-			}
+		accs, err := s.cfg.Store.ListAccounts(cleanCtx)
+		if err != nil {
+			// 查询账号失败时不得静默跳过 CloseAccount 并继续擦除 DEK，避免已激活会话滞留内存。
+			writeJSONError(w, http.StatusInternalServerError, "查询已登录网盘账号失败，已中止锁定以防止内存会话残留")
+			return
 		}
-		for _, peer := range s.loadPairedPeers(ctx) {
-			_ = s.cfg.DriverMgr.CloseAccount(ctx, peer.ID)
+		for _, a := range accs {
+			_ = s.cfg.DriverMgr.CloseAccount(cleanCtx, a.ID)
+		}
+		for _, peer := range s.loadPairedPeers(cleanCtx) {
+			_ = s.cfg.DriverMgr.CloseAccount(cleanCtx, peer.ID)
 		}
 	}
 	s.cfg.Vault.Lock()
 	s.RecordAuditEvent("", "vault", "vault_lock", "/", 0, nil, "locked")
-	writeJSON(w, http.StatusOK, s.buildVaultStatus(ctx))
+	writeJSON(w, http.StatusOK, s.buildVaultStatus(cleanCtx))
 }
 
 func (s *Server) activeProbeScheduler() *driver.ProbeScheduler {

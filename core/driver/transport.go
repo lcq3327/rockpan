@@ -453,6 +453,13 @@ func (pt *PolicyTransport) RoundTripHLS(req *http.Request, allowLoopback bool) (
 }
 
 func (pt *PolicyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// 当上下文显式激活 HLS SSRF 策略时，上游驱动前置元数据/OAuth 请求同样经 URL 校验与拨号 IP 守卫。
+	if policy := HLSFetchPolicyFromContext(req.Context()); policy.Active {
+		if err := ValidateHLSUpstreamURL(req.URL, policy.AllowLoopback); err != nil {
+			return nil, err
+		}
+		return pt.RoundTripHLS(req, policy.AllowLoopback)
+	}
 	return pt.roundTripWithDirect(req, pt.directTransport)
 }
 

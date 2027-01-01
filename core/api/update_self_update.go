@@ -518,6 +518,8 @@ func (s *Server) handleDownloadSelfUpdate(w http.ResponseWriter, r *http.Request
 
 	var (
 		taskCtx           context.Context
+		taskID            uint64
+		taskCancel        context.CancelFunc
 		targetVer         string
 		assetName         string
 		cleanAssetURL     string
@@ -616,8 +618,9 @@ func (s *Server) handleDownloadSelfUpdate(w http.ResponseWriter, r *http.Request
 			}
 		}
 
-		var taskCancel context.CancelFunc
 		taskCtx, taskCancel = context.WithTimeout(context.Background(), 10*time.Minute)
+		s.selfUpdateTaskID++
+		taskID = s.selfUpdateTaskID
 		initState = SelfUpdateStateDTO{
 			Status:        "downloading",
 			TargetVersion: targetVer,
@@ -635,13 +638,17 @@ func (s *Server) handleDownloadSelfUpdate(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	go s.runSelfUpdateDownloadAndStage(taskCtx, targetVer, assetName, cleanAssetURL, assetSHA, cleanChecksumsURL, useProxy)
+	go s.runSelfUpdateDownloadAndStage(taskCtx, taskID, taskCancel, targetVer, assetName, cleanAssetURL, assetSHA, cleanChecksumsURL, useProxy)
 	writeJSON(w, http.StatusAccepted, initState)
 }
 
-func (s *Server) setSelfUpdateError(targetVer, assetName, msg string, rawErr error, start time.Time) {
+func (s *Server) setSelfUpdateError(taskID uint64, targetVer, assetName, msg string, rawErr error, start time.Time) {
 	safe := vault.Redact(msg)
 	s.selfUpdateMu.Lock()
+	if s.selfUpdateTaskID != taskID {
+		s.selfUpdateMu.Unlock()
+		return
+	}
 	s.selfUpdateState = SelfUpdateStateDTO{
 		Status:        "error",
 		TargetVersion: targetVer,
@@ -652,20 +659,26 @@ func (s *Server) setSelfUpdateError(targetVer, assetName, msg string, rawErr err
 	}
 	s.stagedUpdate = nil
 	s.selfUpdateCancel = nil
+	hook := s.selfUpdateOnTerminalHook
 	s.selfUpdateMu.Unlock()
+	if hook != nil {
+		hook(taskID)
+	}
 	s.RecordAuditEvent("", "settings", "self_update_staged", targetVer, time.Since(start), rawErr, "error")
 }
 
-func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, assetName, assetURL, manifestSHA, checksumsURL string, useProxy bool) {
+func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, taskID uint64, taskCancel context.CancelFunc, targetVer, assetName, assetURL, manifestSHA, checksumsURL string, useProxy bool) {
 	start := time.Now()
 	defer func() {
-		s.selfUpdateMu.Lock()
-		cancel := s.selfUpdateCancel
-		s.selfUpdateCancel = nil
-		s.selfUpdateMu.Unlock()
-		if cancel != nil {
-			cancel()
+		// 仅取消旧任务自身上下文，并按 taskID 校验后才清空全局取消句柄，防止误杀随后启动的新任务。
+		if taskCancel != nil {
+			taskCancel()
 		}
+		s.selfUpdateMu.Lock()
+		if s.selfUpdateTaskID == taskID {
+			s.selfUpdateCancel = nil
+		}
+		s.selfUpdateMu.Unlock()
 	}()
 
 	var proxyURL string
@@ -689,7 +702,7 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, a
 	stageDir := filepath.Join(s.resolveUpdateStagingRoot(), safeVerDir)
 	_ = os.RemoveAll(stageDir)
 	if err := os.MkdirAll(stageDir, 0o700); err != nil {
-		s.setSelfUpdateError(targetVer, assetName, "创建更新暂存目录失败："+err.Error(), err, start)
+		s.setSelfUpdateError(taskID, targetVer, assetName, "创建更新暂存目录失败："+err.Error(), err, start)
 		return
 	}
 	cleanupDir := func() {
@@ -699,7 +712,7 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, a
 	req, err := http.NewRequestWithContext(rCtx, http.MethodGet, assetURL, nil)
 	if err != nil {
 		cleanupDir()
-		s.setSelfUpdateError(targetVer, assetName, "构造更新包下载请求失败", err, start)
+		s.setSelfUpdateError(taskID, targetVer, assetName, "构造更新包下载请求失败", err, start)
 		return
 	}
 	req.Header.Set("User-Agent", "RockPan/"+strings.TrimSpace(version.Current().Version))
@@ -707,13 +720,13 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, a
 	resp, err := cli.Do(req)
 	if err != nil {
 		cleanupDir()
-		s.setSelfUpdateError(targetVer, assetName, "下载更新包失败："+sanitizeProxyErrorMessage(err.Error(), proxyURL, ""), err, start)
+		s.setSelfUpdateError(taskID, targetVer, assetName, "下载更新包失败："+sanitizeProxyErrorMessage(err.Error(), proxyURL, ""), err, start)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		cleanupDir()
-		s.setSelfUpdateError(targetVer, assetName, fmt.Sprintf("下载更新包返回异常状态码 HTTP %d", resp.StatusCode), fmt.Errorf("http %d", resp.StatusCode), start)
+		s.setSelfUpdateError(taskID, targetVer, assetName, fmt.Sprintf("下载更新包返回异常状态码 HTTP %d", resp.StatusCode), fmt.Errorf("http %d", resp.StatusCode), start)
 		return
 	}
 
@@ -723,13 +736,15 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, a
 	outFile, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		cleanupDir()
-		s.setSelfUpdateError(targetVer, assetName, "创建更新包临时文件失败", err, start)
+		s.setSelfUpdateError(taskID, targetVer, assetName, "创建更新包临时文件失败", err, start)
 		return
 	}
 
 	s.selfUpdateMu.Lock()
-	s.selfUpdateState.TotalBytes = totalBytes
-	s.selfUpdateState.UpdatedAt = time.Now().Unix()
+	if s.selfUpdateTaskID == taskID {
+		s.selfUpdateState.TotalBytes = totalBytes
+		s.selfUpdateState.UpdatedAt = time.Now().Unix()
+	}
 	s.selfUpdateMu.Unlock()
 
 	hasher := sha256.New()
@@ -743,21 +758,23 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, a
 			if downloaded > maxPortableUpdateZipBytes {
 				_ = outFile.Close()
 				cleanupDir()
-				s.setSelfUpdateError(targetVer, assetName, "更新压缩包体积超出安全上限", errors.New("zip too large"), start)
+				s.setSelfUpdateError(taskID, targetVer, assetName, "更新压缩包体积超出安全上限", errors.New("zip too large"), start)
 				return
 			}
 			if _, wrErr := outFile.Write(buf[:nr]); wrErr != nil {
 				_ = outFile.Close()
 				cleanupDir()
-				s.setSelfUpdateError(targetVer, assetName, "写入更新包失败："+wrErr.Error(), wrErr, start)
+				s.setSelfUpdateError(taskID, targetVer, assetName, "写入更新包失败："+wrErr.Error(), wrErr, start)
 				return
 			}
 			_, _ = hasher.Write(buf[:nr])
 			if time.Since(lastUpdateAt) >= 120*time.Millisecond {
 				lastUpdateAt = time.Now()
 				s.selfUpdateMu.Lock()
-				s.selfUpdateState.DownloadedBytes = downloaded
-				s.selfUpdateState.UpdatedAt = time.Now().Unix()
+				if s.selfUpdateTaskID == taskID {
+					s.selfUpdateState.DownloadedBytes = downloaded
+					s.selfUpdateState.UpdatedAt = time.Now().Unix()
+				}
 				s.selfUpdateMu.Unlock()
 			}
 		}
@@ -767,31 +784,33 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, a
 		if rdErr != nil {
 			_ = outFile.Close()
 			cleanupDir()
-			s.setSelfUpdateError(targetVer, assetName, "下载更新包中断："+sanitizeProxyErrorMessage(rdErr.Error(), proxyURL, ""), rdErr, start)
+			s.setSelfUpdateError(taskID, targetVer, assetName, "下载更新包中断："+sanitizeProxyErrorMessage(rdErr.Error(), proxyURL, ""), rdErr, start)
 			return
 		}
 	}
 	if err := outFile.Close(); err != nil {
 		cleanupDir()
-		s.setSelfUpdateError(targetVer, assetName, "落盘更新包失败", err, start)
+		s.setSelfUpdateError(taskID, targetVer, assetName, "落盘更新包失败", err, start)
 		return
 	}
 	if err := os.Rename(partPath, zipPath); err != nil {
 		cleanupDir()
-		s.setSelfUpdateError(targetVer, assetName, "重命名更新包失败", err, start)
+		s.setSelfUpdateError(taskID, targetVer, assetName, "重命名更新包失败", err, start)
 		return
 	}
 
 	zipSHA := hex.EncodeToString(hasher.Sum(nil))
 	s.selfUpdateMu.Lock()
-	s.selfUpdateState = SelfUpdateStateDTO{
-		Status:          "verifying",
-		TargetVersion:   targetVer,
-		AssetName:       assetName,
-		DownloadedBytes: downloaded,
-		TotalBytes:      totalBytes,
-		Message:         "下载完成，正在校验 SHA-256 签名并解包验证…",
-		UpdatedAt:       time.Now().Unix(),
+	if s.selfUpdateTaskID == taskID {
+		s.selfUpdateState = SelfUpdateStateDTO{
+			Status:          "verifying",
+			TargetVersion:   targetVer,
+			AssetName:       assetName,
+			DownloadedBytes: downloaded,
+			TotalBytes:      totalBytes,
+			Message:         "下载完成，正在校验 SHA-256 签名并解包验证…",
+			UpdatedAt:       time.Now().Unix(),
+		}
 	}
 	s.selfUpdateMu.Unlock()
 
@@ -799,7 +818,7 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, a
 	if manifestSHA != "" {
 		if !strings.EqualFold(manifestSHA, zipSHA) {
 			cleanupDir()
-			s.setSelfUpdateError(targetVer, assetName, fmt.Sprintf("更新包 SHA-256 校验失败（期望 %s，实际 %s）", manifestSHA[:12], zipSHA[:12]), errors.New("manifest sha256 mismatch"), start)
+			s.setSelfUpdateError(taskID, targetVer, assetName, fmt.Sprintf("更新包 SHA-256 校验失败（期望 %s，实际 %s）", manifestSHA[:12], zipSHA[:12]), errors.New("manifest sha256 mismatch"), start)
 			return
 		}
 		checksumSource = "manifest_sha256"
@@ -817,7 +836,7 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, a
 					if expectedZip != "" {
 						if !strings.EqualFold(expectedZip, zipSHA) {
 							cleanupDir()
-							s.setSelfUpdateError(targetVer, assetName, fmt.Sprintf("更新包 SHA-256 与官方 SHA256SUMS.txt 不匹配（期望 %s，实际 %s）", expectedZip[:12], zipSHA[:12]), errors.New("release sha256 mismatch"), start)
+							s.setSelfUpdateError(taskID, targetVer, assetName, fmt.Sprintf("更新包 SHA-256 与官方 SHA256SUMS.txt 不匹配（期望 %s，实际 %s）", expectedZip[:12], zipSHA[:12]), errors.New("release sha256 mismatch"), start)
 							return
 						}
 						checksumSource = "release_sha256sums"
@@ -829,14 +848,14 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, a
 
 	if checksumSource == "" {
 		cleanupDir()
-		s.setSelfUpdateError(targetVer, assetName, "更新源缺少独立的官方 SHA-256 摘要，已中止自动升级以保障安全", errors.New("missing external checksum"), start)
+		s.setSelfUpdateError(taskID, targetVer, assetName, "更新源缺少独立的官方 SHA-256 摘要，已中止自动升级以保障安全", errors.New("missing external checksum"), start)
 		return
 	}
 
 	exePath, exeSHA, bundleDir, _, exErr := extractPortableUpdateZip(zipPath, stageDir, !updateCheckAllowTestHTTP)
 	if exErr != nil {
 		cleanupDir()
-		s.setSelfUpdateError(targetVer, assetName, exErr.Error(), exErr, start)
+		s.setSelfUpdateError(taskID, targetVer, assetName, exErr.Error(), exErr, start)
 		return
 	}
 	_ = os.Remove(zipPath)
@@ -852,6 +871,10 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, a
 	}
 
 	s.selfUpdateMu.Lock()
+	if s.selfUpdateTaskID != taskID {
+		s.selfUpdateMu.Unlock()
+		return
+	}
 	s.stagedUpdate = &stagedPortableUpdate{
 		DTO:           stagedDTO,
 		StagedDir:     stageDir,
@@ -868,7 +891,11 @@ func (s *Server) runSelfUpdateDownloadAndStage(ctx context.Context, targetVer, a
 		Message:         fmt.Sprintf("已校验 %s 更新包（SHA-256: %s…），可立即重启并应用更新。", targetVer, exeSHA[:12]),
 		UpdatedAt:       time.Now().Unix(),
 	}
+	hook := s.selfUpdateOnTerminalHook
 	s.selfUpdateMu.Unlock()
+	if hook != nil {
+		hook(taskID)
+	}
 	s.RecordAuditEvent("", "settings", "self_update_staged", targetVer, time.Since(start), nil, checksumSource)
 }
 
@@ -894,6 +921,7 @@ func (s *Server) handleApplySelfUpdate(w http.ResponseWriter, _ *http.Request) {
 	s.selfUpdateMu.Lock()
 	staged := s.stagedUpdate
 	state := s.selfUpdateState.Status
+	taskID := s.selfUpdateTaskID
 	if staged == nil || state != "ready" {
 		s.selfUpdateMu.Unlock()
 		writeJSONError(w, http.StatusBadRequest, "尚无已通过校验的待应用更新包")
@@ -907,7 +935,7 @@ func (s *Server) handleApplySelfUpdate(w http.ResponseWriter, _ *http.Request) {
 
 	actualSHA, err := computeFileSHA256(stagedCopy.StagedExePath)
 	if err != nil || !strings.EqualFold(actualSHA, stagedCopy.DTO.ExeSHA256) {
-		s.setSelfUpdateError(stagedCopy.DTO.TargetVersion, stagedCopy.DTO.AssetName, "待应用文件完整性复核失败，请重新下载更新包", err, time.Now())
+		s.setSelfUpdateError(taskID, stagedCopy.DTO.TargetVersion, stagedCopy.DTO.AssetName, "待应用文件完整性复核失败，请重新下载更新包", err, time.Now())
 		writeJSONError(w, http.StatusConflict, "待应用文件完整性复核失败，请重新下载更新包")
 		return
 	}
@@ -920,7 +948,7 @@ func (s *Server) handleApplySelfUpdate(w http.ResponseWriter, _ *http.Request) {
 		StagedDir:         stagedCopy.StagedDir,
 	})
 	if applyErr != nil {
-		s.setSelfUpdateError(stagedCopy.DTO.TargetVersion, stagedCopy.DTO.AssetName, "启动更新替换助手失败："+applyErr.Error(), applyErr, time.Now())
+		s.setSelfUpdateError(taskID, stagedCopy.DTO.TargetVersion, stagedCopy.DTO.AssetName, "启动更新替换助手失败："+applyErr.Error(), applyErr, time.Now())
 		writeJSONError(w, http.StatusInternalServerError, "启动更新替换助手失败："+vault.Redact(applyErr.Error()))
 		return
 	}

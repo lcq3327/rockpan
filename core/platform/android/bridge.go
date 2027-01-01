@@ -82,6 +82,8 @@ type StartConfig struct {
 	Authority            string       `json:"authority,omitempty"`
 	Hints                RuntimeHints `json:"hints,omitempty"`
 	AutoRestoreMounts    *bool        `json:"auto_restore_mounts,omitempty"`
+	vaultLockWaitTimeout time.Duration
+	activateMountHook    func(ctx context.Context, m store.Mount, next func(context.Context, store.Mount) error) error
 }
 
 // BridgeRequest 定义单次紧凑 JSON 调度请求。
@@ -146,10 +148,11 @@ type Runtime struct {
 	powerKnown bool
 	charging   bool
 	batteryPct int
-	bgMu       sync.Mutex
-	bgStopping bool
-	bgCancel   context.CancelFunc
-	bgWG       sync.WaitGroup
+	bgMu              sync.Mutex
+	bgStopping        bool
+	bgCancel          context.CancelFunc
+	bgCancelAutoMount func(context.Context) error
+	bgWG              sync.WaitGroup
 }
 
 // NewRuntime 创建尚未启动的 Android 核心桥实例。
@@ -369,9 +372,9 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 		restoreDone   chan struct{}
 		apiSrv        *api.Server
 	)
-	cancelAndWaitAutoMount := func() {
+	cancelAndWaitAutoMount := func(waitCtx context.Context) error {
 		rt.bgMu.Lock()
-		// 推进解锁代际并取消在途自动挂载，阻塞等待恢复协程彻底退出后再由 handleVaultLock 卸载 VFS 与锁箱。
+		// 推进解锁代际并取消在途自动挂载，在有界超时内等待恢复协程彻底退出后再由 handleVaultLock 卸载 VFS 与锁箱。
 		restoreGen++
 		cancel := restoreCancel
 		done := restoreDone
@@ -381,13 +384,18 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 			cancel()
 		}
 		if done != nil {
-			<-done
+			select {
+			case <-done:
+			case <-waitCtx.Done():
+				return waitCtx.Err()
+			}
 		}
 		rt.bgMu.Lock()
 		if restoreDone == nil && apiSrv != nil {
 			apiSrv.SetAutoMountInProgress(false)
 		}
 		rt.bgMu.Unlock()
+		return nil
 	}
 	startUnlockedRuntime := func() {
 		rt.bgMu.Lock()
@@ -446,7 +454,11 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 						return
 					}
 					if m.AutoMount {
-						_ = apiSrv.ActivateMount(autoCtx, m)
+						if cfg.activateMountHook != nil {
+							_ = cfg.activateMountHook(autoCtx, m, apiSrv.ActivateMount)
+						} else {
+							_ = apiSrv.ActivateMount(autoCtx, m)
+						}
 					}
 				}
 			}
@@ -479,9 +491,10 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 		OnVaultUnlocked: func(_ context.Context) {
 			startUnlockedRuntime()
 		},
-		OnVaultLocked: func(_ context.Context) {
-			cancelAndWaitAutoMount()
+		OnVaultLocked: func(waitCtx context.Context) error {
+			return cancelAndWaitAutoMount(waitCtx)
 		},
+		VaultLockWaitTimeout: cfg.vaultLockWaitTimeout,
 	})
 	if err != nil {
 		bgCancel()
@@ -514,6 +527,7 @@ func (rt *Runtime) Start(cfg StartConfig) (map[string]any, error) {
 	rt.bgMu.Lock()
 	rt.bgStopping = false
 	rt.bgCancel = bgCancel
+	rt.bgCancelAutoMount = cancelAndWaitAutoMount
 	rt.bgMu.Unlock()
 
 	if v.IsUnlocked() {
@@ -543,11 +557,21 @@ func (rt *Runtime) Stop() error {
 	rt.bgStopping = true
 	cancelBg := rt.bgCancel
 	rt.bgCancel = nil
+	cancelAuto := rt.bgCancelAutoMount
+	rt.bgCancelAutoMount = nil
 	rt.bgMu.Unlock()
 	if cancelBg != nil {
 		cancelBg()
 	}
-	rt.bgWG.Wait()
+	var waitErr error
+	if cancelAuto != nil {
+		stopWaitCtx, stopWaitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		waitErr = cancelAuto(stopWaitCtx)
+		stopWaitCancel()
+	}
+	if waitErr == nil {
+		rt.bgWG.Wait()
+	}
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()

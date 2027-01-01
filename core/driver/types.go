@@ -94,17 +94,22 @@ type VideoStreamSupportReporter interface {
 	SupportsVideoStreams() bool
 }
 
-// HLSFetchPolicy 控制 HLS 播放列表拉取时的 SSRF 防护策略，并可回传重定向前的原始可信基址。
+// HLSFetchPolicy 控制 HLS 播放列表及前置元数据拉取时的 SSRF 防护策略，并可回传重定向前的原始可信基址。
 type HLSFetchPolicy struct {
+	// Active 区分显式激活的 HLS 拉取链路与常规非 HLS 调用，避免影响普通网盘浏览请求。
+	Active        bool
 	AllowLoopback bool
 	// OnInitialURL 在发出首个网络请求前记录原始目标地址，防止 302 重定向污染 trustBaseURL。
 	OnInitialURL func(rawURL string)
+	// LookupIP 可选自定义域名解析器（默认走 net.DefaultResolver，便于离线单测验证拨号阶段 DNS 拦截）。
+	LookupIP func(ctx context.Context, host string) ([]net.IP, error)
 }
 
 type hlsFetchPolicyCtxKey struct{}
 
-// WithHLSFetchPolicy 将 HLS 拉取 SSRF 策略与原始基址回调注入上下文。
+// WithHLSFetchPolicy 将 HLS 拉取 SSRF 策略与原始基址回调注入上下文，并标记策略已激活。
 func WithHLSFetchPolicy(ctx context.Context, policy HLSFetchPolicy) context.Context {
+	policy.Active = true
 	return context.WithValue(ctx, hlsFetchPolicyCtxKey{}, policy)
 }
 
@@ -192,7 +197,16 @@ func NewHLSSSRFDialContext(allowLoopback bool, baseDial func(ctx context.Context
 		if parsed := net.ParseIP(cleanHost); parsed != nil {
 			ips = []net.IP{parsed}
 		} else {
-			resolved, rErr := net.DefaultResolver.LookupIP(ctx, "ip", cleanHost)
+			lookupIP := HLSFetchPolicyFromContext(ctx).LookupIP
+			var (
+				resolved []net.IP
+				rErr     error
+			)
+			if lookupIP != nil {
+				resolved, rErr = lookupIP(ctx, cleanHost)
+			} else {
+				resolved, rErr = net.DefaultResolver.LookupIP(ctx, "ip", cleanHost)
+			}
 			if rErr != nil {
 				return nil, rErr
 			}
