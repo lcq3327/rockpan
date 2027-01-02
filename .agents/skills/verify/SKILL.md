@@ -5,7 +5,11 @@ description: 跑全套验收门禁（编译、测试、上游边界、凭据泄�
 
 # /verify
 
-使用跨平台纯 Go 门禁工具 `tools/verify` 执行全套检查，**必须贴出真实命令输出**（禁止口述“已通过”）。工具会完整跑完 6 项检查后再统一汇总退出码，不会因某一项失败而跳过后续检查。
+使用跨平台纯 Go 门禁工具 `tools/verify` 执行全套检查，**必须真实执行全部 6 项检查**（禁止未经真实执行即声称“已通过”）。工具会完整跑完所有检查项后再统一汇总退出码，不会因某一项失败而跳过后续检查。
+
+**输出与归档规则（对齐 `AGENTS.md` §5 与 `GEMINI.md`）**：
+- **正常全绿**：仅在聊天回复文末用 1～2 行汇总关键指标（编译/测试/门禁通过结论），完整检查输出记录在 `PROGRESS.md`。
+- **失败、存在风险或用户追问**：在聊天回复中完整展开原始命令输出与失败详情。
 
 ## 执行命令（Windows PowerShell / Linux bash 通用）
 
@@ -28,7 +32,7 @@ go run ./tools/verify --allow-third-party-pointer --whitelist "..."
 2. **`go test`**：自动执行 `./tools/...` 与 `./core/...` 单元测试（`-count=1`；若本机检测到 `gcc` 自动开启 `-race`，否则在备注中显式提示降级）。
 3. **上游边界（`third_party`）**：校验 `third_party/openlist` 工作区零未提交改动，且在未传 `--allow-third-party-pointer` 时禁止 gitlink 指针漂移。
 4. **凭据与安全扫描**：扫描全仓硬编码 `token/cookie/password/secret/api_key`、GitHub PAT、`InsecureSkipVerify: true` 以及 `core/`、`cmd/` 下监听 `0.0.0.0`。
-5. **前端构建与 UI 规范**：当 `ui/` 存在时扫描 `ui/src` 下除 `tokens.css` 外的字面色值（`#xxx`、`rgb()`）与字面 `px` 字号，并执行 `pnpm build`（可用 `--skip-ui` 仅扫规范跳过构建）。
+5. **前端构建与 UI 规范**：当 `ui/` 存在时扫描 `ui/src` 下除 `tokens.css` 外的字面色值（`#xxx`、`rgb()`）与字面 `px` 字号，并执行 `pnpm build`（配置了 `test:a11y` 脚本时 `tools/verify` 还会执行无障碍对比度与 ARIA 校验，可用 `--skip-ui` / `--skip-a11y` 控制）。
 6. **白名单守门**：核对 `git status --porcelain -uall` 全部改动文件是否均落在 `--whitelist` 范围内。
 
 ## 失败时的处置
@@ -42,4 +46,4 @@ go run ./tools/verify --allow-third-party-pointer --whitelist "..."
 
 - 为了让门禁通过而篡改或弱化 `tools/verify` 规则
 - 注释掉失败的测试
-- 在报告里写“其余正常”而不贴真实表格输出
+- 未经真实执行门禁就声称“已通过”或笼统写“其余正常”；出现失败、风险或用户追问时禁止省略原始命令输出

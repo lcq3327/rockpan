@@ -12,7 +12,7 @@
 内核是 Go 单进程，界面是 Vue3 内嵌 WebView，视觉遵循 Apple HIG。
 
 设计依据：`docs/网盘统一客户端设计方案.md`（v0.9）。执行计划：`docs/开发执行规划.md`（v2.0）。
-**二者与 `DECISIONS.md` 冲突时，以 `DECISIONS.md` 为准**（D-001～D-019 已锁定当前及 V2.0/V2.1 演进边界）。
+**二者与 `DECISIONS.md` 冲突时，以 `DECISIONS.md` 为准**（D-001～D-027 已锁定当前及各阶段演进边界）。
 
 ## 1. 技术栈（不得擅自更换）
 
@@ -27,7 +27,7 @@
 | 加密 | `golang.org/x/crypto`（Argon2id/BLAKE2b）+ stdlib AES-GCM | 禁止自造密码学 |
 | 日志 | `log/slog` + JSON handler | 结构化，字段名统一见 §7 |
 
-## 2. 铁律（违反即回滚该次提交）
+## 2. 核心工程红线
 
 1. **`third_party/openlist/` 在主仓内只读。** 它是 OpenList fork（见 D-011）的 submodule。需要改上游时，到 fork 仓库的 `rockpan` 分支单独提交，且只允许 hook / facade 两类增量改动，**不得修改驱动实现本身**（唯一例外：经用户批准的最小化安全补丁白名单仅放行 `drivers/baidu_netdisk/driver.go` 与 `drivers/baidu_netdisk/util.go` 用于百度 HLS 防 SSRF 上下文透传，其余一切 `drivers/` 文件仍严格禁止修改，由 `tools/release` 硬拦截）；主仓再更新 submodule 指针。禁止把上游文件复制进主仓。
 2. **每次交付前必须 `go build ./... && go vet ./...` 通过。** 编译不过的代码不算完成。
@@ -64,7 +64,7 @@ docs/           设计文档、卡片、运维手册
 ```
 
 **三个禁区**：
-- `third_party/**` — 只读，改了就是事故
+- `third_party/**` — 只读，修改会破坏上游同步链
 - `ui/dist/**`、`build/**`、`*.pb.go` — 生成物，手改会被下次构建覆盖
 - `vendor/**` — 由 `go mod vendor` 管理
 

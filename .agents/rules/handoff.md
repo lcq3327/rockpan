@@ -1,6 +1,6 @@
 ---
 description: 会话交接规则。模型额度不足、需要切换账号/模型/机器、上下文即将压缩、当日收工前生效。
-trigger: always
+trigger: manual
 ---
 
 # 会话交接（Handoff）规则
@@ -37,7 +37,7 @@ Antigravity 的模型配额按账号计，Pro 的基础配额每 5 小时刷新�
 
 ## 接手时怎么做
 
-见 `.agents/skills/handoff/SKILL.md` 的 `/handoff in`：读文件 → 跑验证命令确认基线 → 复述计划并等确认 → 才动手。
+见 `.agents/skills/handoff/SKILL.md` 的 `/handoff in`：读文件 → 核对 `git log` → 跑验证命令确认基线 → 任务明确且基线正常时直接推进；仅在基线失败、与 git 历史不一致或需用户拍板时简短中断确认。
 
 **不允许**跳过"跑验证命令"这一步直接改代码，否则会把上一轮的环境问题当成本轮的新 bug 来修。
 
