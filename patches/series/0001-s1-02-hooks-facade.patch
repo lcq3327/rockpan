@@ -1,0 +1,523 @@
+diff --git a/internal/op/setting.go b/internal/op/setting.go
+index bda4daaf..0913b9a9 100644
+--- a/internal/op/setting.go
++++ b/internal/op/setting.go
+@@ -1,3 +1,4 @@
++// Modified by RockPan, 2026-12-06: add SettingGetterHook and nil-db guard for headless driver runtime.
+ package op
+ 
+ import (
+@@ -83,10 +84,22 @@ func GetPublicSettingItems() ([]model.SettingItem, error) {
+ 	return items, err
+ }
+ 
++// SettingGetterHook allows an embedding host (RockPan) to supply global setting
++// values (such as ocr_api) without initializing OpenList's internal gorm database.
++var SettingGetterHook func(key string) (string, bool)
++
+ func GetSettingItemByKey(key string) (*model.SettingItem, error) {
++	if SettingGetterHook != nil {
++		if val, ok := SettingGetterHook(key); ok {
++			return &model.SettingItem{Key: key, Value: val}, nil
++		}
++	}
+ 	if item, exists := Cache.GetSetting(key); exists {
+ 		return item, nil
+ 	}
++	if db.GetDb() == nil {
++		return nil, errors.Errorf("setting [%s] not found (internal db disabled)", key)
++	}
+ 
+ 	item, err, _ := settingG.Do(key, func() (*model.SettingItem, error) {
+ 		_item, err := db.GetSettingItemByKey(key)
+diff --git a/internal/op/storage.go b/internal/op/storage.go
+index 1ffbe701..7ba61dde 100644
+--- a/internal/op/storage.go
++++ b/internal/op/storage.go
+@@ -1,3 +1,4 @@
++// Modified by RockPan, 2026-12-06: add SaveDriverStorageHook to route rotating credentials to vault.
+ package op
+ 
+ import (
+@@ -330,6 +331,11 @@ func updateStorageWithRetry(storage *model.Storage) error {
+ 	return err
+ }
+ 
++// SaveDriverStorageHook allows an embedding host (RockPan) to intercept rotating
++// driver credentials (marshaled Addition JSON) and persist them into an encrypted
++// vault without initializing OpenList's internal gorm database.
++var SaveDriverStorageHook func(d driver.Driver, additionJSON string) error
++
+ func saveDriverStorage(driver driver.Driver) error {
+ 	storage := driver.GetStorage()
+ 	addition := driver.GetAddition()
+@@ -338,6 +344,9 @@ func saveDriverStorage(driver driver.Driver) error {
+ 		return errors.Wrap(err, "error while marshal addition")
+ 	}
+ 	storage.Addition = str
++	if SaveDriverStorageHook != nil {
++		return SaveDriverStorageHook(driver, str)
++	}
+ 	err = updateStorageWithRetry(storage)
+ 	if err != nil {
+ 		return errors.WithMessage(err, "failed update storage in database")
+diff --git a/rockpanfacade/drivers_slice1.go b/rockpanfacade/drivers_slice1.go
+new file mode 100644
+index 00000000..5144216c
+--- /dev/null
++++ b/rockpanfacade/drivers_slice1.go
+@@ -0,0 +1,11 @@
++package rockpanfacade
++
++import (
++	// Blank-import Slice 1's five target cloud drives (6 driver packages) so their init() registers constructors.
++	_ "github.com/OpenListTeam/OpenList/v4/drivers/139"
++	_ "github.com/OpenListTeam/OpenList/v4/drivers/189"
++	_ "github.com/OpenListTeam/OpenList/v4/drivers/189pc"
++	_ "github.com/OpenListTeam/OpenList/v4/drivers/baidu_netdisk"
++	_ "github.com/OpenListTeam/OpenList/v4/drivers/google_drive"
++	_ "github.com/OpenListTeam/OpenList/v4/drivers/wopan"
++)
+diff --git a/rockpanfacade/facade_test.go b/rockpanfacade/facade_test.go
+new file mode 100644
+index 00000000..debdd85f
+--- /dev/null
++++ b/rockpanfacade/facade_test.go
+@@ -0,0 +1,81 @@
++package rockpanfacade
++
++import (
++	"errors"
++	"net/http"
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/OpenListTeam/OpenList/v4/drivers/base"
++	"github.com/OpenListTeam/OpenList/v4/internal/conf"
++	"github.com/OpenListTeam/OpenList/v4/internal/setting"
++)
++
++type blockingTripper struct {
++	blockedHost string
++}
++
++func (b blockingTripper) RoundTrip(req *http.Request) (*http.Response, error) {
++	if strings.EqualFold(req.URL.Hostname(), b.blockedHost) {
++		return nil, errors.New("blocked by outbound domain policy")
++	}
++	return nil, errors.New("unexpected network call in unit test")
++}
++
++func TestFacadeRegistrationHooksAndTransport(t *testing.T) {
++	var savedAccountID, savedJSON string
++	err := InitRuntime(RuntimeConfig{
++		DataDir: t.TempDir(),
++		RoundTripperWrap: func(_ http.RoundTripper) http.RoundTripper {
++			return blockingTripper{blockedHost: "api.oplist.org"}
++		},
++		OnSaveAddition: func(accountID string, _ Driver, additionJSON string) error {
++			savedAccountID = accountID
++			savedJSON = additionJSON
++			return nil
++		},
++		OnGetSetting: func(key string) (string, bool) {
++			if key == conf.OcrApi {
++				return "", true
++			}
++			return "", false
++		},
++	})
++	if err != nil {
++		t.Fatalf("InitRuntime failed: %v", err)
++	}
++
++	// 1. Verify all 6 Slice-1 driver names are registered.
++	reg := RegisteredDrivers()
++	wantDrivers := []string{"139Yun", "189Cloud", "189CloudPC", "BaiduNetdisk", "GoogleDrive", "WoPan"}
++	for _, name := range wantDrivers {
++		if !slices.Contains(reg, name) {
++			t.Fatalf("expected driver %q to be registered, got %v", name, reg)
++		}
++	}
++
++	// 2. Verify SettingGetterHook + nil-db guard prevent panic on setting.GetStr.
++	if got := setting.GetStr(conf.OcrApi); got != "" {
++		t.Fatalf("expected empty OcrApi, got %q", got)
++	}
++	if got := setting.GetStr("non_existent_key", "fallback"); got != "fallback" {
++		t.Fatalf("expected fallback on missing key without db, got %q", got)
++	}
++
++	// 3. Verify SaveDriverStorageHook intercepts credential rotation without touching db.
++	d, err := NewUninitDriver("BaiduNetdisk", "acc-bd-42", `{"refresh_token":"rt_initial_value"}`)
++	if err != nil {
++		t.Fatalf("NewUninitDriver failed: %v", err)
++	}
++	TriggerSaveDriverStorage(d)
++	if savedAccountID != "acc-bd-42" || !strings.Contains(savedJSON, "rt_initial_value") {
++		t.Fatalf("SaveDriverStorageHook mismatch: acc=%q json=%s", savedAccountID, savedJSON)
++	}
++
++	// 4. Verify RoundTripperWrap blocks unauthorized requests to api.oplist.org.
++	_, err = base.RestyClient.R().Get("https://api.oplist.org/baiduyun/renewapi")
++	if err == nil || !strings.Contains(err.Error(), "blocked by outbound domain policy") {
++		t.Fatalf("expected api.oplist.org to be blocked by RoundTripperWrap, got: %v", err)
++	}
++}
+diff --git a/rockpanfacade/runtime.go b/rockpanfacade/runtime.go
+new file mode 100644
+index 00000000..2223cb07
+--- /dev/null
++++ b/rockpanfacade/runtime.go
+@@ -0,0 +1,246 @@
++package rockpanfacade
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"sort"
++	"time"
++
++	"github.com/OpenListTeam/OpenList/v4/drivers/base"
++	"github.com/OpenListTeam/OpenList/v4/internal/conf"
++	"github.com/OpenListTeam/OpenList/v4/internal/driver"
++	"github.com/OpenListTeam/OpenList/v4/internal/model"
++	olnet "github.com/OpenListTeam/OpenList/v4/internal/net"
++	"github.com/OpenListTeam/OpenList/v4/internal/op"
++	"github.com/OpenListTeam/OpenList/v4/internal/stream"
++	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
++	log "github.com/sirupsen/logrus"
++	"golang.org/x/time/rate"
++)
++
++// RuntimeConfig configures the headless OpenList driver runtime without starting server/ or db/.
++type RuntimeConfig struct {
++	DataDir          string
++	TempDir          string
++	MaxConcurrency   uint32
++	LogWriter        io.Writer
++	RoundTripperWrap func(base http.RoundTripper) http.RoundTripper
++	OnSaveAddition   func(accountID string, d Driver, additionJSON string) error
++	OnGetSetting     func(key string) (string, bool)
++}
++
++type unlimitedBlockLimiter struct {
++	*rate.Limiter
++}
++
++func (l unlimitedBlockLimiter) WaitN(ctx context.Context, total int) error {
++	if l.Limiter.Limit() == rate.Inf {
++		return ctx.Err()
++	}
++	return l.Limiter.WaitN(ctx, total)
++}
++
++type restySinkLogger struct {
++	w io.Writer
++}
++
++func (l restySinkLogger) Errorf(format string, v ...any) {
++	_, _ = fmt.Fprintf(l.w, "[resty:error] "+format+"\n", v...)
++}
++
++func (l restySinkLogger) Warnf(format string, v ...any) {
++	_, _ = fmt.Fprintf(l.w, "[resty:warn] "+format+"\n", v...)
++}
++
++func (l restySinkLogger) Debugf(format string, v ...any) {
++	_, _ = fmt.Fprintf(l.w, "[resty:debug] "+format+"\n", v...)
++}
++
++// InitRuntime initializes global structures required by upstream drivers (conf.Conf, stream limiters,
++// base Resty/HTTP clients, logrus sink, and credential/setting hooks) without touching internal/db.
++func InitRuntime(cfg RuntimeConfig) error {
++	dataDir := cfg.DataDir
++	if dataDir == "" {
++		dataDir = filepath.Join(os.TempDir(), "rockpan-runtime")
++	}
++	tempDir := cfg.TempDir
++	if tempDir == "" {
++		tempDir = filepath.Join(dataDir, "temp")
++	}
++	if err := os.MkdirAll(tempDir, 0o700); err != nil {
++		return fmt.Errorf("rockpanfacade: create temp dir: %w", err)
++	}
++
++	conf.DataDir = dataDir
++	c := conf.DefaultConfig(dataDir)
++	c.TempDir = tempDir
++	c.TlsInsecureSkipVerify = false
++	c.ProxyAddress = ""
++	conf.Conf = c
++
++	maxConc := cfg.MaxConcurrency
++	if maxConc == 0 {
++		maxConc = 64
++	}
++	olnet.DefaultConcurrencyLimit = &olnet.ConcurrencyLimit{Limit: maxConc}
++
++	infLim := unlimitedBlockLimiter{Limiter: rate.NewLimiter(rate.Inf, 0)}
++	stream.ClientDownloadLimit = infLim
++	stream.ClientUploadLimit = infLim
++	stream.ServerDownloadLimit = infLim
++	stream.ServerUploadLimit = infLim
++
++	logSink := cfg.LogWriter
++	if logSink == nil {
++		logSink = io.Discard
++	}
++	log.SetOutput(logSink)
++
++	base.InitClient()
++	rLogger := restySinkLogger{w: logSink}
++	base.RestyClient.SetLogger(rLogger).SetDisableWarn(true)
++	base.NoRedirectClient.SetLogger(rLogger).SetDisableWarn(true)
++	if cfg.RoundTripperWrap != nil {
++		baseTransport := &http.Transport{
++			Proxy:                 http.ProxyFromEnvironment,
++			MaxIdleConns:          100,
++			IdleConnTimeout:       90 * time.Second,
++			TLSHandshakeTimeout:   15 * time.Second,
++			ExpectContinueTimeout: 1 * time.Second,
++		}
++		wrapped := cfg.RoundTripperWrap(baseTransport)
++		base.RestyClient.SetTransport(wrapped)
++		base.NoRedirectClient.SetTransport(wrapped)
++		if base.HttpClient != nil {
++			base.HttpClient.Transport = wrapped
++		}
++		if sharedHTTP := olnet.HttpClient(); sharedHTTP != nil {
++			sharedHTTP.Transport = wrapped
++		}
++	}
++
++	if cfg.OnSaveAddition != nil {
++		op.SaveDriverStorageHook = func(d driver.Driver, additionJSON string) error {
++			st := d.GetStorage()
++			accountID := ""
++			if st != nil {
++				accountID = extractAccountID(st.MountPath)
++			}
++			return cfg.OnSaveAddition(accountID, d, additionJSON)
++		}
++	} else {
++		op.SaveDriverStorageHook = nil
++	}
++	op.SettingGetterHook = cfg.OnGetSetting
++	return nil
++}
++
++func mountPathForAccount(accountID string) string {
++	return "/__rockpan__/" + accountID
++}
++
++func extractAccountID(mountPath string) string {
++	const prefix = "/__rockpan__/"
++	if len(mountPath) > len(prefix) && mountPath[:len(prefix)] == prefix {
++		return mountPath[len(prefix):]
++	}
++	return mountPath
++}
++
++// RegisteredDrivers returns all driver names currently registered via op.RegisterDriver.
++func RegisteredDrivers() []string {
++	names := op.GetDriverNames()
++	sort.Strings(names)
++	return names
++}
++
++// NewDriver constructs and initializes a standalone driver instance bound to accountID without touching internal/db.
++func NewDriver(ctx context.Context, driverName, accountID, additionJSON string) (Driver, error) {
++	ctor, err := op.GetDriver(driverName)
++	if err != nil {
++		return nil, err
++	}
++	d := ctor()
++	st := model.Storage{
++		MountPath: mountPathForAccount(accountID),
++		Driver:    driverName,
++		Addition:  additionJSON,
++		Status:    op.WORK,
++		Modified:  time.Now(),
++	}
++	d.SetStorage(st)
++	if additionJSON != "" {
++		if err := utils.Json.UnmarshalFromString(additionJSON, d.GetAddition()); err != nil {
++			return nil, fmt.Errorf("rockpanfacade: unmarshal addition for %s: %w", driverName, err)
++		}
++	}
++	if err := d.Init(ctx); err != nil {
++		d.GetStorage().SetStatus(err.Error())
++		return nil, err
++	}
++	d.GetStorage().SetStatus(op.WORK)
++	return d, nil
++}
++
++// NewUninitDriver constructs a driver instance with Addition unmarshaled but without calling Init(ctx),
++// useful for unit testing hooks, config inspection, and offline error mapping.
++func NewUninitDriver(driverName, accountID, additionJSON string) (Driver, error) {
++	ctor, err := op.GetDriver(driverName)
++	if err != nil {
++		return nil, err
++	}
++	d := ctor()
++	d.SetStorage(model.Storage{
++		MountPath: mountPathForAccount(accountID),
++		Driver:    driverName,
++		Addition:  additionJSON,
++		Status:    op.WORK,
++		Modified:  time.Now(),
++	})
++	if additionJSON != "" {
++		if err := utils.Json.UnmarshalFromString(additionJSON, d.GetAddition()); err != nil {
++			return nil, err
++		}
++	}
++	return d, nil
++}
++
++// ResolveRootObj returns the root directory Obj of an initialized driver using the same precedence as op.Get("/").
++func ResolveRootObj(ctx context.Context, d Driver) (Obj, error) {
++	if gr, ok := d.(GetRooter); ok {
++		return gr.GetRoot(ctx)
++	}
++	switch r := d.(type) {
++	case IRootId:
++		return &Object{
++			ID:       r.GetRootId(),
++			Name:     "root",
++			Modified: d.GetStorage().Modified,
++			IsFolder: true,
++		}, nil
++	case IRootPath:
++		return &Object{
++			Path:     r.GetRootPath(),
++			Name:     "root",
++			Modified: d.GetStorage().Modified,
++			IsFolder: true,
++		}, nil
++	default:
++		return &Object{
++			ID:       d.Config().DefaultRoot,
++			Path:     "/",
++			Name:     "root",
++			Modified: time.Now(),
++			IsFolder: true,
++		}, nil
++	}
++}
++
++// TriggerSaveDriverStorage exposes op.MustSaveDriverStorage for integration tests verifying the vault hook.
++func TriggerSaveDriverStorage(d Driver) {
++	op.MustSaveDriverStorage(d)
++}
+diff --git a/rockpanfacade/types.go b/rockpanfacade/types.go
+new file mode 100644
+index 00000000..31e11410
+--- /dev/null
++++ b/rockpanfacade/types.go
+@@ -0,0 +1,98 @@
++// Package rockpanfacade exposes OpenList's internal driver, model, stream, and error types
++// via zero-cost Go type aliases, and provides a database-free runtime bootstrap for RockPan.
++package rockpanfacade
++
++import (
++	"github.com/OpenListTeam/OpenList/v4/internal/driver"
++	"github.com/OpenListTeam/OpenList/v4/internal/errs"
++	"github.com/OpenListTeam/OpenList/v4/internal/model"
++	"github.com/OpenListTeam/OpenList/v4/internal/op"
++	"github.com/OpenListTeam/OpenList/v4/internal/stream"
++	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
++	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
++)
++
++// Driver capability interfaces (type aliases preserve interface satisfaction across module boundaries).
++type (
++	Driver                 = driver.Driver
++	Meta                   = driver.Meta
++	Reader                 = driver.Reader
++	Other                  = driver.Other
++	GetRooter              = driver.GetRooter
++	Getter                 = driver.Getter
++	Mkdir                  = driver.Mkdir
++	MkdirResult            = driver.MkdirResult
++	Move                   = driver.Move
++	MoveResult             = driver.MoveResult
++	Rename                 = driver.Rename
++	RenameResult           = driver.RenameResult
++	Copy                   = driver.Copy
++	CopyResult             = driver.CopyResult
++	Remove                 = driver.Remove
++	Put                    = driver.Put
++	PutResult              = driver.PutResult
++	WithDetails            = driver.WithDetails
++	SeedRapidUploader      = driver.SeedRapidUploader
++	SeedRapidUploadRequest = driver.SeedRapidUploadRequest
++
++	Config         = driver.Config
++	Info           = driver.Info
++	Item           = driver.Item
++	Additional     = driver.Additional
++	UpdateProgress = driver.UpdateProgress
++	IRootId        = driver.IRootId
++	IRootPath      = driver.IRootPath
++)
++
++// Model & stream types.
++type (
++	Obj            = model.Obj
++	Object         = model.Object
++	Storage        = model.Storage
++	StorageDetails = model.StorageDetails
++	DiskUsage      = model.DiskUsage
++	Link           = model.Link
++	LinkArgs       = model.LinkArgs
++	ListArgs       = model.ListArgs
++	OtherArgs      = model.OtherArgs
++	FileStreamer   = model.FileStreamer
++	File           = model.File
++	RangeReaderIF  = model.RangeReaderIF
++	FileStream     = stream.FileStream
++	Range          = http_range.Range
++	HashInfo       = utils.HashInfo
++	HashType       = utils.HashType
++)
++
++const (
++	StatusWork     = op.WORK
++	StatusDisabled = op.DISABLED
++)
++
++// Exported hash algorithm identifiers for rapid-upload precomputation.
++var (
++	HashMD5    = utils.MD5
++	HashSHA1   = utils.SHA1
++	HashSHA256 = utils.SHA256
++)
++
++// Sentinel errors from internal/errs for deterministic classification in RockPan's toRockErr.
++var (
++	ErrNotImplement           = errs.NotImplement
++	ErrNotSupport             = errs.NotSupport
++	ErrUploadNotSupported     = errs.UploadNotSupported
++	ErrObjectNotFound         = errs.ObjectNotFound
++	ErrObjectAlreadyExists    = errs.ObjectAlreadyExists
++	ErrNotFolder              = errs.NotFolder
++	ErrNotFile                = errs.NotFile
++	ErrStorageNotInit         = errs.StorageNotInit
++	ErrEmptyToken             = errs.EmptyToken
++	ErrStreamIncomplete       = errs.StreamIncomplete
++	ErrDailyFlowLimitExceeded = errs.DailyFlowLimitExceeded
++)
++
++func IsNotFoundError(err error) bool      { return errs.IsNotFoundError(err) }
++func IsNotSupportError(err error) bool    { return errs.IsNotSupportError(err) }
++func IsNotImplementError(err error) bool  { return errs.IsNotImplementError(err) }
++func UnmarshalJSON(s string, v any) error { return utils.Json.UnmarshalFromString(s, v) }
++func MarshalJSON(v any) (string, error)   { return utils.Json.MarshalToString(v) }

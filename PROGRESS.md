@@ -9,8 +9,8 @@
 
 ## 当前状态
 
-- 阶段：全仓安全审计加固、扫码同步与主备驱动并发缺陷闭环及全端发版 / `v2.31.1`
-- 已完成卡片与里程碑：74 张基础与专项卡片 + `v2.6.1`～`v2.31.1` 全端持续迭代（含安卓纯原生 `A0-00`～`A3-08`、桌面端 `D-01`～`D-06` 与 `v2.26.0` 多盘快切/托盘自愈、播放器 `P-01`～`P-02`、电视端 `TV-01`～`TV-05`、`v2.25.0` 及 `v2.31.0` 影院级重塑、MCP `v2.20.0`、扫码同步 `v2.21.0`～`v2.22.0` 与 `v2.29.0` 双轨/喷泉码/`zxing-cpp` 升级、凭据健康与直链自愈 `v2.24.0`、安卓三通道本地挂载中心 `v2.27.0`～`v2.28.0`、安卓消费风 UI 重塑/视频封面代理/生物识别保险箱 `v2.30.0` 及安全加固/并发闭环 `v2.31.1`，基线 `v2.31.1`）
+- 阶段：全仓安全审计加固、OpenList 确定性补丁序列对齐与全端发版 / `v2.31.2`
+- 已完成卡片与里程碑：74 张基础与专项卡片 + `v2.6.1`～`v2.31.2` 全端持续迭代（含安卓纯原生 `A0-00`～`A3-08`、桌面端 `D-01`～`D-06` 与 `v2.26.0` 多盘快切/托盘自愈、播放器 `P-01`～`P-02`、电视端 `TV-01`～`TV-05`、`v2.25.0` 及 `v2.31.0` 影院级重塑、MCP `v2.20.0`、扫码同步 `v2.21.0`～`v2.22.0` 与 `v2.29.0` 双轨/喷泉码/`zxing-cpp` 升级、凭据健康与直链自愈 `v2.24.0`、安卓三通道本地挂载中心 `v2.27.0`～`v2.28.0`、安卓消费风 UI 重塑/视频封面代理/生物识别保险箱 `v2.30.0`、安全加固/并发闭环 `v2.31.1` 及 OpenList 补丁序列化 CI 水合修复 `v2.31.2`，基线 `v2.31.2`）
 - 待开发卡片：无（已进入稳定演进态，按需规划下一阶段）
 - 进行中：无
 - 阻塞：无
@@ -172,3 +172,8 @@
 - 已完成：`core/driver/manager.go` `ReplaceCustomDriver` 升级为 `(FSDriver, bool, error)` 区分解锁态并发替换与锁箱/驱逐，`core/api/server.go` `openAccountWithFallback` 增加 `*cloud189.FallbackDriver` 防双层包装与并发落败方关闭多余备用驱动；`core/api/sync_mount_handlers.go` 新增 `buildSyncMountID`（SHA-256 摘要防 64B 截断碰撞）与 `resolveCollisionFreeSyncMountID`、扩展 `syncMountStagingStore`（`inflightTickets`/`consumedTickets`/`stagingToTicket` + `tryPut`/`takeAndReserveForApply`/`releaseInflight`/`markApplied`）与 `syncMountConsumedMu` 消除慢预览及并发应用重放 TOCTOU、`idRemap`/`importedDrives` 前移至账号落库后并新增 `mergeKeepNewProxyRoutes` 保留本地代理端点增量合并新导入驱动路由；补全 `-race` 回归单测并全端升版 `v2.31.1`（`versionCode = 2311`）更新 `CHANGELOG.md`
 - 未完成：无（已本地全量验证并原子推送 `main` 与 `v2.31.1` 标签，按约定免等远端 CI）
 - 坑：并发 `apply` 若仅清理 `entries` 而不记录 `stagingToTicket` 映射，第二笔同票据或共享 `staging_id` 的请求会误返回 `ticket_expired` 而非 `ticket_already_used`；`keep_new` 下若本地代理已启用且无 `proxyChanged`，需在 Stage 1.5 仅将 `importedDrives`（排除 `preExistingAccIDs` 及已有键）合并进既有代理信封后调 `RefreshProxyRouting`
+
+## v2.31.2 OpenList 补丁序列 CI 水合修复与 2 文件安全白名单发版 ✅ 2027-01-02
+- 已完成：导出 `patches/series/0001-s1-02-hooks-facade.patch`、`0002-baidu-ctx-and-checkredirect.patch` 与累计 `patches/openlist-rockpan.patch`；新增 `scripts/ci/hydrate_openlist.sh`（支持 `TARGET_DIR`/`UPSTREAM_URL`、LF 与 stdin `git apply` 精确重放至 `7b1032564244b3038058fed015ceaf969fa0c93f`）并替换 `.github/workflows/ci-release.yml` 全部 5 处重复水合块；在 `tools/release/main.go` 与 `main_test.go` 新增仅放行 `drivers/baidu_netdisk/{driver,util}.go` 的 `allowedUpstreamDriverSecurityPatches`（同步登记 `AGENTS.md`）并重生成 `patches/SUMMARY.md`；全端升版 `v2.31.2`（`versionCode = 2312`）并更新 `CHANGELOG.md`
+- 未完成：无（已本地全量验证并原子推送 `main` 与 `v2.31.2` 标签，免等远端 CI）
+- 坑：Windows Git Bash 下 `git -C <dir> apply <relpath>` 易受路径换算影响，改用 `< "${PATCH}"` 标准输入喂给 `git -C` 并显式加 `core.autocrlf=false`/`core.eol=lf`/`commit.gpgsign=false --no-verify` 才能跨平台逐位复现 commit SHA-1

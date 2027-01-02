@@ -29,7 +29,7 @@
 
 ## 2. 铁律（违反即回滚该次提交）
 
-1. **`third_party/openlist/` 在主仓内只读。** 它是 OpenList fork（见 D-011）的 submodule。需要改上游时，到 fork 仓库的 `rockpan` 分支单独提交，且只允许 hook / facade 两类增量改动，**不得修改驱动实现本身**；主仓再更新 submodule 指针。禁止把上游文件复制进主仓。
+1. **`third_party/openlist/` 在主仓内只读。** 它是 OpenList fork（见 D-011）的 submodule。需要改上游时，到 fork 仓库的 `rockpan` 分支单独提交，且只允许 hook / facade 两类增量改动，**不得修改驱动实现本身**（唯一例外：经用户批准的最小化安全补丁白名单仅放行 `drivers/baidu_netdisk/driver.go` 与 `drivers/baidu_netdisk/util.go` 用于百度 HLS 防 SSRF 上下文透传，其余一切 `drivers/` 文件仍严格禁止修改，由 `tools/release` 硬拦截）；主仓再更新 submodule 指针。禁止把上游文件复制进主仓。
 2. **每次交付前必须 `go build ./... && go vet ./...` 通过。** 编译不过的代码不算完成。
 3. **只改任务卡白名单内的文件。** 白名单外哪怕只差一行标注，也先说明再动。
 4. **所有网络请求必须带 `context.Context` 与超时控制（区分元数据与数据流，见 D-013）。** 元数据操作用显式总超时（默认 30s，列表 60s）；大文件上传/下载数据流用空闲超时（Idle Timeout 30s，无字节读写才断），严禁用短总超时掐断正常大文件传输。禁止裸 `http.Get`、禁止 `context.Background()` 直接发起外部请求。

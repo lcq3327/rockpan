@@ -890,6 +890,8 @@ func SyncPatchSummary(repoRoot string) (string, error) {
 		kind := "导出门面层 (Facade)"
 		if strings.HasPrefix(e.Path, "internal/op/") {
 			kind = "凭据与设置拦截钩子 (Hook)"
+		} else if desc, ok := allowedUpstreamDriverSecurityPatches[e.Path]; ok {
+			kind = desc
 		}
 		b.WriteString(fmt.Sprintf("| `%s` | `%s` | %s |\n", e.Status, e.Path, kind))
 	}
@@ -910,6 +912,12 @@ type DiffFileEntry struct {
 	Path   string
 }
 
+// allowedUpstreamDriverSecurityPatches 列出经用户明确批准的最小化上游驱动安全补丁白名单（严禁随意扩充）。
+var allowedUpstreamDriverSecurityPatches = map[string]string{
+	"drivers/baidu_netdisk/driver.go": "受控安全白名单（百度 HLS 防 SSRF 上下文透传）",
+	"drivers/baidu_netdisk/util.go":   "受控安全白名单（百度 HLS 防 SSRF 上下文透传）",
+}
+
 // ParseAndGuardUpstreamDiff 解析 git diff --name-status 并强制断言 drivers/ 目录未被修改（AGENTS.md 铁律 1）。
 func ParseAndGuardUpstreamDiff(nameStatus string) ([]DiffFileEntry, error) {
 	var out []DiffFileEntry
@@ -925,7 +933,9 @@ func ParseAndGuardUpstreamDiff(nameStatus string) ([]DiffFileEntry, error) {
 		st := fields[0]
 		p := strings.ReplaceAll(fields[len(fields)-1], "\\", "/")
 		if strings.HasPrefix(p, "drivers/") {
-			return nil, fmt.Errorf("违反铁律 1：检测到 fork 修改了上游驱动实现文件 %q（仅允许 internal/op hook 与 rockpanfacade 门面）", p)
+			if _, ok := allowedUpstreamDriverSecurityPatches[p]; !ok {
+				return nil, fmt.Errorf("违反铁律 1：检测到 fork 修改了上游驱动实现文件 %q（仅允许 internal/op hook 与 rockpanfacade 门面）", p)
+			}
 		}
 		out = append(out, DiffFileEntry{Status: st, Path: p})
 	}

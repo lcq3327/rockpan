@@ -1,0 +1,584 @@
+diff --git a/drivers/baidu_netdisk/driver.go b/drivers/baidu_netdisk/driver.go
+index fe77aca3..e1d9e7be 100644
+--- a/drivers/baidu_netdisk/driver.go
++++ b/drivers/baidu_netdisk/driver.go
+@@ -58,7 +58,7 @@ func (d *BaiduNetdisk) Init(ctx context.Context) error {
+ 		d.UploadAPI = UPLOAD_FALLBACK_API
+ 	}
+ 
+-	res, err := d.get("/xpan/nas", map[string]string{
++	res, err := d.get(ctx, "/xpan/nas", map[string]string{
+ 		"method": "uinfo",
+ 	}, nil)
+ 	log.Debugf("[baidu_netdisk] get uinfo: %s", string(res))
+@@ -74,7 +74,7 @@ func (d *BaiduNetdisk) Drop(ctx context.Context) error {
+ }
+ 
+ func (d *BaiduNetdisk) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
+-	files, err := d.getFiles(dir.GetPath())
++	files, err := d.getFiles(ctx, dir.GetPath())
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -86,16 +86,16 @@ func (d *BaiduNetdisk) List(ctx context.Context, dir model.Obj, args model.ListA
+ func (d *BaiduNetdisk) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
+ 	switch d.DownloadAPI {
+ 	case "crack":
+-		return d.linkCrack(file, args)
++		return d.linkCrack(ctx, file, args)
+ 	case "crack_video":
+-		return d.linkCrackVideo(file, args)
++		return d.linkCrackVideo(ctx, file, args)
+ 	}
+-	return d.linkOfficial(file, args)
++	return d.linkOfficial(ctx, file, args)
+ }
+ 
+ func (d *BaiduNetdisk) MakeDir(ctx context.Context, parentDir model.Obj, dirName string) (model.Obj, error) {
+ 	var newDir File
+-	_, err := d.create(stdpath.Join(parentDir.GetPath(), dirName), 0, 1, "", "", &newDir, 0, 0)
++	_, err := d.create(ctx, stdpath.Join(parentDir.GetPath(), dirName), 0, 1, "", "", &newDir, 0, 0)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -110,7 +110,7 @@ func (d *BaiduNetdisk) Move(ctx context.Context, srcObj, dstDir model.Obj) (mode
+ 			"newname": srcObj.GetName(),
+ 		},
+ 	}
+-	_, err := d.manage("move", data)
++	_, err := d.manage(ctx, "move", data)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -129,7 +129,7 @@ func (d *BaiduNetdisk) Rename(ctx context.Context, srcObj model.Obj, newName str
+ 			"newname": newName,
+ 		},
+ 	}
+-	_, err := d.manage("rename", data)
++	_, err := d.manage(ctx, "rename", data)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -151,13 +151,13 @@ func (d *BaiduNetdisk) Copy(ctx context.Context, srcObj, dstDir model.Obj) error
+ 			"newname": srcObj.GetName(),
+ 		},
+ 	}
+-	_, err := d.manage("copy", data)
++	_, err := d.manage(ctx, "copy", data)
+ 	return err
+ }
+ 
+ func (d *BaiduNetdisk) Remove(ctx context.Context, obj model.Obj) error {
+ 	data := []string{obj.GetPath()}
+-	_, err := d.manage("delete", data)
++	_, err := d.manage(ctx, "delete", data)
+ 	return err
+ }
+ 
+@@ -174,7 +174,7 @@ func (d *BaiduNetdisk) PutRapid(ctx context.Context, dstDir model.Obj, stream mo
+ 	blockList, _ := utils.Json.MarshalToString([]string{contentMd5})
+ 
+ 	var newFile File
+-	_, err := d.create(path, streamSize, 0, "", blockList, &newFile, mtime, ctime)
++	_, err := d.create(ctx, path, streamSize, 0, "", blockList, &newFile, mtime, ctime)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -292,7 +292,7 @@ func (d *BaiduNetdisk) Put(ctx context.Context, dstDir model.Obj, stream model.F
+ 		if precreateResp.UploadURL != "" {
+ 			return
+ 		}
+-		precreateResp.UploadURL = d.getUploadUrl(path, precreateResp.Uploadid)
++		precreateResp.UploadURL = d.getUploadUrl(ctx, path, precreateResp.Uploadid)
+ 	}
+ 
+ 	// step.2 上传分片
+@@ -380,7 +380,7 @@ uploadLoop:
+ 
+ 	// step.3 创建文件
+ 	var newFile File
+-	_, err = d.create(path, streamSize, 0, precreateResp.Uploadid, blockListStr, &newFile, mtime, ctime)
++	_, err = d.create(ctx, path, streamSize, 0, precreateResp.Uploadid, blockListStr, &newFile, mtime, ctime)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -413,7 +413,7 @@ func (d *BaiduNetdisk) precreate(ctx context.Context, path string, streamSize in
+ 	joinTime(form, ctime, mtime)
+ 
+ 	var precreateResp PrecreateResp
+-	_, err := d.postForm("/xpan/file", params, form, &precreateResp)
++	_, err := d.postForm(ctx, "/xpan/file", params, form, &precreateResp)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/drivers/baidu_netdisk/util.go b/drivers/baidu_netdisk/util.go
+index 31f31257..dd9adff9 100644
+--- a/drivers/baidu_netdisk/util.go
++++ b/drivers/baidu_netdisk/util.go
+@@ -23,15 +23,15 @@ import (
+ 
+ // do others that not defined in Driver interface
+ 
+-func (d *BaiduNetdisk) refreshToken() error {
+-	err := d._refreshToken()
++func (d *BaiduNetdisk) refreshToken(ctx context.Context) error {
++	err := d._refreshToken(ctx)
+ 	if err != nil && errors.Is(err, errs.EmptyToken) {
+-		err = d._refreshToken()
++		err = d._refreshToken(ctx)
+ 	}
+ 	return err
+ }
+ 
+-func (d *BaiduNetdisk) _refreshToken() error {
++func (d *BaiduNetdisk) _refreshToken(ctx context.Context) error {
+ 	// 使用在线API刷新Token，无需ClientID和ClientSecret
+ 	if d.UseOnlineAPI && len(d.APIAddress) > 0 {
+ 		u := d.APIAddress
+@@ -40,7 +40,11 @@ func (d *BaiduNetdisk) _refreshToken() error {
+ 			AccessToken  string `json:"access_token"`
+ 			ErrorMessage string `json:"text"`
+ 		}
+-		_, err := base.RestyClient.R().
++		req := base.RestyClient.R()
++		if ctx != nil {
++			req.SetContext(ctx)
++		}
++		_, err := req.
+ 			SetResult(&resp).
+ 			SetQueryParams(map[string]string{
+ 				"refresh_ui": d.RefreshToken,
+@@ -70,7 +74,11 @@ func (d *BaiduNetdisk) _refreshToken() error {
+ 	u := "https://openapi.baidu.com/oauth/2.0/token"
+ 	var resp base.TokenResp
+ 	var e TokenErrResp
+-	_, err := base.RestyClient.R().
++	req := base.RestyClient.R()
++	if ctx != nil {
++		req.SetContext(ctx)
++	}
++	_, err := req.
+ 		SetResult(&resp).
+ 		SetError(&e).
+ 		SetQueryParams(map[string]string{
+@@ -94,10 +102,35 @@ func (d *BaiduNetdisk) _refreshToken() error {
+ 	return nil
+ }
+ 
+-func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
++func isNonRetryableRequestErr(err error) bool {
++	if err == nil {
++		return false
++	}
++	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
++		return true
++	}
++	msg := strings.ToLower(err.Error())
++	return strings.Contains(msg, "outbound_blocked") ||
++		strings.Contains(msg, "outbound domain blocked") ||
++		strings.Contains(msg, "blocked by outbound domain policy")
++}
++
++func (d *BaiduNetdisk) request(ctx context.Context, furl string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
+ 	var result []byte
++	opts := []retry.Option{
++		retry.LastErrorOnly(true),
++		retry.Attempts(3),
++		retry.Delay(time.Second),
++		retry.DelayType(retry.BackOffDelay),
++	}
++	if ctx != nil {
++		opts = append(opts, retry.Context(ctx))
++	}
+ 	err := retry.Do(func() error {
+ 		req := base.RestyClient.R()
++		if ctx != nil {
++			req.SetContext(ctx)
++		}
+ 		req.SetQueryParam("access_token", d.AccessToken)
+ 		if callback != nil {
+ 			callback(req)
+@@ -107,6 +140,9 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
+ 		}
+ 		res, err := req.Execute(method, furl)
+ 		if err != nil {
++			if isNonRetryableRequestErr(err) {
++				return retry.Unrecoverable(err)
++			}
+ 			return err
+ 		}
+ 		log.Debugf("[baidu_netdisk] req: %s, resp: %s", furl, res.String())
+@@ -114,7 +150,7 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
+ 		if errno != 0 {
+ 			if utils.SliceContains([]int{111, -6, 20016, 20017}, errno) {
+ 				log.Info("[baidu_netdisk] refreshing baidu_netdisk token.")
+-				err2 := d.refreshToken()
++				err2 := d.refreshToken(ctx)
+ 				if err2 != nil {
+ 					return retry.Unrecoverable(err2)
+ 				}
+@@ -129,28 +165,24 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
+ 		}
+ 		result = res.Body()
+ 		return nil
+-	},
+-		retry.LastErrorOnly(true),
+-		retry.Attempts(3),
+-		retry.Delay(time.Second),
+-		retry.DelayType(retry.BackOffDelay))
++	}, opts...)
+ 	return result, err
+ }
+ 
+-func (d *BaiduNetdisk) get(pathname string, params map[string]string, resp interface{}) ([]byte, error) {
+-	return d.request("https://pan.baidu.com/rest/2.0"+pathname, http.MethodGet, func(req *resty.Request) {
++func (d *BaiduNetdisk) get(ctx context.Context, pathname string, params map[string]string, resp interface{}) ([]byte, error) {
++	return d.request(ctx, "https://pan.baidu.com/rest/2.0"+pathname, http.MethodGet, func(req *resty.Request) {
+ 		req.SetQueryParams(params)
+ 	}, resp)
+ }
+ 
+-func (d *BaiduNetdisk) postForm(pathname string, params map[string]string, form map[string]string, resp interface{}) ([]byte, error) {
+-	return d.request("https://pan.baidu.com/rest/2.0"+pathname, http.MethodPost, func(req *resty.Request) {
++func (d *BaiduNetdisk) postForm(ctx context.Context, pathname string, params map[string]string, form map[string]string, resp interface{}) ([]byte, error) {
++	return d.request(ctx, "https://pan.baidu.com/rest/2.0"+pathname, http.MethodPost, func(req *resty.Request) {
+ 		req.SetQueryParams(params)
+ 		req.SetFormData(form)
+ 	}, resp)
+ }
+ 
+-func (d *BaiduNetdisk) getFiles(dir string) ([]File, error) {
++func (d *BaiduNetdisk) getFiles(ctx context.Context, dir string) ([]File, error) {
+ 	start := 0
+ 	limit := 1000
+ 	params := map[string]string{
+@@ -169,7 +201,7 @@ func (d *BaiduNetdisk) getFiles(dir string) ([]File, error) {
+ 		params["start"] = strconv.Itoa(start)
+ 		params["limit"] = strconv.Itoa(limit)
+ 		var resp ListResp
+-		_, err := d.get("/xpan/file", params, &resp)
++		_, err := d.get(ctx, "/xpan/file", params, &resp)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -195,19 +227,23 @@ func (d *BaiduNetdisk) getFiles(dir string) ([]File, error) {
+ 	return res, nil
+ }
+ 
+-func (d *BaiduNetdisk) linkOfficial(file model.Obj, _ model.LinkArgs) (*model.Link, error) {
++func (d *BaiduNetdisk) linkOfficial(ctx context.Context, file model.Obj, _ model.LinkArgs) (*model.Link, error) {
+ 	var resp DownloadResp
+ 	params := map[string]string{
+ 		"method": "filemetas",
+ 		"fsids":  fmt.Sprintf("[%s]", file.GetID()),
+ 		"dlink":  "1",
+ 	}
+-	_, err := d.get("/xpan/multimedia", params, &resp)
++	_, err := d.get(ctx, "/xpan/multimedia", params, &resp)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	u := fmt.Sprintf("%s&access_token=%s", resp.List[0].Dlink, d.AccessToken)
+-	res, err := base.NoRedirectClient.R().SetHeader("User-Agent", "pan.baidu.com").Head(u)
++	headReq := base.NoRedirectClient.R().SetHeader("User-Agent", "pan.baidu.com")
++	if ctx != nil {
++		headReq.SetContext(ctx)
++	}
++	res, err := headReq.Head(u)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -225,7 +261,7 @@ func (d *BaiduNetdisk) linkOfficial(file model.Obj, _ model.LinkArgs) (*model.Li
+ 	}, nil
+ }
+ 
+-func (d *BaiduNetdisk) linkCrack(file model.Obj, _ model.LinkArgs) (*model.Link, error) {
++func (d *BaiduNetdisk) linkCrack(ctx context.Context, file model.Obj, _ model.LinkArgs) (*model.Link, error) {
+ 	var resp DownloadResp2
+ 	param := map[string]string{
+ 		"target": fmt.Sprintf("[\"%s\"]", file.GetPath()),
+@@ -233,7 +269,7 @@ func (d *BaiduNetdisk) linkCrack(file model.Obj, _ model.LinkArgs) (*model.Link,
+ 		"web":    "5",
+ 		"origin": "dlna",
+ 	}
+-	_, err := d.request("https://pan.baidu.com/api/filemetas", http.MethodGet, func(req *resty.Request) {
++	_, err := d.request(ctx, "https://pan.baidu.com/api/filemetas", http.MethodGet, func(req *resty.Request) {
+ 		req.SetQueryParams(param)
+ 	}, &resp)
+ 	if err != nil {
+@@ -248,7 +284,7 @@ func (d *BaiduNetdisk) linkCrack(file model.Obj, _ model.LinkArgs) (*model.Link,
+ 	}, nil
+ }
+ 
+-func (d *BaiduNetdisk) linkCrackVideo(file model.Obj, _ model.LinkArgs) (*model.Link, error) {
++func (d *BaiduNetdisk) linkCrackVideo(ctx context.Context, file model.Obj, _ model.LinkArgs) (*model.Link, error) {
+ 	param := map[string]string{
+ 		"type":       "VideoURL",
+ 		"path":       file.GetPath(),
+@@ -261,7 +297,7 @@ func (d *BaiduNetdisk) linkCrackVideo(file model.Obj, _ model.LinkArgs) (*model.
+ 		"media":      "1",
+ 		"origin":     "dlna",
+ 	}
+-	resp, err := d.request("https://pan.baidu.com/api/mediainfo", http.MethodGet, func(req *resty.Request) {
++	resp, err := d.request(ctx, "https://pan.baidu.com/api/mediainfo", http.MethodGet, func(req *resty.Request) {
+ 		req.SetQueryParams(param)
+ 	}, nil)
+ 	if err != nil {
+@@ -276,20 +312,20 @@ func (d *BaiduNetdisk) linkCrackVideo(file model.Obj, _ model.LinkArgs) (*model.
+ 	}, nil
+ }
+ 
+-func (d *BaiduNetdisk) manage(opera string, filelist any) ([]byte, error) {
++func (d *BaiduNetdisk) manage(ctx context.Context, opera string, filelist any) ([]byte, error) {
+ 	params := map[string]string{
+ 		"method": "filemanager",
+ 		"opera":  opera,
+ 	}
+ 	marshal, _ := utils.Json.MarshalToString(filelist)
+-	return d.postForm("/xpan/file", params, map[string]string{
++	return d.postForm(ctx, "/xpan/file", params, map[string]string{
+ 		"async":    "0",
+ 		"filelist": marshal,
+ 		"ondup":    "fail",
+ 	}, nil)
+ }
+ 
+-func (d *BaiduNetdisk) create(path string, size int64, isdir int, uploadid, block_list string, resp any, mtime, ctime int64) ([]byte, error) {
++func (d *BaiduNetdisk) create(ctx context.Context, path string, size int64, isdir int, uploadid, block_list string, resp any, mtime, ctime int64) ([]byte, error) {
+ 	params := map[string]string{
+ 		"method": "create",
+ 	}
+@@ -309,7 +345,7 @@ func (d *BaiduNetdisk) create(path string, size int64, isdir int, uploadid, bloc
+ 	if block_list != "" {
+ 		form["block_list"] = block_list
+ 	}
+-	return d.postForm("/xpan/file", params, form, resp)
++	return d.postForm(ctx, "/xpan/file", params, form, resp)
+ }
+ 
+ func joinTime(form map[string]string, ctime, mtime int64) {
+@@ -389,9 +425,7 @@ func (d *BaiduNetdisk) getSliceSize(filesize int64) int64 {
+ 
+ func (d *BaiduNetdisk) quota(ctx context.Context) (model.DiskUsage, error) {
+ 	var resp QuotaResp
+-	_, err := d.request("https://pan.baidu.com/api/quota", http.MethodGet, func(req *resty.Request) {
+-		req.SetContext(ctx)
+-	}, &resp)
++	_, err := d.request(ctx, "https://pan.baidu.com/api/quota", http.MethodGet, nil, &resp)
+ 	if err != nil {
+ 		return model.DiskUsage{}, err
+ 	}
+@@ -400,12 +434,12 @@ func (d *BaiduNetdisk) quota(ctx context.Context) (model.DiskUsage, error) {
+ 
+ // getUploadUrl 从开放平台获取上传域名/地址，并发请求会被合并，结果会在 uploadid 生命周期内复用。
+ // 如果获取失败，则返回 Upload API设置项。
+-func (d *BaiduNetdisk) getUploadUrl(path, uploadId string) string {
++func (d *BaiduNetdisk) getUploadUrl(ctx context.Context, path, uploadId string) string {
+ 	if !d.UseDynamicUploadAPI || uploadId == "" {
+ 		return d.UploadAPI
+ 	}
+ 
+-	uploadUrl, err := d.requestForUploadUrl(path, uploadId)
++	uploadUrl, err := d.requestForUploadUrl(ctx, path, uploadId)
+ 	if err != nil {
+ 		return d.UploadAPI
+ 	}
+@@ -415,7 +449,7 @@ func (d *BaiduNetdisk) getUploadUrl(path, uploadId string) string {
+ // requestForUploadUrl 请求获取上传地址。
+ // 实测此接口不需要认证，传method和upload_version就行，不过还是按文档规范调用。
+ // https://pan.baidu.com/union/doc/Mlvw5hfnr
+-func (d *BaiduNetdisk) requestForUploadUrl(path, uploadId string) (string, error) {
++func (d *BaiduNetdisk) requestForUploadUrl(ctx context.Context, path, uploadId string) (string, error) {
+ 	params := map[string]string{
+ 		"method":         "locateupload",
+ 		"appid":          "250528",
+@@ -425,7 +459,7 @@ func (d *BaiduNetdisk) requestForUploadUrl(path, uploadId string) (string, error
+ 	}
+ 	apiUrl := "https://d.pcs.baidu.com/rest/2.0/pcs/file"
+ 	var resp UploadServerResp
+-	_, err := d.request(apiUrl, http.MethodGet, func(req *resty.Request) {
++	_, err := d.request(ctx, apiUrl, http.MethodGet, func(req *resty.Request) {
+ 		req.SetQueryParams(params)
+ 	}, &resp)
+ 	if err != nil {
+diff --git a/rockpanfacade/facade_test.go b/rockpanfacade/facade_test.go
+index debdd85f..002dc42a 100644
+--- a/rockpanfacade/facade_test.go
++++ b/rockpanfacade/facade_test.go
+@@ -2,13 +2,16 @@ package rockpanfacade
+ 
+ import (
+ 	"errors"
++	"io"
+ 	"net/http"
+ 	"slices"
+ 	"strings"
++	"sync/atomic"
+ 	"testing"
+ 
+ 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
++	olnet "github.com/OpenListTeam/OpenList/v4/internal/net"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/setting"
+ )
+ 
+@@ -79,3 +82,87 @@ func TestFacadeRegistrationHooksAndTransport(t *testing.T) {
+ 		t.Fatalf("expected api.oplist.org to be blocked by RoundTripperWrap, got: %v", err)
+ 	}
+ }
++
++type redirectMockTripper struct {
++	hops atomic.Int32
++}
++
++func (m *redirectMockTripper) RoundTrip(req *http.Request) (*http.Response, error) {
++	if m.hops.Add(1) == 1 {
++		return &http.Response{
++			StatusCode: http.StatusFound,
++			Header:     http.Header{"Location": []string{"http://127.0.0.1/blocked-target"}},
++			Body:       io.NopCloser(strings.NewReader("")),
++			Request:    req,
++		}, nil
++	}
++	return &http.Response{
++		StatusCode: http.StatusOK,
++		Header:     make(http.Header),
++		Body:       io.NopCloser(strings.NewReader("unexpected second hop")),
++		Request:    req,
++	}, nil
++}
++
++func TestFacadeCheckRedirectInjection(t *testing.T) {
++	errRedirectBlocked := errors.New("outbound_blocked: redirect denied in test")
++	mockRT := &redirectMockTripper{}
++	var checkCalls atomic.Int32
++
++	err := InitRuntime(RuntimeConfig{
++		DataDir: t.TempDir(),
++		RoundTripperWrap: func(_ http.RoundTripper) http.RoundTripper {
++			return mockRT
++		},
++		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
++			checkCalls.Add(1)
++			if req.URL.Hostname() == "127.0.0.1" {
++				return errRedirectBlocked
++			}
++			return nil
++		},
++	})
++	if err != nil {
++		t.Fatalf("InitRuntime failed: %v", err)
++	}
++
++	// 1. base.RestyClient must invoke CheckRedirect and not send the second hop or retry.
++	_, err = base.RestyClient.R().Get("https://pan.baidu.com/rest/2.0/xpan/file")
++	if !errors.Is(err, errRedirectBlocked) {
++		t.Fatalf("RestyClient expected errRedirectBlocked, got: %v", err)
++	}
++	if mockRT.hops.Load() != 1 || checkCalls.Load() != 1 {
++		t.Fatalf("RestyClient expected 1 hop and 1 CheckRedirect call, got hops=%d checks=%d", mockRT.hops.Load(), checkCalls.Load())
++	}
++
++	// 2. base.HttpClient and olnet.HttpClient() must also receive CheckRedirect.
++	mockRT.hops.Store(0)
++	_, err = base.HttpClient.Get("https://pan.baidu.com/rest/2.0/xpan/file")
++	if !errors.Is(err, errRedirectBlocked) {
++		t.Fatalf("base.HttpClient expected errRedirectBlocked, got: %v", err)
++	}
++	if mockRT.hops.Load() != 1 {
++		t.Fatalf("base.HttpClient expected 1 hop, got %d", mockRT.hops.Load())
++	}
++
++	mockRT.hops.Store(0)
++	_, err = olnet.HttpClient().Get("https://pan.baidu.com/rest/2.0/xpan/file")
++	if !errors.Is(err, errRedirectBlocked) {
++		t.Fatalf("olnet.HttpClient expected errRedirectBlocked, got: %v", err)
++	}
++	if mockRT.hops.Load() != 1 {
++		t.Fatalf("olnet.HttpClient expected 1 hop, got %d", mockRT.hops.Load())
++	}
++
++	// 3. base.NoRedirectClient must preserve ErrUseLastResponse (does not call custom CheckRedirect).
++	mockRT.hops.Store(0)
++	beforeChecks := checkCalls.Load()
++	res, err := base.NoRedirectClient.R().Get("https://pan.baidu.com/rest/2.0/xpan/file")
++	if err != nil {
++		t.Fatalf("NoRedirectClient unexpected error: %v", err)
++	}
++	if res.StatusCode() != http.StatusFound || mockRT.hops.Load() != 1 || checkCalls.Load() != beforeChecks {
++		t.Fatalf("NoRedirectClient should preserve no-redirect policy: status=%d hops=%d checksDelta=%d",
++			res.StatusCode(), mockRT.hops.Load(), checkCalls.Load()-beforeChecks)
++	}
++}
+diff --git a/rockpanfacade/runtime.go b/rockpanfacade/runtime.go
+index 2223cb07..1f7855d2 100644
+--- a/rockpanfacade/runtime.go
++++ b/rockpanfacade/runtime.go
+@@ -2,12 +2,15 @@ package rockpanfacade
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"net/url"
+ 	"os"
+ 	"path/filepath"
+ 	"sort"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
+@@ -18,6 +21,7 @@ import (
+ 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
+ 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
++	"github.com/go-resty/resty/v2"
+ 	log "github.com/sirupsen/logrus"
+ 	"golang.org/x/time/rate"
+ )
+@@ -29,6 +33,7 @@ type RuntimeConfig struct {
+ 	MaxConcurrency   uint32
+ 	LogWriter        io.Writer
+ 	RoundTripperWrap func(base http.RoundTripper) http.RoundTripper
++	CheckRedirect    func(req *http.Request, via []*http.Request) error
+ 	OnSaveAddition   func(accountID string, d Driver, additionJSON string) error
+ 	OnGetSetting     func(key string) (string, bool)
+ }
+@@ -104,6 +109,35 @@ func InitRuntime(cfg RuntimeConfig) error {
+ 	rLogger := restySinkLogger{w: logSink}
+ 	base.RestyClient.SetLogger(rLogger).SetDisableWarn(true)
+ 	base.NoRedirectClient.SetLogger(rLogger).SetDisableWarn(true)
++	// Avoid blind Resty retries on context cancellation or outbound/SSRF policy rejections.
++	base.RestyClient.AddRetryCondition(func(r *resty.Response, err error) bool {
++		if err == nil || r == nil {
++			return false
++		}
++		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
++			return false
++		}
++		msg := strings.ToLower(err.Error())
++		if strings.Contains(msg, "outbound_blocked") ||
++			strings.Contains(msg, "outbound domain blocked") ||
++			strings.Contains(msg, "blocked by outbound domain policy") {
++			return false
++		}
++		var urlErr *url.Error
++		if !errors.As(err, &urlErr) && r.RawResponse != nil && r.Body() != nil {
++			return false
++		}
++		return true
++	})
++	if cfg.CheckRedirect != nil {
++		base.RestyClient.SetRedirectPolicy(resty.RedirectPolicyFunc(cfg.CheckRedirect))
++		if base.HttpClient != nil {
++			base.HttpClient.CheckRedirect = cfg.CheckRedirect
++		}
++		if sharedHTTP := olnet.HttpClient(); sharedHTTP != nil {
++			sharedHTTP.CheckRedirect = cfg.CheckRedirect
++		}
++	}
+ 	if cfg.RoundTripperWrap != nil {
+ 		baseTransport := &http.Transport{
+ 			Proxy:                 http.ProxyFromEnvironment,

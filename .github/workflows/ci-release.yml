@@ -85,25 +85,9 @@ jobs:
           echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
           echo "should_publish=${SHOULD_PUBLISH}" >> "${GITHUB_OUTPUT}"
 
-      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch
+      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch series
         shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf third_party/openlist
-          git -c core.autocrlf=false -c core.eol=lf clone --depth 1 --branch v4.2.10 https://github.com/OpenListTeam/OpenList.git third_party/openlist
-          git -C third_party/openlist -c core.autocrlf=false -c core.eol=lf checkout --detach 7c26f1012c2951441233dce4ef309753fc76165d
-          git -C third_party/openlist -c core.autocrlf=false apply --whitespace=nowarn ../../patches/openlist-rockpan.patch
-          git -C third_party/openlist add -A
-          GIT_AUTHOR_NAME="lcq3327" \
-          GIT_AUTHOR_EMAIL="200391359+lcq3327@users.noreply.github.com" \
-          GIT_AUTHOR_DATE="1796533944 +0800" \
-          GIT_COMMITTER_NAME="lcq3327" \
-          GIT_COMMITTER_EMAIL="200391359+lcq3327@users.noreply.github.com" \
-          GIT_COMMITTER_DATE="1796534004 +0800" \
-          git -C third_party/openlist commit -q -m "feat(rockpan): S1-02 add storage/setting hooks and rockpanfacade package"
-          HEAD_SHA="$(git -C third_party/openlist rev-parse HEAD)"
-          echo "Hydrated third_party/openlist HEAD=${HEAD_SHA}"
-          test "${HEAD_SHA}" = "69fb77238273e2104fd9453ab5c31a124f50f5fc"
+        run: bash scripts/ci/hydrate_openlist.sh
 
       - name: Setup Node.js & pnpm
         uses: pnpm/action-setup@v4
@@ -162,25 +146,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch
+      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch series
         shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf third_party/openlist
-          git -c core.autocrlf=false -c core.eol=lf clone --depth 1 --branch v4.2.10 https://github.com/OpenListTeam/OpenList.git third_party/openlist
-          git -C third_party/openlist -c core.autocrlf=false -c core.eol=lf checkout --detach 7c26f1012c2951441233dce4ef309753fc76165d
-          git -C third_party/openlist -c core.autocrlf=false apply --whitespace=nowarn ../../patches/openlist-rockpan.patch
-          git -C third_party/openlist add -A
-          GIT_AUTHOR_NAME="lcq3327" \
-          GIT_AUTHOR_EMAIL="200391359+lcq3327@users.noreply.github.com" \
-          GIT_AUTHOR_DATE="1796533944 +0800" \
-          GIT_COMMITTER_NAME="lcq3327" \
-          GIT_COMMITTER_EMAIL="200391359+lcq3327@users.noreply.github.com" \
-          GIT_COMMITTER_DATE="1796534004 +0800" \
-          git -C third_party/openlist commit -q -m "feat(rockpan): S1-02 add storage/setting hooks and rockpanfacade package"
-          HEAD_SHA="$(git -C third_party/openlist rev-parse HEAD)"
-          echo "Hydrated third_party/openlist HEAD=${HEAD_SHA}"
-          test "${HEAD_SHA}" = "69fb77238273e2104fd9453ab5c31a124f50f5fc"
+        run: bash scripts/ci/hydrate_openlist.sh
 
       - uses: pnpm/action-setup@v4
         with:
@@ -304,25 +272,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch
+      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch series
         shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf third_party/openlist
-          git -c core.autocrlf=false -c core.eol=lf clone --depth 1 --branch v4.2.10 https://github.com/OpenListTeam/OpenList.git third_party/openlist
-          git -C third_party/openlist -c core.autocrlf=false -c core.eol=lf checkout --detach 7c26f1012c2951441233dce4ef309753fc76165d
-          git -C third_party/openlist -c core.autocrlf=false apply --whitespace=nowarn ../../patches/openlist-rockpan.patch
-          git -C third_party/openlist add -A
-          GIT_AUTHOR_NAME="lcq3327" \
-          GIT_AUTHOR_EMAIL="200391359+lcq3327@users.noreply.github.com" \
-          GIT_AUTHOR_DATE="1796533944 +0800" \
-          GIT_COMMITTER_NAME="lcq3327" \
-          GIT_COMMITTER_EMAIL="200391359+lcq3327@users.noreply.github.com" \
-          GIT_COMMITTER_DATE="1796534004 +0800" \
-          git -C third_party/openlist commit -q -m "feat(rockpan): S1-02 add storage/setting hooks and rockpanfacade package"
-          HEAD_SHA="$(git -C third_party/openlist rev-parse HEAD)"
-          echo "Hydrated third_party/openlist HEAD=${HEAD_SHA}"
-          test "${HEAD_SHA}" = "69fb77238273e2104fd9453ab5c31a124f50f5fc"
+        run: bash scripts/ci/hydrate_openlist.sh
 
       - uses: pnpm/action-setup@v4
         with:
@@ -366,25 +318,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch
+      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch series
         shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf third_party/openlist
-          git -c core.autocrlf=false -c core.eol=lf clone --depth 1 --branch v4.2.10 https://github.com/OpenListTeam/OpenList.git third_party/openlist
-          git -C third_party/openlist -c core.autocrlf=false -c core.eol=lf checkout --detach 7c26f1012c2951441233dce4ef309753fc76165d
-          git -C third_party/openlist -c core.autocrlf=false apply --whitespace=nowarn ../../patches/openlist-rockpan.patch
-          git -C third_party/openlist add -A
-          GIT_AUTHOR_NAME="lcq3327" \
-          GIT_AUTHOR_EMAIL="200391359+lcq3327@users.noreply.github.com" \
-          GIT_AUTHOR_DATE="1796533944 +0800" \
-          GIT_COMMITTER_NAME="lcq3327" \
-          GIT_COMMITTER_EMAIL="200391359+lcq3327@users.noreply.github.com" \
-          GIT_COMMITTER_DATE="1796534004 +0800" \
-          git -C third_party/openlist commit -q -m "feat(rockpan): S1-02 add storage/setting hooks and rockpanfacade package"
-          HEAD_SHA="$(git -C third_party/openlist rev-parse HEAD)"
-          echo "Hydrated third_party/openlist HEAD=${HEAD_SHA}"
-          test "${HEAD_SHA}" = "69fb77238273e2104fd9453ab5c31a124f50f5fc"
+        run: bash scripts/ci/hydrate_openlist.sh
 
       - uses: pnpm/action-setup@v4
         with:
@@ -601,25 +537,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch
+      - name: Hydrate third_party/openlist privately from upstream v4.2.10 + local patch series
         shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf third_party/openlist
-          git -c core.autocrlf=false -c core.eol=lf clone --depth 1 --branch v4.2.10 https://github.com/OpenListTeam/OpenList.git third_party/openlist
-          git -C third_party/openlist -c core.autocrlf=false -c core.eol=lf checkout --detach 7c26f1012c2951441233dce4ef309753fc76165d
-          git -C third_party/openlist -c core.autocrlf=false apply --whitespace=nowarn ../../patches/openlist-rockpan.patch
-          git -C third_party/openlist add -A
-          GIT_AUTHOR_NAME="lcq3327" \
-          GIT_AUTHOR_EMAIL="200391359+lcq3327@users.noreply.github.com" \
-          GIT_AUTHOR_DATE="1796533944 +0800" \
-          GIT_COMMITTER_NAME="lcq3327" \
-          GIT_COMMITTER_EMAIL="200391359+lcq3327@users.noreply.github.com" \
-          GIT_COMMITTER_DATE="1796534004 +0800" \
-          git -C third_party/openlist commit -q -m "feat(rockpan): S1-02 add storage/setting hooks and rockpanfacade package"
-          HEAD_SHA="$(git -C third_party/openlist rev-parse HEAD)"
-          echo "Hydrated third_party/openlist HEAD=${HEAD_SHA}"
-          test "${HEAD_SHA}" = "69fb77238273e2104fd9453ab5c31a124f50f5fc"
+        run: bash scripts/ci/hydrate_openlist.sh
 
       - uses: actions/setup-go@v5
         with:

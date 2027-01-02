@@ -102,9 +102,20 @@ func TestParseAndGuardUpstreamDiffEnforcesDriverImmutability(t *testing.T) {
 		t.Fatalf("期望解析 3 条记录，实际=%d", len(entries))
 	}
 
-	forbiddenDiff := validDiff + "\nM\tdrivers/baidu_netdisk/driver.go"
-	if _, err := ParseAndGuardUpstreamDiff(forbiddenDiff); err == nil {
-		t.Fatalf("修改上游 drivers/ 实现文件必须被硬拦截报错")
+	whitelistedDiff := validDiff + "\nM\tdrivers/baidu_netdisk/driver.go\nM\tdrivers/baidu_netdisk/util.go"
+	whitelistedEntries, err := ParseAndGuardUpstreamDiff(whitelistedDiff)
+	if err != nil {
+		t.Fatalf("显式安全白名单内的 baidu_netdisk 上下文透传文件应放行: %v", err)
+	}
+	if len(whitelistedEntries) != 5 {
+		t.Fatalf("期望解析 5 条记录，实际=%d", len(whitelistedEntries))
+	}
+
+	for _, forbiddenPath := range []string{"drivers/aliyundrive/driver.go", "drivers/baidu_netdisk/meta.go"} {
+		forbiddenDiff := whitelistedDiff + "\nM\t" + forbiddenPath
+		if _, err := ParseAndGuardUpstreamDiff(forbiddenDiff); err == nil {
+			t.Fatalf("未列入白名单的上游驱动文件 %s 必须被硬拦截报错", forbiddenPath)
+		}
 	}
 }
 
